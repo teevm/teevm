@@ -1,0 +1,174 @@
+//! The canister decryption key and everything derived from it.
+//!
+//! The key comes from vetKD at startup and lives only on the heap; it is never written to stable
+//! memory or logged. Losing it (an upgrade) is harmless: vetKD derives the same key again.
+
+use aes_gcm_siv::{
+    Aes256GcmSiv, Nonce,
+    aead::{Aead, KeyInit, Payload},
+};
+use hkdf::Hkdf;
+use hpke::Kem as _;
+use ic_vetkeys::VetKey;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::{envelope, store::Vk};
+
+const VETKEY_DOMAIN: &str = "teevm/v0/decryption-key";
+const PREPARE_INFO: &[u8] = b"teevm/v0/prepare";
+const AT_REST_INFO: &[u8] = b"teevm/v0/at-rest";
+const GUEST_RANDOM_INFO: &[u8] = b"teevm/v0/guest-random";
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DecryptionKey([u8; 32]);
+
+impl DecryptionKey {
+    pub fn from_vetkey(vetkey: &VetKey) -> Self {
+        let bytes = Zeroizing::new(vetkey.derive_symmetric_key(VETKEY_DOMAIN, 32));
+        Self(bytes.as_slice().try_into().expect("requested 32 bytes"))
+    }
+
+    #[cfg(test)]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    fn expand(&self, info: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+        let mut okm = Zeroizing::new([0u8; 32]);
+        Hkdf::<Sha256>::new(None, &self.0)
+            .expand_multi_info(info, okm.as_mut_slice())
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
+        okm
+    }
+
+    fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
+        let ikm = self.expand(&[PREPARE_INFO, vk, nonce]);
+        envelope::Kem::derive_keypair(ikm.as_slice())
+    }
+
+    /// The key `prepare` returns for (`vk`, `nonce`).
+    pub fn input_encryption_key(&self, vk: &Vk, nonce: &[u8; 32]) -> Vec<u8> {
+        envelope::encode_public_key(&self.input_keypair(vk, nonce).1)
+    }
+
+    /// Decrypts private input sealed to [`Self::input_encryption_key`].
+    pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        envelope::open(&self.input_keypair(vk, nonce).0, vk, nonce, sealed)
+    }
+
+    /// Seed for the guest's `random_get`: secret, but fixed per (`vk`, `nonce`).
+    pub fn guest_random_seed(&self, vk: &Vk, nonce: &[u8; 32]) -> [u8; 32] {
+        *self.expand(&[GUEST_RANDOM_INFO, vk, nonce])
+    }
+
+    /// Encrypts a signing secret for stable memory, bound to its derivation path.
+    ///
+    /// AES-256-GCM-SIV with a nonce derived from the path: each path only ever seals the same
+    /// deterministic secret, and GCM-SIV stays safe even if a nonce repeats.
+    pub fn seal(&self, path: &str, secret: &[u8]) -> Vec<u8> {
+        self.at_rest_cipher()
+            .encrypt(
+                &path_nonce(path),
+                Payload {
+                    msg: secret,
+                    aad: path.as_bytes(),
+                },
+            )
+            .expect("AES-GCM-SIV encryption of a short secret cannot fail")
+    }
+
+    pub fn unseal(&self, path: &str, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        self.at_rest_cipher()
+            .decrypt(
+                &path_nonce(path),
+                Payload {
+                    msg: sealed,
+                    aad: path.as_bytes(),
+                },
+            )
+            .ok()
+            .map(Zeroizing::new)
+    }
+
+    fn at_rest_cipher(&self) -> Aes256GcmSiv {
+        Aes256GcmSiv::new_from_slice(self.expand(&[AT_REST_INFO]).as_slice()).expect("32-byte AES-256 key")
+    }
+}
+
+fn path_nonce(path: &str) -> Nonce {
+    let digest = Sha256::digest(path.as_bytes());
+    *Nonce::from_slice(&digest[..12])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+
+    fn key(byte: u8) -> DecryptionKey {
+        DecryptionKey::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn input_encryption_key_is_stable_and_scoped() {
+        let dk = key(1);
+        let (vk, nonce) = ([2; 32], [3; 32]);
+
+        let encryption_key = dk.input_encryption_key(&vk, &nonce);
+        assert_eq!(encryption_key.len(), 32);
+        assert_eq!(encryption_key, dk.input_encryption_key(&vk, &nonce));
+        assert_eq!(
+            hex::encode(&encryption_key),
+            "6321d0aaaa19734634a35f2c5326e39702fbd374715348603037b02696c8c12c"
+        );
+        assert_ne!(encryption_key, dk.input_encryption_key(&[9; 32], &nonce));
+        assert_ne!(encryption_key, dk.input_encryption_key(&vk, &[9; 32]));
+        assert_ne!(encryption_key, key(4).input_encryption_key(&vk, &nonce));
+    }
+
+    #[test]
+    fn private_input_roundtrip() {
+        let dk = key(1);
+        let (vk, nonce) = ([2; 32], [3; 32]);
+        let mut rng = ChaCha20Rng::from_seed([5; 32]);
+        let sealed = envelope::seal(&dk.input_encryption_key(&vk, &nonce), &vk, &nonce, b"secret", &mut rng).unwrap();
+
+        assert_eq!(
+            dk.open_input(&vk, &nonce, &sealed).as_deref().map(Vec::as_slice),
+            Some(&b"secret"[..])
+        );
+        assert!(dk.open_input(&vk, &[4; 32], &sealed).is_none());
+        assert!(dk.open_input(&[4; 32], &nonce, &sealed).is_none());
+        assert!(key(9).open_input(&vk, &nonce, &sealed).is_none());
+        assert!(dk.open_input(&vk, &nonce, &sealed[..20]).is_none());
+    }
+
+    #[test]
+    fn sealed_secrets_are_bound_to_key_and_path() {
+        let dk = key(1);
+        let sealed = dk.seal("v0/aa/ed25519", b"signing secret");
+
+        assert_ne!(&sealed[..], b"signing secret");
+        assert_eq!(sealed, dk.seal("v0/aa/ed25519", b"signing secret"));
+        assert_eq!(
+            dk.unseal("v0/aa/ed25519", &sealed).as_deref().map(Vec::as_slice),
+            Some(&b"signing secret"[..])
+        );
+        assert!(dk.unseal("v0/bb/ed25519", &sealed).is_none());
+        assert!(key(2).unseal("v0/aa/ed25519", &sealed).is_none());
+    }
+
+    #[test]
+    fn guest_random_seed_is_scoped() {
+        let dk = key(1);
+        assert_eq!(
+            dk.guest_random_seed(&[2; 32], &[3; 32]),
+            dk.guest_random_seed(&[2; 32], &[3; 32])
+        );
+        assert_ne!(
+            dk.guest_random_seed(&[2; 32], &[3; 32]),
+            dk.guest_random_seed(&[2; 32], &[4; 32])
+        );
+    }
+}

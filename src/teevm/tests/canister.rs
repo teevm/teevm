@@ -1,0 +1,350 @@
+//! End-to-end tests of the canister on PocketIC, with a real vetKD test key.
+//!
+//! They need the canister and guest builds; `scripts/test.sh` builds both and runs everything.
+
+use std::path::PathBuf;
+
+use candid::{Principal, encode_one};
+use pocket_ic::{PocketIc, PocketIcBuilder, RejectResponse, update_candid};
+use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+use serde_bytes::ByteBuf;
+use sha2::{Digest, Sha256};
+use teevm::{
+    api::{
+        DeployRequest, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse, PrepareResult,
+        RunRequest, RunResponse, RunResult, SignatureAlgorithm,
+    },
+    envelope, module_hash, signing,
+};
+
+const KEY_NAME: &str = "test_key_1";
+const SECRET: &[u8] = b"correct horse battery staple";
+
+/// A WASI command that copies stdin to stdout.
+const CAT: &str = r#"(module
+    (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start")
+        (local $n i32)
+        (loop $copy
+            (i32.store (i32.const 0) (i32.const 64))
+            (i32.store (i32.const 4) (i32.const 1024))
+            (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+            (local.set $n (i32.load (i32.const 8)))
+            (if (local.get $n)
+                (then
+                    (i32.store (i32.const 4) (local.get $n))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                    (br $copy))))))"#;
+
+fn artifact(env: &str, relative: &str) -> Vec<u8> {
+    let path = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(relative)
+    });
+    std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run scripts/test.sh or set {env}",
+            path.display()
+        )
+    })
+}
+
+fn canister_wasm() -> Vec<u8> {
+    artifact("TEEVM_WASM", "wasm32-unknown-unknown/release/teevm.wasm")
+}
+
+/// Reads a preimage on stdin and prints its SHA-256.
+fn sha256_guest() -> Vec<u8> {
+    artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm")
+}
+
+fn init_args() -> InitArgs {
+    InitArgs {
+        vetkd_key_name: KEY_NAME.to_string(),
+    }
+}
+
+fn bytes(slice: &[u8]) -> ByteBuf {
+    ByteBuf::from(slice.to_vec())
+}
+
+struct TeeVm {
+    pic: PocketIc,
+    id: Principal,
+}
+
+impl TeeVm {
+    fn install() -> Self {
+        let pic = PocketIcBuilder::new()
+            .with_test_threshold_keys_subnet()
+            .with_application_subnet()
+            .build();
+        let id = pic.create_canister();
+        pic.add_cycles(id, 100_000_000_000_000);
+        pic.install_canister(id, canister_wasm(), encode_one(init_args()).unwrap(), None);
+        let teevm = Self { pic, id };
+        teevm.wait_until_ready();
+        teevm
+    }
+
+    /// The decryption key is fetched by a timer after install and upgrade.
+    fn wait_until_ready(&self) {
+        for _ in 0..100 {
+            match self.prepare(&[0; 32], &[0; 32]) {
+                Err(PrepareError {
+                    error: Error::NotReady, ..
+                }) => self.pic.tick(),
+                _ => return,
+            }
+        }
+        panic!("the decryption key never arrived");
+    }
+
+    fn upgrade(&self, args: Vec<u8>) -> Result<(), RejectResponse> {
+        self.pic.upgrade_canister(self.id, canister_wasm(), args, None)?;
+        self.wait_until_ready();
+        Ok(())
+    }
+
+    fn deploy(&self, wasm: &[u8]) -> DeployResult {
+        let request = DeployRequest {
+            wasm_module: bytes(wasm),
+        };
+        update_candid::<_, (DeployResult,)>(&self.pic, self.id, "deploy", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn prepare(&self, vk: &[u8], nonce: &[u8]) -> PrepareResult {
+        let request = PrepareRequest {
+            vk: bytes(vk),
+            nonce: bytes(nonce),
+        };
+        update_candid::<_, (PrepareResult,)>(&self.pic, self.id, "prepare", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn run(&self, request: RunRequest) -> RunResult {
+        update_candid::<_, (RunResult,)>(&self.pic, self.id, "run", (request,))
+            .unwrap()
+            .0
+    }
+
+    /// The client flow: get the encryption key, seal the private input to it, run.
+    fn prove(
+        &self,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        public_input: Option<String>,
+        algorithm: SignatureAlgorithm,
+    ) -> RunResult {
+        let PrepareResponse { encryption_key } = self.prepare(vk, nonce).expect("the module is deployed");
+        self.run(RunRequest {
+            vk: bytes(vk),
+            nonce: bytes(nonce),
+            encrypted_input: bytes(&seal(&encryption_key, vk, nonce, private_input)),
+            public_input,
+            algorithm,
+        })
+    }
+}
+
+fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    envelope::seal(
+        encryption_key,
+        vk,
+        nonce,
+        plaintext,
+        &mut ChaCha20Rng::from_seed(*nonce),
+    )
+    .unwrap()
+}
+
+fn deployed_vk(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
+    teevm.deploy(wasm).unwrap().as_slice().try_into().unwrap()
+}
+
+fn assert_signed(algorithm: SignatureAlgorithm, response: &RunResponse) {
+    assert!(
+        signing::verify(
+            algorithm,
+            &response.public_key,
+            &response.committed,
+            &response.signature
+        ),
+        "{algorithm:?} signature does not verify"
+    );
+}
+
+#[test]
+fn deploy_validates_and_returns_the_blake3_vk() {
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+
+    let vk = teevm.deploy(&guest).unwrap();
+    assert_eq!(vk.as_slice(), module_hash(&guest));
+    assert_eq!(teevm.deploy(&guest).unwrap(), vk);
+
+    assert!(matches!(teevm.deploy(b"not wasm"), Err(Error::InvalidModule(_))));
+    let not_wasi =
+        wat::parse_str(r#"(module (import "env" "f" (func)) (memory (export "memory") 1) (func (export "_start")))"#)
+            .unwrap();
+    assert!(matches!(teevm.deploy(&not_wasi), Err(Error::InvalidModule(_))));
+    let not_a_command = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
+    assert!(matches!(teevm.deploy(&not_a_command), Err(Error::InvalidModule(_))));
+}
+
+#[test]
+fn prepare_before_deploy_returns_the_error_and_the_key() {
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let vk = module_hash(&guest);
+    let nonce = [1; 32];
+
+    let Err(PrepareError {
+        error: Error::ModuleNotFound,
+        encryption_key: Some(early_key),
+    }) = teevm.prepare(&vk, &nonce)
+    else {
+        panic!("prepare before deploy must return ModuleNotFound with the key");
+    };
+    let sealed_early = seal(&early_key, &vk, &nonce, SECRET);
+
+    teevm.deploy(&guest).unwrap();
+    assert_eq!(
+        teevm.prepare(&vk, &nonce),
+        Ok(PrepareResponse {
+            encryption_key: early_key.clone()
+        })
+    );
+    assert_ne!(teevm.prepare(&vk, &[2; 32]).unwrap().encryption_key, early_key);
+
+    let response = teevm
+        .run(RunRequest {
+            vk: bytes(&vk),
+            nonce: bytes(&nonce),
+            encrypted_input: bytes(&sealed_early),
+            public_input: None,
+            algorithm: SignatureAlgorithm::Ed25519,
+        })
+        .unwrap();
+    assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
+
+    assert_eq!(
+        teevm.prepare(&vk[..31], &nonce),
+        Err(PrepareError {
+            error: Error::InvalidArgument("vk must be 32 bytes, got 31".to_string()),
+            encryption_key: None,
+        })
+    );
+}
+
+#[test]
+fn run_commits_stdout_and_signs_it_with_the_module_key() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let digest = Sha256::digest(SECRET);
+
+    for algorithm in SignatureAlgorithm::ALL {
+        let response = teevm
+            .prove(&vk, &[3; 32], SECRET, Some(hex::encode(digest)), algorithm)
+            .unwrap();
+        assert_eq!(response.committed.as_slice(), digest.as_slice());
+        assert_signed(algorithm, &response);
+
+        let again = teevm.prove(&vk, &[4; 32], SECRET, None, algorithm).unwrap();
+        assert_eq!(again.committed, response.committed);
+        assert_eq!(again.public_key, response.public_key, "{algorithm:?} key changed");
+        assert_signed(algorithm, &again);
+    }
+}
+
+#[test]
+fn run_rejects_bad_inputs() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let nonce = [5; 32];
+    let algorithm = SignatureAlgorithm::Ed25519;
+
+    let other_digest = hex::encode(Sha256::digest(b"another preimage"));
+    assert_eq!(
+        teevm.prove(&vk, &nonce, SECRET, Some(other_digest), algorithm),
+        Err(Error::PublicInputMismatch)
+    );
+    assert!(matches!(
+        teevm.prove(&vk, &nonce, SECRET, Some("not hex".to_string()), algorithm),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
+    let sealed = bytes(&seal(&encryption_key, &vk, &nonce, SECRET));
+    let request = |vk: &[u8; 32], nonce: &[u8; 32]| RunRequest {
+        vk: bytes(vk),
+        nonce: bytes(nonce),
+        encrypted_input: sealed.clone(),
+        public_input: None,
+        algorithm,
+    };
+    assert_eq!(teevm.run(request(&vk, &[6; 32])), Err(Error::DecryptionFailed));
+    assert_eq!(teevm.run(request(&[9; 32], &nonce)), Err(Error::ModuleNotFound));
+}
+
+#[test]
+fn keys_are_bound_to_the_module() {
+    let teevm = TeeVm::install();
+    let sha256 = deployed_vk(&teevm, &sha256_guest());
+    let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let algorithm = SignatureAlgorithm::SchnorrBip340Secp256k1;
+
+    let hashed = teevm.prove(&sha256, &[7; 32], SECRET, None, algorithm).unwrap();
+    let echoed = teevm
+        .prove(&cat, &[7; 32], SECRET, Some(hex::encode(SECRET)), algorithm)
+        .unwrap();
+
+    assert_eq!(echoed.committed.as_slice(), SECRET);
+    assert_signed(algorithm, &echoed);
+    assert_ne!(echoed.public_key, hashed.public_key);
+}
+
+#[test]
+fn runaway_guest_fails_cleanly() {
+    let teevm = TeeVm::install();
+    let spin =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#).unwrap();
+    let vk = deployed_vk(&teevm, &spin);
+
+    assert_eq!(
+        teevm.prove(&vk, &[8; 32], b"", None, SignatureAlgorithm::Ed25519),
+        Err(Error::GuestFailed("ran out of fuel".to_string()))
+    );
+}
+
+#[test]
+fn modules_keys_and_encryption_keys_survive_upgrade() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let nonce = [9; 32];
+    let algorithms = [SignatureAlgorithm::Ed25519, SignatureAlgorithm::Falcon1024];
+    let before = algorithms.map(|algorithm| teevm.prove(&vk, &nonce, SECRET, None, algorithm).unwrap());
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    teevm.upgrade(encode_one(None::<InitArgs>).unwrap()).unwrap();
+
+    assert_eq!(teevm.prepare(&vk, &nonce).unwrap(), encryption_key);
+    for (algorithm, before) in algorithms.into_iter().zip(before) {
+        let after = teevm.prove(&vk, &nonce, SECRET, None, algorithm).unwrap();
+        assert_eq!(after.public_key, before.public_key, "{algorithm:?} key changed");
+        assert_signed(algorithm, &after);
+    }
+
+    let other_key = InitArgs {
+        vetkd_key_name: "key_1".to_string(),
+    };
+    assert!(teevm.upgrade(encode_one(other_key).unwrap()).is_err());
+}

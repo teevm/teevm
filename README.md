@@ -1,2 +1,75 @@
-# teevm
-Hardware-secured (emulated) zkVM running in a confidential ICP subnet
+# teeVM
+
+teeVM is an Internet Computer canister that runs a program on private input and signs what the
+program prints. Run on a confidential (TEE-backed) ICP subnet, it behaves like an emulated zkVM.
+You don't get a zero-knowledge proof. You get a signature from a key that exists only inside the
+canister and belongs to one exact Wasm module. Anyone holding that module's public key can check
+that an output came from that module, without ever seeing the private input.
+
+## How it works
+
+Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
+
+1. **Deploy** the program. teeVM checks that it is a valid WASI command module and stores it. The
+   module's BLAKE3 hash is its **VK**.
+2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
+   the private input. This works before the module is deployed. You get a "not deployed" error
+   together with the key, so you can encrypt early.
+3. **Run** the program. teeVM decrypts the private input inside the canister and runs the program:
+
+   | The program sees | Comes from |
+   | --- | --- |
+   | stdin | the decrypted private input |
+   | its only argument | the optional public input, as hex |
+   | stdout | becomes the **committed output** |
+
+   If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
+   teeVM returns the committed output, a signature over it, and the module's public key. You pick
+   the signature algorithm per run.
+
+The signing key is derived for the module the first time it is needed, then kept encrypted. The
+same module always signs with the same key, and a different module can never sign with it.
+
+[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
+secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
+signature that proves knowledge of the preimage without revealing it.
+
+## Signature algorithms
+
+| Algorithm | Public key | Signature |
+| --- | --- | --- |
+| ECDSA secp256k1 | 33 bytes | 64 bytes |
+| Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
+| Ed25519 | 32 bytes | 64 bytes |
+| Falcon-1024 (FN-DSA) | 1793 bytes | 1280 bytes |
+
+## What you are trusting
+
+teeVM is only as confidential as the subnet it runs on. Keys come from ICP's
+[vetKeys](https://internetcomputer.org/docs/building-apps/network-features/vetkeys/introduction),
+but the canister decrypts them in its own memory to sign. Private inputs and keys therefore
+stay private only if the subnet's nodes keep canister memory sealed in trusted execution
+environments. On an ordinary subnet, a node operator could read them. You also trust the canister
+code, since a signature attests "this code produced this output", not a mathematical proof.
+
+## Quick start
+
+You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) and the
+[`icp` CLI](https://github.com/dfinity/icp-cli).
+
+```bash
+./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
+icp network start -d && icp deploy  # local deployment with the test vetKD key
+icp deploy -e production          # mainnet, with the production vetKD key
+```
+
+The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
+
+## Learn more
+
+- [DESIGN.md](DESIGN.md): how the pieces fit together, the key hierarchy, and the trust model.
+- [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
+  including platform limits for vetKeys and Falcon.
+
+This is a first iteration. Anyone can deploy and run, nothing is charged, and modules cannot be
+removed. See the limits in IMPLEMENTATION.md before relying on it.

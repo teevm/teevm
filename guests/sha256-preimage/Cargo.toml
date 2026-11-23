@@ -1,0 +1,11 @@
+[package]
+name = "sha256-preimage"
+version = "0.1.0"
+description = "Example teeVM guest: commits SHA-256 of its private input"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+sha2 = "0.10.9"
