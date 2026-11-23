@@ -1,36 +1,30 @@
 ---
-title: Wasmi auto-dispatch is safe because Wasmtime supports tail calls
-date: 2026-11-23
+title: Wasmi 2 overflows the stack in wasm32 canisters unless portable-dispatch is enabled
+date: 2026-11-22
 category: runtime
-tags: [wasmi, icp, canister, wasm32, tail-calls]
+tags: [wasmi, icp, canister, wasm32, stack-overflow]
 ---
 
-## Decision
+## Symptom
 
-Wasmi 2 has a tail-call dispatcher and a portable loop. `auto-dispatch` uses the tail-call
-dispatcher when LLVM will emit tail calls, and the loop otherwise. `portable-dispatch` is not
-required, and enabling it would override `auto-dispatch` and force the loop on every target.
+Guests that ran more than a few thousand instructions crashed the test process with a stack
+overflow. Short guests passed, which hid the problem.
 
-ICP's Wasm runtime is Wasmtime, which supports tail calls, so `auto-dispatch` is safe. On
-`wasm32`, Wasmi treats tail calls as available only when `tail-call` is in
-`CARGO_CFG_TARGET_FEATURE`. `.cargo/config.toml` passes `-C target-feature=+tail-call` for
-`wasm32-unknown-unknown`. Release builds are optimized and have no debug assertions, so Wasmi
-sets `wasmi_use_tail_calls` and selects the tail-call dispatcher.
+## Root cause
 
-Selecting that dispatcher is not enough. A handler that returns on a trap path and also
-dispatches has two exits. LLVM merges them, and the wasm backend emits `call` plus `return`
-instead of `return_call`. Fuel metering sits on that path, so a branch loop grows the canister
-stack by one frame per instruction. `third_party/wasmi` is wasmi 2.0.2 with those handlers
-changed so the trap and the next instruction share one tail call. The workspace
-`[patch.crates-io]` points at that copy.
+Wasmi 2.0 has two instruction dispatchers. With `default-features = false` and neither
+`auto-dispatch` nor `portable-dispatch` enabled, it always uses the tail-call dispatcher. That is
+only safe when LLVM actually emits tail calls: on targets with tail-call support, with an
+optimizing build, and without debug assertions (see `wasmi_use_tail_calls` in Wasmi's
+`build.rs`). `wasm32-unknown-unknown` does not enable the `tail-call` target feature, so a canister
+build gets plain recursion and overflows the canister stack in production too. Debug test builds
+fail the same way on any host.
+
+## Fix
 
 ```toml
-wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "deterministic", "auto-dispatch", "prefer-btree-collections"] }
+wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch"] }
 ```
 
-`prefer-btree-collections` keeps Wasmi on btree maps if hash collections are also enabled.
-
-With neither dispatch feature, Wasmi always uses the tail-call dispatcher, including debug builds
-where LLVM does not emit tail calls. That recurses and overflows the stack. `auto-dispatch` falls
-back to the loop unless the target supports tail calls, the build is optimized, and debug
-assertions are off (`wasmi_use_tail_calls` in Wasmi's `build.rs`).
+`portable-dispatch` uses a loop on every target, so the canister and the native tests exercise the
+same dispatcher. A tight-loop guest that runs to the fuel limit is a good regression test.

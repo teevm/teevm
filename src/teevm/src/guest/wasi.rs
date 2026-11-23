@@ -12,9 +12,9 @@ use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, TrapCode, ValTyp
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 
-// Host calls pay fuel so the fuel limit also bounds time spent in the host. Measured on the IC:
-// a call costs 0.5k-1.6k instructions, `random_get` about 80 per byte, and copying about 1.4 per
-// byte. Those charges stay under the tail-call guest rate of about 83 instructions per unit.
+// Host calls pay fuel at roughly the IC-instruction rate of guest code (25-40 instructions per
+// unit), so the fuel limit also bounds time spent in the host. Measured on the IC: a call costs
+// 0.5k-1.6k instructions, `random_get` about 80 per byte, and copying about 1.4 per byte.
 const HOST_CALL_FUEL: u64 = 64;
 const RANDOM_FUEL_PER_BYTE: u64 = 4;
 const IOVEC_FUEL: u64 = 8;
