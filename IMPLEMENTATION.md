@@ -121,11 +121,11 @@ The linker defines all 46 functions, so any accepted module also links.
 - **`proc_exit`:** exit code 0 succeeds, and any other code fails the run.
 - **Everything else** returns `ENOSYS`.
 
-**Wasmi configuration.** Three settings matter here:
+**Wasmi configuration.** These settings matter here:
 
-- `portable-dispatch` is required. Without it, Wasmi 2 picks its tail-call dispatcher. wasm32
-  canisters lack the tail-call feature, so that dispatcher recurses and overflows the canister
-  stack on any non-trivial guest.
+- `portable-dispatch` and `indirect-dispatch` together select Wasmi's switch-loop, the dispatcher
+  Wasmi 1.0 used. Execution is a loop that matches on opcodes.
+- `prefer-btree-collections` keeps Wasmi on btree maps.
 - `deterministic` canonicalizes NaNs, so guest floats behave the same everywhere.
 - Lazy translation compiles only the functions that actually run. Wasmi charges fuel for it.
 

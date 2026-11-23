@@ -13,8 +13,9 @@ A runaway guest on PocketIC did not fail with "out of fuel". The whole call was 
 
 ## Root cause
 
-Interpreted guest code costs far more IC instructions than fuel. With `portable-dispatch` on
-wasm32, measured with `ic0.performance_counter` around the guest call:
+Interpreted guest code costs far more IC instructions than fuel. Measured on wasm32 with
+`portable-dispatch` and without `indirect-dispatch`, using `ic0.performance_counter` around the
+guest call:
 
 | Workload | IC instructions per unit of fuel |
 | --- | --- |

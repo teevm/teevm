@@ -17,9 +17,10 @@ ic-cdk-timers = "1.0.0"
 ic-stable-structures = "0.7.2"
 ic-vetkeys = "0.9.0"
 
-# Guest execution. `portable-dispatch`: wasm32 canisters have no tail calls, and Wasmi's
-# tail-call dispatcher would overflow the stack without them.
-wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch"] }
+# Guest execution. `portable-dispatch` and `indirect-dispatch` together are Wasmi's
+# switch-loop, the dispatcher Wasmi 1.0 used. `prefer-btree-collections` keeps Wasmi
+# on btree maps.
+wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
 
 # Encoding
 blake3 = { version = "1.8.7", default-features = false }
