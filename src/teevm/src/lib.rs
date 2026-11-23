@@ -174,12 +174,13 @@ async fn run(request: RunRequest) -> RunResult {
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
+    let random_seed = key.guest_random_seed(&vk, &nonce, &private_input, request.public_input.as_deref());
     let committed = guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
-            random_seed: key.guest_random_seed(&vk, &nonce),
+            random_seed,
             now_ns: ic_cdk::api::time(),
         },
     )

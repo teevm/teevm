@@ -34,6 +34,14 @@ limit inside host calls while barely touching its fuel.
   8 per iovec, and 4 per `random_get` byte. Trap with `TrapCode::OutOfFuel` when fuel runs out, so
   the existing out-of-fuel mapping applies. After this, host-heavy loops measured 12–24 IC
   instructions per unit of fuel.
+- Charge every host copy that the guest can repeat by its size. Code review found `args_get`: it
+  re-copies a public input of up to 2 MiB on every call. Calling it in a loop with a 1 MB argument
+  hit the instruction limit at 64 fuel per call. At 1 fuel per byte, the same loop runs out of fuel
+  after about 685 million IC instructions. Copies from stdin and into stdout are bounded by those
+  streams' total size, so a fixed per-call charge is enough for them.
+
+When adding a host function, ask whether its work grows with an argument the guest controls, and
+whether the guest can repeat it. If both are true, charge by size.
 
 To re-measure, temporarily `ic_cdk::println!` the consumed fuel and
 `ic_cdk::api::performance_counter(0)` after the guest call, and run looped guests on PocketIC.

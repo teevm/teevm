@@ -317,6 +317,67 @@ mod tests {
     }
 
     #[test]
+    fn argument_copies_pay_fuel() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+                (memory (export "memory") 32)
+                (func (export "_start") (loop $l (drop (call $args_get (i32.const 0) (i32.const 64))) (br $l))))"#,
+        )
+        .unwrap();
+        let large_argument = "00".repeat(500_000);
+        assert_eq!(
+            run(&wasm, input(b"", Some(&large_argument))),
+            Err(GuestError::OutOfFuel)
+        );
+    }
+
+    #[test]
+    fn closed_streams_are_bad_descriptors() {
+        // Records eight errnos at 100 and prints them; `$tail` runs after that.
+        let guest = |tail: &str| {
+            wat::parse_str(format!(
+                r#"(module
+                    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+                    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+                    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+                    (import "wasi_snapshot_preview1" "fd_seek" (func $seek (param i32 i64 i32 i32) (result i32)))
+                    (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+                    (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                    (memory (export "memory") 1)
+                    (func (export "_start")
+                        (i32.store (i32.const 0) (i32.const 64))
+                        (i32.store (i32.const 4) (i32.const 1))
+                        (i32.store8 (i32.const 100) (call $close (i32.const 0)))
+                        (i32.store8 (i32.const 101) (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (i32.store8 (i32.const 102) (call $close (i32.const 0)))
+                        (i32.store8 (i32.const 103) (call $fdstat (i32.const 0) (i32.const 200)))
+                        (i32.store8 (i32.const 104) (call $close (i32.const 2)))
+                        (i32.store8 (i32.const 105) (call $write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (i32.store8 (i32.const 106) (call $seek (i32.const 2) (i64.const 0) (i32.const 0) (i32.const 8)))
+                        (i32.store8 (i32.const 107) (call $seek (i32.const 1) (i64.const 0) (i32.const 0) (i32.const 8)))
+                        (i32.store (i32.const 16) (i32.const 100))
+                        (i32.store (i32.const 20) (i32.const 8))
+                        (drop (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))
+                        {tail}))"#
+            ))
+            .unwrap()
+        };
+        let (ok, badf, spipe) = (0, wasi::ERRNO_BADF as u8, wasi::ERRNO_SPIPE as u8);
+
+        assert_eq!(
+            run(&guest(""), input(b"x", None)),
+            Ok(vec![ok, badf, badf, badf, ok, badf, badf, spipe])
+        );
+        let write_after_closing_stdout = r#"(drop (call $close (i32.const 1)))
+            (call $exit (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))"#;
+        assert_eq!(
+            run(&guest(write_after_closing_stdout), input(b"x", None)),
+            Err(GuestError::Exit(wasi::ERRNO_BADF))
+        );
+    }
+
+    #[test]
     fn stdout_is_capped() {
         let big = vec![b'a'; STDOUT_LIMIT + 1];
         assert_eq!(run(&cat(0), input(&big, None)), Err(GuestError::OutputTooLarge));

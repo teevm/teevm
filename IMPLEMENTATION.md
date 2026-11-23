@@ -110,10 +110,14 @@ The linker defines all 46 functions, so any accepted module also links.
 - **stderr:** accepted and discarded.
 - **Clocks:** both return the IC time of the message, which stays constant during the run.
 - **`random_get`:** ChaCha20 seeded from `HKDF-Expand(decryption key, "teevm/v0/guest-random" ‖ VK
-  ‖ nonce)`. Callers cannot predict it, but it repeats for the same VK and nonce, so use fresh
-  nonces.
+  ‖ nonce ‖ SHA-256(inputs))`. Here `inputs` is the length-prefixed private input, then a presence
+  byte and the public input string. Callers cannot predict the stream. Every replica draws the same
+  bytes, and so does any rerun with identical inputs. A caller who copies someone else's VK and
+  nonce but sends different input draws different bytes, so they cannot replay the victim's pad.
 - **Preopens:** `fd_prestat_get` returns `EBADF`, which is how wasi-libc learns that there are none.
-- **Seeking:** `fd_seek` and `fd_tell` on stdio return `ESPIPE`.
+- **Closing:** `fd_close` on stdio succeeds once. After that, every operation on that descriptor,
+  including a second close, returns `EBADF`.
+- **Seeking:** `fd_seek` and `fd_tell` on open stdio return `ESPIPE`.
 - **`proc_exit`:** exit code 0 succeeds, and any other code fails the run.
 - **Everything else** returns `ENOSYS`.
 
@@ -135,9 +139,16 @@ Guests are limited to 64 MiB of memory, one instance, and one memory.
 | SHA-256 guest | 29 |
 | arithmetic and memory | 25 |
 
-A plain host call costs 0.5k–1.6k IC instructions, and `random_get` about 80 per byte. Host
-functions therefore pay fuel too: 64 per call, 8 per iovec, and 4 per random byte. That keeps host
-work at 12–24 instructions per unit of fuel. With this budget, guest execution stays at or under
+A plain host call costs 0.5k–1.6k IC instructions, `random_get` about 80 per byte, and copying the
+arguments about 1.4 per byte. Host functions therefore pay fuel too:
+
+- 64 per call,
+- 8 per iovec,
+- 4 per random byte, and
+- 1 per byte that `args_get` copies.
+
+That keeps host work at or under 24 instructions per unit of fuel. Copies from stdin and into
+stdout pay nothing extra, because those streams' total size bounds them. With this budget, guest execution stays at or under
 about 20 billion of the 40 billion instructions a message may use. The rest covers decrypting the
 input, loading the module, and signing. A guest that runs out fails cleanly with `GuestFailed("ran
 out of fuel")`. If the platform limit is ever hit first, the call is rejected and no state changes.

@@ -14,22 +14,25 @@ pub const MODULE: &str = "wasi_snapshot_preview1";
 
 // Host calls pay fuel at roughly the IC-instruction rate of guest code (25-40 instructions per
 // unit), so the fuel limit also bounds time spent in the host. Measured on the IC: a call costs
-// 0.5k-1.6k instructions and `random_get` about 80 per byte.
+// 0.5k-1.6k instructions, `random_get` about 80 per byte, and copying about 1.4 per byte.
 const HOST_CALL_FUEL: u64 = 64;
 const RANDOM_FUEL_PER_BYTE: u64 = 4;
 const IOVEC_FUEL: u64 = 8;
+/// For copies a guest can repeat (`args_get`). Copies from stdin and into stdout are bounded by
+/// those streams' total size instead.
+const COPY_FUEL_PER_BYTE: u64 = 1;
 
 /// `argv[0]`; the public input, when present, is `argv[1]`.
 const PROGRAM_NAME: &[u8] = b"guest";
 
 const ERRNO_SUCCESS: i32 = 0;
-const ERRNO_BADF: i32 = 8;
+pub(super) const ERRNO_BADF: i32 = 8;
 const ERRNO_FAULT: i32 = 21;
 const ERRNO_FBIG: i32 = 22;
 const ERRNO_INVAL: i32 = 28;
 const ERRNO_NOSYS: i32 = 52;
 const ERRNO_OVERFLOW: i32 = 61;
-const ERRNO_SPIPE: i32 = 70;
+pub(super) const ERRNO_SPIPE: i32 = 70;
 
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
@@ -111,6 +114,8 @@ pub struct WasiCtx {
     pub stdout_overflow: bool,
     rng: ChaCha20Rng,
     now_ns: u64,
+    /// Indexed by stdio descriptor.
+    closed: [bool; 3],
     pub limits: StoreLimits,
 }
 
@@ -135,8 +140,22 @@ impl WasiCtx {
             stdout_overflow: false,
             rng: ChaCha20Rng::from_seed(random_seed),
             now_ns,
+            closed: [false; 3],
             limits,
         }
+    }
+
+    /// `EBADF` unless `fd` is a stdio stream the guest has not closed.
+    fn check_open(&self, fd: i32) -> Result<(), Errno> {
+        match usize::try_from(fd).ok().and_then(|fd| self.closed.get(fd)) {
+            Some(false) => Ok(()),
+            _ => Err(ERRNO_BADF),
+        }
+    }
+
+    /// Bytes `args_get` writes into the argument buffer.
+    fn args_size(&self) -> usize {
+        self.args.iter().map(|arg| arg.len() + 1).sum()
     }
 }
 
@@ -211,9 +230,8 @@ fn len_u32(len: usize) -> Result<u32, Errno> {
 }
 
 fn args_sizes_get(memory: &mut [u8], ctx: &WasiCtx, argc: i32, buf_size: i32) -> Result<(), Errno> {
-    let size: usize = ctx.args.iter().map(|arg| arg.len() + 1).sum();
     write_u32(memory, argc, len_u32(ctx.args.len())?)?;
-    write_u32(memory, buf_size, len_u32(size)?)
+    write_u32(memory, buf_size, len_u32(ctx.args_size())?)
 }
 
 fn args_get(memory: &mut [u8], ctx: &WasiCtx, argv: i32, argv_buf: i32) -> Result<(), Errno> {
@@ -229,6 +247,7 @@ fn args_get(memory: &mut [u8], ctx: &WasiCtx, argv: i32, argv_buf: i32) -> Resul
 }
 
 fn fd_read(memory: &mut [u8], ctx: &mut WasiCtx, fd: i32, iovs: i32, iovs_len: i32, nread: i32) -> Result<(), Errno> {
+    ctx.check_open(fd)?;
     if fd != STDIN {
         return Err(ERRNO_BADF);
     }
@@ -254,7 +273,8 @@ fn fd_write(
     iovs_len: i32,
     nwritten: i32,
 ) -> Result<(), Errno> {
-    if fd != STDOUT && fd != STDERR {
+    ctx.check_open(fd)?;
+    if fd == STDIN {
         return Err(ERRNO_BADF);
     }
     let mut total = 0u32;
@@ -272,7 +292,8 @@ fn fd_write(
     write_u32(memory, nwritten, total)
 }
 
-fn fd_fdstat_get(memory: &mut [u8], fd: i32, stat: i32) -> Result<(), Errno> {
+fn fd_fdstat_get(memory: &mut [u8], ctx: &WasiCtx, fd: i32, stat: i32) -> Result<(), Errno> {
+    ctx.check_open(fd)?;
     let rights = match fd {
         STDIN => RIGHT_FD_READ,
         STDOUT | STDERR => RIGHT_FD_WRITE,
@@ -286,10 +307,16 @@ fn fd_fdstat_get(memory: &mut [u8], fd: i32, stat: i32) -> Result<(), Errno> {
     Ok(())
 }
 
-fn stdio_seek(fd: i32) -> i32 {
-    match fd {
-        STDIN | STDOUT | STDERR => ERRNO_SPIPE,
-        _ => ERRNO_BADF,
+fn fd_close(ctx: &mut WasiCtx, fd: i32) -> Result<(), Errno> {
+    ctx.check_open(fd)?;
+    ctx.closed[fd as usize] = true;
+    Ok(())
+}
+
+fn stdio_seek(ctx: &WasiCtx, fd: i32) -> i32 {
+    match ctx.check_open(fd) {
+        Ok(()) => ERRNO_SPIPE,
+        Err(errno) => errno,
     }
 }
 
@@ -328,6 +355,8 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         })))
     });
     host!(linker, "args_get", |caller, argv: i32, argv_buf: i32| -> i32 {
+        let size = caller.data().args_size() as u64;
+        charge(&mut caller, COPY_FUEL_PER_BYTE * size)?;
         Ok(errno(with_memory(&mut caller, |memory, ctx| {
             args_get(memory, ctx, argv, argv_buf)
         })))
@@ -383,15 +412,12 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         Ok(errno(result))
     });
     host!(linker, "fd_fdstat_get", |caller, fd: i32, stat: i32| -> i32 {
-        Ok(errno(with_memory(&mut caller, |memory, _| {
-            fd_fdstat_get(memory, fd, stat)
+        Ok(errno(with_memory(&mut caller, |memory, ctx| {
+            fd_fdstat_get(memory, ctx, fd, stat)
         })))
     });
     host!(linker, "fd_close", |caller, fd: i32| -> i32 {
-        Ok(match fd {
-            STDIN | STDOUT | STDERR => ERRNO_SUCCESS,
-            _ => ERRNO_BADF,
-        })
+        Ok(errno(fd_close(caller.data_mut(), fd)))
     });
     // No preopened directories; wasi-libc stops scanning for preopens at the first EBADF.
     host!(linker, "fd_prestat_get", |caller, _: i32, _: i32| -> i32 {
@@ -401,10 +427,10 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         Ok(ERRNO_BADF)
     });
     host!(linker, "fd_seek", |caller, fd: i32, _: i64, _: i32, _: i32| -> i32 {
-        Ok(stdio_seek(fd))
+        Ok(stdio_seek(caller.data(), fd))
     });
     host!(linker, "fd_tell", |caller, fd: i32, _: i32| -> i32 {
-        Ok(stdio_seek(fd))
+        Ok(stdio_seek(caller.data(), fd))
     });
     host!(linker, "random_get", |caller, buf: i32, buf_len: i32| -> i32 {
         charge(&mut caller, RANDOM_FUEL_PER_BYTE * u64::from(buf_len as u32))?;

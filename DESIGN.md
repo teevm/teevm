@@ -45,7 +45,7 @@ vetKD master key (subnet)
 ├─ vetKey("teevm:decryption-key", "v0")  ──▶  canister decryption key   (heap only)
 │     ├─ input key pair for (VK, nonce)       prepare / run
 │     ├─ at-rest key                          encrypts signing keys in stable memory
-│     └─ guest randomness seed for (VK, nonce)
+│     └─ guest randomness seed for (VK, nonce, private input, public input)
 └─ vetKey("teevm:signing-key", "v0/<VK hex>/<algorithm>")  ──▶  one signing key per module and algorithm
 ```
 

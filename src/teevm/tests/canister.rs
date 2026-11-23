@@ -38,6 +38,30 @@ const CAT: &str = r#"(module
                     (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
                     (br $copy))))))"#;
 
+/// A WASI command that prints stdin (up to 256 bytes) XORed with as many `random_get` bytes.
+const XOR_PAD: &str = r#"(module
+    (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start")
+        (local $n i32) (local $i i32)
+        (i32.store (i32.const 0) (i32.const 1024))
+        (i32.store (i32.const 4) (i32.const 256))
+        (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+        (local.set $n (i32.load (i32.const 8)))
+        (drop (call $random_get (i32.const 2048) (local.get $n)))
+        (block $done
+            (loop $xor
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (i32.store8 (i32.add (i32.const 1024) (local.get $i))
+                    (i32.xor (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
+                             (i32.load8_u (i32.add (i32.const 2048) (local.get $i)))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $xor)))
+        (i32.store (i32.const 4) (local.get $n))
+        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
 fn artifact(env: &str, relative: &str) -> Vec<u8> {
     let path = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -312,6 +336,29 @@ fn keys_are_bound_to_the_module() {
 }
 
 #[test]
+fn reusing_a_nonce_with_other_input_draws_other_randomness() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(XOR_PAD).unwrap());
+    let nonce = [11; 32];
+    let padded = |private_input: &[u8]| {
+        teevm
+            .prove(&vk, &nonce, private_input, None, SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .committed
+            .into_vec()
+    };
+
+    let victim = padded(SECRET);
+    assert_ne!(victim, SECRET);
+    assert_eq!(padded(SECRET), victim, "the same inputs must draw the same bytes");
+
+    // An attacker who copies the victim's VK and nonce and sends zeros learns only its own pad.
+    let attacker_pad = padded(&vec![0; SECRET.len()]);
+    let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
+    assert_ne!(recovered, SECRET);
+}
+
+#[test]
 fn runaway_guest_fails_cleanly() {
     let teevm = TeeVm::install();
     let spin =
@@ -320,6 +367,25 @@ fn runaway_guest_fails_cleanly() {
 
     assert_eq!(
         teevm.prove(&vk, &[8; 32], b"", None, SignatureAlgorithm::Ed25519),
+        Err(Error::GuestFailed("ran out of fuel".to_string()))
+    );
+}
+
+#[test]
+fn repeated_argument_copies_run_out_of_fuel() {
+    let teevm = TeeVm::install();
+    let copy_args = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+            (memory (export "memory") 32)
+            (func (export "_start") (loop $l (drop (call $args_get (i32.const 0) (i32.const 64))) (br $l))))"#,
+    )
+    .unwrap();
+    let vk = deployed_vk(&teevm, &copy_args);
+    let large_argument = "00".repeat(500_000);
+
+    assert_eq!(
+        teevm.prove(&vk, &[10; 32], b"", Some(large_argument), SignatureAlgorithm::Ed25519),
         Err(Error::GuestFailed("ran out of fuel".to_string()))
     );
 }

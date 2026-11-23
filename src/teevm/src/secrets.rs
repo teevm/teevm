@@ -57,9 +57,23 @@ impl DecryptionKey {
         envelope::open(&self.input_keypair(vk, nonce).0, vk, nonce, sealed)
     }
 
-    /// Seed for the guest's `random_get`: secret, but fixed per (`vk`, `nonce`).
-    pub fn guest_random_seed(&self, vk: &Vk, nonce: &[u8; 32]) -> [u8; 32] {
-        *self.expand(&[GUEST_RANDOM_INFO, vk, nonce])
+    /// Seed for the guest's `random_get`. Secret, and fixed by every input of the run so replicas
+    /// agree; a caller who reuses someone else's (`vk`, `nonce`) with other inputs draws other bytes.
+    pub fn guest_random_seed(
+        &self,
+        vk: &Vk,
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        public_input: Option<&str>,
+    ) -> [u8; 32] {
+        let inputs: [u8; 32] = Sha256::new()
+            .chain_update((private_input.len() as u64).to_le_bytes())
+            .chain_update(private_input)
+            .chain_update([u8::from(public_input.is_some())])
+            .chain_update(public_input.unwrap_or_default())
+            .finalize()
+            .into();
+        *self.expand(&[GUEST_RANDOM_INFO, vk, nonce, &inputs])
     }
 
     /// Encrypts a signing secret for stable memory, bound to its derivation path.
@@ -160,15 +174,28 @@ mod tests {
     }
 
     #[test]
-    fn guest_random_seed_is_scoped() {
+    fn guest_random_seed_is_fixed_by_every_run_input() {
         let dk = key(1);
-        assert_eq!(
-            dk.guest_random_seed(&[2; 32], &[3; 32]),
-            dk.guest_random_seed(&[2; 32], &[3; 32])
-        );
+        let seed = |vk: u8, nonce: u8, private_input: &[u8], public_input: Option<&str>| {
+            dk.guest_random_seed(&[vk; 32], &[nonce; 32], private_input, public_input)
+        };
+        let base = seed(2, 3, b"secret", Some("ab"));
+
+        assert_eq!(base, seed(2, 3, b"secret", Some("ab")));
+        for other in [
+            seed(9, 3, b"secret", Some("ab")),
+            seed(2, 9, b"secret", Some("ab")),
+            seed(2, 3, b"secreT", Some("ab")),
+            seed(2, 3, b"secret", Some("AB")),
+            seed(2, 3, b"secret", None),
+            seed(2, 3, b"secretab", Some("")),
+        ] {
+            assert_ne!(base, other);
+        }
+        assert_ne!(seed(2, 3, b"", None), seed(2, 3, b"", Some("")));
         assert_ne!(
-            dk.guest_random_seed(&[2; 32], &[3; 32]),
-            dk.guest_random_seed(&[2; 32], &[4; 32])
+            key(4).guest_random_seed(&[2; 32], &[3; 32], b"secret", Some("ab")),
+            base
         );
     }
 }
