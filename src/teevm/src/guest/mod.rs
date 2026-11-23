@@ -4,9 +4,9 @@ mod wasi;
 
 use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, StoreLimitsBuilder, TrapCode};
 
-/// Wasmi fuel for one run. Guest code costs 25-40 IC instructions per unit of fuel, so this stays
-/// well inside the 40 billion instruction limit of the message that runs the guest.
-pub const GUEST_FUEL: u64 = 500_000_000;
+/// Wasmi fuel for one run. A tight branch loop costs about 83 IC instructions per unit of fuel
+/// with the tail-call dispatcher, so this stays under half of the 40 billion instruction limit.
+pub const GUEST_FUEL: u64 = 240_000_000;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room for the signature and public key under the 2 MiB IC response limit.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;

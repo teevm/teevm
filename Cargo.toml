@@ -14,3 +14,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 opt-level = 3
+
+[patch.crates-io]
+wasmi = { path = "third_party/wasmi" }

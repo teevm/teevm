@@ -121,23 +121,23 @@ The linker defines all 46 functions, so any accepted module also links.
 - **`proc_exit`:** exit code 0 succeeds, and any other code fails the run.
 - **Everything else** returns `ENOSYS`.
 
-**Wasmi configuration.** Three settings matter here:
+**Wasmi configuration.** These settings matter here:
 
-- `portable-dispatch` is required. Without it, Wasmi 2 picks its tail-call dispatcher. wasm32
-  canisters lack the tail-call feature, so that dispatcher recurses and overflows the canister
-  stack on any non-trivial guest.
+- `auto-dispatch` is enabled, and `portable-dispatch` is not. The canister target enables
+  the `tail-call` feature (`.cargo/config.toml`), so a release build selects Wasmi's tail-call
+  dispatcher. Wasmtime supports tail calls, so that is safe. `third_party/wasmi` keeps each
+  handler on one tail call; two returns in one handler become a normal call on wasm32 and the
+  stack grows.
+- `prefer-btree-collections` keeps Wasmi on btree maps.
 - `deterministic` canonicalizes NaNs, so guest floats behave the same everywhere.
 - Lazy translation compiles only the functions that actually run. Wasmi charges fuel for it.
 
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
-**Fuel.** One run gets 500 million units of fuel, calibrated on PocketIC:
-
-| Workload | IC instructions per unit of fuel |
-| --- | --- |
-| tight branch loop | 40 |
-| SHA-256 guest | 29 |
-| arithmetic and memory | 25 |
+**Fuel.** One run gets 240 million units of fuel, calibrated on PocketIC with the tail-call
+dispatcher. A tight branch loop costs about 83 IC instructions per unit of fuel, so the budget
+stays under half of the 40 billion instruction limit. Earlier loop-dispatcher measurements were
+lower (branch loop 40, SHA-256 29, arithmetic and memory 25).
 
 A plain host call costs 0.5k–1.6k IC instructions, `random_get` about 80 per byte, and copying the
 arguments about 1.4 per byte. Host functions therefore pay fuel too:

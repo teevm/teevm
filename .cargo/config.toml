@@ -1,0 +1,4 @@
+# Wasmi `auto-dispatch` selects its tail-call dispatcher only when `tail-call` is in
+# `CARGO_CFG_TARGET_FEATURE`. ICP runs canisters on Wasmtime, which supports tail calls.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+tail-call"]

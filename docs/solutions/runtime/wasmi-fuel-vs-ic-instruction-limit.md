@@ -13,8 +13,8 @@ A runaway guest on PocketIC did not fail with "out of fuel". The whole call was 
 
 ## Root cause
 
-Interpreted guest code costs far more IC instructions than fuel. With `portable-dispatch` on
-wasm32, measured with `ic0.performance_counter` around the guest call:
+Interpreted guest code costs far more IC instructions than fuel. Measured on wasm32 with
+Wasmi's loop dispatcher, using `ic0.performance_counter` around the guest call:
 
 | Workload | IC instructions per unit of fuel |
 | --- | --- |
@@ -29,7 +29,8 @@ limit inside host calls while barely touching its fuel.
 ## Fix
 
 - Set the budget from the worst measured ratio, with headroom: 500 million fuel × 40 = 20 billion,
-  half the message limit.
+  half the message limit. The tail-call dispatcher costs about 83 IC instructions per fuel on the
+  same branch loop, so the budget is now 240 million (240 million × 83 is still about 20 billion).
 - Charge fuel inside host functions with `Caller::get_fuel` and `Caller::set_fuel`: 64 per call,
   8 per iovec, and 4 per `random_get` byte. Trap with `TrapCode::OutOfFuel` when fuel runs out, so
   the existing out-of-fuel mapping applies. After this, host-heavy loops measured 12–24 IC
