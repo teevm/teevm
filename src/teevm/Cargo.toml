@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Runs WASI guest programs on a confidential ICP subnet and signs their output under a module-bound key"
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
