@@ -1,0 +1,110 @@
+# teeVM design
+
+## Goal
+
+Give a caller a signed statement of the form "module M, given some private input and public input
+P, printed output O", which anyone can check against M's public key. The statement must be:
+
+- **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
+  the same module keeps its keys across calls and canister upgrades.
+- **Private.** The private input travels encrypted and is decrypted only inside the canister.
+- **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
+  Falcon-1024, chosen per run.
+
+Non-goals for this iteration: access control, charging callers, removing modules, filesystem or
+network access for guests, and zero-knowledge proofs.
+
+## Parts
+
+```
+             deploy / prepare / run (Candid)
+  client ───────────────────────────────────▶ ┌──────────── teeVM canister ────────────┐
+                                              │  API layer        lib.rs, api.rs        │
+                                              │  Guest runtime    Wasmi + WASI preview 1│
+                                              │  Key material     secrets.rs, signing.rs│
+                                              │  Stable storage   modules + sealed keys │
+                                              └──────────────┬──────────────────────────┘
+                                                             │ vetkd_derive_key
+                                                             ▼
+                                                 ICP management canister (vetKD)
+```
+
+- **API layer.** Three update methods: `deploy`, `prepare`, `run`.
+- **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
+  preview 1 host: stdin, stdout, arguments, a clock, and randomness. There is no filesystem,
+  network, or environment, and every replica computes the same result.
+- **Key material.** Every key comes from vetKD, the ICP service that derives secret keys for
+  a canister from a subnet-held master key.
+- **Stable storage.** Deployed modules and their encrypted signing keys. This is the source of
+  truth and survives upgrades.
+
+## Keys
+
+```
+vetKD master key (subnet)
+├─ vetKey("teevm:decryption-key", "v0")  ──▶  canister decryption key   (heap only)
+│     ├─ input key pair for (VK, nonce)       prepare / run
+│     ├─ at-rest key                          encrypts signing keys in stable memory
+│     └─ guest randomness seed for (VK, nonce, private input, public input)
+└─ vetKey("teevm:signing-key", "v0/<VK hex>/<algorithm>")  ──▶  one signing key per module and algorithm
+```
+
+- The **canister decryption key** is fetched from vetKD right after install or upgrade and held
+  only in memory. It is never logged or written to stable memory. vetKD returns the same key for
+  the same canister every time, so an upgrade loses nothing.
+- **Signing keys** come from separate vetKeys, one per derivation path
+  `v0/<wasm_hash>/<signing_algo>`. vetKD only produces BLS-based key material, so the canister
+  turns each vetKey into a seed and generates the algorithm's key pair from it. The first `run`
+  that needs a key derives it and stores it encrypted under the decryption key. The public key is
+  stored in the clear.
+- **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
+  are never stored. `prepare` returns the public half, and `run` recomputes the private half.
+
+## Flows
+
+**deploy(wasm) → VK.** Validate that the bytes are a WASI preview 1 command module: valid Wasm,
+only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it with BLAKE3
+and store it under the hash. Deploying the same bytes again is a no-op that returns the same VK.
+
+**prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
+no module is stored under the VK, return an error that still carries the key. That lets a
+client encrypt its input before the module lands.
+
+**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature, public key.**
+
+1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
+2. Run `_start` with the private input on stdin and the public input (still hex) as the only
+   argument. A non-zero exit, a trap, running out of fuel, or oversized output fails the run.
+3. If a public input was given, check that stdout equals its decoded bytes exactly.
+4. Get the module's key for the algorithm: decrypt the stored key, or derive and store it on first
+   use. Sign stdout and return it with the signature and public key.
+
+## Storage
+
+Stable memory holds two structures:
+
+- **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
+  `V0`: the Wasm bytes plus one optional slot per signature algorithm. A filled slot holds the
+  public key and the encrypted secret key. A slot is written once and never changes.
+- **Config:** the vetKD key name chosen at install.
+
+New layouts are added as new enum variants, so old entries keep decoding.
+
+## Trust model
+
+| Party | Can they read inputs or keys? | Why |
+| --- | --- | --- |
+| Callers and the public | No | Inputs are encrypted to the canister; keys never leave it. |
+| A node operator on a confidential subnet | No | Canister memory is sealed in the TEE. |
+| A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
+| The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
+
+Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
+let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.
+
+## Limits
+
+The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
+module and input size. A single message is limited to 40 billion instructions, which bounds guest
+work. vetKD calls cost cycles. FN-DSA is not yet a final standard. IMPLEMENTATION.md has the
+details.

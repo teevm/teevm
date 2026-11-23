@@ -1,0 +1,17 @@
+[workspace]
+members = ["src/teevm", "guests/sha256-preimage"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.88"
+
+# Guest execution and Falcon key generation are unusably slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

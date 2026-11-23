@@ -1,0 +1,251 @@
+//! Stable memory: the source of truth for deployed modules and sealed signing keys.
+
+use std::{borrow::Cow, cell::RefCell};
+
+use ic_stable_structures::{
+    Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
+    memory_manager::{MemoryId, MemoryManager, VirtualMemory},
+    storable::Bound,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::api::SignatureAlgorithm;
+
+/// BLAKE3 hash of a deployed Wasm module.
+pub type Vk = [u8; 32];
+
+type Memory = VirtualMemory<DefaultMemoryImpl>;
+
+const MODULES_MEMORY: MemoryId = MemoryId::new(0);
+const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DeployedModule {
+    V0(ModuleV0),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModuleV0 {
+    #[serde(with = "serde_bytes")]
+    pub wasm: Vec<u8>,
+    #[serde(default)]
+    pub signing_keys: SigningKeys,
+}
+
+/// Signing keys derived for one module, filled in on first use.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SigningKeys {
+    pub ecdsa_secp256k1: Option<SealedSigningKey>,
+    pub schnorr_bip340_secp256k1: Option<SealedSigningKey>,
+    pub ed25519: Option<SealedSigningKey>,
+    pub falcon_1024: Option<SealedSigningKey>,
+}
+
+impl SigningKeys {
+    pub fn get(&self, algorithm: SignatureAlgorithm) -> Option<&SealedSigningKey> {
+        match algorithm {
+            SignatureAlgorithm::EcdsaSecp256k1 => self.ecdsa_secp256k1.as_ref(),
+            SignatureAlgorithm::SchnorrBip340Secp256k1 => self.schnorr_bip340_secp256k1.as_ref(),
+            SignatureAlgorithm::Ed25519 => self.ed25519.as_ref(),
+            SignatureAlgorithm::Falcon1024 => self.falcon_1024.as_ref(),
+        }
+    }
+
+    fn slot_mut(&mut self, algorithm: SignatureAlgorithm) -> &mut Option<SealedSigningKey> {
+        match algorithm {
+            SignatureAlgorithm::EcdsaSecp256k1 => &mut self.ecdsa_secp256k1,
+            SignatureAlgorithm::SchnorrBip340Secp256k1 => &mut self.schnorr_bip340_secp256k1,
+            SignatureAlgorithm::Ed25519 => &mut self.ed25519,
+            SignatureAlgorithm::Falcon1024 => &mut self.falcon_1024,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SealedSigningKey {
+    #[serde(with = "serde_bytes")]
+    pub public_key: Vec<u8>,
+    /// The secret key encrypted under the canister decryption key.
+    #[serde(with = "serde_bytes")]
+    pub sealed_secret: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub vetkd_key_name: String,
+}
+
+fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ciborium::into_writer(value, &mut bytes).expect("CBOR encoding into a Vec cannot fail");
+    bytes
+}
+
+fn from_cbor<T: DeserializeOwned>(bytes: &[u8]) -> T {
+    ciborium::from_reader(bytes).expect("stable memory holds a value this canister encoded")
+}
+
+macro_rules! cbor_storable {
+    ($ty:ty) => {
+        impl Storable for $ty {
+            fn to_bytes(&self) -> Cow<'_, [u8]> {
+                Cow::Owned(to_cbor(self))
+            }
+
+            fn into_bytes(self) -> Vec<u8> {
+                to_cbor(&self)
+            }
+
+            fn from_bytes(bytes: Cow<[u8]>) -> Self {
+                from_cbor(&bytes)
+            }
+
+            const BOUND: Bound = Bound::Unbounded;
+        }
+    };
+}
+
+cbor_storable!(DeployedModule);
+cbor_storable!(Config);
+
+thread_local! {
+    static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
+        RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
+
+    static MODULES: RefCell<StableBTreeMap<Vk, DeployedModule, Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(MODULES_MEMORY))),
+    );
+
+    static CONFIG: RefCell<Cell<Config, Memory>> = RefCell::new(
+        Cell::init(MEMORY_MANAGER.with_borrow(|m| m.get(CONFIG_MEMORY)), Config::default()),
+    );
+}
+
+pub fn config() -> Config {
+    CONFIG.with_borrow(|cell| cell.get().clone())
+}
+
+pub fn set_config(config: Config) {
+    CONFIG.with_borrow_mut(|cell| cell.set(config));
+}
+
+pub fn get_module(vk: &Vk) -> Option<DeployedModule> {
+    MODULES.with_borrow(|modules| modules.get(vk))
+}
+
+pub fn contains_module(vk: &Vk) -> bool {
+    MODULES.with_borrow(|modules| modules.contains_key(vk))
+}
+
+/// Stores `module` under `vk` unless a module is already stored there, keeping its signing keys.
+pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) {
+    MODULES.with_borrow_mut(|modules| {
+        if !modules.contains_key(&vk) {
+            modules.insert(vk, module);
+        }
+    });
+}
+
+/// Stores a signing key for `vk` unless one is already stored for `algorithm`.
+pub fn insert_signing_key_if_absent(vk: &Vk, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
+    MODULES.with_borrow_mut(|modules| {
+        let Some(mut module) = modules.get(vk) else {
+            return;
+        };
+        let slot = match &mut module {
+            DeployedModule::V0(module) => module.signing_keys.slot_mut(algorithm),
+        };
+        if slot.is_none() {
+            *slot = Some(key);
+            modules.insert(*vk, module);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sealed(tag: u8) -> SealedSigningKey {
+        SealedSigningKey {
+            public_key: vec![tag; 33],
+            sealed_secret: vec![tag ^ 0xff; 48],
+        }
+    }
+
+    #[test]
+    fn deployed_module_cbor_roundtrip() {
+        let module = DeployedModule::V0(ModuleV0 {
+            wasm: b"\0asm\x01\0\0\0".to_vec(),
+            signing_keys: SigningKeys {
+                ed25519: Some(sealed(7)),
+                falcon_1024: Some(sealed(9)),
+                ..SigningKeys::default()
+            },
+        });
+
+        let bytes = module.to_bytes().into_owned();
+        assert_eq!(DeployedModule::from_bytes(Cow::Owned(bytes.clone())), module);
+        assert_eq!(module.clone().into_bytes(), bytes);
+    }
+
+    #[test]
+    fn cbor_layout_is_a_tagged_enum_with_byte_strings() {
+        let module = DeployedModule::V0(ModuleV0 {
+            wasm: vec![0xaa, 0xbb],
+            signing_keys: SigningKeys::default(),
+        });
+        let value: ciborium::Value = ciborium::from_reader(module.to_bytes().as_ref()).unwrap();
+
+        let outer = value.as_map().unwrap();
+        assert_eq!(outer.len(), 1);
+        assert_eq!(outer[0].0.as_text(), Some("V0"));
+        let fields = outer[0].1.as_map().unwrap();
+        let wasm = fields
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("wasm"))
+            .map(|(_, v)| v)
+            .unwrap();
+        assert_eq!(wasm.as_bytes().map(Vec::as_slice), Some(&[0xaa, 0xbb][..]));
+    }
+
+    #[test]
+    fn signing_keys_tolerate_missing_fields() {
+        #[derive(Serialize)]
+        struct OnlyEd25519 {
+            ed25519: Option<SealedSigningKey>,
+        }
+        let keys: SigningKeys = from_cbor(&to_cbor(&OnlyEd25519 {
+            ed25519: Some(sealed(1)),
+        }));
+        assert_eq!(keys.ed25519, Some(sealed(1)));
+        assert_eq!(keys.falcon_1024, None);
+    }
+
+    #[test]
+    fn signing_key_is_written_once() {
+        let vk = [3u8; 32];
+        insert_module_if_absent(
+            vk,
+            DeployedModule::V0(ModuleV0 {
+                wasm: vec![1, 2, 3],
+                signing_keys: SigningKeys::default(),
+            }),
+        );
+
+        insert_signing_key_if_absent(&vk, SignatureAlgorithm::Ed25519, sealed(1));
+        insert_signing_key_if_absent(&vk, SignatureAlgorithm::Ed25519, sealed(2));
+        insert_module_if_absent(
+            vk,
+            DeployedModule::V0(ModuleV0 {
+                wasm: vec![1, 2, 3],
+                signing_keys: SigningKeys::default(),
+            }),
+        );
+
+        let DeployedModule::V0(module) = get_module(&vk).unwrap();
+        assert_eq!(module.signing_keys.ed25519, Some(sealed(1)));
+        assert_eq!(module.signing_keys.ecdsa_secp256k1, None);
+    }
+}

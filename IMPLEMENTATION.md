@@ -1,0 +1,211 @@
+# teeVM implementation notes
+
+These notes record the decisions you cannot read off the code. For the overall shape, see
+[DESIGN.md](DESIGN.md).
+
+## Keys from vetKD
+
+vetKD gives a canister a deterministic secret (a "vetKey") per `(canister, context, input)`. It
+does not produce ECDSA, BIP-340, Ed25519, or Falcon keys. teeVM uses the smallest construction
+that works for all four algorithms: take vetKey material, then derive the algorithm's key pair from
+it.
+
+| Key | vetKD context | vetKD input | vetKey → 32 bytes |
+| --- | --- | --- | --- |
+| Canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
+| Signing seed per module and algorithm | `teevm:signing-key` | `v0/<VK hex>/<algorithm>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
+
+`<algorithm>` is `ecdsa-secp256k1`, `bip340-secp256k1`, `ed25519`, or `falcon-1024`.
+
+Each 32-byte signing seed becomes a key pair:
+
+- **ECDSA and BIP-340:** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
+  or at least the group order (probability about 2⁻¹²⁸), it is rehashed with SHA-256 until valid.
+  The two algorithms use different paths, so they get different scalars.
+- **Ed25519:** the seed is the RFC 8032 secret key.
+- **Falcon-1024:** fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
+
+The canister decrypts vetKeys itself. The transport key is seeded from `raw_rand`, and the result
+is checked against `vetkd_public_key` (`decrypt_and_verify`). The subnet's replicas know
+`raw_rand`'s output, so transport encryption protects nothing beyond the subnet. **Every secret in
+teeVM is confidential only if the subnet's TEEs are.**
+
+ICP's threshold signing APIs could sign ECDSA, BIP-340, and Ed25519 without the canister ever
+holding a secret. They cannot sign Falcon, though, and the spec asks for one construction across
+all four algorithms. Switching an algorithm to threshold signing later would change its public
+keys.
+
+### When keys are fetched
+
+`init` cannot make inter-canister calls, so `init` and `post_upgrade` schedule a zero-delay timer
+that fetches the decryption key. A call that arrives before the timer runs starts the fetch
+itself. A call that arrives while a fetch is in flight gets `NotReady` and should retry. A failed
+fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
+zeroized on drop.
+
+A signing key is derived on the first `run` that asks for it. Two concurrent first runs may both
+derive it. Derivation is deterministic, so they get the same key, and the first write wins.
+
+The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
+`post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
+It rejects a different name, which would make every stored signing key impossible to decrypt.
+
+## Encryption
+
+**Private input.** HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and
+ChaCha20-Poly1305. The input key pair is `DeriveKeyPair(HKDF-Expand(decryption key,
+"teevm/v0/prepare" ‖ VK ‖ nonce))`, and the HPKE `info` is `"teevm/v0/private-input" ‖ VK ‖ nonce`.
+A ciphertext therefore opens only in a run for the same VK and nonce. The wire format is the
+32-byte encapsulated key followed by the ciphertext. Rust clients can call
+`teevm::envelope::seal`.
+
+**Signing keys at rest.** AES-256-GCM-SIV under `HKDF-Expand(decryption key, "teevm/v0/at-rest")`.
+The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
+deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
+nonce reuse. Binding to the path stops a stored key from being moved to another module or
+algorithm.
+
+## Deterministic signing
+
+Every replica must return identical bytes. Signing therefore never draws fresh randomness, and the
+`getrandom` backend is wired to always fail, so accidental use of OS randomness is an error and
+cannot silently diverge.
+
+| Algorithm | What is signed | Encoding |
+| --- | --- | --- |
+| ECDSA secp256k1 | SHA-256(stdout), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
+| BIP-340 | stdout (any length), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
+| Ed25519 | stdout (RFC 8032, pure) | 32-byte key; 64-byte signature |
+| Falcon-1024 | stdout, raw, empty FN-DSA context | 1793-byte key; 1280-byte signature |
+
+BIP-340 permits fixed auxiliary randomness, and the nonce still depends on the key and the message.
+stdout is the BIP-340 message, unhashed. Verifiers that only accept 32-byte messages work when
+stdout is 32 bytes, as with the SHA-256 example.
+Falcon signing consumes randomness. teeVM seeds it with SHA-256(`"teevm/v0/falcon-1024/signing-rng"`
+‖ secret key ‖ message), so it differs per message and matches on every replica.
+
+Falcon signing also uses floating point. fn-dsa uses hardware `f64` on x86_64 and aarch64 and
+integer emulation on wasm32. Keys and signatures for the same seed were checked to be
+byte-identical on x86_64 and on wasm32 (run under wasmtime). The tests `key_derivation_is_stable`
+and `signing_is_deterministic` pin those values.
+
+## Guest runtime
+
+**Validation.** Wasmi validates the module, with multi-memory and custom page sizes turned off and
+memory64 and SIMD not compiled in. teeVM then checks that:
+
+- every import comes from `wasi_snapshot_preview1`,
+- every import is a function in the 46-function preview 1 table, with the exact signature, and
+- the module exports `_start: [] -> []` and `memory`.
+
+The linker defines all 46 functions, so any accepted module also links.
+
+**Host behavior.** WASI calls behave as follows:
+
+- **Arguments:** `argv[0]` is `guest`. `argv[1]` is the public input hex, when given.
+- **Environment:** always empty.
+- **stdin:** the private input.
+- **stdout:** collected as the committed output, up to 1 MiB, which leaves room under the 2 MiB
+  response limit. Larger output fails with `OutputTooLarge`.
+- **stderr:** accepted and discarded.
+- **Clocks:** both return the IC time of the message, which stays constant during the run.
+- **`random_get`:** ChaCha20 seeded from `HKDF-Expand(decryption key, "teevm/v0/guest-random" ‖ VK
+  ‖ nonce ‖ SHA-256(inputs))`. Here `inputs` is the length-prefixed private input, then a presence
+  byte and the public input string. Callers cannot predict the stream. Every replica draws the same
+  bytes, and so does any rerun with identical inputs. A caller who copies someone else's VK and
+  nonce but sends different input draws different bytes, so they cannot replay the victim's pad.
+- **Preopens:** `fd_prestat_get` returns `EBADF`, which is how wasi-libc learns that there are none.
+- **Closing:** `fd_close` on stdio succeeds once. After that, every operation on that descriptor,
+  including a second close, returns `EBADF`.
+- **Seeking:** `fd_seek` and `fd_tell` on open stdio return `ESPIPE`.
+- **`proc_exit`:** exit code 0 succeeds, and any other code fails the run.
+- **Everything else** returns `ENOSYS`.
+
+**Wasmi configuration.** Three settings matter here:
+
+- `portable-dispatch` is required. Without it, Wasmi 2 picks its tail-call dispatcher. wasm32
+  canisters lack the tail-call feature, so that dispatcher recurses and overflows the canister
+  stack on any non-trivial guest.
+- `deterministic` canonicalizes NaNs, so guest floats behave the same everywhere.
+- Lazy translation compiles only the functions that actually run. Wasmi charges fuel for it.
+
+Guests are limited to 64 MiB of memory, one instance, and one memory.
+
+**Fuel.** One run gets 500 million units of fuel, calibrated on PocketIC:
+
+| Workload | IC instructions per unit of fuel |
+| --- | --- |
+| tight branch loop | 40 |
+| SHA-256 guest | 29 |
+| arithmetic and memory | 25 |
+
+A plain host call costs 0.5k–1.6k IC instructions, `random_get` about 80 per byte, and copying the
+arguments about 1.4 per byte. Host functions therefore pay fuel too:
+
+- 64 per call,
+- 8 per iovec,
+- 4 per random byte, and
+- 1 per byte that `args_get` copies.
+
+That keeps host work at or under 24 instructions per unit of fuel. Copies from stdin and into
+stdout pay nothing extra, because those streams' total size bounds them. With this budget, guest execution stays at or under
+about 20 billion of the 40 billion instructions a message may use. The rest covers decrypting the
+input, loading the module, and signing. A guest that runs out fails cleanly with `GuestFailed("ran
+out of fuel")`. If the platform limit is ever hit first, the call is rejected and no state changes.
+
+## Storage
+
+The `ic-stable-structures` memory manager holds two structures:
+
+- **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
+- **Memory 1** is a `Cell<Config>`.
+
+Values are CBOR (ciborium with serde) in externally tagged form:
+`{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
+<bytes>}, …}}}`. Binary fields are CBOR byte strings. Missing key slots decode as empty, so adding
+slots stays compatible. Deploying an existing VK keeps the stored entry and its keys.
+
+## Candid
+
+`prepare` returns `variant { Ok : PrepareResponse; Err : PrepareError }`, where `PrepareError` is
+`record { error : Error; encryption_key : opt blob }`. This is how it reports "not deployed" and
+still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures) carry `null`. A unit
+test fails if `teevm.did` drifts from the code.
+
+## Platform limits
+
+- **Confidential subnet required.** vetKeys are decrypted in canister memory, and the transport key
+  comes from `raw_rand`. On an ordinary subnet, node operators can read private inputs and signing
+  keys.
+- **vetKD key types.** vetKD emits only BLS12-381 vetKeys. The ECDSA, BIP-340, Ed25519, and
+  Falcon keys are derived from them in the canister, as described above. ICP's threshold
+  ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four algorithms.
+- **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
+  on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
+  module and algorithm on first use.
+- **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
+  standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
+  reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
+  pinned exactly. Verifiers need fn-dsa 0.4.0's verification, which Rust clients get through
+  `teevm::signing::verify`. Upgrading fn-dsa needs a migration plan for stored Falcon keys, and
+  the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
+  under Wasm.
+- **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
+  40 billion instruction limit bounds guest work, which is why fuel exists.
+- **No access control or charging.** Anyone can deploy modules (stored permanently) and trigger
+  runs and key derivations paid from the canister's cycles. This must change before production
+  use.
+- **Fixed vetKD key name.** It cannot change after install.
+
+## Tests
+
+`./scripts/test.sh` builds the canister and the example guest, then runs all tests.
+
+- **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
+  Wasmi, fuel and output limits, HPKE and at-rest encryption, and golden values for key derivation
+  and signatures.
+- **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
+  is mocked. They cover deploy and validation, `prepare` before deploy, runs with all four
+  algorithms where public input matches stdout and signatures verify, mismatch and decryption
+  failures, per-module keys, the fuel limit, and upgrades that keep modules, keys, and encryption
+  keys.
