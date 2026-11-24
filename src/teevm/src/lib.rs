@@ -224,6 +224,16 @@ async fn run(request: RunRequest) -> RunResult {
     let key = decryption_key().await?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
+    let algorithm = request.algorithm;
+    let stored = require_signing_key(&module.signing_keys, algorithm)?;
+    let path = signing::derivation_path(&vk, algorithm);
+    let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
+        if signing_keys_pending() {
+            Error::NotReady
+        } else {
+            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+        }
+    })?;
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
@@ -248,16 +258,6 @@ async fn run(request: RunRequest) -> RunResult {
         return Err(Error::PublicInputMismatch);
     }
 
-    let algorithm = request.algorithm;
-    let stored = require_signing_key(&module.signing_keys, algorithm)?;
-    let path = signing::derivation_path(&vk, algorithm);
-    let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-        if signing_keys_pending() {
-            Error::NotReady
-        } else {
-            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
-        }
-    })?;
     let signature = signing::sign(algorithm, &secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
 
     Ok(RunResponse {
