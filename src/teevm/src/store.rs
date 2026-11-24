@@ -32,7 +32,7 @@ pub struct ModuleV0 {
     pub signing_keys: SigningKeys,
 }
 
-/// Signing keys derived for one module, filled in on first use.
+/// Signing keys derived for one module. `deploy` fills every slot, and a slot never changes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SigningKeys {
@@ -49,6 +49,13 @@ impl SigningKeys {
             SignatureAlgorithm::SchnorrBip340Secp256k1 => self.schnorr_bip340_secp256k1.as_ref(),
             SignatureAlgorithm::Ed25519 => self.ed25519.as_ref(),
             SignatureAlgorithm::Falcon1024 => self.falcon_1024.as_ref(),
+        }
+    }
+
+    pub fn insert_if_absent(&mut self, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
+        let slot = self.slot_mut(algorithm);
+        if slot.is_none() {
+            *slot = Some(key);
         }
     }
 
@@ -139,12 +146,16 @@ pub fn contains_module(vk: &Vk) -> bool {
 }
 
 /// Stores `module` under `vk` unless a module is already stored there, keeping its signing keys.
-pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) {
+/// Returns whether this call stored `module`.
+pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     MODULES.with_borrow_mut(|modules| {
-        if !modules.contains_key(&vk) {
+        if modules.contains_key(&vk) {
+            false
+        } else {
             modules.insert(vk, module);
+            true
         }
-    });
+    })
 }
 
 /// Stores a signing key for `vk` unless one is already stored for `algorithm`.

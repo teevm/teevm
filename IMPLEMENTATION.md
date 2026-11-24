@@ -43,8 +43,9 @@ itself. A call that arrives while a fetch is in flight gets `NotReady` and shoul
 fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
 zeroized on drop.
 
-A signing key is derived on the first `run` that asks for it. Two concurrent first runs may both
-derive it. Derivation is deterministic, so they get the same key, and the first write wins.
+`deploy` derives a signing key for every algorithm before it returns. Two concurrent deploys of a
+new module may both derive those keys. Derivation is deterministic, so they get the same keys, and
+the first write wins. `run` signs with the stored key and does not derive one.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
@@ -181,8 +182,8 @@ test fails if `teevm.did` drifts from the code.
   Falcon keys are derived from them in the canister, as described above. ICP's threshold
   ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four algorithms.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
-  on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
-  module and algorithm on first use.
+on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
+algorithm when a module is first deployed.
 - **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
   standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
   reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
@@ -205,7 +206,8 @@ test fails if `teevm.did` drifts from the code.
   Wasmi, fuel and output limits, HPKE and at-rest encryption, and golden values for key derivation
   and signatures.
 - **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
-  is mocked. They cover deploy and validation, `prepare` before deploy, runs with all four
-  algorithms where public input matches stdout and signatures verify, mismatch and decryption
-  failures, per-module keys, the fuel limit, and upgrades that keep modules, keys, and encryption
-  keys.
+  is mocked. They cover deploy returning a public key per algorithm, `public_key` for a stored
+  module and for a missing one, `prepare` before deploy, runs with all four algorithms where
+  public input matches stdout and the signature verifies with the key from deploy, mismatch and
+  decryption failures, per-module keys, the fuel limit, and upgrades that keep modules, keys, and
+  encryption keys.

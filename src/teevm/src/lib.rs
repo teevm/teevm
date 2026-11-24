@@ -20,8 +20,9 @@ use serde_bytes::ByteBuf;
 
 use crate::{
     api::{
-        DeployRequest, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse, PrepareResult,
-        RunRequest, RunResponse, RunResult, SignatureAlgorithm,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
+        PrepareResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
+        SignatureAlgorithm,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
@@ -123,18 +124,53 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
 }
 
 #[update]
-fn deploy(request: DeployRequest) -> DeployResult {
+async fn deploy(request: DeployRequest) -> DeployResult {
     let wasm = request.wasm_module.into_vec();
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
-    store::insert_module_if_absent(
+    if let Some(response) = stored_deploy_response(&vk) {
+        return Ok(response);
+    }
+
+    let decryption_key = decryption_key().await?;
+    let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
+    for algorithm in SignatureAlgorithm::ALL {
+        if signing_keys.get(algorithm).is_some() {
+            continue;
+        }
+        signing_keys.insert_if_absent(
+            algorithm,
+            derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?,
+        );
+    }
+
+    let inserted = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
             wasm,
-            signing_keys: SigningKeys::default(),
+            signing_keys: signing_keys.clone(),
         }),
     );
-    Ok(ByteBuf::from(vk.to_vec()))
+    // A module deployed before its keys existed keeps its Wasm. Fill only the empty slots.
+    if !inserted {
+        for algorithm in SignatureAlgorithm::ALL {
+            if let Some(key) = signing_keys.get(algorithm).cloned() {
+                store::insert_signing_key_if_absent(&vk, algorithm, key);
+            }
+        }
+    }
+
+    stored_deploy_response(&vk).ok_or_else(|| Error::KeyDerivationFailed("signing keys were not stored".to_string()))
+}
+
+#[update]
+fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
+    let vk = parse_bytes32("vk", &request.vk)?;
+    let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
+    let key = stored
+        .get(request.algorithm)
+        .ok_or_else(|| missing_signing_key(request.algorithm))?;
+    Ok(ByteBuf::from(key.public_key.clone()))
 }
 
 #[update]
@@ -196,46 +232,65 @@ async fn run(request: RunRequest) -> RunResult {
     }
 
     let algorithm = request.algorithm;
-    let (public_key, secret_key) = match module.signing_keys.get(algorithm) {
-        Some(stored) => {
-            let path = signing::derivation_path(&vk, algorithm);
-            let secret = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-                Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
-            })?;
-            (stored.public_key.clone(), secret)
-        }
-        None => derive_signing_key(&key, &vk, algorithm).await?,
-    };
+    let stored = module
+        .signing_keys
+        .get(algorithm)
+        .ok_or_else(|| missing_signing_key(algorithm))?;
+    let path = signing::derivation_path(&vk, algorithm);
+    let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
+        Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+    })?;
     let signature = signing::sign(algorithm, &secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
 
     Ok(RunResponse {
         committed: ByteBuf::from(committed),
         signature: ByteBuf::from(signature),
-        public_key: ByteBuf::from(public_key),
     })
 }
 
-/// Derives the module's key for `algorithm` from its vetKey and persists it sealed.
-async fn derive_signing_key(
+fn missing_signing_key(algorithm: SignatureAlgorithm) -> Error {
+    Error::KeyDerivationFailed(format!("no {} signing key is stored", algorithm.path_segment()))
+}
+
+fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {
+    let DeployedModule::V0(module) = store::get_module(vk)?;
+    Some(module.signing_keys)
+}
+
+fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
+    let keys = stored_signing_keys(vk)?;
+    let public_keys = SignatureAlgorithm::ALL
+        .into_iter()
+        .map(|algorithm| {
+            let stored = keys.get(algorithm)?;
+            Some(PublicKey {
+                algorithm,
+                public_key: ByteBuf::from(stored.public_key.clone()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+        public_keys,
+    })
+}
+
+/// Derives the module's key for `algorithm` from its vetKey. The caller stores it.
+async fn derive_sealed_signing_key(
     key: &DecryptionKey,
     vk: &Vk,
     algorithm: SignatureAlgorithm,
-) -> Result<(Vec<u8>, zeroize::Zeroizing<Vec<u8>>), Error> {
+) -> Result<SealedSigningKey, Error> {
     let path = signing::derivation_path(vk, algorithm);
     let key_name = store::config().vetkd_key_name;
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
     let pair = signing::derive(algorithm, &signing::seed_from_vetkey(&vetkey));
-    store::insert_signing_key_if_absent(
-        vk,
-        algorithm,
-        SealedSigningKey {
-            public_key: pair.public_key.clone(),
-            sealed_secret: key.seal(&path, &pair.secret_key),
-        },
-    );
-    Ok((pair.public_key, pair.secret_key))
+    Ok(SealedSigningKey {
+        public_key: pair.public_key,
+        sealed_secret: key.seal(&path, &pair.secret_key),
+    })
 }
 
 ic_cdk::export_candid!();
@@ -260,5 +315,17 @@ mod tests {
         let committed = include_str!("../teevm.did");
         service_equal(CandidSource::Text(committed), CandidSource::Text(&__export_service()))
             .expect("teevm.did is out of date; regenerate it with candid-extractor");
+    }
+
+    #[test]
+    fn run_response_has_a_signature_and_no_public_key() {
+        let service = __export_service();
+        let start = service.find("type RunResponse").expect("RunResponse");
+        let body = &service[start..];
+        let end = body.find("};").expect("end of RunResponse");
+        let body = &body[..end];
+        assert!(body.contains("signature"));
+        assert!(body.contains("committed"));
+        assert!(!body.contains("public_key"), "{body}");
     }
 }

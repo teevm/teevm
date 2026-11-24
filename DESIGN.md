@@ -17,7 +17,7 @@ network access for guests, and zero-knowledge proofs.
 ## Parts
 
 ```
-             deploy / prepare / run (Candid)
+             deploy / prepare / public_key / run (Candid)
   client ───────────────────────────────────▶ ┌──────────── teeVM canister ────────────┐
                                               │  API layer        lib.rs, api.rs        │
                                               │  Guest runtime    Wasmi + WASI preview 1│
@@ -29,7 +29,7 @@ network access for guests, and zero-knowledge proofs.
                                                  ICP management canister (vetKD)
 ```
 
-- **API layer.** Three update methods: `deploy`, `prepare`, `run`.
+- **API layer.** Four update methods: `deploy`, `prepare`, `public_key`, and `run`.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, a clock, and randomness. There is no filesystem,
   network, or environment, and every replica computes the same result.
@@ -54,38 +54,42 @@ vetKD master key (subnet)
   the same canister every time, so an upgrade loses nothing.
 - **Signing keys** come from separate vetKeys, one per derivation path
   `v0/<wasm_hash>/<signing_algo>`. vetKD only produces BLS-based key material, so the canister
-  turns each vetKey into a seed and generates the algorithm's key pair from it. The first `run`
-  that needs a key derives it and stores it encrypted under the decryption key. The public key is
-  stored in the clear.
+  turns each vetKey into a seed and generates the algorithm's key pair from it. `deploy` derives
+  every algorithm's key, stores the secret encrypted under the decryption key, and stores the
+  public key in the clear. `run` signs with that stored key.
 - **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
   are never stored. `prepare` returns the public half, and `run` recomputes the private half.
 
 ## Flows
 
-**deploy(wasm) → VK.** Validate that the bytes are a WASI preview 1 command module: valid Wasm,
-only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it with BLAKE3
-and store it under the hash. Deploying the same bytes again is a no-op that returns the same VK.
+**deploy(wasm) → VK, public keys.** Validate that the bytes are a WASI preview 1 command module:
+valid Wasm, only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it
+with BLAKE3 and store it under the hash. Derive a signing key for every algorithm and return the
+VK with each public key. Deploying the same bytes again returns the same VK and keys.
+
+**public_key(VK, algorithm) → public key.** Return the public key stored for that module and
+algorithm. If no module is stored under the VK, return an error.
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands.
 
-**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature, public key.**
+**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
 
 1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
 2. Run `_start` with the private input on stdin and the public input (still hex) as the only
    argument. A non-zero exit, a trap, running out of fuel, or oversized output fails the run.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Get the module's key for the algorithm: decrypt the stored key, or derive and store it on first
-   use. Sign stdout and return it with the signature and public key.
+4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
+   signature.
 
 ## Storage
 
 Stable memory holds two structures:
 
 - **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
-  `V0`: the Wasm bytes plus one optional slot per signature algorithm. A filled slot holds the
-  public key and the encrypted secret key. A slot is written once and never changes.
+  `V0`: the Wasm bytes plus one slot per signature algorithm. A slot holds the public key and the
+  encrypted secret key. `deploy` writes every slot once, and a slot never changes.
 - **Config:** the vetKD key name chosen at install.
 
 New layouts are added as new enum variants, so old entries keep decoding.

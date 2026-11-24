@@ -42,8 +42,31 @@ pub struct DeployRequest {
     pub wasm_module: ByteBuf,
 }
 
-/// The module's VK: the BLAKE3 hash of the Wasm bytes.
-pub type DeployResult = Result<ByteBuf, Error>;
+/// One signature algorithm's public key for a deployed module.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PublicKey {
+    pub algorithm: SignatureAlgorithm,
+    pub public_key: ByteBuf,
+}
+
+/// The module VK and a public key for every supported signature algorithm.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DeployResponse {
+    /// BLAKE3 of the Wasm bytes.
+    pub vk: ByteBuf,
+    /// Public keys in [`SignatureAlgorithm::ALL`] order.
+    pub public_keys: Vec<PublicKey>,
+}
+
+pub type DeployResult = Result<DeployResponse, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub struct PublicKeyRequest {
+    pub vk: ByteBuf,
+    pub algorithm: SignatureAlgorithm,
+}
+
+pub type PublicKeyResult = Result<ByteBuf, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PrepareRequest {
@@ -82,8 +105,6 @@ pub struct RunResponse {
     /// The guest's stdout.
     pub committed: ByteBuf,
     pub signature: ByteBuf,
-    /// The module-bound public key that verifies `signature`.
-    pub public_key: ByteBuf,
 }
 
 pub type RunResult = Result<RunResponse, Error>;
