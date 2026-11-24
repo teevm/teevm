@@ -7,7 +7,6 @@ use aes_gcm_siv::{
     Aes256GcmSiv, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use hkdf::Hkdf;
 use hpke::Kem as _;
 use ic_vetkeys::VetKey;
 use sha2::{Digest, Sha256};
@@ -16,9 +15,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::{envelope, store::Vk};
 
 const VETKEY_DOMAIN: &str = "teevm/v0/decryption-key";
-const PREPARE_INFO: &[u8] = b"teevm/v0/prepare";
-const AT_REST_INFO: &[u8] = b"teevm/v0/at-rest";
-const GUEST_RANDOM_INFO: &[u8] = b"teevm/v0/guest-random";
+const PREPARE_CONTEXT: &str = "teevm/v0/prepare";
+const AT_REST_CONTEXT: &str = "teevm/v0/at-rest";
+const GUEST_RANDOM_CONTEXT: &str = "teevm/v0/guest-random";
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DecryptionKey([u8; 32]);
@@ -34,16 +33,17 @@ impl DecryptionKey {
         Self(bytes)
     }
 
-    fn expand(&self, info: &[&[u8]]) -> Zeroizing<[u8; 32]> {
-        let mut okm = Zeroizing::new([0u8; 32]);
-        Hkdf::<Sha256>::new(None, &self.0)
-            .expand_multi_info(info, okm.as_mut_slice())
-            .expect("32 bytes is a valid HKDF-SHA256 output length");
-        okm
+    fn derive(&self, context: &str, material: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new_derive_key(context);
+        hasher.update(&self.0);
+        for part in material {
+            hasher.update(part);
+        }
+        Zeroizing::new(*hasher.finalize().as_bytes())
     }
 
     fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
-        let ikm = self.expand(&[PREPARE_INFO, vk, nonce]);
+        let ikm = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
         envelope::Kem::derive_keypair(ikm.as_slice())
     }
 
@@ -66,14 +66,17 @@ impl DecryptionKey {
         private_input: &[u8],
         public_input: Option<&str>,
     ) -> [u8; 32] {
-        let inputs: [u8; 32] = Sha256::new()
-            .chain_update((private_input.len() as u64).to_le_bytes())
-            .chain_update(private_input)
-            .chain_update([u8::from(public_input.is_some())])
-            .chain_update(public_input.unwrap_or_default())
-            .finalize()
-            .into();
-        *self.expand(&[GUEST_RANDOM_INFO, vk, nonce, &inputs])
+        *self.derive(
+            GUEST_RANDOM_CONTEXT,
+            &[
+                vk,
+                nonce,
+                &(private_input.len() as u64).to_le_bytes(),
+                private_input,
+                &[u8::from(public_input.is_some())],
+                public_input.unwrap_or_default().as_bytes(),
+            ],
+        )
     }
 
     /// Encrypts a signing secret for stable memory, bound to its derivation path.
@@ -106,7 +109,7 @@ impl DecryptionKey {
     }
 
     fn at_rest_cipher(&self) -> Aes256GcmSiv {
-        Aes256GcmSiv::new_from_slice(self.expand(&[AT_REST_INFO]).as_slice()).expect("32-byte AES-256 key")
+        Aes256GcmSiv::new_from_slice(self.derive(AT_REST_CONTEXT, &[]).as_slice()).expect("32-byte AES-256 key")
     }
 }
 
@@ -134,7 +137,7 @@ mod tests {
         assert_eq!(encryption_key, dk.input_encryption_key(&vk, &nonce));
         assert_eq!(
             hex::encode(&encryption_key),
-            "6321d0aaaa19734634a35f2c5326e39702fbd374715348603037b02696c8c12c"
+            "8a6612b6d2062261790092d9af0235fdec605e64dfa8279038069fbb2f5c7211"
         );
         assert_ne!(encryption_key, dk.input_encryption_key(&[9; 32], &nonce));
         assert_ne!(encryption_key, dk.input_encryption_key(&vk, &[9; 32]));
@@ -165,6 +168,11 @@ mod tests {
 
         assert_ne!(&sealed[..], b"signing secret");
         assert_eq!(sealed, dk.seal("v0/aa/ed25519", b"signing secret"));
+        // A change here leaves every signing key a deployed canister sealed unreadable.
+        assert_eq!(
+            hex::encode(&sealed),
+            "1aeab9e34d6652b4f588e96b4425ea2ea06039d07bc24fb5b1d55b4ae82f"
+        );
         assert_eq!(
             dk.unseal("v0/aa/ed25519", &sealed).as_deref().map(Vec::as_slice),
             Some(&b"signing secret"[..])
@@ -182,6 +190,10 @@ mod tests {
         let base = seed(2, 3, b"secret", Some("ab"));
 
         assert_eq!(base, seed(2, 3, b"secret", Some("ab")));
+        assert_eq!(
+            hex::encode(base),
+            "6b5d5e232642a5b53f7bee723c6012a02f5542fc62f333623824e9d261445378"
+        );
         for other in [
             seed(9, 3, b"secret", Some("ab")),
             seed(2, 9, b"secret", Some("ab")),

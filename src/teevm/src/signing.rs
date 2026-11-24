@@ -11,7 +11,6 @@ use k256::{
     schnorr,
 };
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use ic_vetkeys::VetKey;
@@ -21,7 +20,8 @@ use crate::{api::SignatureAlgorithm, store::Vk};
 /// BIP-340 auxiliary randomness. Fixed so every replica produces the same signature, which
 /// BIP-340 permits; the nonce still depends on the secret key and the message.
 const BIP340_AUX_RAND: [u8; 32] = [0; 32];
-const FALCON_SIGNING_RNG_DOMAIN: &[u8] = b"teevm/v0/falcon-1024/signing-rng";
+const FALCON_SIGNING_RNG_CONTEXT: &str = "teevm/v0/falcon-1024/signing-rng";
+const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 
 pub struct SigningKeyPair {
@@ -87,7 +87,7 @@ fn secp256k1_scalar(seed: &[u8; 32]) -> NonZeroScalar {
         if let Some(scalar) = Option::from(NonZeroScalar::from_repr(candidate.into())) {
             return scalar;
         }
-        candidate = Sha256::digest(candidate).into();
+        candidate = blake3::derive_key(SECP256K1_SCALAR_CONTEXT, &candidate);
     }
 }
 
@@ -117,10 +117,9 @@ pub fn sign(algorithm: SignatureAlgorithm, secret_key: &[u8], message: &[u8]) ->
             let mut key = SigningKey1024::decode(secret_key).ok_or_else(invalid)?;
             // Falcon signing consumes randomness; deriving it from the secret key and the message
             // keeps signing deterministic across replicas without reusing randomness across messages.
-            let rng_seed: [u8; 32] = Sha256::new()
-                .chain_update(FALCON_SIGNING_RNG_DOMAIN)
-                .chain_update(secret_key)
-                .chain_update(message)
+            let rng_seed: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_RNG_CONTEXT)
+                .update(secret_key)
+                .update(message)
                 .finalize()
                 .into();
             let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
@@ -175,6 +174,8 @@ pub fn verify(algorithm: SignatureAlgorithm, public_key: &[u8], message: &[u8], 
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     const SEED: [u8; 32] = [0x42; 32];
@@ -215,6 +216,16 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_secp256k1_seed_is_rehashed() {
+        // All-ones is above the group order, so this key comes from the rehash.
+        let pair = derive(SignatureAlgorithm::EcdsaSecp256k1, &[0xff; 32]);
+        assert_eq!(
+            hex::encode(Sha256::digest(&pair.public_key)),
+            "121eb6568723c3c831433005ce8dd6784407fc181f88abdea53e7f3d56eb4c33"
+        );
+    }
+
+    #[test]
     fn signing_is_deterministic() {
         let fingerprint = |algorithm| {
             let pair = derive(algorithm, &SEED);
@@ -231,7 +242,7 @@ mod tests {
                 "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
                 "e27d2233591e033e99a032a56897c893a656932dcc8334188ce291849e057293",
                 "5af3ca4244930b4cd91fc2888220d7f2cf25f73a00bdd43c5c0ad5e6c90797e7",
-                "f26e5ace498216c7cb33ee763ca554ecca1f2a8d845ddebdeeea70ca49299f7c",
+                "0d8cb057fbf20d1560f7e6fa2d72e14d351fe41c6cf21384ea2e0cc89c002e73",
             ]
         );
     }
