@@ -33,7 +33,8 @@ pub struct ModuleV0 {
     pub signing_keys: SigningKeys,
 }
 
-/// Signing keys derived for one module. `deploy` fills every slot, and a slot never changes.
+/// Signing keys derived for one module. `deploy` fills every slot, and a slot's key pair never
+/// changes; an upgrade may reseal its secret under the current at-rest key.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SigningKeys {
@@ -192,6 +193,21 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
 
 /// Stores a signing key for `vk` unless one is already stored for `algorithm`.
 pub fn insert_signing_key_if_absent(vk: &Vk, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
+    write_signing_key(vk, algorithm, key, |_, _| false);
+}
+
+/// Stores a signing key for `vk` in an empty slot, or over a stored key with the same public key
+/// to reseal that key pair. A different key pair is never replaced.
+pub fn insert_or_reseal_signing_key(vk: &Vk, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
+    write_signing_key(vk, algorithm, key, |stored, key| stored.public_key == key.public_key);
+}
+
+fn write_signing_key(
+    vk: &Vk,
+    algorithm: SignatureAlgorithm,
+    key: SealedSigningKey,
+    replaces: impl FnOnce(&SealedSigningKey, &SealedSigningKey) -> bool,
+) {
     MODULES.with_borrow_mut(|modules| {
         let Some(mut module) = modules.get(vk) else {
             return;
@@ -199,7 +215,7 @@ pub fn insert_signing_key_if_absent(vk: &Vk, algorithm: SignatureAlgorithm, key:
         let slot = match &mut module {
             DeployedModule::V0(module) => module.signing_keys.slot_mut(algorithm),
         };
-        if slot.is_none() {
+        if slot.as_ref().is_none_or(|stored| replaces(stored, &key)) {
             *slot = Some(key);
             modules.insert(*vk, module);
         }
@@ -290,6 +306,33 @@ mod tests {
         let DeployedModule::V0(module) = get_module(&vk).unwrap();
         assert_eq!(module.signing_keys.ed25519, Some(sealed(1)));
         assert_eq!(module.signing_keys.ecdsa_secp256k1, None);
+    }
+
+    #[test]
+    fn reseal_replaces_only_the_same_key_pair() {
+        let vk = [4u8; 32];
+        insert_module_if_absent(
+            vk,
+            DeployedModule::V0(ModuleV0 {
+                wasm: vec![4],
+                signing_keys: SigningKeys::default(),
+            }),
+        );
+        let stored = || {
+            let DeployedModule::V0(module) = get_module(&vk).unwrap();
+            module.signing_keys.ed25519
+        };
+        let resealed = SealedSigningKey {
+            sealed_secret: vec![0x55; 48],
+            ..sealed(1)
+        };
+
+        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, sealed(1));
+        assert_eq!(stored(), Some(sealed(1)));
+        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, resealed.clone());
+        assert_eq!(stored(), Some(resealed.clone()));
+        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, sealed(2));
+        assert_eq!(stored(), Some(resealed));
     }
 
     #[test]

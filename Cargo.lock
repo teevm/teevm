@@ -3275,7 +3275,6 @@ dependencies = [
  "ed25519-dalek",
  "fn-dsa",
  "hex",
- "hkdf",
  "hpke",
  "ic-cdk",
  "ic-cdk-management-canister 0.3.0",

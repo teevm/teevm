@@ -35,7 +35,6 @@ aes-gcm-siv = "0.11.1"
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
 # Exact: before 1.0, fn-dsa releases may change keys and signatures for the same seed.
 fn-dsa = "=0.4.0"
-hkdf = "0.12.4"
 hpke = { version = "0.13.0", default-features = false, features = ["alloc", "x25519"] }
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "schnorr", "std"] }
 rand_chacha = "0.3.1"

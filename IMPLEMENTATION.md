@@ -20,8 +20,10 @@ it.
 Each 32-byte signing seed becomes a key pair:
 
 - **ECDSA and BIP-340:** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
-  or at least the group order (probability about 2⁻¹²⁸), it is rehashed with SHA-256 until valid.
-  The two algorithms use different paths, so they get different scalars.
+  or at least the group order (probability about 2⁻¹²⁸), it is rehashed as
+  BLAKE3-KDF(`"teevm/v0/secp256k1-scalar"`, scalar) until valid. BLAKE3-KDF(context, key material)
+  is BLAKE3's `derive_key` mode. The two algorithms use different paths, so they get different
+  scalars.
 - **Ed25519:** the seed is the RFC 8032 secret key.
 - **Falcon-1024:** fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
 
@@ -61,17 +63,20 @@ It rejects a different name, which would make every stored signing key impossibl
 ## Encryption
 
 **Private input.** HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and
-ChaCha20-Poly1305. The input key pair is `DeriveKeyPair(HKDF-Expand(decryption key,
-"teevm/v0/prepare" ‖ VK ‖ nonce))`, and the HPKE `info` is `"teevm/v0/private-input" ‖ VK ‖ nonce`.
+ChaCha20-Poly1305. The input key pair is `DeriveKeyPair(BLAKE3-KDF("teevm/v0/prepare", decryption
+key ‖ VK ‖ nonce))`, and the HPKE `info` is `"teevm/v0/private-input" ‖ VK ‖ nonce`.
 A ciphertext therefore opens only in a run for the same VK and nonce. The wire format is the
 32-byte encapsulated key followed by the ciphertext. Rust clients can call
 `teevm::envelope::seal`.
 
-**Signing keys at rest.** AES-256-GCM-SIV under `HKDF-Expand(decryption key, "teevm/v0/at-rest")`.
+**Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
 deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
 nonce reuse. Binding to the path stops a stored key from being moved to another module or
-algorithm.
+algorithm. Earlier canisters derived the at-rest key with HKDF-SHA256. After an upgrade from one,
+the upgrade timer re-derives every stored key that no longer unseals from vetKD and reseals it,
+which costs one vetKD call per stored key. The key pair stays the same, and a slot never takes a
+different public key. Until then, `run` returns `NotReady` for that key.
 
 ## Deterministic signing
 
@@ -89,8 +94,9 @@ cannot silently diverge.
 BIP-340 permits fixed auxiliary randomness, and the nonce still depends on the key and the message.
 stdout is the BIP-340 message, unhashed. Verifiers that only accept 32-byte messages work when
 stdout is 32 bytes, as with the SHA-256 example.
-Falcon signing consumes randomness. teeVM seeds it with SHA-256(`"teevm/v0/falcon-1024/signing-rng"`
-‖ secret key ‖ message), so it differs per message and matches on every replica.
+Falcon signing consumes randomness. teeVM seeds it with
+BLAKE3-KDF(`"teevm/v0/falcon-1024/signing-rng"`, secret key ‖ message), so it differs per message
+and matches on every replica.
 
 Falcon signing also uses floating point. fn-dsa uses hardware `f64` on x86_64 and aarch64 and
 integer emulation on wasm32. Keys and signatures for the same seed were checked to be
@@ -117,9 +123,9 @@ The linker defines all 46 functions, so any accepted module also links.
   response limit. Larger output fails with `OutputTooLarge`.
 - **stderr:** accepted and discarded.
 - **Clocks:** both return the IC time of the message, which stays constant during the run.
-- **`random_get`:** ChaCha20 seeded from `HKDF-Expand(decryption key, "teevm/v0/guest-random" ‖ VK
-  ‖ nonce ‖ SHA-256(inputs))`. Here `inputs` is the length-prefixed private input, then a presence
-  byte and the public input string. Callers cannot predict the stream. Every replica draws the same
+- **`random_get`:** ChaCha20 seeded from `BLAKE3-KDF("teevm/v0/guest-random", decryption key ‖ VK
+  ‖ nonce ‖ inputs)`. Here `inputs` is the length-prefixed private input, then a presence byte and
+  the public input string. Callers cannot predict the stream. Every replica draws the same
   bytes, and so does any rerun with identical inputs. A caller who copies someone else's VK and
   nonce but sends different input draws different bytes, so they cannot replay the victim's pad.
 - **Preopens:** `fd_prestat_get` returns `EBADF`, which is how wasi-libc learns that there are none.
