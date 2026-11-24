@@ -128,7 +128,9 @@ fn post_upgrade(args: Option<InitArgs>) {
     }
     schedule_decryption_key_fetch();
     // vetKD cannot be called from here. The timer fills slots an older canister left empty and
-    // reseals keys the current at-rest key cannot open.
+    // reseals keys the current at-rest key cannot open. It starts at the first module, because a
+    // pass the previous build left unfinished checked keys by that build's rules.
+    store::set_backfill_cursor(None);
     SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
     schedule_signing_key_backfill(Duration::ZERO);
 }
