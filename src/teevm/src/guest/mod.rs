@@ -284,17 +284,22 @@ mod tests {
 
     #[test]
     fn every_clock_reads_zero_and_never_advances() {
-        // Each read leaves `time: u64, errno: u8` in a slot that starts as all ones. Clocks 0-3 are
-        // read twice with busy work in between; clock 4 does not exist.
+        // Each call leaves `value: u64, errno: u8` in a slot that starts as all ones. Clocks 0-3 are
+        // read twice with busy work in between, then clock 4, which does not exist. After that come
+        // the resolutions of clocks 0-4.
         let wasm = wat::parse_str(
             r#"(module
                 (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "clock_res_get" (func $res (param i32 i32) (result i32)))
                 (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
                 (memory (export "memory") 1)
                 (func $read (param $id i32) (param $slot i32)
                     (i64.store (local.get $slot) (i64.const -1))
                     (i32.store8 offset=8 (local.get $slot)
                         (call $time (local.get $id) (i64.const 1) (local.get $slot))))
+                (func $resolution (param $id i32) (param $slot i32)
+                    (i64.store (local.get $slot) (i64.const -1))
+                    (i32.store8 offset=8 (local.get $slot) (call $res (local.get $id) (local.get $slot))))
                 (func (export "_start")
                     (local $id i32) (local $spin i32)
                     (loop $clocks
@@ -305,15 +310,24 @@ mod tests {
                         (local.set $id (i32.add (local.get $id) (i32.const 1)))
                         (br_if $clocks (i32.lt_u (local.get $id) (i32.const 4))))
                     (call $read (i32.const 4) (i32.const 136))
+                    (local.set $id (i32.const 0))
+                    (loop $resolutions
+                        (call $resolution (local.get $id) (i32.add (i32.const 145) (i32.mul (local.get $id) (i32.const 9))))
+                        (local.set $id (i32.add (local.get $id) (i32.const 1)))
+                        (br_if $resolutions (i32.le_u (local.get $id) (i32.const 4))))
                     (i32.store (i32.const 0) (i32.const 64))
-                    (i32.store (i32.const 4) (i32.const 81))
+                    (i32.store (i32.const 4) (i32.const 126))
                     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
         )
         .unwrap();
 
         let frozen = [0; 4 * 2 * 9];
+        let one_ns = [1, 0, 0, 0, 0, 0, 0, 0, 0].repeat(4);
         let unknown = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, wasi::ERRNO_INVAL as u8];
-        assert_eq!(run(&wasm, input(b"", None)), Ok([frozen.as_slice(), &unknown].concat()));
+        assert_eq!(
+            run(&wasm, input(b"", None)),
+            Ok([frozen.as_slice(), &unknown, &one_ns, &unknown].concat())
+        );
     }
 
     #[test]
