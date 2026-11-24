@@ -15,11 +15,21 @@ it.
 | Canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
 | Signing seed per module and algorithm | `teevm:signing-key` | `v0/<VK hex>/<algorithm>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
 
-`<algorithm>` is `ecdsa-secp256k1`, `bip340-secp256k1`, `ed25519`, or `falcon-1024`.
+`<algorithm>` is the `SignatureAlgorithm` variant name in lowercase, with `-` for `_`:
+
+| `SignatureAlgorithm` | `<algorithm>` |
+| --- | --- |
+| `Ecdsa_Secp256k1` | `ecdsa-secp256k1` |
+| `Schnorr_Secp256k1` | `schnorr-secp256k1` |
+| `Ed25519` | `ed25519` |
+| `Falcon_1024` | `falcon-1024` |
+
+The path is bound into the key and into its sealed secret, so renaming a variant changes that
+algorithm's keys for every module.
 
 Each 32-byte signing seed becomes a key pair:
 
-- **ECDSA and BIP-340:** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
+- **ECDSA and Schnorr (BIP-340):** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
   or at least the group order (probability about 2⁻¹²⁸), it is rehashed as
   BLAKE3-KDF(`"teevm/v0/secp256k1-scalar"`, scalar) until valid. BLAKE3-KDF(context, key material)
   is BLAKE3's `derive_key` mode. The two algorithms use different paths, so they get different
@@ -86,10 +96,10 @@ cannot silently diverge.
 
 | Algorithm | What is signed | Encoding |
 | --- | --- | --- |
-| ECDSA secp256k1 | SHA-256(stdout), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
-| BIP-340 | stdout (any length), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
-| Ed25519 | stdout (RFC 8032, pure) | 32-byte key; 64-byte signature |
-| Falcon-1024 | stdout, raw, empty FN-DSA context | 1793-byte key; 1280-byte signature |
+| `Ecdsa_Secp256k1` | SHA-256(stdout), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
+| `Schnorr_Secp256k1` (BIP-340) | stdout (any length), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
+| `Ed25519` | stdout (RFC 8032, pure) | 32-byte key; 64-byte signature |
+| `Falcon_1024` | stdout, raw, empty FN-DSA context | 1793-byte key; 1280-byte signature |
 
 BIP-340 permits fixed auxiliary randomness, and the nonce still depends on the key and the message.
 stdout is the BIP-340 message, unhashed. Verifiers that only accept 32-byte messages work when

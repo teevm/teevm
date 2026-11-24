@@ -9,29 +9,34 @@ pub struct InitArgs {
     pub vetkd_key_name: String,
 }
 
+/// The variant names are also the Candid labels.
+#[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignatureAlgorithm {
-    EcdsaSecp256k1,
-    SchnorrBip340Secp256k1,
+    Ecdsa_Secp256k1,
+    /// BIP-340.
+    Schnorr_Secp256k1,
     Ed25519,
-    Falcon1024,
+    Falcon_1024,
 }
 
 impl SignatureAlgorithm {
     pub const ALL: [SignatureAlgorithm; 4] = [
-        SignatureAlgorithm::EcdsaSecp256k1,
-        SignatureAlgorithm::SchnorrBip340Secp256k1,
+        SignatureAlgorithm::Ecdsa_Secp256k1,
+        SignatureAlgorithm::Schnorr_Secp256k1,
         SignatureAlgorithm::Ed25519,
-        SignatureAlgorithm::Falcon1024,
+        SignatureAlgorithm::Falcon_1024,
     ];
 
-    /// The `<signing_algo>` segment of the key derivation path `v0/<wasm_hash>/<signing_algo>`.
+    /// The `<signing_algo>` segment of the key derivation path `v0/<wasm_hash>/<signing_algo>`:
+    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key and
+    /// sealed secret, so changing it changes the module's keys.
     pub fn path_segment(self) -> &'static str {
         match self {
-            SignatureAlgorithm::EcdsaSecp256k1 => "ecdsa-secp256k1",
-            SignatureAlgorithm::SchnorrBip340Secp256k1 => "bip340-secp256k1",
+            SignatureAlgorithm::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
+            SignatureAlgorithm::Schnorr_Secp256k1 => "schnorr-secp256k1",
             SignatureAlgorithm::Ed25519 => "ed25519",
-            SignatureAlgorithm::Falcon1024 => "falcon-1024",
+            SignatureAlgorithm::Falcon_1024 => "falcon-1024",
         }
     }
 }
@@ -121,4 +126,23 @@ pub enum Error {
     GuestFailed(String),
     OutputTooLarge,
     PublicInputMismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segment_is_the_variant_name_in_kebab_case() {
+        for algorithm in SignatureAlgorithm::ALL {
+            assert_eq!(
+                algorithm.path_segment(),
+                format!("{algorithm:?}").to_lowercase().replace('_', "-")
+            );
+        }
+        assert_eq!(
+            SignatureAlgorithm::ALL.map(SignatureAlgorithm::path_segment),
+            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
+        );
+    }
 }
