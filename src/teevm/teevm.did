@@ -58,10 +58,11 @@ type RunResponse = record {
   committed : blob;
 };
 type SignatureAlgorithm = variant {
+  Falcon_1024;
   Ed25519;
-  Falcon1024;
-  EcdsaSecp256k1;
-  SchnorrBip340Secp256k1;
+  Ecdsa_Secp256k1;
+  // BIP-340.
+  Schnorr_Secp256k1;
 };
 service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);

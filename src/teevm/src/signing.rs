@@ -42,7 +42,7 @@ pub fn seed_from_vetkey(vetkey: &VetKey) -> Zeroizing<[u8; 32]> {
 
 pub fn derive(algorithm: SignatureAlgorithm, seed: &[u8; 32]) -> SigningKeyPair {
     match algorithm {
-        SignatureAlgorithm::EcdsaSecp256k1 => {
+        SignatureAlgorithm::Ecdsa_Secp256k1 => {
             let secret = secp256k1_scalar(seed);
             let key = ecdsa::SigningKey::from(secret);
             SigningKeyPair {
@@ -50,7 +50,7 @@ pub fn derive(algorithm: SignatureAlgorithm, seed: &[u8; 32]) -> SigningKeyPair 
                 secret_key: Zeroizing::new(secret.to_bytes().to_vec()),
             }
         }
-        SignatureAlgorithm::SchnorrBip340Secp256k1 => {
+        SignatureAlgorithm::Schnorr_Secp256k1 => {
             let secret = secp256k1_scalar(seed);
             let key = schnorr::SigningKey::from_bytes(&secret.to_bytes())
                 .expect("a non-zero scalar is a valid BIP-340 secret key");
@@ -66,7 +66,7 @@ pub fn derive(algorithm: SignatureAlgorithm, seed: &[u8; 32]) -> SigningKeyPair 
                 secret_key: Zeroizing::new(seed.to_vec()),
             }
         }
-        SignatureAlgorithm::Falcon1024 => {
+        SignatureAlgorithm::Falcon_1024 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
             KeyPairGenerator1024::default().keygen(
@@ -98,12 +98,12 @@ fn secp256k1_scalar(seed: &[u8; 32]) -> NonZeroScalar {
 pub fn sign(algorithm: SignatureAlgorithm, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
     let invalid = || format!("stored {} secret key is malformed", algorithm.path_segment());
     match algorithm {
-        SignatureAlgorithm::EcdsaSecp256k1 => {
+        SignatureAlgorithm::Ecdsa_Secp256k1 => {
             let key = ecdsa::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
             let signature: ecdsa::Signature = key.sign(message);
             Ok(signature.normalize_s().unwrap_or(signature).to_bytes().to_vec())
         }
-        SignatureAlgorithm::SchnorrBip340Secp256k1 => {
+        SignatureAlgorithm::Schnorr_Secp256k1 => {
             let key = schnorr::SigningKey::from_bytes(secret_key).map_err(|_| invalid())?;
             let signature = key.sign_raw(message, &BIP340_AUX_RAND).map_err(|e| e.to_string())?;
             Ok(signature.to_bytes().to_vec())
@@ -113,7 +113,7 @@ pub fn sign(algorithm: SignatureAlgorithm, secret_key: &[u8], message: &[u8]) ->
             let key = ed25519_dalek::SigningKey::from_bytes(seed);
             Ok(key.sign(message).to_bytes().to_vec())
         }
-        SignatureAlgorithm::Falcon1024 => {
+        SignatureAlgorithm::Falcon_1024 => {
             let mut key = SigningKey1024::decode(secret_key).ok_or_else(invalid)?;
             // Falcon signing consumes randomness; deriving it from the secret key and the message
             // keeps signing deterministic across replicas without reusing randomness across messages.
@@ -138,7 +138,7 @@ pub fn sign(algorithm: SignatureAlgorithm, secret_key: &[u8], message: &[u8]) ->
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
 pub fn verify(algorithm: SignatureAlgorithm, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match algorithm {
-        SignatureAlgorithm::EcdsaSecp256k1 => {
+        SignatureAlgorithm::Ecdsa_Secp256k1 => {
             let (Ok(key), Ok(signature)) = (
                 ecdsa::VerifyingKey::from_sec1_bytes(public_key),
                 ecdsa::Signature::from_slice(signature),
@@ -147,7 +147,7 @@ pub fn verify(algorithm: SignatureAlgorithm, public_key: &[u8], message: &[u8], 
             };
             key.verify(message, &signature).is_ok()
         }
-        SignatureAlgorithm::SchnorrBip340Secp256k1 => {
+        SignatureAlgorithm::Schnorr_Secp256k1 => {
             let (Ok(key), Ok(signature)) = (
                 schnorr::VerifyingKey::from_bytes(public_key),
                 schnorr::Signature::try_from(signature),
@@ -167,7 +167,7 @@ pub fn verify(algorithm: SignatureAlgorithm, public_key: &[u8], message: &[u8], 
             };
             key.verify_strict(message, &signature).is_ok()
         }
-        SignatureAlgorithm::Falcon1024 => VerifyingKey1024::decode(public_key)
+        SignatureAlgorithm::Falcon_1024 => VerifyingKey1024::decode(public_key)
             .is_some_and(|key| key.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message)),
     }
 }
@@ -184,12 +184,12 @@ mod tests {
     fn derivation_path_names_module_and_algorithm() {
         let vk = [0xab; 32];
         assert_eq!(
-            derivation_path(&vk, SignatureAlgorithm::Falcon1024),
+            derivation_path(&vk, SignatureAlgorithm::Falcon_1024),
             format!("v0/{}/falcon-1024", "ab".repeat(32))
         );
         assert_eq!(
-            derivation_path(&vk, SignatureAlgorithm::SchnorrBip340Secp256k1),
-            format!("v0/{}/bip340-secp256k1", "ab".repeat(32))
+            derivation_path(&vk, SignatureAlgorithm::Schnorr_Secp256k1),
+            format!("v0/{}/schnorr-secp256k1", "ab".repeat(32))
         );
     }
 
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn out_of_range_secp256k1_seed_is_rehashed() {
         // All-ones is above the group order, so this key comes from the rehash.
-        let pair = derive(SignatureAlgorithm::EcdsaSecp256k1, &[0xff; 32]);
+        let pair = derive(SignatureAlgorithm::Ecdsa_Secp256k1, &[0xff; 32]);
         assert_eq!(
             hex::encode(Sha256::digest(&pair.public_key)),
             "121eb6568723c3c831433005ce8dd6784407fc181f88abdea53e7f3d56eb4c33"
@@ -288,9 +288,9 @@ mod tests {
             let signature = sign(algorithm, &pair.secret_key, b"m").unwrap();
             (pair.public_key.len(), signature.len())
         };
-        assert_eq!(sizes(SignatureAlgorithm::EcdsaSecp256k1), (33, 64));
-        assert_eq!(sizes(SignatureAlgorithm::SchnorrBip340Secp256k1), (32, 64));
+        assert_eq!(sizes(SignatureAlgorithm::Ecdsa_Secp256k1), (33, 64));
+        assert_eq!(sizes(SignatureAlgorithm::Schnorr_Secp256k1), (32, 64));
         assert_eq!(sizes(SignatureAlgorithm::Ed25519), (32, 64));
-        assert_eq!(sizes(SignatureAlgorithm::Falcon1024), (1793, 1280));
+        assert_eq!(sizes(SignatureAlgorithm::Falcon_1024), (1793, 1280));
     }
 }

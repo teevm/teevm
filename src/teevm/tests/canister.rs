@@ -261,10 +261,10 @@ fn assert_signed(algorithm: SignatureAlgorithm, public_key: &[u8], response: &Ru
 
 fn expected_public_key_len(algorithm: SignatureAlgorithm) -> usize {
     match algorithm {
-        SignatureAlgorithm::EcdsaSecp256k1 => 33,
-        SignatureAlgorithm::SchnorrBip340Secp256k1 => 32,
+        SignatureAlgorithm::Ecdsa_Secp256k1 => 33,
+        SignatureAlgorithm::Schnorr_Secp256k1 => 32,
         SignatureAlgorithm::Ed25519 => 32,
-        SignatureAlgorithm::Falcon1024 => 1793,
+        SignatureAlgorithm::Falcon_1024 => 1793,
     }
 }
 
@@ -448,7 +448,7 @@ fn keys_are_bound_to_the_module() {
     let teevm = TeeVm::install();
     let sha256 = teevm.deploy(&sha256_guest()).unwrap();
     let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
-    let algorithm = SignatureAlgorithm::SchnorrBip340Secp256k1;
+    let algorithm = SignatureAlgorithm::Schnorr_Secp256k1;
 
     let hashed = teevm.prove(&vk_of(&sha256), &[7; 32], SECRET, None, algorithm).unwrap();
     let echoed = teevm
@@ -531,7 +531,7 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
     let nonce = [9; 32];
-    let algorithms = [SignatureAlgorithm::Ed25519, SignatureAlgorithm::Falcon1024];
+    let algorithms = [SignatureAlgorithm::Ed25519, SignatureAlgorithm::Falcon_1024];
     let before = algorithms.map(|algorithm| teevm.prove(&vk, &nonce, SECRET, None, algorithm).unwrap());
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
 

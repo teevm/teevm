@@ -53,10 +53,12 @@ vetKD master key (subnet)
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
   the same canister every time, so an upgrade loses nothing.
 - **Signing keys** come from separate vetKeys, one per derivation path
-  `v0/<wasm_hash>/<signing_algo>`. vetKD only produces BLS-based key material, so the canister
-  turns each vetKey into a seed and generates the algorithm's key pair from it. `deploy` derives
-  every algorithm's key, stores the secret encrypted under the decryption key, and stores the
-  public key in the clear. `run` signs with that stored key.
+  `v0/<wasm_hash>/<signing_algo>`. `<signing_algo>` is the `SignatureAlgorithm` variant name in
+  lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+  `falcon-1024`. vetKD only produces BLS-based key material, so the canister turns each vetKey
+  into a seed and generates the algorithm's key pair from it. `deploy` derives every algorithm's
+  key, stores the secret encrypted under the decryption key, and stores the public key in the
+  clear. `run` signs with that stored key.
 - **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
   are never stored. `prepare` returns the public half, and `run` recomputes the private half.
 

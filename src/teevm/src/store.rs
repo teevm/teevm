@@ -39,7 +39,7 @@ pub struct ModuleV0 {
 #[serde(default)]
 pub struct SigningKeys {
     pub ecdsa_secp256k1: Option<SealedSigningKey>,
-    pub schnorr_bip340_secp256k1: Option<SealedSigningKey>,
+    pub schnorr_secp256k1: Option<SealedSigningKey>,
     pub ed25519: Option<SealedSigningKey>,
     pub falcon_1024: Option<SealedSigningKey>,
 }
@@ -47,10 +47,10 @@ pub struct SigningKeys {
 impl SigningKeys {
     pub fn get(&self, algorithm: SignatureAlgorithm) -> Option<&SealedSigningKey> {
         match algorithm {
-            SignatureAlgorithm::EcdsaSecp256k1 => self.ecdsa_secp256k1.as_ref(),
-            SignatureAlgorithm::SchnorrBip340Secp256k1 => self.schnorr_bip340_secp256k1.as_ref(),
+            SignatureAlgorithm::Ecdsa_Secp256k1 => self.ecdsa_secp256k1.as_ref(),
+            SignatureAlgorithm::Schnorr_Secp256k1 => self.schnorr_secp256k1.as_ref(),
             SignatureAlgorithm::Ed25519 => self.ed25519.as_ref(),
-            SignatureAlgorithm::Falcon1024 => self.falcon_1024.as_ref(),
+            SignatureAlgorithm::Falcon_1024 => self.falcon_1024.as_ref(),
         }
     }
 
@@ -63,10 +63,10 @@ impl SigningKeys {
 
     fn slot_mut(&mut self, algorithm: SignatureAlgorithm) -> &mut Option<SealedSigningKey> {
         match algorithm {
-            SignatureAlgorithm::EcdsaSecp256k1 => &mut self.ecdsa_secp256k1,
-            SignatureAlgorithm::SchnorrBip340Secp256k1 => &mut self.schnorr_bip340_secp256k1,
+            SignatureAlgorithm::Ecdsa_Secp256k1 => &mut self.ecdsa_secp256k1,
+            SignatureAlgorithm::Schnorr_Secp256k1 => &mut self.schnorr_secp256k1,
             SignatureAlgorithm::Ed25519 => &mut self.ed25519,
-            SignatureAlgorithm::Falcon1024 => &mut self.falcon_1024,
+            SignatureAlgorithm::Falcon_1024 => &mut self.falcon_1024,
         }
     }
 }

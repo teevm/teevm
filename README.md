@@ -39,12 +39,12 @@ signature that proves knowledge of the preimage without revealing it.
 
 ## Signature algorithms
 
-| Algorithm | Public key | Signature |
-| --- | --- | --- |
-| ECDSA secp256k1 | 33 bytes | 64 bytes |
-| Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
-| Ed25519 | 32 bytes | 64 bytes |
-| Falcon-1024 (FN-DSA) | 1793 bytes | 1280 bytes |
+| `SignatureAlgorithm` | Algorithm | Public key | Signature |
+| --- | --- | --- | --- |
+| `Ecdsa_Secp256k1` | ECDSA secp256k1 | 33 bytes | 64 bytes |
+| `Schnorr_Secp256k1` | Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
+| `Ed25519` | Ed25519 | 32 bytes | 64 bytes |
+| `Falcon_1024` | Falcon-1024 (FN-DSA) | 1793 bytes | 1280 bytes |
 
 ## What you are trusting
 
