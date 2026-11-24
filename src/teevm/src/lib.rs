@@ -46,7 +46,8 @@ enum DecryptionKeyState {
 
 thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
-    /// Set while an upgrade is still filling signing-key slots an older canister left empty.
+    /// Set while an upgrade is still filling signing-key slots an older canister left empty or
+    /// sealed under an earlier at-rest key.
     static SIGNING_KEYS_PENDING: Cell<bool> = const { Cell::new(false) };
     static SIGNING_KEY_BACKFILL_SCHEDULED: Cell<bool> = const { Cell::new(false) };
     static BACKFILL_FAILURES: Cell<u32> = const { Cell::new(0) };
@@ -126,7 +127,8 @@ fn post_upgrade(args: Option<InitArgs>) {
         ));
     }
     schedule_decryption_key_fetch();
-    // vetKD cannot be called from here. The timer fills slots an older canister left empty.
+    // vetKD cannot be called from here. The timer fills slots an older canister left empty and
+    // reseals keys the current at-rest key cannot open.
     SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
     schedule_signing_key_backfill(Duration::ZERO);
 }
@@ -248,7 +250,11 @@ async fn run(request: RunRequest) -> RunResult {
     let stored = require_signing_key(&module.signing_keys, algorithm)?;
     let path = signing::derivation_path(&vk, algorithm);
     let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-        Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+        if signing_keys_pending() {
+            Error::NotReady
+        } else {
+            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+        }
     })?;
     let signature = signing::sign(algorithm, &secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
 
@@ -280,7 +286,7 @@ fn backfill_retry_delay(failures: u32) -> Duration {
     Duration::from_secs(1).saturating_mul(1_u32 << shift)
 }
 
-/// Derives missing signing keys for the next batch of modules.
+/// Derives signing keys that are missing or do not unseal for the next batch of modules.
 ///
 /// `post_upgrade` only schedules this. A second timer does not start while one is queued.
 /// The stable cursor is written before the next batch is scheduled, so a later batch continues
@@ -324,8 +330,8 @@ fn schedule_signing_key_backfill(delay: Duration) {
     });
 }
 
-/// Fills at most [`BACKFILL_BATCH`] modules and records the last one examined.
-/// Returns whether another batch remains.
+/// Fills empty slots and reseals keys that do not unseal in at most [`BACKFILL_BATCH`] modules,
+/// and records the last one examined. Returns whether another batch remains.
 async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     let decryption_key = decryption_key().await?;
     let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
@@ -337,11 +343,16 @@ async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     for vk in vks {
         if let Some(keys) = stored_signing_keys(&vk) {
             for algorithm in SignatureAlgorithm::ALL {
-                if keys.get(algorithm).is_some() {
+                let opens = keys.get(algorithm).is_some_and(|stored| {
+                    decryption_key
+                        .unseal(&signing::derivation_path(&vk, algorithm), &stored.sealed_secret)
+                        .is_some()
+                });
+                if opens {
                     continue;
                 }
                 let sealed = derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?;
-                store::insert_signing_key_if_absent(&vk, algorithm, sealed);
+                store::insert_or_reseal_signing_key(&vk, algorithm, sealed);
             }
         }
         store::set_backfill_cursor(Some(vk));
