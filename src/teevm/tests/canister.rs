@@ -477,8 +477,17 @@ fn reusing_a_nonce_with_other_input_draws_other_randomness() {
     let victim = padded(SECRET);
     assert_ne!(victim, SECRET);
     assert_eq!(padded(SECRET), victim, "the same inputs must draw the same bytes");
+    assert_eq!(
+        teevm
+            .prove(&vk, &[12; 32], SECRET, None, SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        victim,
+        "changing only the nonce must not change the guest random stream"
+    );
 
-    // An attacker who copies the victim's VK and nonce and sends zeros learns only its own pad.
+    // An attacker who copies the victim's VK and sends zeros learns only its own pad.
     let attacker_pad = padded(&vec![0; SECRET.len()]);
     let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
     assert_ne!(recovered, SECRET);
