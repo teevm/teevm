@@ -2,17 +2,17 @@
 //!
 //! They need the canister and guest builds; `scripts/test.sh` builds both and runs everything.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
-use candid::{Principal, encode_one};
+use candid::{CandidType, Deserialize, Principal, encode_one};
 use pocket_ic::{PocketIc, PocketIcBuilder, RejectResponse, update_candid};
 use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     api::{
-        DeployRequest, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse, PrepareResult,
-        RunRequest, RunResponse, RunResult, SignatureAlgorithm,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
+        PrepareResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureAlgorithm,
     },
     envelope, module_hash, signing,
 };
@@ -80,6 +80,11 @@ fn canister_wasm() -> Vec<u8> {
     artifact("TEEVM_WASM", "wasm32-unknown-unknown/release/teevm.wasm")
 }
 
+/// The canister from before signing keys were created at deploy (`4b260aa`).
+fn legacy_canister_wasm() -> Vec<u8> {
+    artifact("TEEVM_LEGACY_WASM", "wasm32-unknown-unknown/release/teevm-legacy.wasm")
+}
+
 /// Reads a preimage on stdin and prints its SHA-256.
 fn sha256_guest() -> Vec<u8> {
     artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm")
@@ -102,13 +107,17 @@ struct TeeVm {
 
 impl TeeVm {
     fn install() -> Self {
+        Self::install_wasm(canister_wasm())
+    }
+
+    fn install_wasm(wasm: Vec<u8>) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
             .build();
         let id = pic.create_canister();
         pic.add_cycles(id, 100_000_000_000_000);
-        pic.install_canister(id, canister_wasm(), encode_one(init_args()).unwrap(), None);
+        pic.install_canister(id, wasm, encode_one(init_args()).unwrap(), None);
         let teevm = Self { pic, id };
         teevm.wait_until_ready();
         teevm
@@ -133,11 +142,46 @@ impl TeeVm {
         Ok(())
     }
 
+    fn wait_for_signing_keys(&self, vk: &[u8; 32]) {
+        for _ in 0..400 {
+            let mut waiting = false;
+            for algorithm in SignatureAlgorithm::ALL {
+                match self.public_key(vk, algorithm) {
+                    Ok(_) => {}
+                    Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {
+                        waiting = true;
+                        break;
+                    }
+                    Err(error) => panic!("public_key failed while keys were filling: {error:?}"),
+                }
+            }
+            if !waiting {
+                return;
+            }
+            // A failed fetch waits at least one second before the next batch.
+            self.pic.advance_time(Duration::from_secs(1));
+            for _ in 0..20 {
+                self.pic.tick();
+            }
+        }
+        panic!("signing keys were not filled after upgrade");
+    }
+
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
         let request = DeployRequest {
             wasm_module: bytes(wasm),
         };
         update_candid::<_, (DeployResult,)>(&self.pic, self.id, "deploy", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn public_key(&self, vk: &[u8], algorithm: SignatureAlgorithm) -> PublicKeyResult {
+        let request = PublicKeyRequest {
+            vk: bytes(vk),
+            algorithm,
+        };
+        update_candid::<_, (PublicKeyResult,)>(&self.pic, self.id, "public_key", (request,))
             .unwrap()
             .0
     }
@@ -189,30 +233,108 @@ fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext: &[u8]
     .unwrap()
 }
 
-fn deployed_vk(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
-    teevm.deploy(wasm).unwrap().as_slice().try_into().unwrap()
+fn vk_of(response: &DeployResponse) -> [u8; 32] {
+    response.vk.as_slice().try_into().expect("vk is 32 bytes")
 }
 
-fn assert_signed(algorithm: SignatureAlgorithm, response: &RunResponse) {
+fn deployed_vk(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
+    vk_of(&teevm.deploy(wasm).unwrap())
+}
+
+fn scheme_key<'a>(response: &'a DeployResponse, algorithm: SignatureAlgorithm) -> &'a [u8] {
+    response
+        .public_keys
+        .iter()
+        .find(|key| key.algorithm == algorithm)
+        .unwrap_or_else(|| panic!("deploy did not return {algorithm:?}"))
+        .public_key
+        .as_slice()
+}
+
+fn assert_signed(algorithm: SignatureAlgorithm, public_key: &[u8], response: &RunResponse) {
+    assert!(!response.signature.is_empty(), "{algorithm:?} signature is empty");
     assert!(
-        signing::verify(
-            algorithm,
-            &response.public_key,
-            &response.committed,
-            &response.signature
-        ),
+        signing::verify(algorithm, public_key, &response.committed, &response.signature),
         "{algorithm:?} signature does not verify"
     );
 }
 
+fn expected_public_key_len(algorithm: SignatureAlgorithm) -> usize {
+    match algorithm {
+        SignatureAlgorithm::EcdsaSecp256k1 => 33,
+        SignatureAlgorithm::SchnorrBip340Secp256k1 => 32,
+        SignatureAlgorithm::Ed25519 => 32,
+        SignatureAlgorithm::Falcon1024 => 1793,
+    }
+}
+
+/// `deploy` on the previous canister returns the VK and stores no signing keys.
+fn legacy_deploy(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
+    let request = DeployRequest {
+        wasm_module: bytes(wasm),
+    };
+    let vk = update_candid::<_, (Result<ByteBuf, Error>,)>(&teevm.pic, teevm.id, "deploy", (request,))
+        .unwrap()
+        .0
+        .expect("legacy deploy");
+    vk.as_slice().try_into().expect("vk is 32 bytes")
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+struct LegacyRunResponse {
+    committed: ByteBuf,
+    signature: ByteBuf,
+    public_key: ByteBuf,
+}
+
+fn legacy_prove(
+    teevm: &TeeVm,
+    vk: &[u8; 32],
+    nonce: &[u8; 32],
+    private_input: &[u8],
+    algorithm: SignatureAlgorithm,
+) -> LegacyRunResponse {
+    let PrepareResponse { encryption_key } = teevm.prepare(vk, nonce).expect("the module is deployed");
+    let request = RunRequest {
+        vk: bytes(vk),
+        nonce: bytes(nonce),
+        encrypted_input: bytes(&seal(&encryption_key, vk, nonce, private_input)),
+        public_input: None,
+        algorithm,
+    };
+    update_candid::<_, (Result<LegacyRunResponse, Error>,)>(&teevm.pic, teevm.id, "run", (request,))
+        .unwrap()
+        .0
+        .expect("legacy run")
+}
+
 #[test]
-fn deploy_validates_and_returns_the_blake3_vk() {
+fn deploy_returns_the_vk_and_every_public_key() {
     let teevm = TeeVm::install();
     let guest = sha256_guest();
+    let absent = [0xab; 32];
 
-    let vk = teevm.deploy(&guest).unwrap();
-    assert_eq!(vk.as_slice(), module_hash(&guest));
-    assert_eq!(teevm.deploy(&guest).unwrap(), vk);
+    assert_eq!(
+        teevm.public_key(&absent, SignatureAlgorithm::Ed25519),
+        Err(Error::ModuleNotFound)
+    );
+
+    let deployed = teevm.deploy(&guest).unwrap();
+    let vk = vk_of(&deployed);
+    assert_eq!(vk, module_hash(&guest));
+    assert_eq!(teevm.deploy(&guest).unwrap(), deployed);
+
+    let lengths = [33, 32, 32, 1793];
+    assert_eq!(deployed.public_keys.len(), SignatureAlgorithm::ALL.len());
+    for (key, (algorithm, length)) in deployed
+        .public_keys
+        .iter()
+        .zip(SignatureAlgorithm::ALL.into_iter().zip(lengths))
+    {
+        assert_eq!(key.algorithm, algorithm);
+        assert_eq!(key.public_key.len(), length, "{algorithm:?}");
+        assert_eq!(teevm.public_key(&vk, algorithm).unwrap(), key.public_key);
+    }
 
     assert!(matches!(teevm.deploy(b"not wasm"), Err(Error::InvalidModule(_))));
     let not_wasi =
@@ -271,20 +393,23 @@ fn prepare_before_deploy_returns_the_error_and_the_key() {
 #[test]
 fn run_commits_stdout_and_signs_it_with_the_module_key() {
     let teevm = TeeVm::install();
-    let vk = deployed_vk(&teevm, &sha256_guest());
+    let guest = sha256_guest();
+    let deployed = teevm.deploy(&guest).unwrap();
+    let vk = vk_of(&deployed);
     let digest = Sha256::digest(SECRET);
 
     for algorithm in SignatureAlgorithm::ALL {
+        let public_key = scheme_key(&deployed, algorithm);
         let response = teevm
             .prove(&vk, &[3; 32], SECRET, Some(hex::encode(digest)), algorithm)
             .unwrap();
         assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(algorithm, &response);
+        assert_signed(algorithm, public_key, &response);
 
         let again = teevm.prove(&vk, &[4; 32], SECRET, None, algorithm).unwrap();
         assert_eq!(again.committed, response.committed);
-        assert_eq!(again.public_key, response.public_key, "{algorithm:?} key changed");
-        assert_signed(algorithm, &again);
+        assert_eq!(again.signature, response.signature, "{algorithm:?}");
+        assert_signed(algorithm, public_key, &again);
     }
 }
 
@@ -321,18 +446,19 @@ fn run_rejects_bad_inputs() {
 #[test]
 fn keys_are_bound_to_the_module() {
     let teevm = TeeVm::install();
-    let sha256 = deployed_vk(&teevm, &sha256_guest());
-    let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let sha256 = teevm.deploy(&sha256_guest()).unwrap();
+    let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
     let algorithm = SignatureAlgorithm::SchnorrBip340Secp256k1;
 
-    let hashed = teevm.prove(&sha256, &[7; 32], SECRET, None, algorithm).unwrap();
+    let hashed = teevm.prove(&vk_of(&sha256), &[7; 32], SECRET, None, algorithm).unwrap();
     let echoed = teevm
-        .prove(&cat, &[7; 32], SECRET, Some(hex::encode(SECRET)), algorithm)
+        .prove(&vk_of(&cat), &[7; 32], SECRET, Some(hex::encode(SECRET)), algorithm)
         .unwrap();
 
     assert_eq!(echoed.committed.as_slice(), SECRET);
-    assert_signed(algorithm, &echoed);
-    assert_ne!(echoed.public_key, hashed.public_key);
+    assert_signed(algorithm, scheme_key(&cat, algorithm), &echoed);
+    assert_signed(algorithm, scheme_key(&sha256, algorithm), &hashed);
+    assert_ne!(scheme_key(&cat, algorithm), scheme_key(&sha256, algorithm));
 }
 
 #[test]
@@ -393,7 +519,8 @@ fn repeated_argument_copies_run_out_of_fuel() {
 #[test]
 fn modules_keys_and_encryption_keys_survive_upgrade() {
     let teevm = TeeVm::install();
-    let vk = deployed_vk(&teevm, &sha256_guest());
+    let deployed = teevm.deploy(&sha256_guest()).unwrap();
+    let vk = vk_of(&deployed);
     let nonce = [9; 32];
     let algorithms = [SignatureAlgorithm::Ed25519, SignatureAlgorithm::Falcon1024];
     let before = algorithms.map(|algorithm| teevm.prove(&vk, &nonce, SECRET, None, algorithm).unwrap());
@@ -403,14 +530,83 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     teevm.upgrade(encode_one(None::<InitArgs>).unwrap()).unwrap();
 
     assert_eq!(teevm.prepare(&vk, &nonce).unwrap(), encryption_key);
+    for algorithm in SignatureAlgorithm::ALL {
+        assert_eq!(
+            teevm.public_key(&vk, algorithm).unwrap().as_slice(),
+            scheme_key(&deployed, algorithm),
+            "{algorithm:?} key changed"
+        );
+    }
     for (algorithm, before) in algorithms.into_iter().zip(before) {
         let after = teevm.prove(&vk, &nonce, SECRET, None, algorithm).unwrap();
-        assert_eq!(after.public_key, before.public_key, "{algorithm:?} key changed");
-        assert_signed(algorithm, &after);
+        assert_eq!(after.signature, before.signature, "{algorithm:?}");
+        assert_signed(algorithm, scheme_key(&deployed, algorithm), &after);
     }
 
     let other_key = InitArgs {
         vetkd_key_name: "key_1".to_string(),
     };
     assert!(teevm.upgrade(encode_one(other_key).unwrap()).is_err());
+}
+
+#[test]
+fn upgrade_fills_signing_keys_when_none_were_stored() {
+    let teevm = TeeVm::install_wasm(legacy_canister_wasm());
+    let sha256 = legacy_deploy(&teevm, &sha256_guest());
+    let cat = legacy_deploy(&teevm, &wat::parse_str(CAT).unwrap());
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    teevm.wait_for_signing_keys(&sha256);
+    teevm.wait_for_signing_keys(&cat);
+
+    for vk in [sha256, cat] {
+        for algorithm in SignatureAlgorithm::ALL {
+            let public_key = teevm.public_key(&vk, algorithm).unwrap();
+            assert_eq!(public_key.len(), expected_public_key_len(algorithm), "{algorithm:?}");
+            let response = teevm.prove(&vk, &[21; 32], SECRET, None, algorithm).unwrap();
+            assert_signed(algorithm, &public_key, &response);
+        }
+    }
+    assert_eq!(
+        teevm
+            .prove(&sha256, &[21; 32], SECRET, None, SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        Sha256::digest(SECRET).as_slice()
+    );
+}
+
+#[test]
+fn upgrade_fills_only_the_missing_signing_keys() {
+    let teevm = TeeVm::install_wasm(legacy_canister_wasm());
+    let vk = legacy_deploy(&teevm, &sha256_guest());
+    let nonce = [22; 32];
+    let kept = SignatureAlgorithm::Ed25519;
+    let before = legacy_prove(&teevm, &vk, &nonce, SECRET, kept);
+    assert!(signing::verify(
+        kept,
+        &before.public_key,
+        &before.committed,
+        &before.signature
+    ));
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    teevm.wait_for_signing_keys(&vk);
+
+    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
+    let after = teevm.prove(&vk, &nonce, SECRET, None, kept).unwrap();
+    assert_eq!(after.committed, before.committed);
+    assert_eq!(after.signature, before.signature);
+
+    for algorithm in SignatureAlgorithm::ALL {
+        if algorithm == kept {
+            continue;
+        }
+        let public_key = teevm.public_key(&vk, algorithm).unwrap();
+        assert_eq!(public_key.len(), expected_public_key_len(algorithm), "{algorithm:?}");
+        assert_ne!(public_key, before.public_key);
+        let response = teevm.prove(&vk, &[23; 32], SECRET, None, algorithm).unwrap();
+        assert_signed(algorithm, &public_key, &response);
+    }
 }

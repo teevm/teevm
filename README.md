@@ -10,8 +10,10 @@ that an output came from that module, without ever seeing the private input.
 
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
-1. **Deploy** the program. teeVM checks that it is a valid WASI command module and stores it. The
-   module's BLAKE3 hash is its **VK**.
+1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
+   creates a signing key for every supported algorithm. The module's BLAKE3 hash is its **VK**.
+   Deploy returns the VK and each algorithm's public key. `public_key` returns one of those keys
+   again, and fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early.
@@ -24,11 +26,12 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdout | becomes the **committed output** |
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
-   teeVM returns the committed output, a signature over it, and the module's public key. You pick
-   the signature algorithm per run.
+   teeVM returns the committed output and a signature over it. You pick the signature algorithm
+   per run, and verify the signature with the public key from deploy.
 
-The signing key is derived for the module the first time it is needed, then kept encrypted. The
-same module always signs with the same key, and a different module can never sign with it.
+Signing keys are created when the module is deployed, then kept encrypted. The same module always
+signs with the same keys, and a different module can never sign with them. `run` does not create
+keys.
 
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
 secret on stdin and prints its SHA-256. Running it with the hash as public input yields a

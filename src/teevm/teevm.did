@@ -2,11 +2,22 @@ type DeployRequest = record {
   // A WASI preview 1 command module.
   wasm_module : blob;
 };
+type PublicKey = record {
+  algorithm : SignatureAlgorithm;
+  public_key : blob;
+};
+type DeployResponse = record {
+  // BLAKE3 of the Wasm bytes.
+  vk : blob;
+  // Public keys in `SignatureAlgorithm::ALL` order.
+  public_keys : vec PublicKey;
+};
+type PublicKeyRequest = record { vk : blob; algorithm : SignatureAlgorithm };
 type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
   KeyDerivationFailed : text;
-  // The canister decryption key is still being fetched; retry shortly.
+  // A key this call needs is still being fetched; retry shortly.
   NotReady;
   GuestFailed : text;
   InvalidArgument : text;
@@ -28,9 +39,9 @@ type PrepareResponse = record {
   // HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) public key for the private input.
   encryption_key : blob;
 };
-// Ok carries the module VK: BLAKE3 of the Wasm bytes.
-type DeployResult = variant { Ok : blob; Err : Error };
+type DeployResult = variant { Ok : DeployResponse; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
+type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
@@ -43,8 +54,6 @@ type RunRequest = record {
 };
 type RunResponse = record {
   signature : blob;
-  // The module-bound public key that verifies `signature`.
-  public_key : blob;
   // The guest's stdout.
   committed : blob;
 };
@@ -57,5 +66,6 @@ type SignatureAlgorithm = variant {
 service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);
   prepare : (PrepareRequest) -> (PrepareResult);
+  public_key : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
 }
