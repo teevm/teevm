@@ -244,7 +244,6 @@ async fn run(request: RunRequest) -> RunResult {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
-            now_ns: ic_cdk::api::time(),
         },
     )
     .map_err(|error| match error {

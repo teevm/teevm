@@ -1,8 +1,8 @@
 //! WASI preview 1 host for guest programs.
 //!
 //! Stdin is the private input, stdout is collected as the committed data, stderr is discarded.
-//! There is no filesystem, network, or environment. Clocks and randomness are deterministic so
-//! every replica computes the same result.
+//! There is no filesystem, network, or environment. Every clock reads 0 and never advances, and
+//! randomness is seeded, so every replica computes the same result.
 
 use rand_chacha::{
     ChaCha20Rng,
@@ -29,13 +29,19 @@ const ERRNO_SUCCESS: i32 = 0;
 pub(super) const ERRNO_BADF: i32 = 8;
 const ERRNO_FAULT: i32 = 21;
 const ERRNO_FBIG: i32 = 22;
-const ERRNO_INVAL: i32 = 28;
+pub(super) const ERRNO_INVAL: i32 = 28;
 const ERRNO_NOSYS: i32 = 52;
 const ERRNO_OVERFLOW: i32 = 61;
 pub(super) const ERRNO_SPIPE: i32 = 70;
 
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+/// What every clock reads, for the whole run. A guest is a function of its module and inputs, so
+/// it never sees wall-clock, IC, or elapsed time.
+const GUEST_TIME_NS: u64 = 0;
+const CLOCK_RESOLUTION_NS: u64 = 1;
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const RIGHT_FD_READ: u64 = 1 << 1;
 const RIGHT_FD_WRITE: u64 = 1 << 6;
@@ -113,7 +119,6 @@ pub struct WasiCtx {
     stdout_limit: usize,
     pub stdout_overflow: bool,
     rng: ChaCha20Rng,
-    now_ns: u64,
     /// Indexed by stdio descriptor.
     closed: [bool; 3],
     pub limits: StoreLimits,
@@ -124,7 +129,6 @@ impl WasiCtx {
         stdin: Vec<u8>,
         argument: Option<String>,
         random_seed: [u8; 32],
-        now_ns: u64,
         stdout_limit: usize,
         limits: StoreLimits,
     ) -> Self {
@@ -139,7 +143,6 @@ impl WasiCtx {
             stdout_limit,
             stdout_overflow: false,
             rng: ChaCha20Rng::from_seed(random_seed),
-            now_ns,
             closed: [false; 3],
             limits,
         }
@@ -227,6 +230,14 @@ fn iovecs(memory: &[u8], ptr: i32, len: i32) -> Result<Vec<(i32, u32)>, Errno> {
 
 fn len_u32(len: usize) -> Result<u32, Errno> {
     u32::try_from(len).map_err(|_| ERRNO_OVERFLOW)
+}
+
+/// `EINVAL` unless `id` is one of the four preview 1 clocks.
+fn check_clock(id: i32) -> Result<(), Errno> {
+    match id {
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Ok(()),
+        _ => Err(ERRNO_INVAL),
+    }
 }
 
 fn args_sizes_get(memory: &mut [u8], ctx: &WasiCtx, argc: i32, buf_size: i32) -> Result<(), Errno> {
@@ -374,15 +385,15 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         Ok(ERRNO_SUCCESS)
     });
     host!(linker, "clock_res_get", |caller, id: i32, resolution: i32| -> i32 {
-        Ok(errno(with_memory(&mut caller, |memory, _| match id {
-            CLOCK_REALTIME | CLOCK_MONOTONIC => write_u64(memory, resolution, 1),
-            _ => Err(ERRNO_INVAL),
+        Ok(errno(with_memory(&mut caller, |memory, _| {
+            check_clock(id)?;
+            write_u64(memory, resolution, CLOCK_RESOLUTION_NS)
         })))
     });
     host!(linker, "clock_time_get", |caller, id: i32, _: i64, time: i32| -> i32 {
-        Ok(errno(with_memory(&mut caller, |memory, ctx| match id {
-            CLOCK_REALTIME | CLOCK_MONOTONIC => write_u64(memory, time, ctx.now_ns),
-            _ => Err(ERRNO_INVAL),
+        Ok(errno(with_memory(&mut caller, |memory, _| {
+            check_clock(id)?;
+            write_u64(memory, time, GUEST_TIME_NS)
         })))
     });
     host!(linker, "fd_read", |caller,

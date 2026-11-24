@@ -24,6 +24,7 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdin | the decrypted private input |
    | its only argument | the optional public input, as hex |
    | stdout | becomes the **committed output** |
+   | every clock | always 0; time never advances |
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
    teeVM returns the committed output and a signature over it. You pick the signature algorithm

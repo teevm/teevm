@@ -25,7 +25,6 @@ pub struct GuestInput {
     /// Passed as `argv[1]`.
     pub argument: Option<String>,
     pub random_seed: [u8; 32],
-    pub now_ns: u64,
 }
 
 fn engine() -> Engine {
@@ -80,14 +79,7 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
         .instances(1)
         .memories(1)
         .build();
-    let ctx = wasi::WasiCtx::new(
-        input.stdin,
-        input.argument,
-        input.random_seed,
-        input.now_ns,
-        STDOUT_LIMIT,
-        limits,
-    );
+    let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
     let mut store = Store::new(&engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
     store.set_fuel(GUEST_FUEL).expect("fuel metering is enabled");
@@ -165,7 +157,6 @@ mod tests {
             stdin: stdin.to_vec(),
             argument: argument.map(str::to_string),
             random_seed: [7; 32],
-            now_ns: 1_700_000_000_000_000_000,
         }
     }
 
@@ -289,6 +280,54 @@ mod tests {
         let wasm = wat::parse_str(ECHO_ARGS).unwrap();
         assert_eq!(run(&wasm, input(b"", Some("cafe"))), Ok(b"guest\0cafe\0".to_vec()));
         assert_eq!(run(&wasm, input(b"", None)), Ok(b"guest\0".to_vec()));
+    }
+
+    #[test]
+    fn every_clock_reads_zero_and_never_advances() {
+        // Each call leaves `value: u64, errno: u8` in a slot that starts as all ones. Clocks 0-3 are
+        // read twice with busy work in between, then clock 4, which does not exist. After that come
+        // the resolutions of clocks 0-4.
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "clock_res_get" (func $res (param i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func $read (param $id i32) (param $slot i32)
+                    (i64.store (local.get $slot) (i64.const -1))
+                    (i32.store8 offset=8 (local.get $slot)
+                        (call $time (local.get $id) (i64.const 1) (local.get $slot))))
+                (func $resolution (param $id i32) (param $slot i32)
+                    (i64.store (local.get $slot) (i64.const -1))
+                    (i32.store8 offset=8 (local.get $slot) (call $res (local.get $id) (local.get $slot))))
+                (func (export "_start")
+                    (local $id i32) (local $spin i32)
+                    (loop $clocks
+                        (call $read (local.get $id) (i32.add (i32.const 64) (i32.mul (local.get $id) (i32.const 18))))
+                        (local.set $spin (i32.const 100000))
+                        (loop $busy (br_if $busy (local.tee $spin (i32.sub (local.get $spin) (i32.const 1)))))
+                        (call $read (local.get $id) (i32.add (i32.const 73) (i32.mul (local.get $id) (i32.const 18))))
+                        (local.set $id (i32.add (local.get $id) (i32.const 1)))
+                        (br_if $clocks (i32.lt_u (local.get $id) (i32.const 4))))
+                    (call $read (i32.const 4) (i32.const 136))
+                    (local.set $id (i32.const 0))
+                    (loop $resolutions
+                        (call $resolution (local.get $id) (i32.add (i32.const 145) (i32.mul (local.get $id) (i32.const 9))))
+                        (local.set $id (i32.add (local.get $id) (i32.const 1)))
+                        (br_if $resolutions (i32.le_u (local.get $id) (i32.const 4))))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 126))
+                    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
+        )
+        .unwrap();
+
+        let frozen = [0; 4 * 2 * 9];
+        let one_ns = [1, 0, 0, 0, 0, 0, 0, 0, 0].repeat(4);
+        let unknown = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, wasi::ERRNO_INVAL as u8];
+        assert_eq!(
+            run(&wasm, input(b"", None)),
+            Ok([frozen.as_slice(), &unknown, &one_ns, &unknown].concat())
+        );
     }
 
     #[test]
