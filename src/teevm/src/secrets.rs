@@ -57,20 +57,15 @@ impl DecryptionKey {
         envelope::open(&self.input_keypair(vk, nonce).0, vk, nonce, sealed)
     }
 
-    /// Seed for the guest's `random_get`. Secret, and fixed by every input of the run so replicas
-    /// agree; a caller who reuses someone else's (`vk`, `nonce`) with other inputs draws other bytes.
-    pub fn guest_random_seed(
-        &self,
-        vk: &Vk,
-        nonce: &[u8; 32],
-        private_input: &[u8],
-        public_input: Option<&str>,
-    ) -> [u8; 32] {
+    /// Seed for the guest's `random_get`. Secret, and fixed by the module and the private and
+    /// public inputs so replicas agree. The prepare nonce is not an input: the same module and
+    /// the same inputs always draw the same stream. A caller who reuses someone else's VK with
+    /// other inputs draws other bytes.
+    pub fn guest_random_seed(&self, vk: &Vk, private_input: &[u8], public_input: Option<&str>) -> [u8; 32] {
         *self.derive(
             GUEST_RANDOM_CONTEXT,
             &[
                 vk,
-                nonce,
                 &(private_input.len() as u64).to_le_bytes(),
                 private_input,
                 &[u8::from(public_input.is_some())],
@@ -182,32 +177,28 @@ mod tests {
     }
 
     #[test]
-    fn guest_random_seed_is_fixed_by_every_run_input() {
+    fn guest_random_seed_follows_the_module_and_inputs() {
         let dk = key(1);
-        let seed = |vk: u8, nonce: u8, private_input: &[u8], public_input: Option<&str>| {
-            dk.guest_random_seed(&[vk; 32], &[nonce; 32], private_input, public_input)
+        let seed = |vk: u8, private_input: &[u8], public_input: Option<&str>| {
+            dk.guest_random_seed(&[vk; 32], private_input, public_input)
         };
-        let base = seed(2, 3, b"secret", Some("ab"));
+        let base = seed(2, b"secret", Some("ab"));
 
-        assert_eq!(base, seed(2, 3, b"secret", Some("ab")));
+        assert_eq!(base, seed(2, b"secret", Some("ab")));
         assert_eq!(
             hex::encode(base),
-            "6b5d5e232642a5b53f7bee723c6012a02f5542fc62f333623824e9d261445378"
+            "024824c3cb76c19491eea1f0c3960435ee28d14a33401857bd2c7632b0756816"
         );
         for other in [
-            seed(9, 3, b"secret", Some("ab")),
-            seed(2, 9, b"secret", Some("ab")),
-            seed(2, 3, b"secreT", Some("ab")),
-            seed(2, 3, b"secret", Some("AB")),
-            seed(2, 3, b"secret", None),
-            seed(2, 3, b"secretab", Some("")),
+            seed(9, b"secret", Some("ab")),
+            seed(2, b"secreT", Some("ab")),
+            seed(2, b"secret", Some("AB")),
+            seed(2, b"secret", None),
+            seed(2, b"secretab", Some("")),
         ] {
             assert_ne!(base, other);
         }
-        assert_ne!(seed(2, 3, b"", None), seed(2, 3, b"", Some("")));
-        assert_ne!(
-            key(4).guest_random_seed(&[2; 32], &[3; 32], b"secret", Some("ab")),
-            base
-        );
+        assert_ne!(seed(2, b"", None), seed(2, b"", Some("")));
+        assert_ne!(key(4).guest_random_seed(&[2; 32], b"secret", Some("ab")), base);
     }
 }

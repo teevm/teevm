@@ -237,7 +237,7 @@ async fn run(request: RunRequest) -> RunResult {
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
-    let random_seed = key.guest_random_seed(&vk, &nonce, &private_input, request.public_input.as_deref());
+    let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
     let committed = guest::run(
         &module.wasm,
         GuestInput {

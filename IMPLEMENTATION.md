@@ -124,10 +124,12 @@ The linker defines all 46 functions, so any accepted module also links.
 - **stderr:** accepted and discarded.
 - **Clocks:** both return the IC time of the message, which stays constant during the run.
 - **`random_get`:** ChaCha20 seeded from `BLAKE3-KDF("teevm/v0/guest-random", decryption key ‖ VK
-  ‖ nonce ‖ inputs)`. Here `inputs` is the length-prefixed private input, then a presence byte and
-  the public input string. Callers cannot predict the stream. Every replica draws the same
-  bytes, and so does any rerun with identical inputs. A caller who copies someone else's VK and
-  nonce but sends different input draws different bytes, so they cannot replay the victim's pad.
+  ‖ inputs)`. Here `inputs` is the length-prefixed private input, then a presence byte and the
+  public input string. The prepare nonce is not an input. Callers cannot predict the stream.
+  Every replica draws the same bytes, and so does any rerun of the same module on the same
+  private and public inputs, including one that uses a different nonce. A caller who copies
+  someone else's VK but sends different input draws different bytes, so they cannot replay the
+  victim's pad.
 - **Preopens:** `fd_prestat_get` returns `EBADF`, which is how wasi-libc learns that there are none.
 - **Closing:** `fd_close` on stdio succeeds once. After that, every operation on that descriptor,
   including a second close, returns `EBADF`.
