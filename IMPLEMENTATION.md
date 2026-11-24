@@ -48,9 +48,11 @@ new module may both derive those keys. Derivation is deterministic, so they get 
 the first write wins. `run` signs with the stored key and does not derive one.
 
 An older canister stored a slot only when `run` first asked for that algorithm, so a module can
-upgrade with empty slots. `post_upgrade` schedules a timer that derives each missing key and does
-not replace a key that is already stored. Until the timer finishes, `run` and `public_key` return
-`NotReady` for an empty slot.
+upgrade with empty slots. `post_upgrade` schedules a timer that reads one module at a time,
+derives any missing keys, records that module's VK in stable memory, and then schedules the next
+module. A stored key is left unchanged. If a fetch fails, the next attempt waits, doubling from
+one second up to 64 seconds. Until the pass finishes, `run` and `public_key` return `NotReady`
+for an empty slot.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.

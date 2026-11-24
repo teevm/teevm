@@ -46,10 +46,15 @@ enum DecryptionKeyState {
 
 thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
-    /// Set for the upgrade that fills signing-key slots an older canister left empty.
+    /// Set while an upgrade is still filling signing-key slots an older canister left empty.
     static SIGNING_KEYS_PENDING: Cell<bool> = const { Cell::new(false) };
     static SIGNING_KEY_BACKFILL_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    static BACKFILL_FAILURES: Cell<u32> = const { Cell::new(0) };
 }
+
+/// One module per timer callback. Its stable record includes the Wasm bytes, so scanning many
+/// complete modules in one message can hit the instruction limit before a later empty slot.
+const BACKFILL_BATCH: usize = 1;
 
 /// Resets an interrupted fetch so a later call can retry.
 struct FetchGuard;
@@ -123,7 +128,7 @@ fn post_upgrade(args: Option<InitArgs>) {
     schedule_decryption_key_fetch();
     // vetKD cannot be called from here. The timer fills slots an older canister left empty.
     SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
-    schedule_signing_key_backfill();
+    schedule_signing_key_backfill(Duration::ZERO);
 }
 
 fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
@@ -269,10 +274,18 @@ fn require_signing_key(keys: &SigningKeys, algorithm: SignatureAlgorithm) -> Res
     }
 }
 
-/// Derives signing keys for modules whose slots an older canister left empty.
+/// Delay after `failures` unsuccessful attempts: 1s, 2s, 4s, … capped at 64s.
+fn backfill_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(6);
+    Duration::from_secs(1).saturating_mul(1_u32 << shift)
+}
+
+/// Derives missing signing keys for the next batch of modules.
 ///
 /// `post_upgrade` only schedules this. A second timer does not start while one is queued.
-fn schedule_signing_key_backfill() {
+/// The stable cursor is written before the next batch is scheduled, so a later batch continues
+/// after the modules this one finished.
+fn schedule_signing_key_backfill(delay: Duration) {
     let start = SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| {
         if scheduled.get() {
             false
@@ -284,35 +297,61 @@ fn schedule_signing_key_backfill() {
     if !start {
         return;
     }
-    ic_cdk_timers::set_timer(Duration::ZERO, async {
-        let result = fill_missing_signing_keys().await;
+    ic_cdk_timers::set_timer(delay, async {
+        let result = fill_missing_signing_key_batch().await;
         SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| scheduled.set(false));
         match result {
-            Ok(()) => SIGNING_KEYS_PENDING.with(|pending| pending.set(false)),
-            Err(Error::NotReady) => schedule_signing_key_backfill(),
+            Ok(more) => {
+                BACKFILL_FAILURES.with(|failures| failures.set(0));
+                if more {
+                    schedule_signing_key_backfill(Duration::ZERO);
+                } else {
+                    SIGNING_KEYS_PENDING.with(|pending| pending.set(false));
+                }
+            }
             Err(error) => {
-                ic_cdk::println!("teevm: filling signing keys failed: {error:?}");
-                schedule_signing_key_backfill();
+                if !matches!(error, Error::NotReady) {
+                    ic_cdk::println!("teevm: filling signing keys failed: {error:?}");
+                }
+                let delay = BACKFILL_FAILURES.with(|failures| {
+                    let next = failures.get().saturating_add(1);
+                    failures.set(next);
+                    backfill_retry_delay(next)
+                });
+                schedule_signing_key_backfill(delay);
             }
         }
     });
 }
 
-async fn fill_missing_signing_keys() -> Result<(), Error> {
+/// Fills at most [`BACKFILL_BATCH`] modules and records the last one examined.
+/// Returns whether another batch remains.
+async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     let decryption_key = decryption_key().await?;
-    for vk in store::module_vks() {
-        for algorithm in SignatureAlgorithm::ALL {
-            let Some(keys) = stored_signing_keys(&vk) else {
-                break;
-            };
-            if keys.get(algorithm).is_some() {
-                continue;
-            }
-            let sealed = derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?;
-            store::insert_signing_key_if_absent(&vk, algorithm, sealed);
-        }
+    let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
+    if vks.is_empty() {
+        store::set_backfill_cursor(None);
+        return Ok(false);
     }
-    Ok(())
+
+    for vk in vks {
+        if let Some(keys) = stored_signing_keys(&vk) {
+            for algorithm in SignatureAlgorithm::ALL {
+                if keys.get(algorithm).is_some() {
+                    continue;
+                }
+                let sealed = derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?;
+                store::insert_signing_key_if_absent(&vk, algorithm, sealed);
+            }
+        }
+        store::set_backfill_cursor(Some(vk));
+    }
+
+    let more = store::module_vks_after(store::backfill_cursor(), 1).len() == 1;
+    if !more {
+        store::set_backfill_cursor(None);
+    }
+    Ok(more)
 }
 
 fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {
@@ -390,5 +429,16 @@ mod tests {
         assert!(body.contains("signature"));
         assert!(body.contains("committed"));
         assert!(!body.contains("public_key"), "{body}");
+    }
+
+    #[test]
+    fn backfill_retry_delay_doubles_and_caps() {
+        use std::time::Duration;
+
+        assert_eq!(super::backfill_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(super::backfill_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(super::backfill_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(super::backfill_retry_delay(7), Duration::from_secs(64));
+        assert_eq!(super::backfill_retry_delay(20), Duration::from_secs(64));
     }
 }

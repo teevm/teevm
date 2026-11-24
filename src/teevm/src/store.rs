@@ -1,6 +1,6 @@
 //! Stable memory: the source of truth for deployed modules and sealed signing keys.
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
 
 use ic_stable_structures::{
     Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
@@ -18,6 +18,7 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
+const BACKFILL_MEMORY: MemoryId = MemoryId::new(2);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
@@ -83,6 +84,12 @@ pub struct Config {
     pub vetkd_key_name: String,
 }
 
+/// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackfillCursor {
+    pub last_vk: Option<Vk>,
+}
+
 fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
     let mut bytes = Vec::new();
     ciborium::into_writer(value, &mut bytes).expect("CBOR encoding into a Vec cannot fail");
@@ -115,6 +122,7 @@ macro_rules! cbor_storable {
 
 cbor_storable!(DeployedModule);
 cbor_storable!(Config);
+cbor_storable!(BackfillCursor);
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -127,6 +135,11 @@ thread_local! {
     static CONFIG: RefCell<Cell<Config, Memory>> = RefCell::new(
         Cell::init(MEMORY_MANAGER.with_borrow(|m| m.get(CONFIG_MEMORY)), Config::default()),
     );
+
+    static BACKFILL: RefCell<Cell<BackfillCursor, Memory>> = RefCell::new(Cell::init(
+        MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
+        BackfillCursor::default(),
+    ));
 }
 
 pub fn config() -> Config {
@@ -145,8 +158,23 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
-pub fn module_vks() -> Vec<Vk> {
-    MODULES.with_borrow(|modules| modules.keys().collect())
+pub fn backfill_cursor() -> Option<Vk> {
+    BACKFILL.with_borrow(|cell| cell.get().last_vk)
+}
+
+pub fn set_backfill_cursor(last_vk: Option<Vk>) {
+    BACKFILL.with_borrow_mut(|cell| cell.set(BackfillCursor { last_vk }));
+}
+
+/// Module VKs strictly after `after`, in order, at most `limit`.
+pub fn module_vks_after(after: Option<Vk>, limit: usize) -> Vec<Vk> {
+    MODULES.with_borrow(|modules| {
+        let range = match after {
+            Some(vk) => (RangeBound::Excluded(vk), RangeBound::Unbounded),
+            None => (RangeBound::Unbounded, RangeBound::Unbounded),
+        };
+        modules.keys_range(range).take(limit).collect()
+    })
 }
 
 /// Stores `module` under `vk` unless a module is already stored there, keeping its signing keys.
@@ -262,5 +290,39 @@ mod tests {
         let DeployedModule::V0(module) = get_module(&vk).unwrap();
         assert_eq!(module.signing_keys.ed25519, Some(sealed(1)));
         assert_eq!(module.signing_keys.ecdsa_secp256k1, None);
+    }
+
+    #[test]
+    fn backfill_cursor_skips_modules_already_examined() {
+        let stored = || {
+            DeployedModule::V0(ModuleV0 {
+                wasm: vec![1],
+                signing_keys: SigningKeys::default(),
+            })
+        };
+        let first = [0xB1; 32];
+        let second = [0xB2; 32];
+        let third = [0xB3; 32];
+        for vk in [second, first, third] {
+            insert_module_if_absent(vk, stored());
+        }
+
+        let wanted = [first, second, third];
+        let mine = |after, limit| {
+            module_vks_after(after, limit)
+                .into_iter()
+                .filter(|vk| wanted.contains(vk))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(mine(None, 1000), vec![first, second, third]);
+        let next = module_vks_after(Some(first), 1);
+        assert_eq!(next.len(), 1);
+        assert!(next[0] > first);
+
+        set_backfill_cursor(Some(first));
+        assert_eq!(backfill_cursor(), Some(first));
+        assert_eq!(mine(backfill_cursor(), 1000), vec![second, third]);
+        set_backfill_cursor(None);
+        assert_eq!(backfill_cursor(), None);
     }
 }

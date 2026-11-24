@@ -2,7 +2,7 @@
 //!
 //! They need the canister and guest builds; `scripts/test.sh` builds both and runs everything.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use candid::{CandidType, Deserialize, Principal, encode_one};
 use pocket_ic::{PocketIc, PocketIcBuilder, RejectResponse, update_candid};
@@ -158,7 +158,11 @@ impl TeeVm {
             if !waiting {
                 return;
             }
-            self.pic.tick();
+            // A failed fetch waits at least one second before the next batch.
+            self.pic.advance_time(Duration::from_secs(1));
+            for _ in 0..20 {
+                self.pic.tick();
+            }
         }
         panic!("signing keys were not filled after upgrade");
     }
@@ -548,18 +552,29 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
 #[test]
 fn upgrade_fills_signing_keys_when_none_were_stored() {
     let teevm = TeeVm::install_wasm(legacy_canister_wasm());
-    let vk = legacy_deploy(&teevm, &sha256_guest());
+    let sha256 = legacy_deploy(&teevm, &sha256_guest());
+    let cat = legacy_deploy(&teevm, &wat::parse_str(CAT).unwrap());
 
     teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
-    teevm.wait_for_signing_keys(&vk);
+    teevm.wait_for_signing_keys(&sha256);
+    teevm.wait_for_signing_keys(&cat);
 
-    for algorithm in SignatureAlgorithm::ALL {
-        let public_key = teevm.public_key(&vk, algorithm).unwrap();
-        assert_eq!(public_key.len(), expected_public_key_len(algorithm), "{algorithm:?}");
-        let response = teevm.prove(&vk, &[21; 32], SECRET, None, algorithm).unwrap();
-        assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-        assert_signed(algorithm, &public_key, &response);
+    for vk in [sha256, cat] {
+        for algorithm in SignatureAlgorithm::ALL {
+            let public_key = teevm.public_key(&vk, algorithm).unwrap();
+            assert_eq!(public_key.len(), expected_public_key_len(algorithm), "{algorithm:?}");
+            let response = teevm.prove(&vk, &[21; 32], SECRET, None, algorithm).unwrap();
+            assert_signed(algorithm, &public_key, &response);
+        }
     }
+    assert_eq!(
+        teevm
+            .prove(&sha256, &[21; 32], SECRET, None, SignatureAlgorithm::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        Sha256::digest(SECRET).as_slice()
+    );
 }
 
 #[test]
