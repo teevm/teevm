@@ -31,8 +31,8 @@ network access for guests, and zero-knowledge proofs.
 
 - **API layer.** Four update methods: `deploy`, `prepare`, `public_key`, and `run`.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
-  preview 1 host: stdin, stdout, arguments, a clock, and randomness. There is no filesystem,
-  network, or environment, and every replica computes the same result.
+  preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
+  filesystem, network, or environment, and every replica computes the same result.
 - **Key material.** Every key comes from vetKD, the ICP service that derives secret keys for
   a canister from a subnet-held master key.
 - **Stable storage.** Deployed modules and their encrypted signing keys. This is the source of

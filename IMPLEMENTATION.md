@@ -132,7 +132,10 @@ The linker defines all 46 functions, so any accepted module also links.
 - **stdout:** collected as the committed output, up to 1 MiB, which leaves room under the 2 MiB
   response limit. Larger output fails with `OutputTooLarge`.
 - **stderr:** accepted and discarded.
-- **Clocks:** both return the IC time of the message, which stays constant during the run.
+- **Clocks:** all four preview 1 clocks (realtime, monotonic, process CPU time, and thread CPU
+  time) read 0 and never advance, and `clock_res_get` reports 1 ns. The guest never sees
+  wall-clock or IC time, so a run depends only on the module and its inputs. `poll_oneoff` returns
+  `ENOSYS`, so a guest cannot sleep or wait on a clock.
 - **`random_get`:** ChaCha20 seeded from `BLAKE3-KDF("teevm/v0/guest-random", decryption key ‖ VK
   ‖ inputs)`. Here `inputs` is the length-prefixed private input, then a presence byte and the
   public input string. The prepare nonce is not an input. Callers cannot predict the stream.
@@ -228,12 +231,13 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 `./scripts/test.sh` builds the canister and the example guest, then runs all tests.
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
-  Wasmi, fuel and output limits, HPKE and at-rest encryption, and golden values for key derivation
-  and signatures.
+  Wasmi, clocks frozen at 0, fuel and output limits, HPKE and at-rest encryption, and golden values
+  for key derivation and signatures.
 - **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
   is mocked. They cover deploy returning a public key per algorithm, `public_key` for a stored
   module and for a missing one, `prepare` before deploy, runs with all four algorithms where
   public input matches stdout and the signature verifies with the key from deploy, mismatch and
-  decryption failures, per-module keys, the fuel limit, and upgrades that keep modules, keys, and
-  encryption keys. An upgrade from the previous canister fills a module that stored no signing
-  keys, and one that stored only some, without replacing the keys it already had.
+  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, the fuel
+  limit, and upgrades that keep modules, keys, and encryption keys. An upgrade from the previous
+  canister fills a module that stored no signing keys, and one that stored only some, without
+  replacing the keys it already had.

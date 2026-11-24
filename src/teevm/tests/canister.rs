@@ -62,6 +62,23 @@ const XOR_PAD: &str = r#"(module
         (i32.store (i32.const 4) (local.get $n))
         (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
 
+/// A WASI command that reads the realtime and monotonic clocks twice each and prints the four
+/// little-endian times. A failed read traps.
+const CLOCKS: &str = r#"(module
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func $read (param $id i32) (param $out i32)
+        (if (call $time (local.get $id) (i64.const 1) (local.get $out)) (then unreachable)))
+    (func (export "_start")
+        (call $read (i32.const 0) (i32.const 64))
+        (call $read (i32.const 1) (i32.const 72))
+        (call $read (i32.const 0) (i32.const 80))
+        (call $read (i32.const 1) (i32.const 88))
+        (i32.store (i32.const 0) (i32.const 64))
+        (i32.store (i32.const 4) (i32.const 32))
+        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
 fn artifact(env: &str, relative: &str) -> Vec<u8> {
     let path = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -491,6 +508,21 @@ fn reusing_a_nonce_with_other_input_draws_other_randomness() {
     let attacker_pad = padded(&vec![0; SECRET.len()]);
     let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
     assert_ne!(recovered, SECRET);
+}
+
+#[test]
+fn guest_clocks_read_zero_whatever_the_ic_time() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CLOCKS).unwrap());
+    assert_ne!(teevm.pic.get_time().as_nanos_since_unix_epoch(), 0);
+
+    for nonce in [[13; 32], [14; 32]] {
+        let response = teevm
+            .prove(&vk, &nonce, b"", None, SignatureAlgorithm::Ed25519)
+            .unwrap();
+        assert_eq!(response.committed.as_slice(), [0; 32]);
+        teevm.pic.advance_time(Duration::from_secs(3600));
+    }
 }
 
 #[test]
