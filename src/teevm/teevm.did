@@ -17,7 +17,7 @@ type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
   KeyDerivationFailed : text;
-  // The canister decryption key is still being fetched; retry shortly.
+  // A key this call needs is still being fetched; retry shortly.
   NotReady;
   GuestFailed : text;
   InvalidArgument : text;

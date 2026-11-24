@@ -145,6 +145,10 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
+pub fn module_vks() -> Vec<Vk> {
+    MODULES.with_borrow(|modules| modules.keys().collect())
+}
+
 /// Stores `module` under `vk` unless a module is already stored there, keeping its signing keys.
 /// Returns whether this call stored `module`.
 pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {

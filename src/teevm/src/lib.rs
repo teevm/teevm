@@ -9,7 +9,11 @@ pub mod signing;
 mod store;
 mod vetkd;
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 // getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
@@ -42,6 +46,9 @@ enum DecryptionKeyState {
 
 thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
+    /// Set for the upgrade that fills signing-key slots an older canister left empty.
+    static SIGNING_KEYS_PENDING: Cell<bool> = const { Cell::new(false) };
+    static SIGNING_KEY_BACKFILL_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Resets an interrupted fetch so a later call can retry.
@@ -114,6 +121,9 @@ fn post_upgrade(args: Option<InitArgs>) {
         ));
     }
     schedule_decryption_key_fetch();
+    // vetKD cannot be called from here. The timer fills slots an older canister left empty.
+    SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
+    schedule_signing_key_backfill();
 }
 
 fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
@@ -167,9 +177,7 @@ async fn deploy(request: DeployRequest) -> DeployResult {
 fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
     let vk = parse_bytes32("vk", &request.vk)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let key = stored
-        .get(request.algorithm)
-        .ok_or_else(|| missing_signing_key(request.algorithm))?;
+    let key = require_signing_key(&stored, request.algorithm)?;
     Ok(ByteBuf::from(key.public_key.clone()))
 }
 
@@ -232,10 +240,7 @@ async fn run(request: RunRequest) -> RunResult {
     }
 
     let algorithm = request.algorithm;
-    let stored = module
-        .signing_keys
-        .get(algorithm)
-        .ok_or_else(|| missing_signing_key(algorithm))?;
+    let stored = require_signing_key(&module.signing_keys, algorithm)?;
     let path = signing::derivation_path(&vk, algorithm);
     let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
         Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
@@ -250,6 +255,64 @@ async fn run(request: RunRequest) -> RunResult {
 
 fn missing_signing_key(algorithm: SignatureAlgorithm) -> Error {
     Error::KeyDerivationFailed(format!("no {} signing key is stored", algorithm.path_segment()))
+}
+
+fn signing_keys_pending() -> bool {
+    SIGNING_KEYS_PENDING.with(Cell::get)
+}
+
+fn require_signing_key(keys: &SigningKeys, algorithm: SignatureAlgorithm) -> Result<&SealedSigningKey, Error> {
+    match keys.get(algorithm) {
+        Some(key) => Ok(key),
+        None if signing_keys_pending() => Err(Error::NotReady),
+        None => Err(missing_signing_key(algorithm)),
+    }
+}
+
+/// Derives signing keys for modules whose slots an older canister left empty.
+///
+/// `post_upgrade` only schedules this. A second timer does not start while one is queued.
+fn schedule_signing_key_backfill() {
+    let start = SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| {
+        if scheduled.get() {
+            false
+        } else {
+            scheduled.set(true);
+            true
+        }
+    });
+    if !start {
+        return;
+    }
+    ic_cdk_timers::set_timer(Duration::ZERO, async {
+        let result = fill_missing_signing_keys().await;
+        SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| scheduled.set(false));
+        match result {
+            Ok(()) => SIGNING_KEYS_PENDING.with(|pending| pending.set(false)),
+            Err(Error::NotReady) => schedule_signing_key_backfill(),
+            Err(error) => {
+                ic_cdk::println!("teevm: filling signing keys failed: {error:?}");
+                schedule_signing_key_backfill();
+            }
+        }
+    });
+}
+
+async fn fill_missing_signing_keys() -> Result<(), Error> {
+    let decryption_key = decryption_key().await?;
+    for vk in store::module_vks() {
+        for algorithm in SignatureAlgorithm::ALL {
+            let Some(keys) = stored_signing_keys(&vk) else {
+                break;
+            };
+            if keys.get(algorithm).is_some() {
+                continue;
+            }
+            let sealed = derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?;
+            store::insert_signing_key_if_absent(&vk, algorithm, sealed);
+        }
+    }
+    Ok(())
 }
 
 fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {

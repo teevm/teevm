@@ -114,7 +114,7 @@ pub enum Error {
     InvalidArgument(String),
     InvalidModule(String),
     ModuleNotFound,
-    /// The canister decryption key is still being fetched; retry shortly.
+    /// A key this call needs is still being fetched; retry shortly.
     NotReady,
     KeyDerivationFailed(String),
     DecryptionFailed,

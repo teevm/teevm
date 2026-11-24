@@ -47,6 +47,11 @@ zeroized on drop.
 new module may both derive those keys. Derivation is deterministic, so they get the same keys, and
 the first write wins. `run` signs with the stored key and does not derive one.
 
+An older canister stored a slot only when `run` first asked for that algorithm, so a module can
+upgrade with empty slots. `post_upgrade` schedules a timer that derives each missing key and does
+not replace a key that is already stored. Until the timer finishes, `run` and `public_key` return
+`NotReady` for an empty slot.
+
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
 It rejects a different name, which would make every stored signing key impossible to decrypt.
@@ -183,7 +188,7 @@ test fails if `teevm.did` drifts from the code.
   ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four algorithms.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
 on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
-algorithm when a module is first deployed.
+algorithm when a module is first deployed or when an upgrade fills a slot that was empty.
 - **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
   standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
   reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
@@ -210,4 +215,5 @@ algorithm when a module is first deployed.
   module and for a missing one, `prepare` before deploy, runs with all four algorithms where
   public input matches stdout and the signature verifies with the key from deploy, mismatch and
   decryption failures, per-module keys, the fuel limit, and upgrades that keep modules, keys, and
-  encryption keys.
+  encryption keys. An upgrade from the previous canister fills a module that stored no signing
+  keys, and one that stored only some, without replacing the keys it already had.

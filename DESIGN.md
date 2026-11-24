@@ -68,7 +68,8 @@ with BLAKE3 and store it under the hash. Derive a signing key for every algorith
 VK with each public key. Deploying the same bytes again returns the same VK and keys.
 
 **public_key(VK, algorithm) → public key.** Return the public key stored for that module and
-algorithm. If no module is stored under the VK, return an error.
+algorithm. If no module is stored under the VK, return an error. If an upgrade is still filling a
+slot an older canister left empty, return `NotReady`.
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
@@ -81,7 +82,7 @@ client encrypt its input before the module lands.
    argument. A non-zero exit, a trap, running out of fuel, or oversized output fails the run.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
-   signature.
+   signature. A slot that an upgrade is still filling yields `NotReady`.
 
 ## Storage
 
@@ -89,7 +90,8 @@ Stable memory holds two structures:
 
 - **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
   `V0`: the Wasm bytes plus one slot per signature algorithm. A slot holds the public key and the
-  encrypted secret key. `deploy` writes every slot once, and a slot never changes.
+  encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
+  fills slots that an older canister left empty.
 - **Config:** the vetKD key name chosen at install.
 
 New layouts are added as new enum variants, so old entries keep decoding.
