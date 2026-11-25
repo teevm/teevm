@@ -345,4 +345,14 @@ async fn scenario(ic_url: String, canister_id: Principal, identity: BasicIdentit
     // Malformed requests are refused before any quote.
     let malformed = client.post("/v1/run", json_body(json!({ "vk": "zz" }))(), None).await;
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let not_hex = json!({
+        "vk": vk,
+        "nonce": nonce,
+        "encrypted_input": "",
+        "public_input": "not hex",
+        "algorithm": "ed25519",
+        "mega_fuel_limit": 1,
+    });
+    let not_hex = client.post("/v1/run", json_body(not_hex)(), None).await;
+    assert_eq!(not_hex.status(), StatusCode::BAD_REQUEST);
 }

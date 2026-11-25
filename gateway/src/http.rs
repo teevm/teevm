@@ -161,6 +161,9 @@ async fn run<F: Facilitator, C: Canister>(
         if !(1..=MAX_MEGA_FUEL).contains(&body.mega_fuel_limit) {
             return Err(format!("mega_fuel_limit must be 1 to {MAX_MEGA_FUEL}"));
         }
+        if let Some(public_input) = &body.public_input {
+            hex_field("public_input", public_input)?;
+        }
         Ok(PaidCall::Run(RunRequest {
             vk: hex32("vk", &body.vk)?,
             nonce: hex32("nonce", &body.nonce)?,
