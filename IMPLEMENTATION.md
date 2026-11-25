@@ -160,13 +160,28 @@ The linker defines all 46 functions, so any accepted module also links.
 
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
-**Fuel.** One run gets 500 million units of fuel, calibrated on PocketIC:
+**Fuel.** One run gets 300 million units of fuel. Wasmi charges a flat amount per instruction,
+plus a per-byte amount for copies, and Wasmi 2 has no API for pricing individual opcodes. What a
+unit of fuel costs in IC instructions therefore depends on what the guest does. Measured on PocketIC
+16.1.0 with `ic0.performance_counter`:
 
 | Workload | IC instructions per unit of fuel |
 | --- | --- |
-| tight branch loop | 40 |
-| SHA-256 guest | 29 |
-| arithmetic and memory | 25 |
+| tight branch loop | 26.5 |
+| SHA-256 guest | 18.5 |
+| k256 signature verification | 17.5 |
+| Ed25519 signature verification | 14.7 |
+| loop of `call_indirect` with no arguments | 110.6 |
+| loop of 1-byte `memory.copy` | 88.5 |
+| loop of `call_indirect` with one argument | 88 |
+| loop calling a function with 32 locals | 87 |
+| loop of `call` with no arguments | 72.5 |
+| loop of 1-byte `memory.fill` | 65 |
+
+The budget comes from the worst case: 110.6 × 300 million is 33.2 billion instructions. Decrypting
+the input and signing add about 40 million instructions with no input and about 220 million with a
+1.5 MB input, which leaves about 15% of the 40 billion instructions a message may use. Ordinary
+guests, at 15–27 instructions per unit, get 4.5–8 billion instructions of work.
 
 A plain host call costs 0.5k–1.6k IC instructions, `random_get` about 80 per byte, and copying the
 arguments about 1.4 per byte. Host functions therefore pay fuel too:
@@ -177,10 +192,13 @@ arguments about 1.4 per byte. Host functions therefore pay fuel too:
 - 1 per byte that `args_get` copies.
 
 That keeps host work at or under 24 instructions per unit of fuel. Copies from stdin and into
-stdout pay nothing extra, because those streams' total size bounds them. With this budget, guest execution stays at or under
-about 20 billion of the 40 billion instructions a message may use. The rest covers decrypting the
-input, loading the module, and signing. A guest that runs out fails cleanly with `GuestFailed("ran
-out of fuel")`. If the platform limit is ever hit first, the call is rejected and no state changes.
+stdout pay nothing extra, because those streams' total size bounds them. A guest that runs out fails
+cleanly with `GuestFailed("ran out of fuel")`. If the platform limit is ever hit first, the call is
+rejected and no state changes, but the canister still pays for the 40 billion instructions.
+
+A larger budget needs resumable execution: about 300 million units per message, resumed across
+messages up to 1–2 billion in total. Every message is paid from the canister's cycles, so this waits
+for per-run payment or access control.
 
 ## Storage
 
@@ -238,6 +256,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   module and for a missing one, `prepare` before deploy, runs with all four algorithms where
   public input matches stdout and the signature verifies with the key from deploy, mismatch and
   decryption failures, per-module keys, guest clocks that read 0 while IC time moves, the fuel
-  limit, and upgrades that keep modules, keys, and encryption keys. An upgrade from the previous
+  limit, and upgrades that keep modules, keys, and encryption keys. `call_indirect` and 1-byte
+  `memory.copy` loops, the costliest per unit of fuel, must run out of fuel before the instruction
+  limit. Those tests print about how many instructions the run used. An upgrade from the previous
   canister fills a module that stored no signing keys, and one that stored only some, without
   replacing the keys it already had.

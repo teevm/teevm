@@ -4,9 +4,10 @@ mod wasi;
 
 use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, StoreLimitsBuilder, TrapCode};
 
-/// Wasmi fuel for one run. Guest code costs 25-40 IC instructions per unit of fuel, so this stays
-/// well inside the 40 billion instruction limit of the message that runs the guest.
-pub const GUEST_FUEL: u64 = 500_000_000;
+/// Wasmi fuel for one run. Ordinary guest code costs 15-27 IC instructions per unit of fuel, but a
+/// `call_indirect` loop costs about 111. At that worst case this is 33 billion instructions, which
+/// leaves about 15% of the 40 billion instruction limit of the message that runs the guest.
+pub const GUEST_FUEL: u64 = 300_000_000;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room for the signature and public key under the 2 MiB IC response limit.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;

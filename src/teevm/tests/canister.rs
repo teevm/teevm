@@ -19,6 +19,9 @@ use teevm::{
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
+/// What an update call pays per instruction on PocketIC's application subnet. Each call also pays
+/// about 7 million cycles of fixed fees, which the instruction estimates include.
+const CYCLES_PER_INSTRUCTION: u128 = 1;
 
 /// A WASI command that copies stdin to stdout.
 const CAT: &str = r#"(module
@@ -219,6 +222,18 @@ impl TeeVm {
             .0
     }
 
+    /// Runs `request` and also returns about how many IC instructions the call used, from the cycles
+    /// it burned. Panics if the call is rejected, for example at the instruction limit.
+    fn run_metered(&self, request: RunRequest) -> (RunResult, u128) {
+        let before = self.pic.cycle_balance(self.id);
+        let reply = update_candid::<_, (RunResult,)>(&self.pic, self.id, "run", (request,));
+        let instructions = (before - self.pic.cycle_balance(self.id)) / CYCLES_PER_INSTRUCTION;
+        match reply {
+            Ok((result,)) => (result, instructions),
+            Err(reject) => panic!("run was rejected after about {instructions} instructions: {reject:?}"),
+        }
+    }
+
     /// The client flow: get the encryption key, seal the private input to it, run.
     fn prove(
         &self,
@@ -228,14 +243,25 @@ impl TeeVm {
         public_input: Option<String>,
         algorithm: SignatureAlgorithm,
     ) -> RunResult {
+        self.run(self.sealed_request(vk, nonce, private_input, public_input, algorithm))
+    }
+
+    fn sealed_request(
+        &self,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        public_input: Option<String>,
+        algorithm: SignatureAlgorithm,
+    ) -> RunRequest {
         let PrepareResponse { encryption_key } = self.prepare(vk, nonce).expect("the module is deployed");
-        self.run(RunRequest {
+        RunRequest {
             vk: bytes(vk),
             nonce: bytes(nonce),
             encrypted_input: bytes(&seal(&encryption_key, vk, nonce, private_input)),
             public_input,
             algorithm,
-        })
+        }
     }
 }
 
@@ -535,6 +561,41 @@ fn runaway_guest_fails_cleanly() {
     assert_eq!(
         teevm.prove(&vk, &[8; 32], b"", None, SignatureAlgorithm::Ed25519),
         Err(Error::GuestFailed("ran out of fuel".to_string()))
+    );
+}
+
+/// Deploys a guest that never exits, runs it, and prints about how many instructions the run used.
+fn assert_runs_out_of_fuel(name: &str, guest: &str) {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(guest).unwrap());
+    let request = teevm.sealed_request(&vk, &[15; 32], b"", None, SignatureAlgorithm::Ed25519);
+
+    let (result, instructions) = teevm.run_metered(request);
+    println!("{name}: about {instructions} IC instructions");
+    assert_eq!(result, Err(Error::GuestFailed("ran out of fuel".to_string())));
+}
+
+#[test]
+fn call_indirect_loop_runs_out_of_fuel_before_the_instruction_limit() {
+    assert_runs_out_of_fuel(
+        "call_indirect loop",
+        r#"(module
+            (type $nothing (func))
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (elem (i32.const 0) $nop)
+            (func $nop)
+            (func (export "_start") (loop $l (call_indirect (type $nothing) (i32.const 0)) (br $l))))"#,
+    );
+}
+
+#[test]
+fn one_byte_memory_copy_loop_runs_out_of_fuel_before_the_instruction_limit() {
+    assert_runs_out_of_fuel(
+        "1-byte memory.copy loop",
+        r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start") (loop $l (memory.copy (i32.const 0) (i32.const 1) (i32.const 1)) (br $l))))"#,
     );
 }
 
