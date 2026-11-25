@@ -196,16 +196,80 @@ stdout pay nothing extra, because those streams' total size bounds them. A guest
 cleanly with `GuestFailed("ran out of fuel")`. If the platform limit is ever hit first, the call is
 rejected and no state changes, but the canister still pays for the 40 billion instructions.
 
-A larger budget needs resumable execution: about 300 million units per message, resumed across
-messages up to 1–2 billion in total. Every message is paid from the canister's cycles, so this waits
-for per-run payment or access control.
+A run declares how much of that budget it gets, in mega-fuel (10⁶ units) from 1 to 300, and pays
+for all of it (see [Billing](#billing)). A larger budget needs resumable execution: about 300
+million units per message, resumed across messages up to 1–2 billion in total.
+
+## Billing
+
+Every call to `deploy`, `prepare`, `public_key`, and `run` is charged to the caller's principal in
+USD credits, which a separate ledger canister (`src/ledger`) holds. There are no payment proofs. A
+call is authorized by who makes it and by that principal's ledger balance. Anonymous callers are
+refused with `Unauthorized`, because everyone shares the anonymous principal.
+
+**Credits.** The ledger keeps one balance per principal, in picodollars ($10⁻¹²), as an `i128`.
+That is the smallest unit that keeps every price exact: $1.00 per MB is 1,000,000 picodollars per
+byte, and a per-byte price can go down to $0.000001 per MB. An account exists once it receives a
+grant. Only grants add credits. A controller of the ledger, or a granter that a controller assigned
+with `set_granters`, can grant any positive amount to any principal except the anonymous one.
+
+**Prices.** They are stored in teeVM's stable config and survive upgrades. A controller changes them
+with `set_prices`, and anyone can read them with the `get_prices` query. A config that an earlier
+canister wrote decodes with the initial prices:
+
+| Method | Initial price |
+| --- | --- |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `prepare` | $0.01 |
+| `public_key` | $0.01 |
+| `run` | $0.10 plus $0.01 per mega-fuel of `mega_fuel_limit` |
+
+`mega_fuel_limit` runs from 1 to `GUEST_FUEL` / 10⁶, which is 300, so a run costs at most $3.10. The
+guest gets exactly that much fuel, and the run is charged for all of it. The same module on the same
+inputs always uses the same fuel, so one run tells a caller what to declare.
+
+**When a call is charged.** Each paid call makes one ledger call, `charge`, which checks the balance
+and debits it in the same message. The ledger refuses the charge if the caller has no account or a
+balance below zero. Otherwise it subtracts the whole price, even if that leaves the balance below
+zero. Because nothing runs between the check and the debit, concurrent calls cannot all pass the
+check: the balance drops below zero by at most one call's price, and every later call is refused
+until a grant covers the debt. A balance of exactly zero is not below zero, so it still pays for
+one call.
+
+teeVM charges after the checks that cost it little and before the work that the price pays for:
+
+| Method | Refused for free, before the charge | Paid for, after the charge |
+| --- | --- | --- |
+| `deploy` | anonymous caller, invalid module, decryption key not ready | storing the module and deriving its keys, or returning the stored keys |
+| `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
+| `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
+| `run` | anonymous caller, bad arguments or `mega_fuel_limit`, module not deployed, key not ready, input that does not decrypt | the guest run and the signature |
+
+A charge is never refunded. A guest that traps, exits non-zero, runs out of fuel, prints too much,
+or does not match the public input was still run. A vetKD failure while `deploy` derives keys also
+stays charged. It is the one failure after the charge that the caller does not cause.
+
+The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
+every message it receives. A caller without credits can make teeVM pay for those two things, but
+for no key derivation and no guest.
+
+**How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
+variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` only from the canister in
+`PUBLIC_CANISTER_ID:teevm`. Environment variables are canister settings, so only controllers can
+change them. If either one is missing or wrong, paid calls fail with `BillingFailed` and do no work.
+
+**When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
+always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
+work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
+the same call.
 
 ## Storage
 
 The `ic-stable-structures` memory manager holds two structures:
 
 - **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
-- **Memory 1** is a `Cell<Config>`.
+- **Memory 1** is a `Cell<Config>`: the vetKD key name and the prices.
 
 Values are CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
@@ -216,8 +280,9 @@ slots stays compatible. Deploying an existing VK keeps the stored entry and its 
 
 `prepare` returns `variant { Ok : PrepareResponse; Err : PrepareError }`, where `PrepareError` is
 `record { error : Error; encryption_key : opt blob }`. This is how it reports "not deployed" and
-still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures) carry `null`. A unit
-test fails if `teevm.did` drifts from the code.
+still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures, billing errors) carry
+`null`. A unit test fails if `teevm.did` drifts from the code, and another fails if `ledger.did`
+does.
 
 ## Platform limits
 
@@ -238,26 +303,33 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
-  40 billion instruction limit bounds guest work, which is why fuel exists.
-- **No access control or charging.** Anyone can deploy modules (stored permanently) and trigger
-  runs and key derivations paid from the canister's cycles. This must change before production
-  use.
+  40 billion instruction limit bounds guest work, which is why fuel exists. `run` now runs the guest
+  after the ledger call returns, in a response callback, which has its own 40 billion limit.
+- **Credits are not money.** Grants are made by hand. Nothing yet converts a payment into credits,
+  and modules, once deployed, are stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
 
-`./scripts/test.sh` builds the canister and the example guest, then runs all tests.
+`./scripts/test.sh` builds both canisters and the example guest, then runs all tests.
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
   Wasmi, clocks frozen at 0, fuel and output limits, HPKE and at-rest encryption, and golden values
   for key derivation and signatures.
-- **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
-  is mocked. They cover deploy returning a public key per algorithm, `public_key` for a stored
-  module and for a missing one, `prepare` before deploy, runs with all four algorithms where
-  public input matches stdout and the signature verifies with the key from deploy, mismatch and
-  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, the fuel
-  limit, and upgrades that keep modules, keys, and encryption keys. `call_indirect` and 1-byte
-  `memory.copy` loops, the costliest per unit of fuel, must run out of fuel before the instruction
-  limit. Those tests print about how many instructions the run used. An upgrade from the previous
-  canister fills a module that stored no signing keys, and one that stored only some, without
-  replacing the keys it already had.
+- **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
+  key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
+  tests cover refusing anonymous callers and callers without an account, grants by controllers and
+  granters, the exact price of each method, one charge taking the balance below zero and the next
+  call being refused, concurrent calls that overdraw by only one charge, free failures before the
+  charge and charged guest failures after it, `set_prices` and `get_prices` across an upgrade, and
+  calls that do nothing when the ledger cannot charge. The other tests cover deploy returning a
+  public key per algorithm, `public_key` for a stored module and for a missing one, `prepare`
+  before deploy, runs with all four algorithms where public input matches stdout and the signature
+  verifies with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks
+  that read 0 while IC time moves, the fuel limit, and upgrades that keep modules, keys, and
+  encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel,
+  must run out of fuel before the instruction limit. Those tests print about how many instructions
+  the run used. An upgrade from the previous canister fills a module that stored no signing keys,
+  and one that stored only some, without replacing the keys it already had.
+- **Ledger tests** cover overdrawing by one charge, overflow, and amount limits as unit tests, and
+  on PocketIC who may grant, who may charge, and that balances and granters survive an upgrade.

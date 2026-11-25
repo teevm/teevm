@@ -34,6 +34,8 @@ Signing keys are created when the module is deployed, then kept encrypted. The s
 signs with the same keys, and a different module can never sign with them. `run` does not create
 keys.
 
+Every call is charged to your identity in USD credits. Anonymous calls are refused.
+
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
 secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
 signature that proves knowledge of the preimage without revealing it.
@@ -46,6 +48,25 @@ signature that proves knowledge of the preimage without revealing it.
 | `Schnorr_Secp256k1` | Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
 | `Ed25519` | Ed25519 | 32 bytes | 64 bytes |
 | `Falcon_1024` | Falcon-1024 (FN-DSA) | 1793 bytes | 1280 bytes |
+
+## Credits
+
+Credits are USD balances kept by a separate ledger canister, one per principal, counted in
+picodollars (10¹² is $1.00). A controller of the ledger, or a granter a controller assigns with
+`set_granters`, grants them. teeVM charges each call once, after checking the request and before
+doing the work:
+
+| Method | Price until a controller changes it with `set_prices` |
+| --- | --- |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `prepare` | $0.01 |
+| `public_key` | $0.01 |
+| `run` | $0.10 plus $0.01 per mega-fuel (10⁶ Wasmi fuel) you declare in `mega_fuel_limit`, 1 to 300 |
+
+`get_prices` returns the current prices. One call may take your balance below zero. After that,
+every call is refused until a grant covers the debt. A request that fails its checks, such as a
+module that does not validate or an input that does not decrypt, is not charged. A guest that
+fails after it started, for example by running out of fuel, is.
 
 ## What you are trusting
 
@@ -63,11 +84,13 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 
 ```bash
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
-icp network start -d && icp deploy  # local deployment with the test vetKD key
+icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
+icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 10_000_000_000_000 })"  # $10
 icp deploy -e production          # mainnet, with the production vetKD key
 ```
 
-The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
+`icp deploy` tells each canister the other's ID. The interfaces are in
+[`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did).
 
 ## Learn more
 
@@ -75,5 +98,5 @@ The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
   including platform limits for vetKeys and Falcon.
 
-This is a first iteration. Anyone can deploy and run, nothing is charged, and modules cannot be
-removed. See the limits in IMPLEMENTATION.md before relying on it.
+This is a first iteration. Credits are granted by hand, and modules cannot be removed. See the
+limits in IMPLEMENTATION.md before relying on it.

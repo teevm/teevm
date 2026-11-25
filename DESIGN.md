@@ -11,7 +11,9 @@ P, printed output O", which anyone can check against M's public key. The stateme
 - **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
   Falcon-1024, chosen per run.
 
-Non-goals for this iteration: access control, charging callers, removing modules, filesystem or
+Each call is charged to the caller's identity in USD credits.
+
+Non-goals for this iteration: turning payments into credits, removing modules, filesystem or
 network access for guests, and zero-knowledge proofs.
 
 ## Parts
@@ -20,16 +22,22 @@ network access for guests, and zero-knowledge proofs.
              deploy / prepare / public_key / run (Candid)
   client ───────────────────────────────────▶ ┌──────────── teeVM canister ────────────┐
                                               │  API layer        lib.rs, api.rs        │
+                                              │  Billing          billing.rs            │
                                               │  Guest runtime    Wasmi + WASI preview 1│
                                               │  Key material     secrets.rs, signing.rs│
                                               │  Stable storage   modules + sealed keys │
-                                              └──────────────┬──────────────────────────┘
-                                                             │ vetkd_derive_key
-                                                             ▼
-                                                 ICP management canister (vetKD)
+                                              └──────┬───────────────────────┬──────────┘
+                                                     │ charge                │ vetkd_derive_key
+                                                     ▼                       ▼
+                                          ledger canister          ICP management canister
+                                          (USD credits)            (vetKD)
 ```
 
-- **API layer.** Four update methods: `deploy`, `prepare`, `public_key`, and `run`.
+- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_key`, and `run`. A
+  controller sets their prices with `set_prices`, and `get_prices` returns them.
+- **Billing.** Each paid call is charged to the caller's principal, in one call to a separate ledger
+  canister that checks the balance and debits it together. Anonymous callers and callers without
+  credits are refused. Controllers of the ledger and the granters they assign add credits.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.
@@ -64,6 +72,9 @@ vetKD master key (subnet)
 
 ## Flows
 
+Each flow first checks the request, which is free if it fails. It then charges the caller once,
+before the work the price pays for. IMPLEMENTATION.md lists what is checked before the charge.
+
 **deploy(wasm) → VK, public keys.** Validate that the bytes are a WASI preview 1 command module:
 valid Wasm, only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it
 with BLAKE3 and store it under the hash. Derive a signing key for every algorithm and return the
@@ -77,11 +88,12 @@ slot an older canister left empty, return `NotReady`.
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands.
 
-**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
+**run(VK, nonce, encrypted input, public input?, algorithm, mega-fuel limit) → output, signature.**
 
 1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
-2. Run `_start` with the private input on stdin and the public input (still hex) as the only
-   argument. A non-zero exit, a trap, running out of fuel, or oversized output fails the run.
+2. Charge the base price plus the declared mega-fuel. Run `_start` with that much fuel, the private
+   input on stdin, and the public input (still hex) as the only argument. A non-zero exit, a trap,
+   running out of fuel, or oversized output fails the run, and the charge stands.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
    signature. A slot that an upgrade is still filling yields `NotReady`.
@@ -94,9 +106,10 @@ Stable memory holds two structures:
   `V0`: the Wasm bytes plus one slot per signature algorithm. A slot holds the public key and the
   encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
   fills slots that an older canister left empty.
-- **Config:** the vetKD key name chosen at install.
+- **Config:** the vetKD key name chosen at install, and the prices.
 
-New layouts are added as new enum variants, so old entries keep decoding.
+New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
+keeps its own stable memory: one balance per principal, and the set of granters.
 
 ## Trust model
 
@@ -106,6 +119,10 @@ New layouts are added as new enum variants, so old entries keep decoding.
 | A node operator on a confidential subnet | No | Canister memory is sealed in the TEE. |
 | A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
 | The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
+
+The ledger's controllers and granters can create credits, which buy work but no access to inputs
+or keys. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to charge only
+for calls it serves.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.
