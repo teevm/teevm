@@ -11,10 +11,11 @@ P, printed output O", which anyone can check against M's public key. The stateme
 - **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
   Falcon-1024, chosen per run.
 
-Each call is charged to the caller's identity in USD credits.
+Each call is charged to the caller's identity in USD credits, which callers buy with ICP, BTC,
+ETH, USDC, or USDT.
 
-Non-goals for this iteration: turning payments into credits, removing modules, filesystem or
-network access for guests, and zero-knowledge proofs.
+Non-goals for this iteration: moving purchased funds on (sweeps, refunds, withdrawals), a price
+oracle, removing modules, filesystem or network access for guests, and zero-knowledge proofs.
 
 ## Parts
 
@@ -37,7 +38,10 @@ network access for guests, and zero-knowledge proofs.
   controller sets their prices with `set_prices`, and `get_prices` returns them.
 - **Billing.** Each paid call is charged to the caller's principal, in one call to a separate ledger
   canister that checks the balance and debits it together. Anonymous callers and callers without
-  credits are refused. Controllers of the ledger and the granters they assign add credits.
+  credits are refused. Controllers of the ledger and the granters they assign add credits, and
+  callers buy them: ICP through the ICP ledger, BTC through the Bitcoin canister, and ETH, USDC, or
+  USDT through Ethereum JSON-RPC over HTTPS outcalls. BTC and Ethereum payments go to per-caller
+  deposit addresses under the ledger's threshold ECDSA key.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.
@@ -109,7 +113,8 @@ Stable memory holds two structures:
 - **Config:** the vetKD key name chosen at install, and the prices.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
-keeps its own stable memory: one balance per principal, and the set of granters.
+keeps its own stable memory: one balance per principal, the set of granters, the payment
+configuration and rates, and every deposit it has credited.
 
 ## Trust model
 
@@ -122,7 +127,8 @@ keeps its own stable memory: one balance per principal, and the set of granters.
 
 The ledger's controllers and granters can create credits, which buy work but no access to inputs
 or keys. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to charge only
-for calls it serves.
+for calls it serves. When it sells credits, the ledger also trusts the rates its controllers set
+and the Ethereum RPC endpoint it is configured with.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.
