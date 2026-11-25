@@ -46,6 +46,9 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
             Err(Error::BillingFailed(format!("the ledger refused teeVM: {reason}")))
         }
         Err(LedgerError::InvalidArgument(reason)) => Err(Error::BillingFailed(reason)),
+        Err(error @ (LedgerError::NotAccepted(_) | LedgerError::PaymentFailed(_) | LedgerError::NothingToClaim)) => {
+            Err(Error::BillingFailed(format!("unexpected ledger error: {error:?}")))
+        }
     }
 }
 

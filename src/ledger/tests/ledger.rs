@@ -3,30 +3,12 @@
 //!
 //! They need the canister build; `scripts/test.sh` builds it and runs everything.
 
-use std::path::PathBuf;
+mod common;
 
 use candid::{Int, Nat, Principal, encode_args};
+use common::{ledger_wasm, principal};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid, update_candid_as};
 use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, SetGrantersResult, TEEVM_ID_VAR};
-
-fn ledger_wasm() -> Vec<u8> {
-    let path = std::env::var_os("TEEVM_LEDGER_WASM")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/wasm32-unknown-unknown/release/teevm_ledger.wasm")
-        });
-    std::fs::read(&path).unwrap_or_else(|error| {
-        panic!(
-            "cannot read {}: {error}; run scripts/test.sh or set TEEVM_LEDGER_WASM",
-            path.display()
-        )
-    })
-}
-
-fn principal(tag: u8) -> Principal {
-    Principal::self_authenticating([tag])
-}
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Unauthorized(_)))

@@ -32,14 +32,128 @@ pub enum Error {
     /// The caller may not call this method.
     Unauthorized(String),
     InvalidArgument(String),
-    /// No credits were ever granted to the account.
+    /// The account has never received credits.
     NoAccount,
     /// The balance, in picodollars, is below zero. The account cannot be charged until a grant
     /// covers the debt.
     BalanceBelowZero(Int),
+    /// The ledger does not take this asset yet: it has no rate, or its chain is not configured.
+    NotAccepted(String),
+    /// The payment could not be collected or verified, so nothing was credited.
+    PaymentFailed(String),
+    /// No confirmed deposit is left to credit.
+    NothingToClaim,
 }
 
 /// The account's balance in picodollars after the operation.
 pub type BalanceResult = Result<Int, Error>;
 
 pub type SetGrantersResult = Result<(), Error>;
+
+/// What credits can be bought with.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Asset {
+    /// Ether on Ethereum, in wei.
+    Eth,
+    /// The USDC ERC-20 token on Ethereum, in its base unit.
+    Usdc,
+    /// The USDT ERC-20 token on Ethereum, in its base unit.
+    Usdt,
+    /// Bitcoin, in satoshis.
+    Btc,
+    /// ICP on the ICP ledger, in e8s.
+    Icp,
+}
+
+impl Asset {
+    pub const ALL: [Asset; 5] = [Asset::Eth, Asset::Usdc, Asset::Usdt, Asset::Btc, Asset::Icp];
+
+    /// Base units in one whole token are 10 to this power.
+    pub fn decimals(self) -> u32 {
+        match self {
+            Asset::Eth => 18,
+            Asset::Usdc | Asset::Usdt => 6,
+            Asset::Btc | Asset::Icp => 8,
+        }
+    }
+}
+
+/// What one whole token buys. A purchase credits the paid amount times this rate, rounded down to a
+/// whole picodollar.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Rate {
+    pub asset: Asset,
+    pub picodollars_per_token: Nat,
+}
+
+pub type SetRatesResult = Result<(), Error>;
+
+/// Where the ledger looks for payments. A chain left out takes no payments.
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaymentConfig {
+    pub icp: Option<IcpPayments>,
+    pub bitcoin: Option<BitcoinPayments>,
+    pub ethereum: Option<EthereumPayments>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IcpPayments {
+    /// The ICP ledger, which must support ICRC-2.
+    pub ledger: Principal,
+}
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitcoinNetwork {
+    Mainnet,
+    Testnet,
+    Regtest,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BitcoinPayments {
+    pub network: BitcoinNetwork,
+    /// Threshold ECDSA key that controls the deposit addresses.
+    pub ecdsa_key_name: String,
+    /// Confirmations a deposit needs before it is credited, from 1 to 144.
+    pub min_confirmations: u32,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EthereumPayments {
+    /// JSON-RPC endpoint. The ledger trusts what it reports about the chain.
+    pub rpc_url: String,
+    pub chain_id: u64,
+    /// Threshold ECDSA key that controls the deposit addresses.
+    pub ecdsa_key_name: String,
+    /// ERC-20 contract addresses, as 0x-prefixed hex.
+    pub usdc_contract: String,
+    pub usdt_contract: String,
+}
+
+pub type SetPaymentConfigResult = Result<(), Error>;
+
+/// The caller's deposit address on a chain.
+pub type DepositAddressResult = Result<String, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BuyWithIcpRequest {
+    /// e8s taken from the caller with ICRC-2 `transfer_from`. The caller must first approve the
+    /// ledger canister for this amount plus the ICP ledger fee.
+    pub amount: Nat,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaimEthRequest {
+    /// A finalized transaction that sends ETH, USDC, or USDT to the caller's deposit address.
+    pub tx_hash: String,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Purchase {
+    /// Picodollars added to the caller's balance.
+    pub credited: Nat,
+    /// The caller's balance in picodollars afterwards.
+    pub balance: Int,
+}
+
+pub type PurchaseResult = Result<Purchase, Error>;

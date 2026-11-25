@@ -1,16 +1,30 @@
 //! teeVM's credit ledger: one USD balance per principal, in picodollars. Controllers and the
-//! granters they assign add credits. Only the teeVM canister charges them.
+//! granters they assign add credits, and anyone can buy them with ICP, BTC, ETH, USDC, or USDT.
+//! Only the teeVM canister charges them.
+
+mod bitcoin;
+mod ethereum;
+mod icp;
+mod payments;
 
 use std::{borrow::Cow, cell::RefCell};
 
+// getrandom backend that always fails: replicated execution must never read OS randomness.
+#[cfg(target_family = "wasm")]
+use ic_dummy_getrandom_for_wasm as _;
+
 use candid::{Int, Nat, Principal};
 use ic_cdk::{query, update};
+use ic_cdk_management_canister::{HttpRequestResult, TransformArgs};
 use ic_stable_structures::{
     DefaultMemoryImpl, StableBTreeMap, Storable,
     memory_manager::{MemoryId, MemoryManager, VirtualMemory},
     storable::Bound,
 };
-use teevm_ledger_api::{BalanceResult, ChargeRequest, Error, GrantRequest, SetGrantersResult, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, BuyWithIcpRequest, ChargeRequest, ClaimEthRequest, DepositAddressResult, Error, GrantRequest,
+    PaymentConfig, PurchaseResult, Rate, SetGrantersResult, SetPaymentConfigResult, SetRatesResult, TEEVM_ID_VAR,
+};
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
@@ -46,15 +60,25 @@ thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
 
-    /// An account exists once it has received a grant, and is never removed.
-    static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> = RefCell::new(
-        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(BALANCES_MEMORY))),
-    );
+    /// An account exists once it has received a grant or bought credits, and is never removed.
+    static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
 
     /// Used as a set: the identities, besides controllers, that may grant credits.
-    static GRANTERS: RefCell<StableBTreeMap<Principal, (), Memory>> = RefCell::new(
-        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(GRANTERS_MEMORY))),
-    );
+    static GRANTERS: RefCell<StableBTreeMap<Principal, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(GRANTERS_MEMORY)));
+}
+
+fn memory(id: MemoryId) -> Memory {
+    MEMORY_MANAGER.with_borrow(|manager| manager.get(id))
+}
+
+fn require_controller(action: &str) -> Result<(), Error> {
+    if ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
+        Ok(())
+    } else {
+        Err(Error::Unauthorized(format!("only a controller can {action}")))
+    }
 }
 
 #[update]
@@ -90,9 +114,7 @@ fn balance_of(account: Principal) -> Option<Int> {
 /// Replaces the granters.
 #[update]
 fn set_granters(granters: Vec<Principal>) -> SetGrantersResult {
-    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
-        return Err(Error::Unauthorized("only a controller can set granters".to_string()));
-    }
+    require_controller("set granters")?;
     if granters.contains(&Principal::anonymous()) {
         return Err(Error::InvalidArgument(
             "the anonymous principal cannot be a granter".to_string(),
@@ -110,6 +132,59 @@ fn set_granters(granters: Vec<Principal>) -> SetGrantersResult {
 #[query]
 fn granters() -> Vec<Principal> {
     GRANTERS.with_borrow(|granters| granters.keys().collect())
+}
+
+#[update]
+fn set_payment_config(config: PaymentConfig) -> SetPaymentConfigResult {
+    require_controller("configure payments")?;
+    payments::set_config(config)
+}
+
+#[query]
+fn payment_config() -> PaymentConfig {
+    payments::config()
+}
+
+/// Replaces every rate. An asset left out cannot be bought.
+#[update]
+fn set_rates(rates: Vec<Rate>) -> SetRatesResult {
+    require_controller("set rates")?;
+    payments::set_rates(rates)
+}
+
+#[query]
+fn rates() -> Vec<Rate> {
+    payments::rates()
+}
+
+#[update]
+async fn buy_with_icp(request: BuyWithIcpRequest) -> PurchaseResult {
+    icp::buy(request.amount).await
+}
+
+#[update]
+async fn btc_deposit_address() -> DepositAddressResult {
+    bitcoin::caller_deposit_address().await
+}
+
+#[update]
+async fn claim_btc() -> PurchaseResult {
+    bitcoin::claim().await
+}
+
+#[update]
+async fn eth_deposit_address() -> DepositAddressResult {
+    ethereum::caller_deposit_address().await
+}
+
+#[update]
+async fn claim_eth(request: ClaimEthRequest) -> PurchaseResult {
+    ethereum::claim(request.tx_hash).await
+}
+
+#[query(hidden = true)]
+fn transform_rpc(args: TransformArgs) -> HttpRequestResult {
+    ethereum::transform(args)
 }
 
 fn is_granter(principal: &Principal) -> bool {
