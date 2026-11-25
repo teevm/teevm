@@ -15,8 +15,7 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    Deploy returns the VK and each algorithm's public key. `public_key` returns one of those keys
    again, and fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
-   the private input. This works before the module is deployed. You get a "not deployed" error
-   together with the key, so you can encrypt early.
+   the private input. This works before the module is deployed, so you can encrypt early.
 3. **Run** the program. teeVM decrypts the private input inside the canister and runs the program:
 
    | The program sees | Comes from |
@@ -28,7 +27,8 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
    teeVM returns the committed output and a signature over it. You pick the signature algorithm
-   per run, and verify the signature with the public key from deploy.
+   per run, and verify the signature with the public key from deploy. You also declare how much
+   fuel the program may use, and the reply says how much it used.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
@@ -37,6 +37,24 @@ keys.
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
 secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
 signature that proves knowledge of the preimage without revealing it.
+
+## Paying
+
+Every operation is paid in USDC through [x402](https://www.x402.org/): call the HTTP gateway in
+[`gateway/`](gateway/), get a `402 Payment Required` with the price, sign a USDC authorization,
+and retry. The canister accepts paid calls only from its gateways. Payment runs on Base Sepolia
+only for now.
+
+| Operation | Price |
+| --- | --- |
+| deploy | $0.70 + $1.00 per MB (10⁶ bytes) of Wasm, with 100 days of storage |
+| prepare, public key | $0.01 each, adding a day of storage |
+| run | $0.10 + $0.01 per million fuel declared, at most $3.10 |
+| extend storage | $0.01 per day, up to 730 days ahead |
+
+An expired module is refused, without charge, until its storage is renewed, and is deleted 30
+days after it expires. `module_status` tells you when, for free.
+[docs/design/x402-billing.md](docs/design/x402-billing.md) has the details.
 
 ## Signature algorithms
 
@@ -65,15 +83,22 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
 icp network start -d && icp deploy  # local deployment with the test vetKD key
 icp deploy -e production          # mainnet, with the production vetKD key
+
+# The gateway, against the local canister and an in-memory facilitator
+TEEVM_CANISTER_ID=<canister id> TEEVM_PAY_TO=<0x address> TEEVM_FACILITATOR=mock \
+  cargo run -p teevm-gateway
 ```
 
-The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
+The gateway prints its principal; a controller adds it with the canister's `set_gateways`. The
+canister interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
 
 ## Learn more
 
 - [DESIGN.md](DESIGN.md): how the pieces fit together, the key hierarchy, and the trust model.
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
   including platform limits for vetKeys and Falcon.
+- [docs/design/x402-billing.md](docs/design/x402-billing.md): prices, x402 payment through the
+  gateway, storage leases, and the trust each part needs.
 
-This is a first iteration. Anyone can deploy and run, nothing is charged, and modules cannot be
-removed. See the limits in IMPLEMENTATION.md before relying on it.
+This is an early iteration. Payment works only on Base Sepolia, and the gateway keeps its
+settlement records in memory. See the limits in IMPLEMENTATION.md before relying on it.

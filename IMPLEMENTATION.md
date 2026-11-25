@@ -160,7 +160,8 @@ The linker defines all 46 functions, so any accepted module also links.
 
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
-**Fuel.** One run gets 300 million units of fuel. Wasmi charges a flat amount per instruction,
+**Fuel.** A run gets the fuel it declares and pays for, in whole millions, up to 300 million
+units. Wasmi charges a flat amount per instruction,
 plus a per-byte amount for copies, and Wasmi 2 has no API for pricing individual opcodes. What a
 unit of fuel costs in IC instructions therefore depends on what the guest does. Measured on PocketIC
 16.1.0 with `ic0.performance_counter`:
@@ -197,27 +198,52 @@ cleanly with `GuestFailed("ran out of fuel")`. If the platform limit is ever hit
 rejected and no state changes, but the canister still pays for the 40 billion instructions.
 
 A larger budget needs resumable execution: about 300 million units per message, resumed across
-messages up to 1–2 billion in total. Every message is paid from the canister's cycles, so this waits
-for per-run payment or access control.
+messages up to 1–2 billion in total. Runs are now paid by the fuel they declare, which that needs,
+but resumable execution is not built.
 
 ## Storage
 
-The `ic-stable-structures` memory manager holds two structures:
+The `ic-stable-structures` memory manager holds these structures:
 
 - **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
 - **Memory 1** is a `Cell<Config>`.
+- **Memory 2** is a `Cell<BackfillCursor>`, how far the upgrade backfill has read.
+- **Memory 3** is a `StableBTreeMap<[u8; 32], Lease>`, the expiry of each module.
+- **Memory 4** is a `StableBTreeMap<[u8; 40], ()>`: the expiry, big-endian, then the VK. The
+  sweep reads it in order.
+- **Memory 5** is a `StableBTreeMap<[u8; 32], PaymentRecord>`, consumed payments by ID.
+- **Memory 6** is a `StableBTreeMap<[u8; 40], ()>`: when each payment was consumed, then its ID.
 
 Values are CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
 <bytes>}, …}}}`. Binary fields are CBOR byte strings. Missing key slots decode as empty, so adding
 slots stays compatible. Deploying an existing VK keeps the stored entry and its keys.
 
+## Payment and leases
+
+[docs/design/x402-billing.md](docs/design/x402-billing.md) has the design. These details follow
+from it:
+
+- **One message charges and applies.** A paid method consumes its payment ID after its last
+  `await`, in the same synchronous code that applies its effects. Two calls with one payment
+  cannot both pass, and a trap rolls back the charge with everything else. `run` checks the ID
+  before starting the guest and records it after, so the guest never runs for a payment another
+  request already used.
+- **Deletion is a function of time.** A module counts as deleted from 30 days after expiry,
+  whether or not the sweep has removed it. The sweep runs on an hourly `set_timer_interval` and
+  removes 8 modules per batch, since removing one decodes its Wasm. After a long gap between
+  rounds, as when a test moves the clock by days, that timer runs at most five overdue sweeps,
+  logs "too many concurrent calls for single timer", and skips to the next hour.
+  `set_timer_interval_serial` replays every missed hour instead, up to 250 calls at once, which
+  also holds back the canister's other timers.
+- **Leases for older modules.** A module stored before leases existed gets 100 days when the
+  upgrade backfill reaches it, and reads as `NotReady` until then.
+
 ## Candid
 
-`prepare` returns `variant { Ok : PrepareResponse; Err : PrepareError }`, where `PrepareError` is
-`record { error : Error; encryption_key : opt blob }`. This is how it reports "not deployed" and
-still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures) carry `null`. A unit
-test fails if `teevm.did` drifts from the code.
+`prepare` returns the encryption key even when no module is stored under the VK, with
+`expires_at = null`, so a client can encrypt before deploying. Each paid method takes a `Payment`
+as its second argument. A unit test fails if `teevm.did` drifts from the code.
 
 ## Platform limits
 
@@ -239,18 +265,19 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
   40 billion instruction limit bounds guest work, which is why fuel exists.
-- **No access control or charging.** Anyone can deploy modules (stored permanently) and trigger
-  runs and key derivations paid from the canister's cycles. This must change before production
-  use.
+- **Payment trusts the gateway.** The canister cannot see Base. It takes a gateway principal's
+  word that a payment was verified, and checks only the amount and that the payment is unused.
+  Payment runs on Base Sepolia only.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
 
-`./scripts/test.sh` builds the canister and the example guest, then runs all tests.
+`./scripts/test.sh` builds the canister and the example guest, then runs all tests, the gateway's
+included.
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
-  Wasmi, clocks frozen at 0, fuel and output limits, HPKE and at-rest encryption, and golden values
-  for key derivation and signatures.
+  Wasmi, clocks frozen at 0, fuel and output limits, HPKE and at-rest encryption, golden values
+  for key derivation and signatures, prices, lease arithmetic, and the sweep.
 - **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
   is mocked. They cover deploy returning a public key per algorithm, `public_key` for a stored
   module and for a missing one, `prepare` before deploy, runs with all four algorithms where
@@ -260,4 +287,7 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   `memory.copy` loops, the costliest per unit of fuel, must run out of fuel before the instruction
   limit. Those tests print about how many instructions the run used. An upgrade from the previous
   canister fills a module that stored no signing keys, and one that stored only some, without
-  replacing the keys it already had.
+  replacing the keys it already had. Billing tests cover gateway-only calls, prices, payment reuse
+  and retries, expiry, renewal, deletion, the storage horizon, and fuel charging.
+- **Gateway tests** drive the payment flow against a scripted canister, and the whole HTTP route
+  against the real canister on PocketIC, with a mock facilitator in place of Base Sepolia.

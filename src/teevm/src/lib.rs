@@ -575,8 +575,10 @@ fn set_gateways(gateways: Vec<Principal>) {
     store::set_config(config);
 }
 
+/// After a long gap between rounds, a plain interval timer runs at most five overdue sweeps and
+/// skips to the next interval. `set_timer_interval_serial` would replay every missed interval.
 fn schedule_sweep() {
-    ic_cdk_timers::set_timer_interval_serial(SWEEP_INTERVAL, async || sweep());
+    ic_cdk_timers::set_timer_interval(SWEEP_INTERVAL, || async { sweep() });
 }
 
 /// Deletes modules whose grace period has ended and forgets payments past retention. A full batch
