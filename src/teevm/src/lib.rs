@@ -1,7 +1,9 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
-//! stdout under a key bound to the exact Wasm module.
+//! stdout under a key bound to the exact Wasm module. Every operation is paid through an x402
+//! gateway, and every module is stored for as long as its storage is paid.
 
 pub mod api;
+pub mod billing;
 pub mod envelope;
 mod guest;
 mod secrets;
@@ -15,22 +17,31 @@ use std::{
     time::Duration,
 };
 
+use candid::Principal;
 // getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
-use ic_cdk::{init, post_upgrade, update};
+use ic_cdk::{
+    api::{is_controller, msg_caller, time},
+    init, post_upgrade, query, update,
+};
 use serde_bytes::ByteBuf;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureAlgorithm,
+        DeployRequest, DeployResponse, DeployResult, Error, ExtendStorageRequest, ExtendStorageResult, InitArgs,
+        ModuleState, ModuleStatus, ModuleStatusResult, Operation, Payment, PaymentReceipt, PaymentStatusResult,
+        PrepareRequest, PrepareResponse, PrepareResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureAlgorithm,
+    },
+    billing::{
+        ACCESS_STORAGE_DAYS, DEPLOY_STORAGE_DAYS, FUEL_PER_MEGA_FUEL, GRACE_DAYS, LeaseState, MAX_MEGA_FUEL,
+        PAYMENT_RETENTION_DAYS, days_ns,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
-    store::{Config, DeployedModule, ModuleV0, SealedSigningKey, SigningKeys, Vk},
+    store::{Config, DeployedModule, Lease, ModuleV0, PaymentId, PaymentRecord, SealedSigningKey, SigningKeys, Vk},
 };
 
 /// The module VK: BLAKE3 of the Wasm bytes.
@@ -56,6 +67,11 @@ thread_local! {
 /// One module per timer callback. Its stable record includes the Wasm bytes, so scanning many
 /// complete modules in one message can hit the instruction limit before a later empty slot.
 const BACKFILL_BATCH: usize = 1;
+
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Removing a module decodes its record, Wasm bytes included, so a sweep removes few at a time.
+const SWEEP_MODULE_BATCH: usize = 8;
+const SWEEP_PAYMENT_BATCH: usize = 512;
 
 /// Resets an interrupted fetch so a later call can retry.
 struct FetchGuard;
@@ -109,24 +125,33 @@ fn init(args: InitArgs) {
     if args.vetkd_key_name.is_empty() {
         ic_cdk::trap("vetkd_key_name must not be empty");
     }
-    store::set_config(Config {
+    let mut config = Config {
         vetkd_key_name: args.vetkd_key_name,
-    });
+        gateways: Vec::new(),
+    };
+    config.set_gateways(&args.gateways.unwrap_or_default());
+    store::set_config(config);
     schedule_decryption_key_fetch();
+    schedule_sweep();
 }
 
 #[post_upgrade]
 fn post_upgrade(args: Option<InitArgs>) {
-    let config = store::config();
-    if let Some(args) = args
-        && args.vetkd_key_name != config.vetkd_key_name
-    {
-        ic_cdk::trap(format!(
-            "vetkd_key_name is fixed at install (`{}`); changing it would orphan every sealed signing key",
-            config.vetkd_key_name
-        ));
+    let mut config = store::config();
+    if let Some(args) = args {
+        if args.vetkd_key_name != config.vetkd_key_name {
+            ic_cdk::trap(format!(
+                "vetkd_key_name is fixed at install (`{}`); changing it would orphan every sealed signing key",
+                config.vetkd_key_name
+            ));
+        }
+        if let Some(gateways) = args.gateways {
+            config.set_gateways(&gateways);
+            store::set_config(config);
+        }
     }
     schedule_decryption_key_fetch();
+    schedule_sweep();
     // vetKD cannot be called from here. The timer fills slots an older canister left empty and
     // reseals keys the current at-rest key cannot open. It starts at the first module, because a
     // pass the previous build left unfinished checked keys by that build's rules.
@@ -142,27 +167,162 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
 
-#[update]
-async fn deploy(request: DeployRequest) -> DeployResult {
-    let wasm = request.wasm_module.into_vec();
-    guest::validate(&wasm).map_err(Error::InvalidModule)?;
-    let vk = module_hash(&wasm);
-    if let Some(response) = stored_deploy_response(&vk) {
-        return Ok(response);
+/// Paid calls come only from an x402 gateway, which verified the payment before calling.
+fn require_gateway() -> Result<(), Error> {
+    if store::config().is_gateway(&msg_caller()) {
+        Ok(())
+    } else {
+        Err(Error::PaymentRequired)
     }
+}
 
-    let decryption_key = decryption_key().await?;
-    let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
-    for algorithm in SignatureAlgorithm::ALL {
-        if signing_keys.get(algorithm).is_some() {
-            continue;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Charge {
+    /// This call consumes the payment and applies the operation's effects.
+    New,
+    /// A retry of the request that consumed the payment: answer again and change nothing.
+    Retry,
+}
+
+/// A paid call whose payment covers its price.
+struct PaidCall {
+    id: PaymentId,
+    amount: u64,
+    operation: Operation,
+    request_digest: [u8; 32],
+}
+
+impl PaidCall {
+    fn admit(payment: &Payment, operation: Operation, price: u64, request_digest: [u8; 32]) -> Result<Self, Error> {
+        let id = parse_bytes32("payment id", &payment.id)?;
+        if payment.amount < price {
+            return Err(Error::InsufficientPayment {
+                required: price,
+                paid: payment.amount,
+            });
         }
-        signing_keys.insert_if_absent(
-            algorithm,
-            derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?,
-        );
+        let call = Self {
+            id,
+            amount: payment.amount,
+            operation,
+            request_digest,
+        };
+        call.check()?;
+        Ok(call)
     }
 
+    fn check(&self) -> Result<Charge, Error> {
+        match store::payment(&self.id) {
+            None => Ok(Charge::New),
+            Some(record) if record.operation == self.operation && record.request_digest == self.request_digest => {
+                Ok(Charge::Retry)
+            }
+            Some(_) => Err(Error::PaymentAlreadyUsed),
+        }
+    }
+
+    /// Consumes the payment unless this is a retry. Call it after the last `await`, next to the
+    /// operation's effects, so a trap rolls both back and a concurrent call cannot slip between.
+    fn charge(&self, now: u64) -> Result<Charge, Error> {
+        let charge = self.check()?;
+        if charge == Charge::New {
+            store::insert_payment(
+                &self.id,
+                PaymentRecord {
+                    operation: self.operation,
+                    request_digest: self.request_digest,
+                    amount: self.amount,
+                    consumed_at: now,
+                },
+            );
+        }
+        Ok(charge)
+    }
+}
+
+/// A module as paid calls see it at a given time.
+enum Stored {
+    Absent,
+    Live { expires_at: u64 },
+    Expired { expires_at: u64 },
+}
+
+fn stored_module(vk: &Vk, now: u64) -> Result<Stored, Error> {
+    if !store::contains_module(vk) {
+        return Ok(Stored::Absent);
+    }
+    let Some(lease) = store::lease(vk) else {
+        // A module an older canister stored gets its lease from the upgrade backfill.
+        return if signing_keys_pending() {
+            Err(Error::NotReady)
+        } else {
+            Ok(Stored::Absent)
+        };
+    };
+    let expires_at = lease.expires_at;
+    Ok(match billing::lease_state(expires_at, now) {
+        LeaseState::Live => Stored::Live { expires_at },
+        LeaseState::Expired => Stored::Expired { expires_at },
+        LeaseState::Deleted => Stored::Absent,
+    })
+}
+
+fn module_expired(expires_at: u64) -> Error {
+    Error::ModuleExpired {
+        expired_at: expires_at,
+        deleted_at: billing::deleted_at(expires_at),
+    }
+}
+
+/// The expiry of a module that is live at `now`.
+fn require_live_module(vk: &Vk, now: u64) -> Result<u64, Error> {
+    match stored_module(vk, now)? {
+        Stored::Live { expires_at } => Ok(expires_at),
+        Stored::Expired { expires_at } => Err(module_expired(expires_at)),
+        Stored::Absent => Err(Error::ModuleNotFound),
+    }
+}
+
+fn extend_lease(vk: &Vk, expires_at: u64, now: u64, days: u32) -> u64 {
+    let expires_at = billing::extended(expires_at, now, days);
+    store::set_lease(vk, Lease { expires_at });
+    expires_at
+}
+
+/// Stores the module and its keys and buys 100 days of storage. Deploying a stored module, even
+/// an expired one, keeps its keys and adds 100 days.
+#[update]
+async fn deploy(request: DeployRequest, payment: Payment) -> DeployResult {
+    require_gateway()?;
+    let wasm = request.wasm_module.into_vec();
+    let vk = module_hash(&wasm);
+    let paid = PaidCall::admit(
+        &payment,
+        Operation::Deploy,
+        billing::deploy_price(wasm.len()),
+        billing::request_digest(Operation::Deploy, &[&vk]),
+    )?;
+    guest::validate(&wasm).map_err(Error::InvalidModule)?;
+
+    let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
+    if SignatureAlgorithm::ALL
+        .into_iter()
+        .any(|algorithm| signing_keys.get(algorithm).is_none())
+    {
+        let decryption_key = decryption_key().await?;
+        for algorithm in SignatureAlgorithm::ALL {
+            if signing_keys.get(algorithm).is_some() {
+                continue;
+            }
+            signing_keys.insert_if_absent(
+                algorithm,
+                derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?,
+            );
+        }
+    }
+
+    let now = time();
+    let charge = paid.charge(now)?;
     let inserted = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
@@ -178,41 +338,79 @@ async fn deploy(request: DeployRequest) -> DeployResult {
             }
         }
     }
-
-    stored_deploy_response(&vk).ok_or_else(|| Error::KeyDerivationFailed("signing keys were not stored".to_string()))
-}
-
-#[update]
-fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
-    let vk = parse_bytes32("vk", &request.vk)?;
-    let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let key = require_signing_key(&stored, request.algorithm)?;
-    Ok(ByteBuf::from(key.public_key.clone()))
-}
-
-#[update]
-async fn prepare(request: PrepareRequest) -> PrepareResult {
-    let without_key = |error| PrepareError {
-        error,
-        encryption_key: None,
+    let lease = store::lease(&vk);
+    let expires_at = match (charge, lease) {
+        (Charge::Retry, Some(lease)) => lease.expires_at,
+        (_, lease) => extend_lease(
+            &vk,
+            lease.map_or(now, |lease| lease.expires_at),
+            now,
+            DEPLOY_STORAGE_DAYS,
+        ),
     };
-    let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
-    let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
-    let key = decryption_key().await.map_err(without_key)?;
-
-    let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
-    if store::contains_module(&vk) {
-        Ok(PrepareResponse { encryption_key })
-    } else {
-        Err(PrepareError {
-            error: Error::ModuleNotFound,
-            encryption_key: Some(encryption_key),
-        })
-    }
+    // A trap here also rolls back the charge.
+    Ok(deploy_response(&vk, expires_at).expect("every signing key was just stored"))
 }
 
+/// Returns a stored public key and adds a day to the module's storage.
 #[update]
-async fn run(request: RunRequest) -> RunResult {
+fn public_key(request: PublicKeyRequest, payment: Payment) -> PublicKeyResult {
+    require_gateway()?;
+    let vk = parse_bytes32("vk", &request.vk)?;
+    let algorithm = request.algorithm;
+    let paid = PaidCall::admit(
+        &payment,
+        Operation::PublicKey,
+        billing::PUBLIC_KEY_PRICE,
+        billing::request_digest(Operation::PublicKey, &[&vk, algorithm.path_segment().as_bytes()]),
+    )?;
+
+    let now = time();
+    let expires_at = require_live_module(&vk, now)?;
+    let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
+    let public_key = ByteBuf::from(require_signing_key(&stored, algorithm)?.public_key.clone());
+    if paid.charge(now)? == Charge::New {
+        extend_lease(&vk, expires_at, now, ACCESS_STORAGE_DAYS);
+    }
+    Ok(public_key)
+}
+
+/// Returns the input encryption key and adds a day to the module's storage. Works before the
+/// module is deployed, so a client can encrypt early.
+#[update]
+async fn prepare(request: PrepareRequest, payment: Payment) -> PrepareResult {
+    require_gateway()?;
+    let vk = parse_bytes32("vk", &request.vk)?;
+    let nonce = parse_bytes32("nonce", &request.nonce)?;
+    let paid = PaidCall::admit(
+        &payment,
+        Operation::Prepare,
+        billing::PREPARE_PRICE,
+        billing::request_digest(Operation::Prepare, &[&vk, &nonce]),
+    )?;
+    let key = decryption_key().await?;
+
+    let now = time();
+    let expires_at = match stored_module(&vk, now)? {
+        Stored::Absent => None,
+        Stored::Live { expires_at } => Some(expires_at),
+        Stored::Expired { expires_at } => return Err(module_expired(expires_at)),
+    };
+    let expires_at = match (paid.charge(now)?, expires_at) {
+        (Charge::New, Some(expires_at)) => Some(extend_lease(&vk, expires_at, now, ACCESS_STORAGE_DAYS)),
+        (_, expires_at) => expires_at,
+    };
+    Ok(PrepareResponse {
+        encryption_key: ByteBuf::from(key.input_encryption_key(&vk, &nonce)),
+        expires_at,
+    })
+}
+
+/// Runs the guest with the declared fuel and signs its stdout. Once the guest has started, the
+/// run is charged whether or not it succeeds.
+#[update]
+async fn run(request: RunRequest, payment: Payment) -> RunResult {
+    require_gateway()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
     let expected_output = request
@@ -221,10 +419,37 @@ async fn run(request: RunRequest) -> RunResult {
         .map(hex::decode)
         .transpose()
         .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
+    let mega_fuel_limit = request.mega_fuel_limit;
+    if !(1..=MAX_MEGA_FUEL).contains(&mega_fuel_limit) {
+        return Err(Error::InvalidArgument(format!(
+            "mega_fuel_limit must be 1 to {MAX_MEGA_FUEL}, got {mega_fuel_limit}"
+        )));
+    }
+    let algorithm = request.algorithm;
+    let public_input = request.public_input.as_deref();
+    let request_digest = billing::request_digest(
+        Operation::Run,
+        &[
+            &vk,
+            &nonce,
+            &request.encrypted_input,
+            &[u8::from(public_input.is_some())],
+            public_input.unwrap_or_default().as_bytes(),
+            algorithm.path_segment().as_bytes(),
+            &mega_fuel_limit.to_le_bytes(),
+        ],
+    );
+    let paid = PaidCall::admit(
+        &payment,
+        Operation::Run,
+        billing::run_price(mega_fuel_limit),
+        request_digest,
+    )?;
     let key = decryption_key().await?;
 
+    let now = time();
+    require_live_module(&vk, now)?;
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let algorithm = request.algorithm;
     let stored = require_signing_key(&module.signing_keys, algorithm)?;
     let path = signing::derivation_path(&vk, algorithm);
     let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
@@ -237,13 +462,16 @@ async fn run(request: RunRequest) -> RunResult {
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
-    let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
-    let committed = guest::run(
+    paid.check()?;
+
+    let random_seed = key.guest_random_seed(&vk, &private_input, public_input);
+    let outcome = guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
+            fuel: u64::from(mega_fuel_limit) * FUEL_PER_MEGA_FUEL,
         },
     )
     .map_err(|error| match error {
@@ -252,17 +480,117 @@ async fn run(request: RunRequest) -> RunResult {
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
         GuestError::OutOfFuel => Error::GuestFailed("ran out of fuel".to_string()),
         GuestError::Trap(reason) => Error::GuestFailed(reason),
-    })?;
-    if expected_output.is_some_and(|expected| expected != committed) {
-        return Err(Error::PublicInputMismatch);
-    }
-
-    let signature = signing::sign(algorithm, &secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
-
-    Ok(RunResponse {
-        committed: ByteBuf::from(committed),
-        signature: ByteBuf::from(signature),
     })
+    .and_then(|output| {
+        if expected_output.is_some_and(|expected| expected != output.stdout) {
+            return Err(Error::PublicInputMismatch);
+        }
+        let signature = signing::sign(algorithm, &secret_key, &output.stdout).map_err(Error::KeyDerivationFailed)?;
+        Ok(RunResponse {
+            committed: ByteBuf::from(output.stdout),
+            signature: ByteBuf::from(signature),
+            fuel_used: output.fuel_used,
+        })
+    });
+
+    let charged = match &outcome {
+        Ok(_) => true,
+        Err(error) => error.is_charged(),
+    };
+    if charged {
+        paid.charge(now)?;
+    }
+    outcome
+}
+
+/// Buys `days` more storage for a module that has not been deleted, expired or not.
+#[update]
+fn extend_storage(request: ExtendStorageRequest, payment: Payment) -> ExtendStorageResult {
+    require_gateway()?;
+    let vk = parse_bytes32("vk", &request.vk)?;
+    let days = request.days;
+    if days == 0 {
+        return Err(Error::InvalidArgument("days must be at least 1".to_string()));
+    }
+    let paid = PaidCall::admit(
+        &payment,
+        Operation::ExtendStorage,
+        billing::extend_storage_price(days),
+        billing::request_digest(Operation::ExtendStorage, &[&vk, &days.to_le_bytes()]),
+    )?;
+
+    let now = time();
+    let expires_at = match stored_module(&vk, now)? {
+        Stored::Live { expires_at } | Stored::Expired { expires_at } => expires_at,
+        Stored::Absent => return Err(Error::ModuleNotFound),
+    };
+    if paid.check()? == Charge::Retry {
+        return Ok(expires_at);
+    }
+    let max_days = billing::max_extension_days(expires_at, now);
+    if days > max_days {
+        return Err(Error::StorageHorizonExceeded { max_days });
+    }
+    paid.charge(now)?;
+    Ok(extend_lease(&vk, expires_at, now, days))
+}
+
+/// Free: when the module's storage runs out and when it will be deleted.
+#[query]
+fn module_status(vk: ByteBuf) -> ModuleStatusResult {
+    let vk = parse_bytes32("vk", &vk)?;
+    let (state, expires_at) = match stored_module(&vk, time())? {
+        Stored::Live { expires_at } => (ModuleState::Live, expires_at),
+        Stored::Expired { expires_at } => (ModuleState::Expired, expires_at),
+        Stored::Absent => return Err(Error::ModuleNotFound),
+    };
+    Ok(ModuleStatus {
+        state,
+        expires_at,
+        deleted_at: billing::deleted_at(expires_at),
+    })
+}
+
+/// Free: whether a payment was consumed, for gateways reconciling settlement. A payment is
+/// forgotten 7 days after it is consumed.
+#[query]
+fn payment_status(id: ByteBuf) -> PaymentStatusResult {
+    let id = parse_bytes32("payment id", &id)?;
+    Ok(store::payment(&id).map(|record| PaymentReceipt {
+        operation: record.operation,
+        amount: record.amount,
+        consumed_at: record.consumed_at,
+        request_digest: ByteBuf::from(record.request_digest.to_vec()),
+    }))
+}
+
+/// Replaces the principals allowed to make paid calls. Controllers only.
+#[update]
+fn set_gateways(gateways: Vec<Principal>) {
+    if !is_controller(&msg_caller()) {
+        ic_cdk::trap("only a controller can set the gateways");
+    }
+    let mut config = store::config();
+    config.set_gateways(&gateways);
+    store::set_config(config);
+}
+
+fn schedule_sweep() {
+    ic_cdk_timers::set_timer_interval_serial(SWEEP_INTERVAL, async || sweep());
+}
+
+/// Deletes modules whose grace period has ended and forgets payments past retention. A full batch
+/// schedules another one right away.
+fn sweep() {
+    let now = time();
+    let removed = store::remove_modules_expired_through(now.saturating_sub(days_ns(GRACE_DAYS)), SWEEP_MODULE_BATCH);
+    let forgotten = store::remove_payments_consumed_through(
+        now.saturating_sub(days_ns(PAYMENT_RETENTION_DAYS)),
+        SWEEP_PAYMENT_BATCH,
+    );
+    if removed == SWEEP_MODULE_BATCH || forgotten == SWEEP_PAYMENT_BATCH {
+        ic_cdk_timers::set_timer(Duration::ZERO, async { sweep() });
+    }
 }
 
 fn missing_signing_key(algorithm: SignatureAlgorithm) -> Error {
@@ -332,7 +660,8 @@ fn schedule_signing_key_backfill(delay: Duration) {
 }
 
 /// Fills empty slots and reseals keys that do not unseal in at most [`BACKFILL_BATCH`] modules,
-/// and records the last one examined. Returns whether another batch remains.
+/// and records the last one examined. A module stored before storage was paid for gets
+/// [`DEPLOY_STORAGE_DAYS`] from now. Returns whether another batch remains.
 async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     let decryption_key = decryption_key().await?;
     let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
@@ -342,6 +671,14 @@ async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     }
 
     for vk in vks {
+        if store::lease(&vk).is_none() {
+            store::set_lease(
+                &vk,
+                Lease {
+                    expires_at: time().saturating_add(days_ns(DEPLOY_STORAGE_DAYS)),
+                },
+            );
+        }
         if let Some(keys) = stored_signing_keys(&vk) {
             for algorithm in SignatureAlgorithm::ALL {
                 let opens = keys.get(algorithm).is_some_and(|stored| {
@@ -371,7 +708,8 @@ fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {
     Some(module.signing_keys)
 }
 
-fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
+/// `None` until every algorithm's key is stored.
+fn deploy_response(vk: &Vk, expires_at: u64) -> Option<DeployResponse> {
     let keys = stored_signing_keys(vk)?;
     let public_keys = SignatureAlgorithm::ALL
         .into_iter()
@@ -386,6 +724,7 @@ fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
     Some(DeployResponse {
         vk: ByteBuf::from(vk.to_vec()),
         public_keys,
+        expires_at,
     })
 }
 

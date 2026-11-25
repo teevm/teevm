@@ -1,24 +1,34 @@
-//! Stable memory: the source of truth for deployed modules and sealed signing keys.
+//! Stable memory: the source of truth for deployed modules, sealed signing keys, storage leases,
+//! and consumed payments.
 
 use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
 
+use candid::Principal;
 use ic_stable_structures::{
     Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
     memory_manager::{MemoryId, MemoryManager, VirtualMemory},
     storable::Bound,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_bytes::ByteBuf;
 
-use crate::api::SignatureAlgorithm;
+use crate::api::{Operation, SignatureAlgorithm};
 
 /// BLAKE3 hash of a deployed Wasm module.
 pub type Vk = [u8; 32];
+pub type PaymentId = [u8; 32];
+/// A big-endian time followed by a 32-byte ID, so keys sort by time.
+type TimeKey = [u8; 40];
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const BACKFILL_MEMORY: MemoryId = MemoryId::new(2);
+const LEASES_MEMORY: MemoryId = MemoryId::new(3);
+const EXPIRY_INDEX_MEMORY: MemoryId = MemoryId::new(4);
+const PAYMENTS_MEMORY: MemoryId = MemoryId::new(5);
+const PAYMENT_INDEX_MEMORY: MemoryId = MemoryId::new(6);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
@@ -83,6 +93,40 @@ pub struct SealedSigningKey {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
+    /// Principal bytes of the x402 gateways.
+    #[serde(default)]
+    pub gateways: Vec<ByteBuf>,
+}
+
+impl Config {
+    pub fn is_gateway(&self, caller: &Principal) -> bool {
+        self.gateways
+            .iter()
+            .any(|gateway| gateway.as_slice() == caller.as_slice())
+    }
+
+    pub fn set_gateways(&mut self, gateways: &[Principal]) {
+        self.gateways = gateways
+            .iter()
+            .map(|gateway| ByteBuf::from(gateway.as_slice().to_vec()))
+            .collect();
+    }
+}
+
+/// Paid storage for a module. Kept apart from the module so an extension does not rewrite the
+/// Wasm bytes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub expires_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PaymentRecord {
+    pub operation: Operation,
+    #[serde(with = "serde_bytes")]
+    pub request_digest: [u8; 32],
+    pub amount: u64,
+    pub consumed_at: u64,
 }
 
 /// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
@@ -124,6 +168,28 @@ macro_rules! cbor_storable {
 cbor_storable!(DeployedModule);
 cbor_storable!(Config);
 cbor_storable!(BackfillCursor);
+cbor_storable!(Lease);
+cbor_storable!(PaymentRecord);
+
+fn time_key(time: u64, id: &[u8; 32]) -> TimeKey {
+    let mut key = [0; 40];
+    key[..8].copy_from_slice(&time.to_be_bytes());
+    key[8..].copy_from_slice(id);
+    key
+}
+
+fn time_key_id(key: &TimeKey) -> [u8; 32] {
+    key[8..].try_into().expect("40-byte key holds a 32-byte ID")
+}
+
+/// Keys of `index` with a time at or before `cutoff`, oldest first, at most `limit`.
+fn time_keys_through(index: &StableBTreeMap<TimeKey, (), Memory>, cutoff: u64, limit: usize) -> Vec<TimeKey> {
+    let end = match cutoff.checked_add(1) {
+        Some(next) => RangeBound::Excluded(time_key(next, &[0; 32])),
+        None => RangeBound::Unbounded,
+    };
+    index.keys_range((RangeBound::Unbounded, end)).take(limit).collect()
+}
 
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
@@ -141,6 +207,24 @@ thread_local! {
         MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
         BackfillCursor::default(),
     ));
+
+    static LEASES: RefCell<StableBTreeMap<Vk, Lease, Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(LEASES_MEMORY))),
+    );
+
+    /// One key per lease: its expiry, then the VK.
+    static EXPIRY_INDEX: RefCell<StableBTreeMap<TimeKey, (), Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(EXPIRY_INDEX_MEMORY))),
+    );
+
+    static PAYMENTS: RefCell<StableBTreeMap<PaymentId, PaymentRecord, Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(PAYMENTS_MEMORY))),
+    );
+
+    /// One key per payment: when it was consumed, then its ID.
+    static PAYMENT_INDEX: RefCell<StableBTreeMap<TimeKey, (), Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(PAYMENT_INDEX_MEMORY))),
+    );
 }
 
 pub fn config() -> Config {
@@ -157,6 +241,52 @@ pub fn get_module(vk: &Vk) -> Option<DeployedModule> {
 
 pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
+}
+
+pub fn lease(vk: &Vk) -> Option<Lease> {
+    LEASES.with_borrow(|leases| leases.get(vk))
+}
+
+pub fn set_lease(vk: &Vk, lease: Lease) {
+    let previous = LEASES.with_borrow_mut(|leases| leases.insert(*vk, lease));
+    EXPIRY_INDEX.with_borrow_mut(|index| {
+        if let Some(previous) = previous {
+            index.remove(&time_key(previous.expires_at, vk));
+        }
+        index.insert(time_key(lease.expires_at, vk), ());
+    });
+}
+
+/// Removes up to `limit` modules whose lease expired at or before `cutoff`, with their signing
+/// keys and leases. Returns how many it removed.
+pub fn remove_modules_expired_through(cutoff: u64, limit: usize) -> usize {
+    let keys = EXPIRY_INDEX.with_borrow(|index| time_keys_through(index, cutoff, limit));
+    for key in &keys {
+        let vk = time_key_id(key);
+        MODULES.with_borrow_mut(|modules| modules.remove(&vk));
+        LEASES.with_borrow_mut(|leases| leases.remove(&vk));
+        EXPIRY_INDEX.with_borrow_mut(|index| index.remove(key));
+    }
+    keys.len()
+}
+
+pub fn payment(id: &PaymentId) -> Option<PaymentRecord> {
+    PAYMENTS.with_borrow(|payments| payments.get(id))
+}
+
+pub fn insert_payment(id: &PaymentId, record: PaymentRecord) {
+    PAYMENT_INDEX.with_borrow_mut(|index| index.insert(time_key(record.consumed_at, id), ()));
+    PAYMENTS.with_borrow_mut(|payments| payments.insert(*id, record));
+}
+
+/// Forgets up to `limit` payments consumed at or before `cutoff`. Returns how many it forgot.
+pub fn remove_payments_consumed_through(cutoff: u64, limit: usize) -> usize {
+    let keys = PAYMENT_INDEX.with_borrow(|index| time_keys_through(index, cutoff, limit));
+    for key in &keys {
+        PAYMENTS.with_borrow_mut(|payments| payments.remove(&time_key_id(key)));
+        PAYMENT_INDEX.with_borrow_mut(|index| index.remove(key));
+    }
+    keys.len()
 }
 
 pub fn backfill_cursor() -> Option<Vk> {
@@ -367,5 +497,77 @@ mod tests {
         assert_eq!(mine(backfill_cursor(), 1000), vec![second, third]);
         set_backfill_cursor(None);
         assert_eq!(backfill_cursor(), None);
+    }
+
+    fn module(byte: u8) -> DeployedModule {
+        DeployedModule::V0(ModuleV0 {
+            wasm: vec![byte],
+            signing_keys: SigningKeys::default(),
+        })
+    }
+
+    #[test]
+    fn config_without_gateways_decodes_with_none() {
+        #[derive(Serialize)]
+        struct OldConfig {
+            vetkd_key_name: String,
+        }
+        let config: Config = from_cbor(&to_cbor(&OldConfig {
+            vetkd_key_name: "test_key_1".to_string(),
+        }));
+        assert_eq!(config.vetkd_key_name, "test_key_1");
+        assert!(config.gateways.is_empty());
+
+        let gateway = Principal::from_slice(&[1, 2, 3]);
+        let mut config = config;
+        config.set_gateways(&[gateway]);
+        assert!(config.is_gateway(&gateway));
+        assert!(!config.is_gateway(&Principal::anonymous()));
+        assert_eq!(Config::from_bytes(config.to_bytes()), config);
+    }
+
+    #[test]
+    fn sweep_removes_only_modules_expired_through_the_cutoff() {
+        let base = u64::MAX / 2;
+        let (early, late, renewed) = ([0xC1; 32], [0xC2; 32], [0xC3; 32]);
+        for vk in [early, late, renewed] {
+            insert_module_if_absent(vk, module(vk[0]));
+        }
+        set_lease(&early, Lease { expires_at: base + 10 });
+        set_lease(&late, Lease { expires_at: base + 30 });
+        set_lease(&renewed, Lease { expires_at: base + 5 });
+        set_lease(&renewed, Lease { expires_at: base + 50 });
+
+        assert_eq!(remove_modules_expired_through(base + 9, usize::MAX), 0);
+        assert_eq!(remove_modules_expired_through(base + 10, usize::MAX), 1);
+        assert!(!contains_module(&early));
+        assert_eq!(lease(&early), None);
+        assert!(contains_module(&late) && contains_module(&renewed));
+
+        assert_eq!(remove_modules_expired_through(base + 49, usize::MAX), 1);
+        assert!(!contains_module(&late));
+        assert_eq!(lease(&renewed), Some(Lease { expires_at: base + 50 }));
+        assert_eq!(remove_modules_expired_through(base + 50, usize::MAX), 1);
+        assert!(!contains_module(&renewed));
+    }
+
+    #[test]
+    fn payments_are_remembered_until_pruned() {
+        let base = u64::MAX / 2;
+        let record = |consumed_at| PaymentRecord {
+            operation: Operation::Run,
+            request_digest: [9; 32],
+            amount: 110_000,
+            consumed_at,
+        };
+        let (old, new) = ([0xD1; 32], [0xD2; 32]);
+        insert_payment(&old, record(base + 1));
+        insert_payment(&new, record(base + 2));
+        assert_eq!(payment(&old), Some(record(base + 1)));
+
+        assert_eq!(remove_payments_consumed_through(base + 1, usize::MAX), 1);
+        assert_eq!(payment(&old), None);
+        assert_eq!(payment(&new), Some(record(base + 2)));
+        assert_eq!(PaymentRecord::from_bytes(record(3).to_bytes()), record(3));
     }
 }

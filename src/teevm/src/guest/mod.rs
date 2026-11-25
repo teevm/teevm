@@ -4,9 +4,10 @@ mod wasi;
 
 use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, StoreLimitsBuilder, TrapCode};
 
-/// Wasmi fuel for one run. Ordinary guest code costs 15-27 IC instructions per unit of fuel, but a
-/// `call_indirect` loop costs about 111. At that worst case this is 33 billion instructions, which
-/// leaves about 15% of the 40 billion instruction limit of the message that runs the guest.
+/// The most Wasmi fuel one run may have. Ordinary guest code costs 15-27 IC instructions per unit
+/// of fuel, but a `call_indirect` loop costs about 111. At that worst case this is 33 billion
+/// instructions, which leaves about 15% of the 40 billion instruction limit of the message that
+/// runs the guest.
 pub const GUEST_FUEL: u64 = 300_000_000;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room for the signature and public key under the 2 MiB IC response limit.
@@ -26,6 +27,14 @@ pub struct GuestInput {
     /// Passed as `argv[1]`.
     pub argument: Option<String>,
     pub random_seed: [u8; 32],
+    /// At most [`GUEST_FUEL`].
+    pub fuel: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GuestOutput {
+    pub stdout: Vec<u8>,
+    pub fuel_used: u64,
 }
 
 fn engine() -> Engine {
@@ -70,7 +79,7 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
 }
 
 /// Runs the module's `_start` and returns its stdout.
-pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
+pub fn run(wasm: &[u8], input: GuestInput) -> Result<GuestOutput, GuestError> {
     let engine = engine();
     let module = Module::new(&engine, wasm).map_err(|e| GuestError::Invalid(e.to_string()))?;
     check_wasi_command(&module).map_err(GuestError::Invalid)?;
@@ -83,7 +92,8 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
     let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
     let mut store = Store::new(&engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
-    store.set_fuel(GUEST_FUEL).expect("fuel metering is enabled");
+    let fuel = input.fuel.min(GUEST_FUEL);
+    store.set_fuel(fuel).expect("fuel metering is enabled");
 
     let linker = wasi::linker(&engine).expect("WASI functions are defined once");
     let result = linker
@@ -91,16 +101,21 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
         .and_then(|instance| instance.get_typed_func::<(), ()>(&store, "_start"))
         .and_then(|start| start.call(&mut store, ()));
 
+    let fuel_used = fuel - store.get_fuel().expect("fuel metering is enabled");
     let ctx = store.into_data();
-    match result {
-        Ok(()) => Ok(ctx.stdout),
+    let exited = match result {
+        Ok(()) => Ok(()),
         Err(_) if ctx.stdout_overflow => Err(GuestError::OutputTooLarge),
         Err(error) => match error.i32_exit_status() {
-            Some(0) => Ok(ctx.stdout),
+            Some(0) => Ok(()),
             Some(code) => Err(GuestError::Exit(code)),
             None => Err(trap(error)),
         },
-    }
+    };
+    exited.map(|()| GuestOutput {
+        stdout: ctx.stdout,
+        fuel_used,
+    })
 }
 
 fn trap(error: Error) -> GuestError {
@@ -158,7 +173,35 @@ mod tests {
             stdin: stdin.to_vec(),
             argument: argument.map(str::to_string),
             random_seed: [7; 32],
+            fuel: GUEST_FUEL,
         }
+    }
+
+    fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
+        super::run(wasm, input).map(|output| output.stdout)
+    }
+
+    #[test]
+    fn reports_the_fuel_used_and_stops_at_the_declared_limit() {
+        let private = b"the private input".repeat(200);
+        let first = super::run(&cat(0), input(&private, None)).unwrap();
+        let again = super::run(&cat(0), input(&private, None)).unwrap();
+        assert!(first.fuel_used > 0);
+        assert_eq!(first, again, "the same inputs use the same fuel");
+
+        let exact = super::run(
+            &cat(0),
+            GuestInput {
+                fuel: first.fuel_used,
+                ..input(&private, None)
+            },
+        );
+        assert_eq!(exact, Ok(first));
+        let short = GuestInput {
+            fuel: exact.unwrap().fuel_used - 1,
+            ..input(&private, None)
+        };
+        assert_eq!(super::run(&cat(0), short), Err(GuestError::OutOfFuel));
     }
 
     #[test]

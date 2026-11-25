@@ -2,45 +2,93 @@ type DeployRequest = record {
   // A WASI preview 1 command module.
   wasm_module : blob;
 };
-type PublicKey = record {
-  algorithm : SignatureAlgorithm;
-  public_key : blob;
-};
+// The module VK and a public key for every supported signature algorithm.
 type DeployResponse = record {
   // BLAKE3 of the Wasm bytes.
   vk : blob;
   // Public keys in `SignatureAlgorithm::ALL` order.
   public_keys : vec PublicKey;
+  // When the module's paid storage runs out, in nanoseconds since the Unix epoch.
+  expires_at : nat64;
 };
-type PublicKeyRequest = record { vk : blob; algorithm : SignatureAlgorithm };
+// Every error leaves the payment unconsumed, except a run's `GuestFailed`, `OutputTooLarge`,
+// and `PublicInputMismatch`: the guest ran, so the run is charged.
 type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
+  // Amounts in USDC base units.
+  InsufficientPayment : record { paid : nat64; required : nat64 };
   KeyDerivationFailed : text;
+  // The module's storage ran out. Renew it with `extend_storage` or `deploy` before
+  // `deleted_at`.
+  ModuleExpired : record { deleted_at : nat64; expired_at : nat64 };
+  // The extension would reach past the storage horizon. At most `max_days` can be added now.
+  StorageHorizonExceeded : record { max_days : nat32 };
   // A key this call needs is still being fetched; retry shortly.
   NotReady;
+  // The payment was already consumed by a different request.
+  PaymentAlreadyUsed;
   GuestFailed : text;
   InvalidArgument : text;
   PublicInputMismatch;
   OutputTooLarge;
+  // The caller is not a payment gateway. Paid calls go through an x402 gateway.
+  PaymentRequired;
   DecryptionFailed;
 };
+type ExtendStorageRequest = record { vk : blob; days : nat32 };
 type InitArgs = record {
+  // Principals allowed to make paid calls: the x402 gateways. On upgrade, null keeps the
+  // current list.
+  gateways : opt vec principal;
   // vetKD master key name: `key_1` in production, `test_key_1` for testing.
   vetkd_key_name : text;
 };
-type PrepareError = record {
-  error : Error;
-  // Still set when the only problem is that the module is not deployed yet.
-  encryption_key : opt blob;
+type ModuleState = variant {
+  Live;
+  // Storage ran out. Only `deploy` and `extend_storage` accept the module until it is deleted.
+  Expired;
+};
+type ModuleStatus = record {
+  state : ModuleState;
+  // When the module is deleted unless renewed first.
+  deleted_at : nat64;
+  // When paid storage runs out, in nanoseconds since the Unix epoch.
+  expires_at : nat64;
+};
+// A paid operation.
+type Operation = variant { Run; Prepare; Deploy; PublicKey; ExtendStorage };
+// A payment the gateway verified for this call. The canister trusts the gateway's word for it.
+type Payment = record {
+  // 32 bytes, unique per x402 payment. A retry of the same request may reuse it; any other
+  // request may not.
+  id : blob;
+  // The amount the payer authorized, in USDC base units (10^-6 USDC).
+  amount : nat64;
+};
+// A payment the canister has consumed.
+type PaymentReceipt = record {
+  consumed_at : nat64;
+  operation : Operation;
+  // Identifies the request the payment was consumed for.
+  request_digest : blob;
+  amount : nat64;
 };
 type PrepareRequest = record { vk : blob; nonce : blob };
 type PrepareResponse = record {
   // HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) public key for the private input.
   encryption_key : blob;
+  // When the module's paid storage runs out, or null if no module is deployed under the VK.
+  expires_at : opt nat64;
 };
+// One signature algorithm's public key for a deployed module.
+type PublicKey = record { algorithm : SignatureAlgorithm; public_key : blob };
+type PublicKeyRequest = record { vk : blob; algorithm : SignatureAlgorithm };
 type DeployResult = variant { Ok : DeployResponse; Err : Error };
-type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
+type ExtendStorageResult = variant { Ok : nat64; Err : Error };
+type ModuleStatusResult = variant { Ok : ModuleStatus; Err : Error };
+type PaymentStatusResult = variant { Ok : opt PaymentReceipt; Err : Error };
+type PrepareResult = variant { Ok : PrepareResponse; Err : Error };
 type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
@@ -48,6 +96,9 @@ type RunRequest = record {
   algorithm : SignatureAlgorithm;
   // Hex-encoded; passed to the guest as its only argument and must equal its stdout.
   public_input : opt text;
+  // Fuel limit in units of 1,000,000 Wasmi fuel, from 1 to 300. The run is charged for all of
+  // it, used or not.
+  mega_fuel_limit : nat32;
   nonce : blob;
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
   encrypted_input : blob;
@@ -56,7 +107,10 @@ type RunResponse = record {
   signature : blob;
   // The guest's stdout.
   committed : blob;
+  // Wasmi fuel the guest used. The same module on the same inputs always uses the same amount.
+  fuel_used : nat64;
 };
+// The variant names are also the Candid labels.
 type SignatureAlgorithm = variant {
   Falcon_1024;
   Ed25519;
@@ -65,8 +119,24 @@ type SignatureAlgorithm = variant {
   Schnorr_Secp256k1;
 };
 service : (InitArgs) -> {
-  deploy : (DeployRequest) -> (DeployResult);
-  prepare : (PrepareRequest) -> (PrepareResult);
-  public_key : (PublicKeyRequest) -> (PublicKeyResult);
-  run : (RunRequest) -> (RunResult);
+  // Stores the module and its keys and buys 100 days of storage. Deploying a stored module, even
+  // an expired one, keeps its keys and adds 100 days.
+  deploy : (DeployRequest, Payment) -> (DeployResult);
+  // Buys `days` more storage for a module that has not been deleted, expired or not.
+  extend_storage : (ExtendStorageRequest, Payment) -> (ExtendStorageResult);
+  // Free: when the module's storage runs out and when it will be deleted.
+  module_status : (blob) -> (ModuleStatusResult) query;
+  // Free: whether a payment was consumed, for gateways reconciling settlement. A payment is
+  // forgotten 7 days after it is consumed.
+  payment_status : (blob) -> (PaymentStatusResult) query;
+  // Returns the input encryption key and adds a day to the module's storage. Works before the
+  // module is deployed, so a client can encrypt early.
+  prepare : (PrepareRequest, Payment) -> (PrepareResult);
+  // Returns a stored public key and adds a day to the module's storage.
+  public_key : (PublicKeyRequest, Payment) -> (PublicKeyResult);
+  // Runs the guest with the declared fuel and signs its stdout. Once the guest has started, the
+  // run is charged whether or not it succeeds.
+  run : (RunRequest, Payment) -> (RunResult);
+  // Replaces the principals allowed to make paid calls. Controllers only.
+  set_gateways : (vec principal) -> ();
 }
