@@ -1,0 +1,250 @@
+//! teeVM's credit ledger: one USD balance per principal, in picodollars. Controllers and the
+//! granters they assign add credits. Only the teeVM canister charges them.
+
+use std::{borrow::Cow, cell::RefCell};
+
+use candid::{Int, Nat, Principal};
+use ic_cdk::{query, update};
+use ic_stable_structures::{
+    DefaultMemoryImpl, StableBTreeMap, Storable,
+    memory_manager::{MemoryId, MemoryManager, VirtualMemory},
+    storable::Bound,
+};
+use teevm_ledger_api::{BalanceResult, ChargeRequest, Error, GrantRequest, SetGrantersResult, TEEVM_ID_VAR};
+
+type Memory = VirtualMemory<DefaultMemoryImpl>;
+
+const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
+const GRANTERS_MEMORY: MemoryId = MemoryId::new(1);
+
+/// Picodollars. Below zero after a charge larger than the balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Balance(i128);
+
+impl Storable for Balance {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.0.to_be_bytes().to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Balance(i128::from_be_bytes(
+            bytes.as_ref().try_into().expect("a stored balance is 16 bytes"),
+        ))
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 16,
+        is_fixed_size: true,
+    };
+}
+
+thread_local! {
+    static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
+        RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
+
+    /// An account exists once it has received a grant, and is never removed.
+    static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(BALANCES_MEMORY))),
+    );
+
+    /// Used as a set: the identities, besides controllers, that may grant credits.
+    static GRANTERS: RefCell<StableBTreeMap<Principal, (), Memory>> = RefCell::new(
+        StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(GRANTERS_MEMORY))),
+    );
+}
+
+#[update]
+fn grant(request: GrantRequest) -> BalanceResult {
+    let caller = ic_cdk::api::msg_caller();
+    if !ic_cdk::api::is_controller(&caller) && !is_granter(&caller) {
+        return Err(Error::Unauthorized(
+            "only a controller or a granter can grant credits".to_string(),
+        ));
+    }
+    credit(request.account, amount(request.amount)?)
+}
+
+/// Checks and debits in one message, so concurrent charges for one account cannot all pass the
+/// check before any of them debits.
+#[update]
+fn charge(request: ChargeRequest) -> BalanceResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can charge"
+        )));
+    }
+    debit(request.account, amount(request.amount)?)
+}
+
+#[query]
+fn balance_of(account: Principal) -> Option<Int> {
+    BALANCES
+        .with_borrow(|balances| balances.get(&account))
+        .map(|balance| Int::from(balance.0))
+}
+
+/// Replaces the granters.
+#[update]
+fn set_granters(granters: Vec<Principal>) -> SetGrantersResult {
+    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
+        return Err(Error::Unauthorized("only a controller can set granters".to_string()));
+    }
+    if granters.contains(&Principal::anonymous()) {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal cannot be a granter".to_string(),
+        ));
+    }
+    GRANTERS.with_borrow_mut(|stored| {
+        stored.clear_new();
+        for granter in granters {
+            stored.insert(granter, ());
+        }
+    });
+    Ok(())
+}
+
+#[query]
+fn granters() -> Vec<Principal> {
+    GRANTERS.with_borrow(|granters| granters.keys().collect())
+}
+
+fn is_granter(principal: &Principal) -> bool {
+    GRANTERS.with_borrow(|granters| granters.contains_key(principal))
+}
+
+/// Canister environment variables are canister settings, so only a controller can change this.
+fn charger() -> Option<Principal> {
+    if !ic_cdk::api::env_var_name_exists(TEEVM_ID_VAR) {
+        return None;
+    }
+    Principal::from_text(ic_cdk::api::env_var_value(TEEVM_ID_VAR)).ok()
+}
+
+fn amount(amount: Nat) -> Result<i128, Error> {
+    i128::try_from(&amount.0).map_err(|_| Error::InvalidArgument(format!("amount {amount} is too large")))
+}
+
+fn credit(account: Principal, amount: i128) -> BalanceResult {
+    if account == Principal::anonymous() {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal cannot hold credits".to_string(),
+        ));
+    }
+    if amount == 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).map_or(0, |balance| balance.0);
+        let next = balance
+            .checked_add(amount)
+            .ok_or_else(|| Error::InvalidArgument("the balance would overflow".to_string()))?;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
+}
+
+/// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
+/// below zero by at most `amount`, so an account never owes more than its last charge.
+fn debit(account: Principal, amount: i128) -> BalanceResult {
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        if balance < 0 {
+            return Err(Error::BalanceBelowZero(Int::from(balance)));
+        }
+        // `balance` is at least 0 and `amount` at most `i128::MAX`, so this cannot overflow.
+        let next = balance - amount;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
+}
+
+ic_cdk::export_candid!();
+
+#[cfg(test)]
+mod tests {
+    use candid_parser::utils::{CandidSource, service_equal};
+
+    use super::*;
+
+    fn account(tag: u8) -> Principal {
+        Principal::self_authenticating([tag])
+    }
+
+    fn int(value: i128) -> Int {
+        Int::from(value)
+    }
+
+    #[test]
+    fn candid_interface_matches_did_file() {
+        let committed = include_str!("../ledger.did");
+        service_equal(CandidSource::Text(committed), CandidSource::Text(&__export_service()))
+            .expect("ledger.did is out of date; regenerate it with candid-extractor");
+    }
+
+    #[test]
+    fn balance_is_sixteen_big_endian_bytes() {
+        for value in [i128::MIN, -1, 0, 1, i128::MAX] {
+            let bytes = Balance(value).to_bytes().into_owned();
+            assert_eq!(bytes, value.to_be_bytes());
+            assert_eq!(Balance::from_bytes(Cow::Owned(bytes)), Balance(value));
+        }
+    }
+
+    #[test]
+    fn amounts_must_fit_in_an_i128() {
+        assert_eq!(amount(Nat::from(i128::MAX as u128)), Ok(i128::MAX));
+        assert!(matches!(
+            amount(Nat::from(i128::MAX as u128 + 1)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn grants_create_accounts_and_add_up() {
+        let alice = account(1);
+        assert_eq!(balance_of(alice), None);
+        assert_eq!(credit(alice, 5), Ok(int(5)));
+        assert_eq!(credit(alice, 7), Ok(int(12)));
+        assert_eq!(balance_of(alice), Some(int(12)));
+
+        assert!(matches!(credit(alice, 0), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            credit(Principal::anonymous(), 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(credit(alice, i128::MAX), Err(Error::InvalidArgument(_))));
+        assert_eq!(balance_of(alice), Some(int(12)));
+    }
+
+    #[test]
+    fn a_charge_may_overdraw_once_and_then_the_account_is_refused() {
+        let bob = account(2);
+        assert_eq!(debit(bob, 1), Err(Error::NoAccount));
+
+        credit(bob, 10).unwrap();
+        assert_eq!(debit(bob, 4), Ok(int(6)));
+        assert_eq!(debit(bob, 100), Ok(int(-94)));
+        assert_eq!(debit(bob, 1), Err(Error::BalanceBelowZero(int(-94))));
+        assert_eq!(debit(bob, 0), Err(Error::BalanceBelowZero(int(-94))));
+
+        assert_eq!(credit(bob, 94), Ok(int(0)));
+        assert_eq!(
+            debit(bob, 3),
+            Ok(int(-3)),
+            "a balance of exactly zero may still be charged"
+        );
+        assert_eq!(debit(bob, 3), Err(Error::BalanceBelowZero(int(-3))));
+    }
+
+    #[test]
+    fn the_largest_charge_from_zero_does_not_overflow() {
+        let carol = account(3);
+        credit(carol, 1).unwrap();
+        debit(carol, 1).unwrap();
+        assert_eq!(debit(carol, i128::MAX), Ok(int(-i128::MAX)));
+    }
+}

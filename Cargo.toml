@@ -1,5 +1,5 @@
 [workspace]
-members = ["src/teevm", "guests/sha256-preimage"]
+members = ["src/teevm", "src/ledger", "src/ledger-api", "guests/sha256-preimage"]
 resolver = "3"
 
 [workspace.package]

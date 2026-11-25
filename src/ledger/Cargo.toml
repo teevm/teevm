@@ -1,0 +1,19 @@
+[package]
+name = "teevm-ledger"
+version = "0.1.0"
+description = "Credit ledger for teeVM: USD balances that controllers and granters fund and teeVM charges"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+candid = "0.10.41"
+ic-cdk = "0.20.3"
+ic-stable-structures = "0.7.2"
+teevm-ledger-api = { path = "../ledger-api" }
+
+[dev-dependencies]
+candid_parser = "0.4.2"
+pocket-ic = "16.1.0"

@@ -24,6 +24,14 @@ type Error = variant {
   PublicInputMismatch;
   OutputTooLarge;
   DecryptionFailed;
+  // Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+  Unauthorized : text;
+  // The ledger has no account for the caller. A controller or granter must grant credits first.
+  NoCreditAccount;
+  // The caller's balance, in picodollars, is below zero. A grant must cover the debt first.
+  BalanceBelowZero : int;
+  // teeVM could not charge the call through the ledger, so it did not do the work.
+  BillingFailed : text;
 };
 type InitArgs = record {
   // vetKD master key name: `key_1` in production, `test_key_1` for testing.
@@ -43,6 +51,7 @@ type DeployResult = variant { Ok : DeployResponse; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
 type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
+type SetPricesResult = variant { Ok; Err : Error };
 type RunRequest = record {
   vk : blob;
   algorithm : SignatureAlgorithm;
@@ -51,6 +60,21 @@ type RunRequest = record {
   nonce : blob;
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
   encrypted_input : blob;
+  // The guest's fuel in millions of Wasmi fuel units, from 1 to 300. The run is charged for all
+  // of it, used or not.
+  mega_fuel_limit : nat32;
+};
+// What each paid method costs, in picodollars ($10⁻¹²). Variable parts are whole picodollars per
+// byte or per mega-fuel, so a charge is never rounded.
+type Prices = record {
+  deploy_base : nat64;
+  // Per byte of Wasm. 1_000_000 is $1.00 per MB of 10⁶ bytes.
+  deploy_per_byte : nat64;
+  prepare : nat64;
+  public_key : nat64;
+  run_base : nat64;
+  // Per mega-fuel of the run's `mega_fuel_limit`.
+  run_per_mega_fuel : nat64;
 };
 type RunResponse = record {
   signature : blob;
@@ -66,7 +90,9 @@ type SignatureAlgorithm = variant {
 };
 service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);
+  get_prices : () -> (Prices) query;
   prepare : (PrepareRequest) -> (PrepareResult);
   public_key : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
+  set_prices : (Prices) -> (SetPricesResult);
 }

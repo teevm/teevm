@@ -1,7 +1,9 @@
 //! Candid types of the canister interface.
 
-use candid::{CandidType, Deserialize};
+use candid::{CandidType, Deserialize, Int};
+use serde::Serialize;
 use serde_bytes::ByteBuf;
+use teevm_ledger_api::{CENT, DOLLAR};
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InitArgs {
@@ -103,6 +105,9 @@ pub struct RunRequest {
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
     pub algorithm: SignatureAlgorithm,
+    /// The guest's fuel in millions of Wasmi fuel units, from 1 to 300. The run is charged for all
+    /// of it, used or not.
+    pub mega_fuel_limit: u32,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -113,6 +118,48 @@ pub struct RunResponse {
 }
 
 pub type RunResult = Result<RunResponse, Error>;
+
+/// What each paid method costs, in picodollars ($10⁻¹²). Variable parts are whole picodollars per
+/// byte or per mega-fuel, so a charge is never rounded.
+#[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prices {
+    pub deploy_base: u64,
+    /// Per byte of Wasm. 1_000_000 is $1.00 per MB of 10⁶ bytes.
+    pub deploy_per_byte: u64,
+    pub prepare: u64,
+    pub public_key: u64,
+    pub run_base: u64,
+    /// Per mega-fuel of the run's `mega_fuel_limit`.
+    pub run_per_mega_fuel: u64,
+}
+
+impl Prices {
+    /// Until a controller calls `set_prices`.
+    pub const INITIAL: Prices = Prices {
+        deploy_base: 70 * CENT,
+        deploy_per_byte: DOLLAR / 1_000_000,
+        prepare: CENT,
+        public_key: CENT,
+        run_base: 10 * CENT,
+        run_per_mega_fuel: CENT,
+    };
+
+    pub fn deploy(&self, wasm_len: usize) -> u128 {
+        u128::from(self.deploy_base) + u128::from(self.deploy_per_byte) * wasm_len as u128
+    }
+
+    pub fn run(&self, mega_fuel_limit: u32) -> u128 {
+        u128::from(self.run_base) + u128::from(self.run_per_mega_fuel) * u128::from(mega_fuel_limit)
+    }
+}
+
+impl Default for Prices {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+pub type SetPricesResult = Result<(), Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -126,6 +173,14 @@ pub enum Error {
     GuestFailed(String),
     OutputTooLarge,
     PublicInputMismatch,
+    /// Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+    Unauthorized(String),
+    /// The ledger has no account for the caller. A controller or granter must grant credits first.
+    NoCreditAccount,
+    /// The caller's balance, in picodollars, is below zero. A grant must cover the debt first.
+    BalanceBelowZero(Int),
+    /// teeVM could not charge the call through the ledger, so it did not do the work.
+    BillingFailed(String),
 }
 
 #[cfg(test)]
@@ -144,5 +199,36 @@ mod tests {
             SignatureAlgorithm::ALL.map(SignatureAlgorithm::path_segment),
             ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
         );
+    }
+
+    #[test]
+    fn initial_prices_charge_exactly_per_byte_and_per_mega_fuel() {
+        let prices = Prices::INITIAL;
+        let cents = |n: u128| n * u128::from(CENT);
+        let micro_dollar = u128::from(DOLLAR) / 1_000_000;
+
+        assert_eq!(prices.deploy(0), cents(70));
+        assert_eq!(prices.deploy(1), cents(70) + micro_dollar);
+        assert_eq!(prices.deploy(1_000_000), cents(170));
+        assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * micro_dollar);
+        assert_eq!(u128::from(prices.prepare), cents(1));
+        assert_eq!(u128::from(prices.public_key), cents(1));
+        assert_eq!(prices.run(1), cents(11));
+        assert_eq!(prices.run(300), cents(310));
+    }
+
+    #[test]
+    fn the_largest_prices_do_not_overflow() {
+        let prices = Prices {
+            deploy_base: u64::MAX,
+            deploy_per_byte: u64::MAX,
+            prepare: u64::MAX,
+            public_key: u64::MAX,
+            run_base: u64::MAX,
+            run_per_mega_fuel: u64::MAX,
+        };
+        let max = u128::from(u64::MAX);
+        assert_eq!(prices.deploy(usize::MAX), max + max * usize::MAX as u128);
+        assert_eq!(prices.run(u32::MAX), max + max * u128::from(u32::MAX));
     }
 }

@@ -9,7 +9,7 @@ use ic_stable_structures::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::api::SignatureAlgorithm;
+use crate::api::{Prices, SignatureAlgorithm};
 
 /// BLAKE3 hash of a deployed Wasm module.
 pub type Vk = [u8; 32];
@@ -83,6 +83,9 @@ pub struct SealedSigningKey {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
+    /// A config an older canister wrote has none and gets [`Prices::INITIAL`].
+    #[serde(default)]
+    pub prices: Prices,
 }
 
 /// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
@@ -149,6 +152,14 @@ pub fn config() -> Config {
 
 pub fn set_config(config: Config) {
     CONFIG.with_borrow_mut(|cell| cell.set(config));
+}
+
+pub fn prices() -> Prices {
+    CONFIG.with_borrow(|cell| cell.get().prices)
+}
+
+pub fn set_prices(prices: Prices) {
+    set_config(Config { prices, ..config() });
 }
 
 pub fn get_module(vk: &Vk) -> Option<DeployedModule> {
@@ -267,6 +278,28 @@ mod tests {
             .map(|(_, v)| v)
             .unwrap();
         assert_eq!(wasm.as_bytes().map(Vec::as_slice), Some(&[0xaa, 0xbb][..]));
+    }
+
+    #[test]
+    fn config_without_prices_gets_the_initial_prices() {
+        #[derive(Serialize)]
+        struct OlderConfig {
+            vetkd_key_name: String,
+        }
+        let config: Config = from_cbor(&to_cbor(&OlderConfig {
+            vetkd_key_name: "key_1".to_string(),
+        }));
+        assert_eq!(config.vetkd_key_name, "key_1");
+        assert_eq!(config.prices, Prices::INITIAL);
+
+        let changed = Config {
+            prices: Prices {
+                prepare: 7,
+                ..Prices::INITIAL
+            },
+            ..config
+        };
+        assert_eq!(Config::from_bytes(changed.to_bytes()), changed);
     }
 
     #[test]

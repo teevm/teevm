@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds the canister and the example guest, then runs the unit and PocketIC tests.
+# Builds the canisters and the example guest, then runs the unit and PocketIC tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release --locked -p teevm --target wasm32-unknown-unknown
+cargo build --release --locked -p teevm -p teevm-ledger --target wasm32-unknown-unknown
 cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
 
 # The previous canister, used to upgrade a module that has empty or partial signing-key slots.

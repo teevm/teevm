@@ -4,10 +4,14 @@ mod wasi;
 
 use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, StoreLimitsBuilder, TrapCode};
 
-/// Wasmi fuel for one run. Ordinary guest code costs 15-27 IC instructions per unit of fuel, but a
-/// `call_indirect` loop costs about 111. At that worst case this is 33 billion instructions, which
-/// leaves about 15% of the 40 billion instruction limit of the message that runs the guest.
+/// The most Wasmi fuel one run may have. Ordinary guest code costs 15-27 IC instructions per unit of
+/// fuel, but a `call_indirect` loop costs about 111. At that worst case this is 33 billion
+/// instructions, which leaves about 15% of the 40 billion instruction limit of the message that runs
+/// the guest.
 pub const GUEST_FUEL: u64 = 300_000_000;
+/// The unit callers declare and pay for fuel in.
+pub const MEGA_FUEL: u64 = 1_000_000;
+pub const MAX_MEGA_FUEL_LIMIT: u32 = (GUEST_FUEL / MEGA_FUEL) as u32;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room for the signature and public key under the 2 MiB IC response limit.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
@@ -26,6 +30,8 @@ pub struct GuestInput {
     /// Passed as `argv[1]`.
     pub argument: Option<String>,
     pub random_seed: [u8; 32],
+    /// Capped at [`GUEST_FUEL`].
+    pub fuel: u64,
 }
 
 fn engine() -> Engine {
@@ -80,10 +86,11 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
         .instances(1)
         .memories(1)
         .build();
+    let fuel = input.fuel.min(GUEST_FUEL);
     let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
     let mut store = Store::new(&engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
-    store.set_fuel(GUEST_FUEL).expect("fuel metering is enabled");
+    store.set_fuel(fuel).expect("fuel metering is enabled");
 
     let linker = wasi::linker(&engine).expect("WASI functions are defined once");
     let result = linker
@@ -158,6 +165,7 @@ mod tests {
             stdin: stdin.to_vec(),
             argument: argument.map(str::to_string),
             random_seed: [7; 32],
+            fuel: GUEST_FUEL,
         }
     }
 
@@ -342,6 +350,31 @@ mod tests {
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#)
                 .unwrap();
         assert_eq!(run(&wasm, input(b"", None)), Err(GuestError::OutOfFuel));
+    }
+
+    #[test]
+    fn the_declared_fuel_limits_the_run() {
+        // Counts down from two million: at least one unit of fuel per iteration, and well under 25.
+        let wasm = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                (func (export "_start") (local $n i32)
+                    (local.set $n (i32.const 2000000))
+                    (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#,
+        )
+        .unwrap();
+        let with_fuel = |mega_fuel: u64| {
+            run(
+                &wasm,
+                GuestInput {
+                    fuel: mega_fuel * MEGA_FUEL,
+                    ..input(b"", None)
+                },
+            )
+        };
+
+        assert_eq!(MAX_MEGA_FUEL_LIMIT, 300);
+        assert_eq!(with_fuel(1), Err(GuestError::OutOfFuel));
+        assert_eq!(with_fuel(50), Ok(vec![]));
     }
 
     #[test]

@@ -3289,9 +3289,30 @@ dependencies = [
  "serde",
  "serde_bytes",
  "sha2",
+ "teevm-ledger-api",
  "wasmi",
  "wat",
  "zeroize",
+]
+
+[[package]]
+name = "teevm-ledger"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "candid_parser",
+ "ic-cdk",
+ "ic-stable-structures",
+ "pocket-ic",
+ "teevm-ledger-api",
+]
+
+[[package]]
+name = "teevm-ledger-api"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "serde",
 ]
 
 [[package]]

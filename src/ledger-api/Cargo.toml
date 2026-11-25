@@ -1,0 +1,10 @@
+[package]
+name = "teevm-ledger-api"
+version = "0.1.0"
+description = "Candid types of the teeVM credit ledger, shared by the ledger canister and teeVM"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+candid = "0.10.41"
+serde = "1.0.229"

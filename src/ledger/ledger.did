@@ -1,0 +1,32 @@
+type GrantRequest = record {
+  account : principal;
+  // Picodollars; must be positive.
+  amount : nat;
+};
+type ChargeRequest = record {
+  account : principal;
+  // Picodollars. The whole amount is taken, even if that leaves the balance below zero.
+  amount : nat;
+};
+type Error = variant {
+  // The caller may not call this method.
+  Unauthorized : text;
+  InvalidArgument : text;
+  // No credits were ever granted to the account.
+  NoAccount;
+  // The balance, in picodollars, is below zero. The account cannot be charged until a grant
+  // covers the debt.
+  BalanceBelowZero : int;
+};
+type BalanceResult = variant { Ok : int; Err : Error };
+type SetGrantersResult = variant { Ok; Err : Error };
+service : {
+  balance_of : (principal) -> (opt int) query;
+  // Checks and debits in one message, so concurrent charges for one account cannot all pass the
+  // check before any of them debits.
+  charge : (ChargeRequest) -> (BalanceResult);
+  grant : (GrantRequest) -> (BalanceResult);
+  granters : () -> (vec principal) query;
+  // Replaces the granters.
+  set_granters : (vec principal) -> (SetGrantersResult);
+}

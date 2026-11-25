@@ -2,12 +2,15 @@
 //! stdout under a key bound to the exact Wasm module.
 
 pub mod api;
+mod billing;
 pub mod envelope;
 mod guest;
 mod secrets;
 pub mod signing;
 mod store;
 mod vetkd;
+
+pub use guest::MAX_MEGA_FUEL_LIMIT;
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,16 +22,16 @@ use std::{
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
-use ic_cdk::{init, post_upgrade, update};
+use ic_cdk::{init, post_upgrade, query, update};
 use serde_bytes::ByteBuf;
 
 use crate::{
     api::{
         DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureAlgorithm,
+        PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
+        SetPricesResult, SignatureAlgorithm,
     },
-    guest::{GuestError, GuestInput},
+    guest::{GuestError, GuestInput, MEGA_FUEL},
     secrets::DecryptionKey,
     store::{Config, DeployedModule, ModuleV0, SealedSigningKey, SigningKeys, Vk},
 };
@@ -111,6 +114,7 @@ fn init(args: InitArgs) {
     }
     store::set_config(Config {
         vetkd_key_name: args.vetkd_key_name,
+        prices: Prices::INITIAL,
     });
     schedule_decryption_key_fetch();
 }
@@ -142,16 +146,41 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
 
+fn guest_fuel(mega_fuel_limit: u32) -> Result<u64, Error> {
+    if !(1..=MAX_MEGA_FUEL_LIMIT).contains(&mega_fuel_limit) {
+        return Err(Error::InvalidArgument(format!(
+            "mega_fuel_limit must be 1 to {MAX_MEGA_FUEL_LIMIT}, got {mega_fuel_limit}"
+        )));
+    }
+    Ok(u64::from(mega_fuel_limit) * MEGA_FUEL)
+}
+
+#[update]
+fn set_prices(prices: Prices) -> SetPricesResult {
+    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
+        return Err(Error::Unauthorized("only a controller can set prices".to_string()));
+    }
+    store::set_prices(prices);
+    Ok(())
+}
+
+#[query]
+fn get_prices() -> Prices {
+    store::prices()
+}
+
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
+    let caller = billing::paying_caller()?;
     let wasm = request.wasm_module.into_vec();
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
+    let decryption_key = decryption_key().await?;
+
+    billing::charge(caller, store::prices().deploy(wasm.len())).await?;
     if let Some(response) = stored_deploy_response(&vk) {
         return Ok(response);
     }
-
-    let decryption_key = decryption_key().await?;
     let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
     for algorithm in SignatureAlgorithm::ALL {
         if signing_keys.get(algorithm).is_some() {
@@ -183,11 +212,14 @@ async fn deploy(request: DeployRequest) -> DeployResult {
 }
 
 #[update]
-fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
+async fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
+    let caller = billing::paying_caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let key = require_signing_key(&stored, request.algorithm)?;
-    Ok(ByteBuf::from(key.public_key.clone()))
+    let public_key = ByteBuf::from(require_signing_key(&stored, request.algorithm)?.public_key.clone());
+
+    billing::charge(caller, store::prices().public_key.into()).await?;
+    Ok(public_key)
 }
 
 #[update]
@@ -196,10 +228,14 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
         error,
         encryption_key: None,
     };
+    let caller = billing::paying_caller().map_err(without_key)?;
     let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = decryption_key().await.map_err(without_key)?;
 
+    billing::charge(caller, store::prices().prepare.into())
+        .await
+        .map_err(without_key)?;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
         Ok(PrepareResponse { encryption_key })
@@ -213,8 +249,10 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
+    let caller = billing::paying_caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
+    let fuel = guest_fuel(request.mega_fuel_limit)?;
     let expected_output = request
         .public_input
         .as_deref()
@@ -238,12 +276,15 @@ async fn run(request: RunRequest) -> RunResult {
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
+
+    billing::charge(caller, store::prices().run(request.mega_fuel_limit)).await?;
     let committed = guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
+            fuel,
         },
     )
     .map_err(|error| match error {
