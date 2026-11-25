@@ -268,6 +268,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 - **Payment trusts the gateway.** The canister cannot see Base. It takes a gateway principal's
   word that a payment was verified, and checks only the amount and that the payment is unused.
   Payment runs on Base Sepolia only.
+- **Keys over HTTP are not authenticated.** Clients get encryption and public keys through the
+  gateway with no IC certificate, so a compromised gateway could substitute its own.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests

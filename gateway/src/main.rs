@@ -13,7 +13,7 @@
 //!
 //! Only Base Sepolia is supported, so no configuration can take real funds.
 
-use std::{env, error::Error, sync::Arc};
+use std::{env, error::Error, net::IpAddr, sync::Arc};
 
 use candid::Principal;
 use ic_agent::{Agent, Identity, identity::BasicIdentity};
@@ -22,7 +22,7 @@ use teevm_gateway::{
     evm::{self, BASE_SEPOLIA},
     facilitator::{Facilitator, HttpFacilitator, MockFacilitator},
     http,
-    service::{Gateway, GatewayConfig},
+    service::{Gateway, GatewayConfig, RETRY_WINDOW},
 };
 
 /// Long enough for a run at the full fuel limit, then settlement.
@@ -35,6 +35,22 @@ fn var(name: &str) -> Option<String> {
 
 fn required(name: &str) -> Result<String, String> {
     var(name).ok_or_else(|| format!("{name} is required"))
+}
+
+/// Whether `url` names this machine, so its replica's root key can be fetched rather than pinned.
+fn is_local(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
 }
 
 fn identity() -> Result<BasicIdentity, Box<dyn Error>> {
@@ -57,6 +73,7 @@ async fn serve<F: Facilitator>(
         network: BASE_SEPOLIA,
         pay_to,
         max_timeout_seconds: MAX_TIMEOUT_SECONDS,
+        retry_window: RETRY_WINDOW,
     };
     let app = http::router(Arc::new(Gateway::new(config, facilitator, canister)), public_url);
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -80,7 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let identity = identity()?;
     println!("gateway principal: {}", identity.sender()?);
     let agent = Agent::builder().with_url(&ic_url).with_identity(identity).build()?;
-    if ic_url.starts_with("http://127.0.0.1") || ic_url.starts_with("http://localhost") {
+    if is_local(&ic_url) {
         agent.fetch_root_key().await?;
     }
     let canister = AgentCanister::new(agent, canister_id);
@@ -101,6 +118,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let url = url.unwrap_or("https://x402.org/facilitator");
             println!("facilitator: {url} on {}", BASE_SEPOLIA.caip2);
             serve(HttpFacilitator::new(url), canister, pay_to, &listen, public_url).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local;
+
+    #[test]
+    fn only_loopback_hosts_are_local() {
+        for url in ["http://127.0.0.1:8000", "http://localhost:8000/", "http://[::1]:8000"] {
+            assert!(is_local(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1@attacker.example",
+            "http://localhost.attacker.example",
+            "https://icp-api.io",
+            "not a url",
+        ] {
+            assert!(!is_local(url), "{url}");
         }
     }
 }

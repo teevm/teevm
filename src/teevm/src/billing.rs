@@ -4,7 +4,10 @@
 //! Amounts are USDC base units: USDC has 6 decimals, so one unit is 10⁻⁶ USDC ($0.000001).
 //! Times are IC time, nanoseconds since the Unix epoch.
 
-use crate::{api::Operation, guest::GUEST_FUEL};
+use crate::{
+    api::{ExtendStorageRequest, Operation, PrepareRequest, PublicKeyRequest, RunRequest},
+    guest::GUEST_FUEL,
+};
 
 pub const DEPLOY_BASE_PRICE: u64 = 700_000;
 /// $1.00 per MB, where 1 MB is 10⁶ bytes. That is exactly one base unit per byte, so the size
@@ -110,6 +113,42 @@ pub fn request_digest(operation: Operation, fields: &[&[u8]]) -> [u8; 32] {
         hasher.update(field);
     }
     *hasher.finalize().as_bytes()
+}
+
+/// `vk` is the module hash of the deployed bytes.
+pub fn deploy_digest(vk: &[u8; 32]) -> [u8; 32] {
+    request_digest(Operation::Deploy, &[vk])
+}
+
+pub fn prepare_digest(request: &PrepareRequest) -> [u8; 32] {
+    request_digest(Operation::Prepare, &[&request.vk, &request.nonce])
+}
+
+pub fn public_key_digest(request: &PublicKeyRequest) -> [u8; 32] {
+    request_digest(
+        Operation::PublicKey,
+        &[&request.vk, request.algorithm.path_segment().as_bytes()],
+    )
+}
+
+pub fn run_digest(request: &RunRequest) -> [u8; 32] {
+    let public_input = request.public_input.as_deref();
+    request_digest(
+        Operation::Run,
+        &[
+            &request.vk,
+            &request.nonce,
+            &request.encrypted_input,
+            &[u8::from(public_input.is_some())],
+            public_input.unwrap_or_default().as_bytes(),
+            request.algorithm.path_segment().as_bytes(),
+            &request.mega_fuel_limit.to_le_bytes(),
+        ],
+    )
+}
+
+pub fn extend_storage_digest(request: &ExtendStorageRequest) -> [u8; 32] {
+    request_digest(Operation::ExtendStorage, &[&request.vk, &request.days.to_le_bytes()])
 }
 
 #[cfg(test)]

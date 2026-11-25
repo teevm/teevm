@@ -72,7 +72,9 @@ teeVM is only as confidential as the subnet it runs on. Keys come from ICP's
 but the canister decrypts them in its own memory to sign. Private inputs and keys therefore
 stay private only if the subnet's nodes keep canister memory sealed in trusted execution
 environments. On an ordinary subnet, a node operator could read them. You also trust the canister
-code, since a signature attests "this code produced this output", not a mathematical proof.
+code, since a signature attests "this code produced this output", not a mathematical proof. Over
+HTTP, you also trust the x402 gateway to pass the canister's keys on unchanged, until its replies
+carry the IC's certificate.
 
 ## Quick start
 

@@ -132,7 +132,7 @@ New layouts are added as new enum variants, so old entries keep decoding.
 | A node operator on a confidential subnet | No | Canister memory is sealed in the TEE. |
 | A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
 | The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
-| The x402 gateway | No | Inputs are sealed to the canister. The canister trusts the gateway only to have verified payment. |
+| The x402 gateway | **Yes, if compromised**, for clients that take the encryption key from it | Over HTTP, keys reach the client through the gateway, and nothing yet authenticates them. See [docs/design/x402-billing.md](docs/design/x402-billing.md#keys-the-gateway-relays). |
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.

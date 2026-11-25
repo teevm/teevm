@@ -300,7 +300,7 @@ async fn deploy(request: DeployRequest, payment: Payment) -> DeployResult {
         &payment,
         Operation::Deploy,
         billing::deploy_price(wasm.len()),
-        billing::request_digest(Operation::Deploy, &[&vk]),
+        billing::deploy_digest(&vk),
     )?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
 
@@ -362,7 +362,7 @@ fn public_key(request: PublicKeyRequest, payment: Payment) -> PublicKeyResult {
         &payment,
         Operation::PublicKey,
         billing::PUBLIC_KEY_PRICE,
-        billing::request_digest(Operation::PublicKey, &[&vk, algorithm.path_segment().as_bytes()]),
+        billing::public_key_digest(&request),
     )?;
 
     let now = time();
@@ -386,7 +386,7 @@ async fn prepare(request: PrepareRequest, payment: Payment) -> PrepareResult {
         &payment,
         Operation::Prepare,
         billing::PREPARE_PRICE,
-        billing::request_digest(Operation::Prepare, &[&vk, &nonce]),
+        billing::prepare_digest(&request),
     )?;
     let key = decryption_key().await?;
 
@@ -427,23 +427,11 @@ async fn run(request: RunRequest, payment: Payment) -> RunResult {
     }
     let algorithm = request.algorithm;
     let public_input = request.public_input.as_deref();
-    let request_digest = billing::request_digest(
-        Operation::Run,
-        &[
-            &vk,
-            &nonce,
-            &request.encrypted_input,
-            &[u8::from(public_input.is_some())],
-            public_input.unwrap_or_default().as_bytes(),
-            algorithm.path_segment().as_bytes(),
-            &mega_fuel_limit.to_le_bytes(),
-        ],
-    );
     let paid = PaidCall::admit(
         &payment,
         Operation::Run,
         billing::run_price(mega_fuel_limit),
-        request_digest,
+        billing::run_digest(&request),
     )?;
     let key = decryption_key().await?;
 
@@ -516,7 +504,7 @@ fn extend_storage(request: ExtendStorageRequest, payment: Payment) -> ExtendStor
         &payment,
         Operation::ExtendStorage,
         billing::extend_storage_price(days),
-        billing::request_digest(Operation::ExtendStorage, &[&vk, &days.to_le_bytes()]),
+        billing::extend_storage_digest(&request),
     )?;
 
     let now = time();

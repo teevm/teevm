@@ -2,21 +2,18 @@
 //! for payment, when it settles, and what a retry costs.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use k256::ecdsa::SigningKey;
 use serde_bytes::ByteBuf;
 use teevm::{
-    api::{
-        Error, ModuleStatusResult, Operation, Payment, PaymentReceipt, PaymentStatusResult, PrepareRequest,
-        PrepareResponse,
-    },
+    api::{Error, ModuleStatusResult, Payment, PaymentReceipt, PaymentStatusResult, PrepareRequest, PrepareResponse},
     billing::PREPARE_PRICE,
 };
 use teevm_gateway::{
@@ -24,19 +21,23 @@ use teevm_gateway::{
     client,
     evm::{self, BASE_SEPOLIA},
     facilitator::MockFacilitator,
-    service::{Gateway, GatewayConfig, Handled},
-    x402::{self, PaymentRequired, ResourceInfo},
+    service::{Gateway, GatewayConfig, Handled, RETRY_WINDOW},
+    x402::{self, PaymentPayload, PaymentRequired, ResourceInfo},
 };
+use tokio::sync::Notify;
 
 const PAY_TO: evm::Address = [0x50; 20];
 
-/// Answers every call with `reply` and remembers the payments a charged reply consumed.
+/// Answers every call with `reply` and keeps a payment ledger like the canister's.
 struct ScriptedCanister {
     reply: Result<PaidReply, String>,
     /// Consume the payment even when the call fails in transit.
     consume_on_failure: bool,
+    /// When set, each call waits for it, after signalling `entered`.
+    release: Option<Notify>,
+    entered: Notify,
     calls: AtomicUsize,
-    consumed: Mutex<HashSet<Vec<u8>>>,
+    ledger: Mutex<HashMap<Vec<u8>, PaymentReceipt>>,
 }
 
 impl ScriptedCanister {
@@ -44,33 +45,46 @@ impl ScriptedCanister {
         Self {
             reply,
             consume_on_failure: false,
+            release: None,
+            entered: Notify::new(),
             calls: AtomicUsize::new(0),
-            consumed: Mutex::new(HashSet::new()),
+            ledger: Mutex::new(HashMap::new()),
         }
     }
 }
 
+fn receipt(call: &PaidCall, amount: u64) -> PaymentReceipt {
+    PaymentReceipt {
+        operation: call.operation(),
+        amount,
+        consumed_at: 0,
+        request_digest: ByteBuf::from(call.request_digest().to_vec()),
+    }
+}
+
 impl Canister for ScriptedCanister {
-    async fn call(&self, _: PaidCall, payment: Payment) -> Result<PaidReply, String> {
+    async fn call(&self, call: PaidCall, payment: Payment) -> Result<PaidReply, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(release) = &self.release {
+            self.entered.notify_one();
+            release.notified().await;
+        }
         let charged = match &self.reply {
             Ok(reply) => reply.is_charged(),
             Err(_) => self.consume_on_failure,
         };
         if charged {
-            self.consumed.lock().unwrap().insert(payment.id.into_vec());
+            self.ledger
+                .lock()
+                .unwrap()
+                .entry(payment.id.into_vec())
+                .or_insert_with(|| receipt(&call, payment.amount));
         }
         self.reply.clone()
     }
 
     async fn payment_status(&self, id: [u8; 32]) -> Result<PaymentStatusResult, String> {
-        let consumed = self.consumed.lock().unwrap().contains(id.as_slice());
-        Ok(Ok(consumed.then(|| PaymentReceipt {
-            operation: Operation::Prepare,
-            amount: PREPARE_PRICE,
-            consumed_at: 0,
-            request_digest: ByteBuf::new(),
-        })))
+        Ok(Ok(self.ledger.lock().unwrap().get(id.as_slice()).cloned()))
     }
 
     async fn module_status(&self, _: [u8; 32]) -> Result<ModuleStatusResult, String> {
@@ -85,7 +99,7 @@ struct Setup {
 
 const FUNDS: u128 = 1_000_000;
 
-fn setup_with(canister: ScriptedCanister) -> Setup {
+fn setup_with(canister: ScriptedCanister, retry_window: Duration) -> Setup {
     let facilitator = MockFacilitator::new(BASE_SEPOLIA, 0);
     let payer = SigningKey::from_slice(&[0x77; 32]).unwrap();
     facilitator.set_balance(evm::address_of(payer.verifying_key()), FUNDS);
@@ -93,6 +107,7 @@ fn setup_with(canister: ScriptedCanister) -> Setup {
         network: BASE_SEPOLIA,
         pay_to: PAY_TO,
         max_timeout_seconds: 300,
+        retry_window,
     };
     Setup {
         gateway: Gateway::new(config, facilitator, canister),
@@ -101,7 +116,7 @@ fn setup_with(canister: ScriptedCanister) -> Setup {
 }
 
 fn setup(reply: Result<PaidReply, String>) -> Setup {
-    setup_with(ScriptedCanister::new(reply))
+    setup_with(ScriptedCanister::new(reply), RETRY_WINDOW)
 }
 
 fn prepare_call() -> PaidCall {
@@ -146,10 +161,13 @@ impl Setup {
         }
     }
 
-    async fn header(&self, nonce: u8) -> String {
+    async fn payload(&self, nonce: u8) -> PaymentPayload {
         let required = self.quote().await;
-        let payload = client::pay(&required, &BASE_SEPOLIA, &self.payer, [nonce; 32], now()).unwrap();
-        x402::encode_header(&payload)
+        client::pay(&required, &BASE_SEPOLIA, &self.payer, [nonce; 32], now()).unwrap()
+    }
+
+    async fn header(&self, nonce: u8) -> String {
+        x402::encode_header(&self.payload(nonce).await)
     }
 
     async fn pay(&self, header: &str) -> Handled {
@@ -295,10 +313,13 @@ async fn a_settled_payment_cannot_be_reused_with_another_signature() {
 async fn a_lost_reply_is_settled_only_if_the_canister_consumed_the_payment() {
     let lost = || Err("connection reset".to_string());
 
-    let consumed = setup_with(ScriptedCanister {
-        consume_on_failure: true,
-        ..ScriptedCanister::new(lost())
-    });
+    let consumed = setup_with(
+        ScriptedCanister {
+            consume_on_failure: true,
+            ..ScriptedCanister::new(lost())
+        },
+        RETRY_WINDOW,
+    );
     let header = consumed.header(1).await;
     assert!(matches!(
         consumed.pay(&header).await,
@@ -317,4 +338,81 @@ async fn a_lost_reply_is_settled_only_if_the_canister_consumed_the_payment() {
     ));
     assert_eq!(not_consumed.facilitator().settlements(), 0);
     assert_eq!(not_consumed.facilitator_balance(), FUNDS);
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_not_settled_for_a_receipt_of_another_request() {
+    let setup = setup(Err("connection reset".to_string()));
+    let payload = setup.payload(1).await;
+    let id = x402::payment_id(&BASE_SEPOLIA, &x402::authorization(&payload.payload).unwrap());
+    let other_request = PaidCall::Prepare(PrepareRequest {
+        vk: ByteBuf::from(vec![1; 32]),
+        nonce: ByteBuf::from(vec![9; 32]),
+    });
+    setup
+        .gateway
+        .canister()
+        .ledger
+        .lock()
+        .unwrap()
+        .insert(id.to_vec(), receipt(&other_request, PREPARE_PRICE));
+
+    assert!(matches!(
+        setup.pay(&x402::encode_header(&payload)).await,
+        Handled::Unavailable { settlement: None, .. }
+    ));
+    assert_eq!(setup.facilitator().settlements(), 0);
+    assert_eq!(setup.facilitator_balance(), FUNDS);
+}
+
+#[tokio::test]
+async fn a_payment_already_in_progress_is_refused() {
+    let setup = Arc::new(setup_with(
+        ScriptedCanister {
+            release: Some(Notify::new()),
+            ..ScriptedCanister::new(Ok(prepared()))
+        },
+        RETRY_WINDOW,
+    ));
+    let header = setup.header(1).await;
+    let first = tokio::spawn({
+        let (setup, header) = (setup.clone(), header.clone());
+        async move { setup.pay(&header).await }
+    });
+    setup.gateway.canister().entered.notified().await;
+
+    assert!(matches!(setup.pay(&header).await, Handled::PaymentInUse));
+    setup.gateway.canister().release.as_ref().unwrap().notify_one();
+    assert!(matches!(
+        first.await.unwrap(),
+        Handled::Answered {
+            settlement: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(setup.facilitator().settlements(), 1);
+}
+
+#[tokio::test]
+async fn a_settled_payment_is_retried_only_within_the_retry_window() {
+    let setup = setup_with(ScriptedCanister::new(Ok(prepared())), Duration::ZERO);
+    let header = setup.header(1).await;
+    assert!(matches!(
+        setup.pay(&header).await,
+        Handled::Answered {
+            settlement: Some(_),
+            ..
+        }
+    ));
+
+    // Past the window the retry is verified again, and the spent nonce is refused.
+    let Handled::PaymentRequired(refused) = setup.pay(&header).await else {
+        panic!("expected the stale retry to be refused");
+    };
+    assert_eq!(
+        refused.error.as_deref(),
+        Some("payment refused: invalid_transaction_state")
+    );
+    assert_eq!(setup.gateway.canister().calls.load(Ordering::SeqCst), 1);
+    assert_eq!(setup.facilitator_balance(), FUNDS - u128::from(PREPARE_PRICE));
 }

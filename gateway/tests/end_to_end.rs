@@ -24,7 +24,7 @@ use teevm_gateway::{
     evm::{self, BASE_SEPOLIA},
     facilitator::{self, HttpFacilitator, MockFacilitator},
     http,
-    service::{Gateway, GatewayConfig},
+    service::{Gateway, GatewayConfig, RETRY_WINDOW},
     x402::{self, PAYMENT_REQUIRED_HEADER, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, SettleResponse},
 };
 
@@ -183,6 +183,7 @@ async fn scenario(ic_url: String, canister_id: Principal, identity: BasicIdentit
             network: BASE_SEPOLIA,
             pay_to,
             max_timeout_seconds: 300,
+            retry_window: RETRY_WINDOW,
         },
         HttpFacilitator::new(facilitator_url),
         AgentCanister::new(agent, canister_id),

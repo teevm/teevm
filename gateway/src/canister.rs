@@ -36,6 +36,17 @@ impl PaidCall {
         }
     }
 
+    /// Identifies the request in the canister's payment ledger.
+    pub fn request_digest(&self) -> [u8; 32] {
+        match self {
+            PaidCall::Deploy(request) => billing::deploy_digest(&teevm::module_hash(&request.wasm_module)),
+            PaidCall::Prepare(request) => billing::prepare_digest(request),
+            PaidCall::PublicKey(request) => billing::public_key_digest(request),
+            PaidCall::Run(request) => billing::run_digest(request),
+            PaidCall::ExtendStorage(request) => billing::extend_storage_digest(request),
+        }
+    }
+
     /// The price in USDC base units, as the canister computes it.
     pub fn price(&self) -> u64 {
         match self {

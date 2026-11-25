@@ -202,11 +202,26 @@ Each paid method takes a `Payment` beside its request:
 | Component | Trusted for | What it could do if dishonest or compromised | What bounds that |
 | --- | --- | --- | --- |
 | Payer (client) | Nothing | Sign authorizations it cannot cover, or drain its balance between verify and settle | Verify checks the balance and simulates; the window is seconds; the gateway withholds the answer if settlement fails |
-| Gateway | By the canister: to forward only payments the facilitator verified. By the payer: to settle only charged calls and deliver the answer | Get canister work for free, which burns cycles; settle an uncharged call | It cannot forge outputs or signatures, read private inputs (sealed to the canister), redirect funds (the authorization names `payTo` and the amount), or reuse a payment (the canister ledger). Controllers can revoke it with `set_gateways`. A payer never risks more than the one authorization it signed. |
+| Gateway | By the canister: to forward only payments the facilitator verified. By the payer: to settle only charged calls and deliver the answer. By clients that take keys only from it: to relay the canister's keys faithfully | Get canister work for free, which burns cycles; settle an uncharged call; hand out its own keys (see [Keys the gateway relays](#keys-the-gateway-relays)) | It cannot redirect funds (the authorization names `payTo` and the amount) or reuse a payment (the canister ledger). Controllers can revoke it with `set_gateways`. A payer never risks more than the one authorization it signed. |
 | Facilitator | By the gateway: to verify honestly and to broadcast settlement | Approve bad payments, so the operator works unpaid; fail to settle | It cannot change the amount or the recipient: the payer's EIP-712 signature binds both |
 | Canister | As before (DESIGN.md): its code and a confidential subnet. Now also the price floor, the payment ledger, and leases | Nothing new: the controllers already decide its code | Same as today |
 | Controllers | Choosing the gateways, as well as the code | Name a gateway that does not collect | Same trust they already hold |
 | USDC on Base Sepolia | Each authorization settles at most once | n/a | EIP-3009 marks `(payer, nonce)` used |
+
+### Keys the gateway relays
+
+Over HTTP, a client gets the module's public keys (from `deploy` and `public_key`) and the input
+encryption key (from `prepare`) through the gateway, and nothing yet lets it check them without
+trusting the gateway. A compromised gateway could return its own encryption key, read the private
+input, and seal it again to the canister's key before forwarding the run. It could also return
+its own public keys and sign outputs itself. Until replies are authenticated end to end, clients
+trust the gateway for the confidentiality of their inputs and for the keys they verify outputs
+with, unless they get those keys another way, such as public keys published by whoever deployed
+the module.
+
+The fix is a reply the client can check against the IC itself. The IC certifies every update
+call's reply in the subnet's certified state, so the gateway can pass the certificate through and
+the client can verify it with the IC root key. This is not built yet.
 
 ### Replay protection and idempotency
 
@@ -230,14 +245,16 @@ One payment buys one request. Retrying that request is free.
   and then pruned by the sweep. `payment_status(id)` reads a record.
 - **In the gateway.** Two requests with the same payment at once get `409` for the second. After
   settling, the gateway remembers the payment ID with a digest of the whole signed payload and
-  the settlement response. A retry with the identical payload skips `/verify`, which would now
-  refuse the spent nonce, and is answered by the canister without a second charge, with the
-  original `PAYMENT-RESPONSE`. The same ID with any other payload is refused.
+  the settlement response. For a day, a retry with the identical payload skips `/verify`, which
+  would now refuse the spent nonce, and is answered by the canister without a second charge, with
+  the original `PAYMENT-RESPONSE`. The same ID with any other payload is refused. The day ends
+  well before the canister forgets the payment; after it, a retry is verified again and the spent
+  nonce is refused, so a forgotten payment can never be taken as new.
 - **When the canister's answer is lost.** If the call to the canister fails in transit, its
   outcome is unknown. The gateway asks `payment_status` as an update call, through consensus. If
-  the payment was consumed, the gateway settles and returns `502` with the `PAYMENT-RESPONSE`, and
-  the client retries with the same payment to get the answer. If it was not consumed, nothing is
-  settled.
+  this request consumed the payment, meaning the receipt's operation, amount, and request digest
+  are this request's, the gateway settles and returns `502` with the `PAYMENT-RESPONSE`, and the
+  client retries with the same payment to get the answer. Otherwise nothing is settled.
 
 ### When settlement fails
 
@@ -324,6 +341,8 @@ Stubbed or not exercised:
 - **Durable gateway state.** The settled-payment cache is in memory. A production gateway needs
   it in durable storage, together with a log of authorizations whose outcome is unknown, so that a
   reconciler can settle the ones the canister consumed.
+- **Authenticated keys over HTTP.** Clients cannot yet check relayed keys against the IC; see
+  [Keys the gateway relays](#keys-the-gateway-relays).
 - **Deployment.** Nothing was deployed.
 
 ## Tests

@@ -10,7 +10,10 @@ use std::{
 };
 
 use serde_bytes::ByteBuf;
-use teevm::{api::Payment, billing::PAYMENT_RETENTION_DAYS};
+use teevm::{
+    api::{Operation, Payment, PaymentReceipt},
+    billing::PAYMENT_RETENTION_DAYS,
+};
 
 use crate::{
     canister::{Canister, PaidCall, PaidReply},
@@ -25,7 +28,13 @@ pub struct GatewayConfig {
     /// How long a payer's authorization must stay valid: long enough for a run to finish and
     /// the payment to settle after it.
     pub max_timeout_seconds: u64,
+    /// How long a settled payment can be retried without `/verify`. Must end well before the
+    /// canister forgets the payment, after which it would take the payment as new.
+    pub retry_window: Duration,
 }
+
+/// A day: long enough for a client to retry, and well inside the canister's retention.
+pub const RETRY_WINDOW: Duration = Duration::from_secs(86_400);
 
 /// How a paid request ended.
 #[derive(Debug)]
@@ -58,6 +67,21 @@ struct Settled {
     at: Instant,
 }
 
+/// What the canister's ledger records when this request consumes its payment.
+struct Receipt {
+    operation: Operation,
+    amount: u64,
+    request_digest: [u8; 32],
+}
+
+impl Receipt {
+    fn matches(&self, receipt: &PaymentReceipt) -> bool {
+        receipt.operation == self.operation
+            && receipt.amount == self.amount
+            && receipt.request_digest.as_slice() == self.request_digest
+    }
+}
+
 pub struct Gateway<F, C> {
     config: GatewayConfig,
     facilitator: F,
@@ -82,6 +106,10 @@ impl Drop for Claim<'_> {
 
 impl<F: Facilitator, C: Canister> Gateway<F, C> {
     pub fn new(config: GatewayConfig, facilitator: F, canister: C) -> Self {
+        assert!(
+            config.retry_window < Duration::from_secs(u64::from(PAYMENT_RETENTION_DAYS) * 86_400),
+            "the retry window must end before the canister forgets payments"
+        );
         Self {
             config,
             facilitator,
@@ -109,7 +137,9 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
     }
 
     fn claim(&self, id: [u8; 32]) -> Option<Claim<'_>> {
-        self.in_flight.lock().unwrap().insert(id).then_some(Claim {
+        // The guard must be gone before a `Claim` exists: dropping one locks `in_flight`.
+        let inserted = self.in_flight.lock().unwrap().insert(id);
+        inserted.then(|| Claim {
             in_flight: &self.in_flight,
             id,
         })
@@ -145,6 +175,11 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
         }
 
         let id = x402::payment_id(&self.config.network, &authorization);
+        let expected = Receipt {
+            operation: call.operation(),
+            amount: price,
+            request_digest: call.request_digest(),
+        };
         let payment = Payment {
             id: ByteBuf::from(id.to_vec()),
             amount: price,
@@ -154,12 +189,13 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
         };
         let digest = *blake3::hash(&serde_json::to_vec(&payload).expect("x402 types serialize")).as_bytes();
 
-        let earlier = self
-            .settled
-            .lock()
-            .unwrap()
-            .get(&id)
-            .map(|settled| (settled.payload, settled.response.clone()));
+        let earlier = {
+            let mut settled = self.settled.lock().unwrap();
+            settled.retain(|_, entry| entry.at.elapsed() < self.config.retry_window);
+            settled
+                .get(&id)
+                .map(|settled| (settled.payload, settled.response.clone()))
+        };
         if let Some((settled_digest, settlement)) = earlier {
             if settled_digest != digest {
                 return required("this payment was already used".to_string());
@@ -193,7 +229,11 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
 
         let reply = match self.canister.call(call, payment).await {
             Ok(reply) => reply,
-            Err(reason) => return self.reconcile(id, digest, &payload, &requirements, reason).await,
+            Err(reason) => {
+                return self
+                    .reconcile(id, &expected, digest, &payload, &requirements, reason)
+                    .await;
+            }
         };
         if !reply.is_charged() {
             return Handled::Answered {
@@ -211,16 +251,21 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
     }
 
     /// The canister call failed in transit. Its ledger, read through consensus, says whether
-    /// the payment was consumed and so must be settled.
+    /// this request consumed the payment and so must be settled.
     async fn reconcile(
         &self,
         id: [u8; 32],
+        expected: &Receipt,
         digest: [u8; 32],
         payload: &PaymentPayload,
         requirements: &PaymentRequirements,
         reason: String,
     ) -> Handled {
         match self.canister.payment_status(id).await {
+            Ok(Ok(Some(receipt))) if !expected.matches(&receipt) => Handled::Unavailable {
+                reason: format!("{reason}; the payment was consumed by another request, so it is not settled"),
+                settlement: None,
+            },
             Ok(Ok(Some(_))) => match self.settle(id, digest, payload, requirements).await {
                 Ok(settlement) => Handled::Unavailable {
                     reason: format!("{reason}; the call was charged, so retry with the same payment for its answer"),
@@ -252,16 +297,12 @@ impl<F: Facilitator, C: Canister> Gateway<F, C> {
     ) -> Result<SettleResponse, Box<Handled>> {
         match self.facilitator.settle(payload, requirements).await {
             Ok(settlement) if settlement.success => {
-                let now = Instant::now();
-                let retention = Duration::from_secs(u64::from(PAYMENT_RETENTION_DAYS) * 86_400);
-                let mut settled = self.settled.lock().unwrap();
-                settled.retain(|_, entry| now.duration_since(entry.at) < retention);
-                settled.insert(
+                self.settled.lock().unwrap().insert(
                     id,
                     Settled {
                         payload: digest,
                         response: settlement.clone(),
-                        at: now,
+                        at: Instant::now(),
                     },
                 );
                 Ok(settlement)
