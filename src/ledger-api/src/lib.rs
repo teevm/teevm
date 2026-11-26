@@ -7,6 +7,8 @@ use candid::{CandidType, Deserialize, Int, Nat, Principal};
 
 pub const DOLLAR: u64 = 100_000_000;
 pub const CENT: u64 = DOLLAR / 100;
+/// One base unit of USDC or USDT. Both are taken at $1.00, with no rate table.
+pub const MICRODOLLAR: u64 = DOLLAR / 1_000_000;
 
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
 /// `PUBLIC_CANISTER_ID:<name>` in every canister for every canister in `icp.yaml`.
@@ -42,7 +44,7 @@ pub enum Error {
     /// The account has bought credits but never received a grant, so a charge may not take it
     /// below zero, and its balance in microcents is less than the price.
     InsufficientBalance(Int),
-    /// The ledger does not take this asset yet: it has no rate, or its chain is not configured.
+    /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
     /// The payment could not be collected or verified, so nothing was credited.
     PaymentFailed(String),
@@ -55,74 +57,13 @@ pub type BalanceResult = Result<Int, Error>;
 
 pub type SetGrantersResult = Result<(), Error>;
 
-/// What credits can be bought with.
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Asset {
-    /// Ether on Ethereum, in wei.
-    Eth,
-    /// The USDC ERC-20 token on Ethereum, in its base unit.
-    Usdc,
-    /// The USDT ERC-20 token on Ethereum, in its base unit.
-    Usdt,
-    /// Bitcoin, in satoshis.
-    Btc,
-    /// ICP on the ICP ledger, in e8s.
-    Icp,
-}
-
-impl Asset {
-    pub const ALL: [Asset; 5] = [Asset::Eth, Asset::Usdc, Asset::Usdt, Asset::Btc, Asset::Icp];
-
-    /// Base units in one whole token are 10 to this power.
-    pub fn decimals(self) -> u32 {
-        match self {
-            Asset::Eth => 18,
-            Asset::Usdc | Asset::Usdt => 6,
-            Asset::Btc | Asset::Icp => 8,
-        }
-    }
-}
-
-/// What one whole token buys. A purchase credits the paid amount times this rate, rounded down to a
-/// whole microcent.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Rate {
-    pub asset: Asset,
-    pub microcents_per_token: Nat,
-}
-
-pub type SetRatesResult = Result<(), Error>;
-
-/// Where the ledger looks for payments. A chain left out takes no payments.
+/// Where the ledger looks for payments. Left out, it takes none.
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaymentConfig {
-    pub icp: Option<IcpPayments>,
-    pub bitcoin: Option<BitcoinPayments>,
     pub ethereum: Option<EthereumPayments>,
 }
 
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct IcpPayments {
-    /// The ICP ledger, which must support ICRC-2.
-    pub ledger: Principal,
-}
-
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BitcoinNetwork {
-    Mainnet,
-    Testnet,
-    Regtest,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct BitcoinPayments {
-    pub network: BitcoinNetwork,
-    /// Threshold ECDSA key that controls the deposit addresses.
-    pub ecdsa_key_name: String,
-    /// Confirmations a deposit needs before it is credited, from 1 to 144.
-    pub min_confirmations: u32,
-}
-
+/// USDC and USDT on an Ethereum chain.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthereumPayments {
     /// JSON-RPC endpoint. The ledger trusts what it reports about the chain.
@@ -137,19 +78,12 @@ pub struct EthereumPayments {
 
 pub type SetPaymentConfigResult = Result<(), Error>;
 
-/// The caller's deposit address on a chain.
+/// The caller's Ethereum deposit address.
 pub type DepositAddressResult = Result<String, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct BuyWithIcpRequest {
-    /// e8s taken from the caller with ICRC-2 `transfer_from`. The caller must first approve the
-    /// ledger canister for this amount plus the ICP ledger fee.
-    pub amount: Nat,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ClaimEthRequest {
-    /// A finalized transaction that sends ETH, USDC, or USDT to the caller's deposit address.
+pub struct ClaimDepositRequest {
+    /// A finalized Ethereum transaction that sends USDC or USDT to the caller's deposit address.
     pub tx_hash: String,
 }
 

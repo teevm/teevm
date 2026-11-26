@@ -1,7 +1,7 @@
-//! Buying credits with ETH, USDC, or USDT: each account gets an Ethereum deposit address under the
-//! ledger's threshold ECDSA key. A claim names a transaction, and the ledger reads it over JSON-RPC
-//! through HTTPS outcalls and credits what it paid to the caller's address once its block is
-//! finalized.
+//! Buying credits with USDC or USDT on Ethereum: each account gets an Ethereum deposit address under
+//! the ledger's threshold ECDSA key. A claim names a transaction, and the ledger reads it over
+//! JSON-RPC through HTTPS outcalls and credits the USDC and USDT it sent to the caller's address
+//! once its block is finalized.
 
 use candid::Principal;
 use ic_cdk_management_canister::{
@@ -11,15 +11,13 @@ use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
-use teevm_ledger_api::{Asset, Error, EthereumPayments, PurchaseResult};
+use teevm_ledger_api::{Error, EthereumPayments, PurchaseResult};
 
-use crate::payments::{self, ETHEREUM};
+use crate::payments;
 
 const DERIVATION_TAG: &[u8] = b"eth-deposit";
 /// keccak256("Transfer(address,address,uint256)"), the first topic of every ERC-20 transfer log.
 const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-/// The log index that stands for the transaction's own ETH value.
-const VALUE_INDEX: u32 = u32::MAX;
 /// Raw responses, before the transform trims them. A finalized mainnet block lists every
 /// transaction hash in it.
 const MAX_RESPONSE_BYTES: u64 = 1_000_000;
@@ -43,7 +41,6 @@ struct RpcError {
 struct Receipt {
     status: Option<String>,
     block_number: String,
-    to: Option<String>,
     logs: Vec<Log>,
 }
 
@@ -56,11 +53,6 @@ struct Log {
     log_index: String,
     #[serde(default)]
     removed: bool,
-}
-
-#[derive(Deserialize)]
-struct Transaction {
-    value: String,
 }
 
 #[derive(Deserialize)]
@@ -211,15 +203,15 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
-/// Credits the caller for what transaction `tx_hash` paid its deposit address: the transaction's
-/// ETH value, and USDC and USDT transfer logs. Each is credited once.
+/// Credits the caller for the USDC and USDT transfer logs in transaction `tx_hash` that paid its
+/// deposit address, each once.
 pub async fn claim(tx_hash: String) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
     let hash = parse_tx_hash(&tx_hash)?;
-    let tokens = [
-        (Asset::Usdc, parse_address(&config.usdc_contract)?),
-        (Asset::Usdt, parse_address(&config.usdt_contract)?),
+    let stablecoins = [
+        parse_address(&config.usdc_contract)?,
+        parse_address(&config.usdt_contract)?,
     ];
     let address = deposit_address(&config, buyer).await?;
     let hash_param = json!([format!("0x{}", hex::encode(hash))]);
@@ -247,8 +239,8 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
     let receipt: Receipt = rpc(
         &config,
         "eth_getTransactionReceipt",
-        hash_param.clone(),
-        &["status", "blockNumber", "to", "logs"],
+        hash_param,
+        &["status", "blockNumber", "logs"],
     )
     .await?
     .ok_or_else(|| Error::PaymentFailed(format!("transaction {tx_hash} is not mined yet")))?;
@@ -262,47 +254,25 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
         )));
     }
 
-    let mut paid = Vec::new();
-    if receipt.to.as_deref().is_some_and(|to| same_address(to, &address)) {
-        let transaction: Transaction = rpc(&config, "eth_getTransactionByHash", hash_param, &["value"])
-            .await?
-            .ok_or_else(|| Error::PaymentFailed(format!("transaction {tx_hash} disappeared")))?;
-        paid.push((
-            payments::deposit_key(ETHEREUM, &hash, VALUE_INDEX),
-            Asset::Eth,
-            parse_quantity(&transaction.value)?,
-        ));
-    }
+    // No await from here on, so a concurrent claim cannot credit the same payment.
+    let mut deposits = Vec::new();
+    let mut credited: u128 = 0;
     for log in &receipt.logs {
         if log.removed
             || log.topics.len() != 3
             || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
             || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
+            || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
         {
             continue;
         }
-        let Some((asset, _)) = tokens.iter().find(|(_, contract)| same_address(&log.address, contract)) else {
-            continue;
-        };
         let index = u32::try_from(parse_quantity(&log.log_index)?)
-            .ok()
-            .filter(|index| *index != VALUE_INDEX)
-            .ok_or_else(|| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
-        paid.push((
-            payments::deposit_key(ETHEREUM, &hash, index),
-            *asset,
-            parse_quantity(&log.data)?,
-        ));
-    }
-
-    // No await from here on, so a concurrent claim cannot credit the same payment.
-    let mut deposits = Vec::new();
-    let mut credited: u128 = 0;
-    for (key, asset, amount) in paid {
+            .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
+        let key = payments::deposit_key(&hash, index);
         if payments::is_credited(&key) {
             continue;
         }
-        credited = payments::quote(asset, amount)?
+        credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
             .checked_add(credited)
             .ok_or_else(|| Error::InvalidArgument("the payments are worth too much to credit".to_string()))?;
         deposits.push(key);

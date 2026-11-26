@@ -1,43 +1,36 @@
-//! Buying credits on PocketIC, settled on local chains: the ICP ledger that PocketIC deploys, a
-//! regtest `bitcoind` behind PocketIC's Bitcoin canister, and an `anvil` Ethereum devnet that
-//! answers the ledger's HTTPS outcalls. USDC and USDT on anvil are mock contracts that only emit
-//! ERC-20 `Transfer` logs; ETH, BTC, and ICP move for real on their local chains.
+//! Buying credits with USDC and USDT on PocketIC, against a local `anvil` Ethereum devnet that
+//! answers the ledger's HTTPS outcalls. The transfers are real devnet transactions, but the tokens
+//! are mock contracts that only emit ERC-20 `Transfer` logs and hold no balances.
 //!
-//! They need the ledger build, `bitcoind`, and `anvil`; `scripts/test.sh` provides all three.
+//! They need the ledger build and `anvil`; `scripts/test.sh` provides both.
 
 mod common;
 
 use std::{
-    net::{SocketAddr, TcpListener},
+    net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use candid::{
-    CandidType, Deserialize, Int, Nat, Principal, Reserved, decode_one, encode_args, encode_one, utils::ArgumentEncoder,
+    CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one, utils::ArgumentEncoder,
 };
 use common::{ledger_wasm, principal};
-use ic_cdk_bitcoin_canister::{GetUtxosRequest, GetUtxosResponse, Network, UtxosFilterInRequest};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
-    common::rest::{CanisterHttpReply, CanisterHttpResponse, IcpFeatures, IcpFeaturesConfig, MockCanisterHttpResponse},
+    common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
     query_candid, query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    Asset, BalanceResult, BitcoinNetwork, BitcoinPayments, BuyWithIcpRequest, CENT, ChargeRequest, ClaimEthRequest,
-    DOLLAR, DepositAddressResult, Error, EthereumPayments, IcpPayments, PaymentConfig, Purchase, PurchaseResult, Rate,
-    SetPaymentConfigResult, SetRatesResult, TEEVM_ID_VAR,
+    BalanceResult, ChargeRequest, ClaimDepositRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments,
+    PaymentConfig, Purchase, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
 const ECDSA_KEY: &str = "dfx_test_key";
-const ICP_LEDGER: &str = "ryjl3-tyaaa-aaaaa-aaaba-cai";
-/// Where PocketIC deploys the Bitcoin canister for regtest.
-const BITCOIN_CANISTER: &str = "g4xu7-jiaaa-aaaan-aaaaq-cai";
-const E8S_PER_ICP: u64 = 100_000_000;
 /// Mock token addresses on anvil.
 const USDC: &str = "0x1000000000000000000000000000000000000001";
 const USDT: &str = "0x1000000000000000000000000000000000000002";
@@ -55,18 +48,23 @@ const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// ```
 const MOCK_TOKEN_CODE: &str = "0x602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005260206000f3";
 
-fn rate(asset: Asset, microcents_per_token: u64) -> Rate {
-    Rate {
-        asset,
-        microcents_per_token: Nat::from(microcents_per_token),
-    }
-}
-
 fn purchase(credited: u64, balance: u64) -> PurchaseResult {
     Ok(Purchase {
         credited: Nat::from(credited),
         balance: Int::from(balance),
     })
+}
+
+fn ethereum_payments(rpc_url: &str) -> PaymentConfig {
+    PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: rpc_url.to_string(),
+            chain_id: 31337,
+            ecdsa_key_name: ECDSA_KEY.to_string(),
+            usdc_contract: USDC.to_string(),
+            usdt_contract: USDT.to_string(),
+        }),
+    }
 }
 
 struct Ledger {
@@ -111,11 +109,9 @@ impl Ledger {
             .0
     }
 
-    fn configure(&self, config: PaymentConfig, rates: Vec<Rate>) {
+    fn configure(&self, config: PaymentConfig) {
         let configured: SetPaymentConfigResult = self.call(self.controller, "set_payment_config", (config,));
         assert_eq!(configured, Ok(()));
-        let rated: SetRatesResult = self.call(self.controller, "set_rates", (rates,));
-        assert_eq!(rated, Ok(()));
     }
 
     fn credits(&self, account: Principal) -> Option<Int> {
@@ -178,19 +174,13 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// A child process that is killed, and its scratch directory removed, when this is dropped.
-struct Process {
-    child: Child,
-    scratch: Option<PathBuf>,
-}
+/// A child process that is killed when this is dropped.
+struct Process(Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(scratch) = &self.scratch {
-            let _ = std::fs::remove_dir_all(scratch);
-        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -198,7 +188,6 @@ fn json_rpc(url: &str, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let response = reqwest::blocking::Client::new()
         .post(url)
-        .basic_auth("teevm", Some("teevm"))
         .header("Content-Type", "application/json")
         .body(body.to_string())
         .send()
@@ -238,7 +227,7 @@ impl Anvil {
             .spawn()
             .unwrap();
         let anvil = Self {
-            _process: Process { child, scratch: None },
+            _process: Process(child),
             url: format!("http://localhost:{port}"),
         };
         eventually("anvil", || anvil.rpc("eth_chainId", json!([])).ok());
@@ -271,281 +260,113 @@ impl Anvil {
     }
 }
 
-struct Bitcoind {
-    _process: Process,
-    rpc_url: String,
-    p2p: SocketAddr,
-    miner: String,
-}
-
-impl Bitcoind {
-    fn start() -> Self {
-        let (p2p, rpc) = (free_port(), free_port());
-        let datadir = std::env::temp_dir().join(format!("teevm-bitcoind-{}-{rpc}", std::process::id()));
-        std::fs::create_dir_all(&datadir).unwrap();
-        let child = Command::new(tool("BITCOIND_BIN"))
-            .args([
-                "-regtest".to_string(),
-                format!("-datadir={}", datadir.display()),
-                format!("-port={p2p}"),
-                format!("-rpcport={rpc}"),
-                "-bind=127.0.0.1".to_string(),
-                "-rpcbind=127.0.0.1".to_string(),
-                "-rpcallowip=127.0.0.1".to_string(),
-                "-rpcuser=teevm".to_string(),
-                "-rpcpassword=teevm".to_string(),
-                "-fallbackfee=0.0001".to_string(),
-                "-dnsseed=0".to_string(),
-                "-listenonion=0".to_string(),
-                "-printtoconsole=0".to_string(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let rpc_url = format!("http://127.0.0.1:{rpc}");
-        let process = Process {
-            child,
-            scratch: Some(datadir),
-        };
-        eventually("bitcoind", || json_rpc(&rpc_url, "getblockchaininfo", json!([])).ok());
-        json_rpc(&rpc_url, "createwallet", json!(["miner"])).unwrap();
-        let miner = json_rpc(&rpc_url, "getnewaddress", json!([])).unwrap();
-        let bitcoind = Self {
-            _process: process,
-            rpc_url,
-            p2p: SocketAddr::from(([127, 0, 0, 1], p2p)),
-            miner: miner.as_str().unwrap().to_string(),
-        };
-        // Coinbase outputs can be spent after 100 blocks.
-        bitcoind.mine(101);
-        bitcoind
-    }
-
-    fn rpc(&self, method: &str, params: Value) -> Value {
-        json_rpc(&self.rpc_url, method, params).unwrap()
-    }
-
-    fn mine(&self, blocks: u32) {
-        self.rpc("generatetoaddress", json!([blocks, self.miner]));
-    }
-
-    fn send(&self, address: &str, btc: &str) {
-        self.rpc("sendtoaddress", json!([address, btc]));
-    }
-}
-
 #[test]
-fn only_controllers_configure_payments_and_unconfigured_assets_are_refused() {
+fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     let ledger = Ledger::install(PocketIc::new());
     let alice = principal(1);
-    let icp = PaymentConfig {
-        icp: Some(IcpPayments {
-            ledger: Principal::from_text(ICP_LEDGER).unwrap(),
-        }),
-        ..PaymentConfig::default()
-    };
+    let payments = ethereum_payments("https://example.com");
 
-    let refused: SetPaymentConfigResult = ledger.call(alice, "set_payment_config", (icp.clone(),));
-    assert!(matches!(refused, Err(Error::Unauthorized(_))));
-    let refused: SetRatesResult = ledger.call(alice, "set_rates", (vec![rate(Asset::Icp, DOLLAR)],));
+    let refused: SetPaymentConfigResult = ledger.call(alice, "set_payment_config", (payments.clone(),));
     assert!(matches!(refused, Err(Error::Unauthorized(_))));
 
-    let buy = |sender| -> PurchaseResult {
-        ledger.call(
-            sender,
-            "buy_with_icp",
-            (BuyWithIcpRequest {
-                amount: Nat::from(E8S_PER_ICP),
-            },),
-        )
-    };
-    assert!(matches!(buy(Principal::anonymous()), Err(Error::Unauthorized(_))));
-    assert!(
-        matches!(buy(alice), Err(Error::NotAccepted(_))),
-        "ICP is not configured"
-    );
-    let configured: SetPaymentConfigResult = ledger.call(ledger.controller, "set_payment_config", (icp.clone(),));
-    assert_eq!(configured, Ok(()));
-    assert!(matches!(buy(alice), Err(Error::NotAccepted(_))), "ICP has no rate");
-
-    let claim_btc: PurchaseResult = ledger.call(alice, "claim_btc", ());
-    assert!(matches!(claim_btc, Err(Error::NotAccepted(_))));
-    let btc_address: DepositAddressResult = ledger.call(alice, "btc_deposit_address", ());
-    assert!(matches!(btc_address, Err(Error::NotAccepted(_))));
-    let claim_eth: PurchaseResult = ledger.call(
+    let address: DepositAddressResult = ledger.call(Principal::anonymous(), "deposit_address", ());
+    assert!(matches!(address, Err(Error::Unauthorized(_))));
+    let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
+    assert!(matches!(address, Err(Error::NotAccepted(_))));
+    let claim: PurchaseResult = ledger.call(
         alice,
-        "claim_eth",
-        (ClaimEthRequest {
+        "claim_deposit",
+        (ClaimDepositRequest {
             tx_hash: format!("0x{}", "ab".repeat(32)),
         },),
     );
-    assert!(matches!(claim_eth, Err(Error::NotAccepted(_))));
+    assert!(matches!(claim, Err(Error::NotAccepted(_))));
 
-    let bad_confirmations = PaymentConfig {
-        bitcoin: Some(BitcoinPayments {
-            network: BitcoinNetwork::Regtest,
-            ecdsa_key_name: ECDSA_KEY.to_string(),
-            min_confirmations: 0,
-        }),
-        ..icp.clone()
-    };
-    let refused: SetPaymentConfigResult = ledger.call(ledger.controller, "set_payment_config", (bad_confirmations,));
-    assert!(matches!(refused, Err(Error::InvalidArgument(_))));
-    let bad_contract = PaymentConfig {
-        ethereum: Some(EthereumPayments {
-            rpc_url: "https://example.com".to_string(),
-            chain_id: 1,
-            ecdsa_key_name: ECDSA_KEY.to_string(),
-            usdc_contract: "USDC".to_string(),
-            usdt_contract: USDT.to_string(),
-        }),
-        ..icp.clone()
-    };
+    let mut bad_contract = payments.clone();
+    if let Some(ethereum) = &mut bad_contract.ethereum {
+        ethereum.usdc_contract = "USDC".to_string();
+    }
     let refused: SetPaymentConfigResult = ledger.call(ledger.controller, "set_payment_config", (bad_contract,));
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 
+    ledger.configure(payments.clone());
     let stored = query_candid_as::<_, (PaymentConfig,)>(&ledger.pic, ledger.id, alice, "payment_config", ())
         .unwrap()
         .0;
-    assert_eq!(stored, icp);
-}
-
-#[derive(CandidType)]
-struct Account {
-    owner: Principal,
-    subaccount: Option<Vec<u8>>,
-}
-
-#[derive(CandidType)]
-struct TransferArg {
-    from_subaccount: Option<Vec<u8>>,
-    to: Account,
-    amount: Nat,
-    fee: Option<Nat>,
-    memo: Option<Vec<u8>>,
-    created_at_time: Option<u64>,
-}
-
-#[derive(CandidType)]
-struct ApproveArgs {
-    from_subaccount: Option<Vec<u8>>,
-    spender: Account,
-    amount: Nat,
-    expected_allowance: Option<Nat>,
-    expires_at: Option<u64>,
-    fee: Option<Nat>,
-    memo: Option<Vec<u8>>,
-    created_at_time: Option<u64>,
-}
-
-fn account(owner: Principal) -> Account {
-    Account {
-        owner,
-        subaccount: None,
-    }
+    assert_eq!(stored, payments);
 }
 
 #[test]
-fn buying_with_icp_settles_on_the_icp_ledger() {
+fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
+    let anvil = Anvil::start();
     let pic = PocketIcBuilder::new()
-        .with_nns_subnet()
+        .with_test_threshold_keys_subnet()
         .with_application_subnet()
-        .with_icp_features(IcpFeatures {
-            icp_token: Some(IcpFeaturesConfig::DefaultConfig),
-            ..IcpFeatures::default()
-        })
         .build();
     let ledger = Ledger::install(pic);
-    let icp_ledger = Principal::from_text(ICP_LEDGER).unwrap();
-    let alice = principal(1);
-    ledger.configure(
-        PaymentConfig {
-            icp: Some(IcpPayments { ledger: icp_ledger }),
-            ..PaymentConfig::default()
-        },
-        vec![rate(Asset::Icp, 5 * DOLLAR)],
-    );
-    let icp_balance = |owner| -> u64 {
-        let balance = query_candid::<_, (Nat,)>(&ledger.pic, icp_ledger, "icrc1_balance_of", (account(owner),))
-            .unwrap()
-            .0;
-        u64::try_from(balance.0).unwrap()
+    ledger.configure(ethereum_payments(&anvil.url));
+    let (alice, bob) = (principal(1), principal(2));
+    let address = |account| -> String {
+        let address: DepositAddressResult = ledger.call(account, "deposit_address", ());
+        address.unwrap()
     };
-    let fee = u64::try_from(
-        query_candid::<_, (Nat,)>(&ledger.pic, icp_ledger, "icrc1_fee", ())
-            .unwrap()
-            .0
-            .0,
-    )
-    .unwrap();
+    let deposit = address(alice);
+    assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
+    assert_eq!(address(alice), deposit);
+    assert_ne!(address(bob), deposit);
+    let claim = |account, tx_hash: &str| -> PurchaseResult {
+        ledger.call_answering_outcalls(
+            account,
+            "claim_deposit",
+            ClaimDepositRequest {
+                tx_hash: tx_hash.to_string(),
+            },
+        )
+    };
 
-    // PocketIC funds the anonymous principal with ICP.
-    let transfer = TransferArg {
-        from_subaccount: None,
-        to: account(alice),
-        amount: Nat::from(10 * E8S_PER_ICP),
-        fee: None,
-        memo: None,
-        created_at_time: None,
-    };
-    update_candid_as::<_, (Result<Nat, Reserved>,)>(
-        &ledger.pic,
-        icp_ledger,
-        Principal::anonymous(),
-        "icrc1_transfer",
-        (transfer,),
-    )
-    .unwrap()
-    .0
-    .unwrap();
-    let approval = ApproveArgs {
-        from_subaccount: None,
-        spender: account(ledger.id),
-        amount: Nat::from(3 * E8S_PER_ICP + fee),
-        expected_allowance: None,
-        expires_at: None,
-        fee: None,
-        memo: None,
-        created_at_time: None,
-    };
-    update_candid_as::<_, (Result<Nat, Reserved>,)>(&ledger.pic, icp_ledger, alice, "icrc2_approve", (approval,))
-        .unwrap()
-        .0
-        .unwrap();
-
-    let buy = |e8s: u64| -> PurchaseResult {
-        ledger.call(alice, "buy_with_icp", (BuyWithIcpRequest { amount: Nat::from(e8s) },))
-    };
-    assert_eq!(buy(2 * E8S_PER_ICP), purchase(10 * DOLLAR, 10 * DOLLAR), "2 ICP at $5");
-    assert_eq!(icp_balance(ledger.id), 2 * E8S_PER_ICP);
-    assert_eq!(icp_balance(alice), 10 * E8S_PER_ICP - 2 * E8S_PER_ICP - 2 * fee);
-
+    let usdc = anvil.send_tokens(USDC, &deposit, 25_000_000);
     assert!(
-        matches!(buy(5 * E8S_PER_ICP), Err(Error::PaymentFailed(_))),
-        "more than the remaining allowance"
+        matches!(claim(alice, &usdc), Err(Error::PaymentFailed(reason)) if reason.contains("not finalized")),
+        "an unfinalized payment is not credited"
     );
-    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR)));
-    assert_eq!(icp_balance(ledger.id), 2 * E8S_PER_ICP);
-
+    anvil.finalize();
     assert_eq!(
-        buy(E8S_PER_ICP / 2),
-        purchase(250 * CENT, 1_250 * CENT),
-        "0.5 ICP at $5"
+        claim(bob, &usdc),
+        Err(Error::NothingToClaim),
+        "the payment is not bob's"
     );
-    assert_eq!(icp_balance(ledger.id), 5 * E8S_PER_ICP / 2);
+    assert_eq!(
+        claim(alice, &usdc),
+        purchase(25 * DOLLAR, 25 * DOLLAR),
+        "25 USDC: 25,000,000 base units at 100 microcents each"
+    );
+    assert_eq!(
+        claim(alice, &usdc),
+        Err(Error::NothingToClaim),
+        "a payment is credited once"
+    );
 
-    // A credit, or a balance after it, beyond i64::MAX is refused before any ICP moves.
-    assert!(
-        matches!(buy(2_000_000_000_000_000_000), Err(Error::InvalidArgument(_))),
-        "a credit of 10^19 microcents"
+    let usdt = anvil.send_tokens(USDT, &deposit, 4_500_001);
+    // 0.01 ETH.
+    let eth = anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
+    let unknown = anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 1_000_000);
+    anvil.finalize();
+    assert_eq!(
+        claim(alice, &usdt),
+        purchase(450_000_100, 2_950_000_100),
+        "4.500001 USDT, exact to the base unit"
     );
-    assert!(
-        matches!(buy(i64::MAX as u64 / 5), Err(Error::InvalidArgument(_))),
-        "a credit that fits, on top of the $12.50 balance"
+    assert_eq!(claim(alice, &eth), Err(Error::NothingToClaim), "ETH is not bought");
+    assert_eq!(
+        claim(alice, &unknown),
+        Err(Error::NothingToClaim),
+        "a token the ledger does not take"
     );
-    assert_eq!(icp_balance(ledger.id), 5 * E8S_PER_ICP / 2);
-    assert_eq!(ledger.credits(alice), Some(Int::from(1_250 * CENT)));
+    assert!(matches!(
+        claim(alice, &format!("0x{}", "00".repeat(32))),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(alice), Some(Int::from(2_950_000_100_u64)));
 
     // Anyone can open an account by buying a little, so bought credits never go below zero.
     let charge = |amount: u64| -> BalanceResult {
@@ -559,179 +380,9 @@ fn buying_with_icp_settles_on_the_icp_ledger() {
         )
     };
     assert_eq!(
-        charge(13 * DOLLAR),
-        Err(Error::InsufficientBalance(Int::from(1_250 * CENT)))
+        charge(30 * DOLLAR),
+        Err(Error::InsufficientBalance(Int::from(2_950_000_100_u64)))
     );
-    assert_eq!(charge(1_250 * CENT), Ok(Int::from(0)));
+    assert_eq!(charge(2_950_000_100), Ok(Int::from(0)));
     assert_eq!(charge(1), Err(Error::InsufficientBalance(Int::from(0))));
-}
-
-#[test]
-fn buying_with_btc_settles_on_regtest() {
-    let bitcoind = Bitcoind::start();
-    let pic = PocketIcBuilder::new()
-        .with_nns_subnet()
-        .with_test_threshold_keys_subnet()
-        .with_bitcoin_subnet()
-        .with_application_subnet()
-        .with_bitcoind_addr(bitcoind.p2p)
-        .with_icp_features(IcpFeatures {
-            bitcoin: Some(IcpFeaturesConfig::DefaultConfig),
-            ..IcpFeatures::default()
-        })
-        .build();
-    // bitcoind stamps blocks with the real time.
-    pic.set_time(SystemTime::now().into());
-    let ledger = Ledger::install(pic);
-    ledger.configure(
-        PaymentConfig {
-            bitcoin: Some(BitcoinPayments {
-                network: BitcoinNetwork::Regtest,
-                ecdsa_key_name: ECDSA_KEY.to_string(),
-                min_confirmations: 2,
-            }),
-            ..PaymentConfig::default()
-        },
-        vec![rate(Asset::Btc, 100_000 * DOLLAR)],
-    );
-    let (alice, bob) = (principal(1), principal(2));
-    let address = |account| -> String {
-        let address: DepositAddressResult = ledger.call(account, "btc_deposit_address", ());
-        address.unwrap()
-    };
-    let deposit = address(alice);
-    assert!(deposit.starts_with("bcrt1q"), "{deposit}");
-    assert_eq!(address(alice), deposit);
-    assert_ne!(address(bob), deposit);
-
-    let bitcoin_canister = Principal::from_text(BITCOIN_CANISTER).unwrap();
-    let wait_for_outputs = |count: usize, min_confirmations: u32| {
-        eventually("the Bitcoin canister to see the deposit", || {
-            ledger.pic.tick();
-            let request = GetUtxosRequest {
-                address: deposit.clone(),
-                network: Network::Regtest.into(),
-                filter: Some(UtxosFilterInRequest::MinConfirmations(min_confirmations)),
-            };
-            let response = query_candid::<_, (GetUtxosResponse,)>(
-                &ledger.pic,
-                bitcoin_canister,
-                "bitcoin_get_utxos_query",
-                (request,),
-            )
-            .ok()?
-            .0;
-            (response.utxos.len() == count).then_some(())
-        })
-    };
-    let claim = |account| -> PurchaseResult { ledger.call(account, "claim_btc", ()) };
-
-    bitcoind.send(&deposit, "0.5");
-    bitcoind.mine(1);
-    wait_for_outputs(1, 1);
-    assert_eq!(
-        claim(alice),
-        Err(Error::NothingToClaim),
-        "one confirmation is not enough"
-    );
-
-    bitcoind.mine(1);
-    wait_for_outputs(1, 2);
-    assert_eq!(claim(bob), Err(Error::NothingToClaim), "the deposit is not bob's");
-    assert_eq!(
-        claim(alice),
-        purchase(50_000 * DOLLAR, 50_000 * DOLLAR),
-        "0.5 BTC at $100,000"
-    );
-    assert_eq!(claim(alice), Err(Error::NothingToClaim), "a deposit is credited once");
-
-    bitcoind.send(&deposit, "0.0012345");
-    bitcoind.mine(2);
-    wait_for_outputs(2, 2);
-    assert_eq!(
-        claim(alice),
-        purchase(12_345 * CENT, 5_012_345 * CENT),
-        "only the new output is credited: 123,450 sat at $100,000"
-    );
-}
-
-#[test]
-fn buying_with_eth_usdc_and_usdt_settles_on_an_anvil_devnet() {
-    let anvil = Anvil::start();
-    let pic = PocketIcBuilder::new()
-        .with_test_threshold_keys_subnet()
-        .with_application_subnet()
-        .build();
-    let ledger = Ledger::install(pic);
-    ledger.configure(
-        PaymentConfig {
-            ethereum: Some(EthereumPayments {
-                rpc_url: anvil.url.clone(),
-                chain_id: 31337,
-                ecdsa_key_name: ECDSA_KEY.to_string(),
-                usdc_contract: USDC.to_string(),
-                usdt_contract: USDT.to_string(),
-            }),
-            ..PaymentConfig::default()
-        },
-        vec![
-            rate(Asset::Eth, 3_000 * DOLLAR),
-            rate(Asset::Usdc, DOLLAR),
-            rate(Asset::Usdt, DOLLAR),
-        ],
-    );
-    let (alice, bob) = (principal(1), principal(2));
-    let address = |account| -> String {
-        let address: DepositAddressResult = ledger.call(account, "eth_deposit_address", ());
-        address.unwrap()
-    };
-    let deposit = address(alice);
-    assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
-    assert_eq!(address(alice), deposit);
-    assert_ne!(address(bob), deposit);
-    let claim = |account, tx_hash: &str| -> PurchaseResult {
-        ledger.call_answering_outcalls(
-            account,
-            "claim_eth",
-            ClaimEthRequest {
-                tx_hash: tx_hash.to_string(),
-            },
-        )
-    };
-
-    // 0.01 ETH.
-    let eth = anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
-    assert!(
-        matches!(claim(alice, &eth), Err(Error::PaymentFailed(reason)) if reason.contains("not finalized")),
-        "an unfinalized payment is not credited"
-    );
-    anvil.finalize();
-    assert_eq!(claim(bob, &eth), Err(Error::NothingToClaim), "the payment is not bob's");
-    assert_eq!(
-        claim(alice, &eth),
-        purchase(30 * DOLLAR, 30 * DOLLAR),
-        "0.01 ETH at $3,000"
-    );
-    assert_eq!(
-        claim(alice, &eth),
-        Err(Error::NothingToClaim),
-        "a payment is credited once"
-    );
-
-    let usdc = anvil.send_tokens(USDC, &deposit, 25_000_000);
-    let usdt = anvil.send_tokens(USDT, &deposit, 4_500_000);
-    let unknown = anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 1_000_000);
-    anvil.finalize();
-    assert_eq!(claim(alice, &usdc), purchase(25 * DOLLAR, 55 * DOLLAR), "25 USDC");
-    assert_eq!(claim(alice, &usdt), purchase(450 * CENT, 5_950 * CENT), "4.5 USDT");
-    assert_eq!(
-        claim(alice, &unknown),
-        Err(Error::NothingToClaim),
-        "a token the ledger does not take"
-    );
-    assert!(matches!(
-        claim(alice, &format!("0x{}", "00".repeat(32))),
-        Err(Error::PaymentFailed(_))
-    ));
-    assert_eq!(ledger.credits(alice), Some(Int::from(5_950 * CENT)));
 }

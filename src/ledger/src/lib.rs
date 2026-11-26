@@ -1,10 +1,8 @@
 //! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers and the
-//! granters they assign add credits, and anyone can buy them with ICP, BTC, ETH, USDC, or USDT.
-//! Only the teeVM canister charges them.
+//! granters they assign add credits, and anyone can buy them with USDC or USDT on Ethereum. Only
+//! the teeVM canister charges them.
 
-mod bitcoin;
 mod ethereum;
-mod icp;
 mod payments;
 
 use std::{borrow::Cow, cell::RefCell};
@@ -22,8 +20,8 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, BuyWithIcpRequest, ChargeRequest, ClaimEthRequest, DepositAddressResult, Error, GrantRequest,
-    PaymentConfig, PurchaseResult, Rate, SetGrantersResult, SetPaymentConfigResult, SetRatesResult, TEEVM_ID_VAR,
+    BalanceResult, ChargeRequest, ClaimDepositRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig,
+    PurchaseResult, SetGrantersResult, SetPaymentConfigResult, TEEVM_ID_VAR,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -71,7 +69,7 @@ thread_local! {
         RefCell::new(StableBTreeMap::init(memory(GRANTERS_MEMORY)));
 
     /// Used as a set: accounts that have received a grant. Only they may be charged below zero,
-    /// because anyone can open an account by buying a few microcents of credit.
+    /// because anyone can open an account by buying a microdollar of USDC.
     static GRANTED: RefCell<StableBTreeMap<Principal, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(GRANTED_MEMORY)));
 }
@@ -158,40 +156,13 @@ fn payment_config() -> PaymentConfig {
     payments::config()
 }
 
-/// Replaces every rate. An asset left out cannot be bought.
 #[update]
-fn set_rates(rates: Vec<Rate>) -> SetRatesResult {
-    require_controller("set rates")?;
-    payments::set_rates(rates)
-}
-
-#[query]
-fn rates() -> Vec<Rate> {
-    payments::rates()
-}
-
-#[update]
-async fn buy_with_icp(request: BuyWithIcpRequest) -> PurchaseResult {
-    icp::buy(request.amount).await
-}
-
-#[update]
-async fn btc_deposit_address() -> DepositAddressResult {
-    bitcoin::caller_deposit_address().await
-}
-
-#[update]
-async fn claim_btc() -> PurchaseResult {
-    bitcoin::claim().await
-}
-
-#[update]
-async fn eth_deposit_address() -> DepositAddressResult {
+async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
 }
 
 #[update]
-async fn claim_eth(request: ClaimEthRequest) -> PurchaseResult {
+async fn claim_deposit(request: ClaimDepositRequest) -> PurchaseResult {
     ethereum::claim(request.tx_hash).await
 }
 

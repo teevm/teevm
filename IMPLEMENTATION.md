@@ -209,7 +209,7 @@ refused with `Unauthorized`, because everyone shares the anonymous principal.
 
 **Credits.** The ledger keeps one balance per principal, in microcents ($10⁻⁸), as an `i64`, which
 holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
-not fit is refused with `InvalidArgument`. An ICP purchase is checked before the ICP moves.
+not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents, so no charge is rounded. $1.00 per MB is 100
 microcents per byte and $0.50 per MB is 50; per-byte prices move in steps of $0.01 per MB. An
 account exists once it receives credits, from a grant or a [purchase](#buying-credits). A controller
@@ -239,8 +239,8 @@ check: the balance drops below zero by at most one call's price, and every later
 until a grant covers the debt. A balance of exactly zero is not below zero, so it still pays for
 one call.
 
-**Only granted accounts go below zero.** Anyone can open an account by buying a few microcents of
-credit, so the one-call overdraft would otherwise give every new principal up to $3.10 of free
+**Only granted accounts go below zero.** Anyone can open an account by buying a microdollar of
+USDC, so the one-call overdraft would otherwise give every new principal up to $3.10 of free
 work. An account that has never received a grant is prepaid: `charge` refuses it with
 `InsufficientBalance` unless its balance covers the whole price, and teeVM reports that as
 `InsufficientCredits`. The overdraft rule above applies once a controller or granter has granted
@@ -276,57 +276,41 @@ the same call.
 
 ## Buying credits
 
-Any authenticated principal can buy credits for itself with ICP, BTC, ETH, USDC, or USDT. A
-controller of the ledger configures each chain with `set_payment_config` and sets one USD rate per
-asset with `set_rates`. An asset without a rate, or on a chain that is not configured, is refused
-with `NotAccepted`. A rate is microcents per whole token. A purchase credits the amount paid times
-the rate, rounded down to a whole microcent: at $3,000 per ETH a gwei buys 300 microcents, and less
-than 3,333,334 wei buys nothing. There is no price oracle: the controller keeps the rates current.
+Any authenticated principal can buy credits for itself with USDC or USDT on Ethereum. A controller
+of the ledger configures the chain with `set_payment_config`. Until then every purchase is refused
+with `NotAccepted`. There is no price oracle and no rate table: one base unit of either token is
+one microdollar, so it is credited as exactly 100 microcents, with nothing rounded.
 
-| Asset | How the buyer pays | What is credited, and when | Where the funds stay |
-| --- | --- | --- | --- |
-| ICP | Approves the ledger canister on the ICP ledger (ICRC-2), then calls `buy_with_icp(amount)`. The ledger takes the amount with `icrc2_transfer_from`. | The amount, as soon as the transfer succeeds, in the same call. | The ledger canister's ICP account. |
-| BTC | Sends BTC to its address from `btc_deposit_address`, then calls `claim_btc`. | Every output at that address with `min_confirmations` that was not credited before. | The deposit address. |
-| ETH, USDC, USDT | Sends to its address from `eth_deposit_address`, then calls `claim_eth(tx_hash)`. | Once the block is finalized: the ETH the transaction sent to the address, and every USDC or USDT `Transfer` log to it. | The deposit address. |
+The buyer sends USDC or USDT to its address from `deposit_address`, then calls
+`claim_deposit(tx_hash)`. Once the transaction's block is finalized, the ledger credits every USDC
+or USDT `Transfer` log in it to that address. The tokens stay at the deposit address.
 
-**Deposit addresses.** Each principal gets one address per chain from the ledger canister's
-threshold ECDSA key, with derivation path `[tag, principal]`: `btc-deposit` gives a P2WPKH address,
-and `eth-deposit` an Ethereum address. Only the ledger canister can sign for them. A deposit
-therefore shows who paid without a memo, and nobody else can claim it, because a claim only looks
-at the caller's own address. Moving funds out of deposit addresses (sweeping, refunds, withdrawals)
-is not built yet.
+**Deposit addresses.** Each principal gets one Ethereum address from the ledger canister's
+threshold ECDSA key, with derivation path `[eth-deposit, principal]`. Only the ledger canister can
+sign for it. A deposit therefore shows who paid without a memo, and nobody else can claim it,
+because a claim only looks at the caller's own address. Moving tokens out of deposit addresses
+(sweeping, refunds, withdrawals) is not built yet.
 
-**Each deposit is credited once.** The ledger records every credited Bitcoin outpoint and every
-credited Ethereum transaction value and log in stable memory. A claim reads the chain first. Then,
-in one message with no await, it skips recorded deposits, credits the rest, and records them, so
-concurrent claims cannot credit a deposit twice. If the credit fails, for example because an asset
-has no rate yet, nothing is recorded and the deposit can be claimed later.
+**Each deposit is credited once.** The ledger records every credited transfer log, by transaction
+hash and log index, in stable memory. A claim reads the chain first. Then, in one message with no
+await, it skips recorded logs, credits the rest, and records them, so concurrent claims cannot
+credit a deposit twice. If the credit fails, for example because the balance would not fit in an
+`i64`, nothing is recorded.
 
-**Bitcoin.** A claim reads UTXOs from the Bitcoin canister with `bitcoin_get_utxos` and a
-`min_confirmations` filter of 1 to 144. Deposits are never swept, so every claim reads all of an
-address's outputs, including those already credited, and its cost grows with the address's
-history.
-
-**Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the configured
-`rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
-`eth_getTransactionReceipt`, and, when the transaction went to the deposit address,
-`eth_getTransactionByHash` for its value. Only a successful transaction in a finalized block counts.
-The finalized height is read before the receipt, so a receipt that passes the check comes from a
-block that can no longer be reorganized away.
-A transform drops the headers and the JSON-RPC envelope, keeps only the result fields the ledger
-reads, and sorts the keys, so every replica hands consensus the same bytes. The finalized block
-changes about every 6.4 minutes, far less often than the latest block, so replicas rarely see
-different ones. The ledger trusts that one endpoint: a dishonest RPC provider could report payments
-that never happened. ETH sent by a contract (an internal transaction) is not seen. Only a
-transaction sent straight to the address counts.
-
-**ICP.** `icrc2_transfer_from` is an unbounded-wait call, so the ledger always learns whether the
-ICP moved. It quotes the credit before the transfer and credits it after.
+**Reading Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the
+configured `rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
+and `eth_getTransactionReceipt`. Only a successful transaction in a finalized block counts. The
+finalized height is read before the receipt, so a receipt that passes the check comes from a block
+that can no longer be reorganized away. A transform drops the headers and the JSON-RPC envelope,
+keeps only the result fields the ledger reads, and sorts the keys, so every replica hands consensus
+the same bytes. The finalized block changes about every 6.4 minutes, far less often than the latest
+block, so replicas rarely see different ones. The ledger trusts that one endpoint: a dishonest RPC
+provider could report payments that never happened. ETH and other tokens sent to a deposit address
+are not credited.
 
 **Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
-`ecdsa_public_key`, for `bitcoin_get_utxos` (about 10 billion cycles), and for four or five HTTPS
-outcalls per Ethereum claim. Anyone can make the ledger spend those cycles. Rate limits or a claim
-fee are follow-up work.
+`ecdsa_public_key` and for three HTTPS outcalls. Anyone can make the ledger spend those cycles.
+Rate limits or a claim fee are follow-up work.
 
 ## Storage
 
@@ -369,9 +353,9 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
   40 billion instruction limit bounds guest work, which is why fuel exists. `run` now runs the guest
   after the ledger call returns, in a response callback, which has its own 40 billion limit.
-- **Payments stay where they land.** Purchased ICP sits in the ledger canister's account, and BTC and
-  Ethereum deposits in addresses only the ledger can spend, but nothing moves them on yet. Rates are
-  set by hand, and the Ethereum RPC endpoint is trusted. Modules, once deployed, are stored for good.
+- **Payments stay where they land.** USDC and USDT sit in deposit addresses only the ledger can
+  spend, but nothing moves them on yet. Both are taken at $1.00, and the Ethereum RPC endpoint is
+  trusted. Modules, once deployed, are stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
@@ -398,20 +382,15 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   and one that stored only some, without replacing the keys it already had.
 - **Ledger tests** cover overdrawing by one charge, overflow, and amount limits as unit tests, and
   on PocketIC who may grant, who may charge, and that balances and granters survive an upgrade.
-  Unit tests also pin deposit addresses to BIP-173 and EIP-55 vectors, purchase rounding, and the
-  outcall transform.
-- **Purchase tests** run the ledger on PocketIC against local chains. Nothing touches mainnet or a
-  public testnet, and no real funds exist anywhere in them.
-  - **ICP is settled** on the ICP ledger canister that PocketIC deploys: the buyer approves, the
-    ledger collects with ICRC-2, and the balances on the ICP ledger move. The bought credits then
-    cannot be charged below zero.
-  - **BTC is settled on regtest.** PocketIC's Bitcoin canister syncs from a local `bitcoind`. The
-    test sends regtest BTC to the deposit address and mines blocks.
-  - **ETH is settled on a devnet.** The test answers the ledger's HTTPS outcalls by forwarding them
-    to a local `anvil` node and sends ETH from anvil's funded account.
-  - **USDC and USDT are stubbed.** Their transfers are real anvil transactions, so the ledger checks
-    real receipts and logs, but the token contracts are mocks that only emit `Transfer` logs and
-    hold no balances.
+  Unit tests also pin deposit addresses to EIP-55 vectors, the 100-microcent stablecoin unit, and
+  the outcall transform.
+- **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
+  touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
+  the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
+  transactions, so the ledger checks real receipts and logs, but the token contracts are mocks that
+  only emit `Transfer` logs and hold no balances. The test also checks that ETH and an unknown token
+  sent to the deposit address are not credited, and that bought credits cannot be charged below
+  zero.
 
-  `scripts/test.sh` downloads `bitcoind` 27.0 and Foundry 1.10.0's `anvil` and checks their SHA-256
-  hashes. Set `BITCOIND_BIN` and `ANVIL_BIN` to use other builds.
+  `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
+  to use another build.

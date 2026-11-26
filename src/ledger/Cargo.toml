@@ -1,7 +1,7 @@
 [package]
 name = "teevm-ledger"
 version = "0.1.0"
-description = "Credit ledger for teeVM: USD balances that controllers grant, users buy, and teeVM charges"
+description = "Credit ledger for teeVM: USD balances that controllers grant, users buy with USDC or USDT, and teeVM charges"
 edition.workspace = true
 license.workspace = true
 
@@ -11,20 +11,16 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 candid = "0.10.41"
 ic-cdk = "0.20.3"
-ic-cdk-bitcoin-canister = "0.2.0"
 ic-cdk-management-canister = "0.3.0"
 ic-stable-structures = "0.7.2"
 teevm-ledger-api = { path = "../ledger-api" }
 
-# Deposit addresses and Ethereum JSON-RPC. Pinned to the RustCrypto generation teeVM uses
+# Ethereum deposit addresses and JSON-RPC. Pinned to the RustCrypto generation teeVM uses
 # (digest 0.10).
-bech32 = "0.11.0"
 hex = "0.4.3"
 k256 = { version = "0.13.4", default-features = false, features = ["arithmetic"] }
-ripemd = "0.1.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-sha2 = "0.10.9"
 sha3 = "0.10.9"
 
 [target.'cfg(target_family = "wasm")'.dependencies]

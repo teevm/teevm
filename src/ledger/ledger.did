@@ -21,7 +21,7 @@ type Error = variant {
   // The account has bought credits but never received a grant, so a charge may not take it
   // below zero, and its balance in microcents is less than the price.
   InsufficientBalance : int;
-  // The ledger does not take this asset yet: it has no rate, or its chain is not configured.
+  // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
   // The payment could not be collected or verified, so nothing was credited.
   PaymentFailed : text;
@@ -30,41 +30,9 @@ type Error = variant {
 };
 type BalanceResult = variant { Ok : int; Err : Error };
 type SetGrantersResult = variant { Ok; Err : Error };
-// What credits can be bought with.
-type Asset = variant {
-  // Ether on Ethereum, in wei.
-  Eth;
-  // The USDC ERC-20 token on Ethereum, in its base unit.
-  Usdc;
-  // The USDT ERC-20 token on Ethereum, in its base unit.
-  Usdt;
-  // Bitcoin, in satoshis.
-  Btc;
-  // ICP on the ICP ledger, in e8s.
-  Icp;
-};
-// What one whole token buys. A purchase credits the paid amount times this rate, rounded down to a
-// whole microcent.
-type Rate = record { asset : Asset; microcents_per_token : nat };
-type SetRatesResult = variant { Ok; Err : Error };
-// Where the ledger looks for payments. A chain left out takes no payments.
-type PaymentConfig = record {
-  icp : opt IcpPayments;
-  bitcoin : opt BitcoinPayments;
-  ethereum : opt EthereumPayments;
-};
-type IcpPayments = record {
-  // The ICP ledger, which must support ICRC-2.
-  ledger : principal;
-};
-type BitcoinNetwork = variant { Mainnet; Testnet; Regtest };
-type BitcoinPayments = record {
-  network : BitcoinNetwork;
-  // Threshold ECDSA key that controls the deposit addresses.
-  ecdsa_key_name : text;
-  // Confirmations a deposit needs before it is credited, from 1 to 144.
-  min_confirmations : nat32;
-};
+// Where the ledger looks for payments. Left out, it takes none.
+type PaymentConfig = record { ethereum : opt EthereumPayments };
+// USDC and USDT on an Ethereum chain.
 type EthereumPayments = record {
   // JSON-RPC endpoint. The ledger trusts what it reports about the chain.
   rpc_url : text;
@@ -76,15 +44,10 @@ type EthereumPayments = record {
   usdt_contract : text;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
-// The caller's deposit address on a chain.
+// The caller's Ethereum deposit address.
 type DepositAddressResult = variant { Ok : text; Err : Error };
-type BuyWithIcpRequest = record {
-  // e8s taken from the caller with ICRC-2 `transfer_from`. The caller must first approve the
-  // ledger canister for this amount plus the ICP ledger fee.
-  amount : nat;
-};
-type ClaimEthRequest = record {
-  // A finalized transaction that sends ETH, USDC, or USDT to the caller's deposit address.
+type ClaimDepositRequest = record {
+  // A finalized Ethereum transaction that sends USDC or USDT to the caller's deposit address.
   tx_hash : text;
 };
 type Purchase = record {
@@ -96,21 +59,15 @@ type Purchase = record {
 type PurchaseResult = variant { Ok : Purchase; Err : Error };
 service : {
   balance_of : (principal) -> (opt int) query;
-  btc_deposit_address : () -> (DepositAddressResult);
-  buy_with_icp : (BuyWithIcpRequest) -> (PurchaseResult);
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
   // check before any of them debits.
   charge : (ChargeRequest) -> (BalanceResult);
-  claim_btc : () -> (PurchaseResult);
-  claim_eth : (ClaimEthRequest) -> (PurchaseResult);
-  eth_deposit_address : () -> (DepositAddressResult);
+  claim_deposit : (ClaimDepositRequest) -> (PurchaseResult);
+  deposit_address : () -> (DepositAddressResult);
   grant : (GrantRequest) -> (BalanceResult);
   granters : () -> (vec principal) query;
   payment_config : () -> (PaymentConfig) query;
-  rates : () -> (vec Rate) query;
   // Replaces the granters.
   set_granters : (vec principal) -> (SetGrantersResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
-  // Replaces every rate. An asset left out cannot be bought.
-  set_rates : (vec Rate) -> (SetRatesResult);
 }

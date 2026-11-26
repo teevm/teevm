@@ -53,16 +53,10 @@ signature that proves knowledge of the preimage without revealing it.
 
 Credits are USD balances kept by a separate ledger canister, one per principal, counted in
 microcents (10⁸ is $1.00). You buy them, or a controller of the ledger, or a granter a controller
-assigns with `set_granters`, grants them. To buy:
-
-- **ICP:** approve the ledger canister on the ICP ledger, then call `buy_with_icp`.
-- **BTC:** send to your address from `btc_deposit_address`, then call `claim_btc` once it is
-  confirmed.
-- **ETH, USDC, or USDT on Ethereum:** send to your address from `eth_deposit_address`, then call
-  `claim_eth` with the transaction hash once its block is finalized.
-
-The ledger converts at USD rates its controllers set (`rates` lists them) and credits each deposit
-once. teeVM charges each call once, after checking the request and before doing the work:
+assigns with `set_granters`, grants them. To buy, send USDC or USDT on Ethereum to your address from
+`deposit_address`, then call `claim_deposit` with the transaction hash once its block is finalized.
+Each base unit of either token is a microdollar and buys exactly 100 microcents, and each deposit is
+credited once. teeVM charges each call once, after checking the request and before doing the work:
 
 | Method | Price until a controller changes it with `set_prices` |
 | --- | --- |
@@ -107,5 +101,5 @@ icp deploy -e production          # mainnet, with the production vetKD key
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
   including platform limits for vetKeys and Falcon.
 
-This is a first iteration. Rates are set by hand, purchased funds are not moved on yet, and modules
-cannot be removed. See the limits in IMPLEMENTATION.md before relying on it.
+This is a first iteration. USDC and USDT are taken at $1.00, purchased tokens are not moved on yet,
+and modules cannot be removed. See the limits in IMPLEMENTATION.md before relying on it.
