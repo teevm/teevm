@@ -15,8 +15,8 @@ type Error = variant {
   InvalidArgument : text;
   // The account has never received credits.
   NoAccount;
-  // The balance, in microcents, is below zero. The account cannot be charged until a grant
-  // covers the debt.
+  // The balance, in microcents, is below zero. The account cannot be charged until new credits
+  // cover the debt.
   BalanceBelowZero : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
@@ -43,7 +43,8 @@ type EthereumPayments = record {
   // ERC-20 contract addresses, as 0x-prefixed hex.
   usdc_contract : text;
   usdt_contract : text;
-  // The first block a claim looks for deposits in.
+  // The first block a claim looks for deposits in. A new config makes every account's next claim
+  // start here again.
   start_block : nat64;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
@@ -89,7 +90,8 @@ service : {
   // check before any of them debits.
   charge : (ChargeRequest) -> (BalanceResult);
   // Credits every finalized USDC and USDT deposit to the caller's address that was not credited
-  // before, if together they reach the minimum purchase.
+  // before, if together they reach the minimum purchase. A block whose transfers to the address
+  // are too large for one HTTPS outcall reply is skipped.
   claim_deposits : () -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   grant : (GrantRequest) -> (BalanceResult);

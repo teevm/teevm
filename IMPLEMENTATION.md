@@ -293,25 +293,37 @@ await, it skips recorded logs, credits the rest, and records them, so concurrent
 credit a deposit twice. If the credit fails, for example because the sum is below the minimum or
 the balance would not fit in an `i64`, nothing is recorded. After a claim that credited everything
 it found, or found nothing left to credit, the ledger remembers the next block for that account,
-and the account's next claim starts there instead of at the configured `start_block`.
+and the account's next claim starts there instead of at the configured `start_block`. Those block
+numbers belong to one chain, contracts, and key, so `set_payment_config` with a different config
+forgets them all, and every account scans again from the new `start_block`. A claim that started
+under the old config is refused before it credits anything.
 
 **Reading Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the
 configured `rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
 then `eth_getLogs` for USDC and USDT `Transfer` logs whose recipient is the deposit address, from the
 account's first unscanned block up to that finalized height, 10,000 blocks per call. Every block
 read is at or below a finalized height read first, so no log can be reorganized away, and only
-successful transactions leave logs. A transform drops the headers and the JSON-RPC envelope,
-keeps only the result fields the ledger reads, and sorts the keys, so every replica hands consensus
-the same bytes. The finalized block changes about every 6.4 minutes, far less often than the latest
+successful transactions leave logs. A transform drops the headers and the JSON-RPC envelope, keeps
+only the result fields the ledger reads, and sorts the keys, so every replica hands consensus the
+same bytes. The finalized block changes about every 6.4 minutes, far less often than the latest
 block, so replicas rarely see different ones. The ledger trusts that one endpoint: a dishonest RPC
 provider could report payments that never happened. ETH and other tokens sent to a deposit address
 are not credited.
 
+**Oversized replies.** An outcall reply may be at most 1,000,000 bytes, about 1,600 transfer logs.
+Anyone can send a deposit address that many tiny transfers, and a claim that kept retrying the
+same window would then fail for that account forever. So when the IC rejects a reply as too large,
+the claim halves its window and tries again, and it doubles the window back after each reply that
+fits. A single block whose transfers to the address still do not fit is skipped and written to the
+canister log; its tokens stay at the deposit address, where a controller can withdraw them and
+grant the credits by hand. The ckETH minter also halves oversized `eth_getLogs` ranges and skips
+a single block that does not fit.
+
 **Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
-`ecdsa_public_key`, two HTTPS outcalls, and one `eth_getLogs` outcall per 10,000 blocks it scans.
-An account's first claim scans from `start_block`, and a refused claim scans the same blocks again
-next time. Anyone can make the ledger spend those cycles. Rate limits or a claim fee are follow-up
-work.
+`ecdsa_public_key`, two HTTPS outcalls, and one `eth_getLogs` outcall per 10,000 blocks it scans,
+plus about 30 more for each block flooded past the reply limit. An account's first claim scans from
+`start_block`, and a refused claim scans the same blocks again next time. Anyone can make the ledger
+spend those cycles. Rate limits or a claim fee are follow-up work.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
 deposit address to empty, the token, an amount in base units, the receiving Ethereum address,
@@ -414,17 +426,22 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
   transactions, so the ledger checks real logs, but the token contracts are mocks that only emit
-  `Transfer` logs and hold no balances. The purchase test refuses a $6 claim, then credits it with
-  a later USDT deposit in one claim, and leaves an unfinalized deposit for the next claim. It sums
+  `Transfer` logs and hold no balances. The purchase test refuses a $6 claim, then credits it with a
+  later USDT deposit in one claim, and leaves an unfinalized deposit for the next claim. It sums
   deposits more than 10,000 blocks apart, checks that ETH and an unknown token sent to the deposit
-  address are not credited, and that bought credits may be charged below zero once. The withdrawal
-  test has a controller withdraw USDC and then USDT from a deposit address
-  funded with ETH, and checks on anvil that both are mined EIP-1559 transactions from that address,
-  with nonces 0 and 1, emitting the expected `Transfer`. It retries the first withdrawal with its
-  nonce and checks that it fails and that the address sent only two transactions. It also checks
-  that other callers are refused, that an address without ETH for gas fails, and that bad requests
-  are refused before anything is signed. Because the mock tokens hold no balances, the test shows
-  that the ledger signs and sends correct transfers, not that a real token's balance moves.
+  address are not credited, and that bought credits may be charged below zero once. The test's
+  outcall proxy rejects a reply over `max_response_bytes` as the IC does, and a flood test sends a
+  deposit address blocks of 1,000 and 2,000 one-unit transfers: one claim reads the 1,000-transfer
+  blocks through narrower windows, skips the 2,000-transfer block, and a later claim still credits a
+  new deposit. Another test configures the wrong USDC contract, claims nothing, and then finds the
+  deposit after the controller corrects the config. The withdrawal test has a controller withdraw
+  USDC and then USDT from a deposit address funded with ETH, and checks on anvil that both are mined
+  EIP-1559 transactions from that address, with nonces 0 and 1, emitting the expected `Transfer`. It
+  retries the first withdrawal with its nonce and checks that it fails and that the address sent
+  only two transactions. It also checks that other callers are refused, that an address without ETH
+  for gas fails, and that bad requests are refused before anything is signed. Because the mock
+  tokens hold no balances, the test shows that the ledger signs and sends correct transfers, not
+  that a real token's balance moves.
 
   `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
   to use another build.

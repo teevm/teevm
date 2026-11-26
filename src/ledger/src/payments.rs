@@ -81,7 +81,15 @@ pub fn set_config(config: PaymentConfig) -> Result<(), Error> {
         crate::ethereum::parse_address(&ethereum.usdc_contract)?;
         crate::ethereum::parse_address(&ethereum.usdt_contract)?;
     }
-    CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig(config)));
+    let config = StoredConfig(config);
+    CONFIG.with_borrow_mut(|stored| {
+        // Scan progress counts blocks of one chain, for one set of contracts and deposit
+        // addresses, so under a new config every account scans again from its `start_block`.
+        if *stored.get() != config {
+            SCANNED.with_borrow_mut(StableBTreeMap::clear_new);
+        }
+        stored.set(config);
+    });
     Ok(())
 }
 
@@ -181,7 +189,7 @@ pub async fn sign_with_deposit_key(
 
 #[cfg(test)]
 mod tests {
-    use teevm_ledger_api::DOLLAR;
+    use teevm_ledger_api::{DOLLAR, EthereumPayments};
 
     use super::*;
 
@@ -238,6 +246,29 @@ mod tests {
         assert_eq!(scan_start(carol, 70), 70, "never before the configured start block");
         credit_deposits(carol, &keys[..0], 0, 55).unwrap_err();
         assert_eq!(scan_start(carol, 7), 60, "the scan never moves back");
+    }
+
+    #[test]
+    fn a_new_payment_config_scans_again_from_its_start_block() {
+        let dave = Principal::self_authenticating([12]);
+        let payments = |start_block| PaymentConfig {
+            ethereum: Some(EthereumPayments {
+                rpc_url: "https://example.com".to_string(),
+                chain_id: 1,
+                ecdsa_key_name: "key".to_string(),
+                usdc_contract: format!("0x{}", "11".repeat(20)),
+                usdt_contract: format!("0x{}", "22".repeat(20)),
+                start_block,
+            }),
+        };
+        set_config(payments(10)).unwrap();
+        credit_deposits(dave, &[], 0, 40).unwrap_err();
+        assert_eq!(scan_start(dave, 10), 40);
+
+        set_config(payments(10)).unwrap();
+        assert_eq!(scan_start(dave, 10), 40, "the same config keeps the progress");
+        set_config(payments(5)).unwrap();
+        assert_eq!(scan_start(dave, 5), 5);
     }
 
     #[test]

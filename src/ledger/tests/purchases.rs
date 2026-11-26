@@ -19,7 +19,7 @@ use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_ar
 use common::{ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
-    common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
+    common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
     query_candid, query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
@@ -48,6 +48,8 @@ const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// PUSH1 1 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 /// ```
 const MOCK_TOKEN_CODE: &str = "0x602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005260206000f3";
+/// The `SYS_FATAL` reject code, which the IC gives an outcall whose reply is too large.
+const SYS_FATAL: u64 = 1;
 
 fn purchase(credited: u64, balance: u64) -> PurchaseResult {
     Ok(Purchase {
@@ -122,8 +124,18 @@ impl Ledger {
             .0
     }
 
+    fn deposit_address(&self, account: Principal) -> String {
+        let address: DepositAddressResult = self.call(account, "deposit_address", ());
+        address.unwrap()
+    }
+
+    fn claim(&self, account: Principal) -> PurchaseResult {
+        self.call_answering_outcalls(account, "claim_deposits", ())
+    }
+
     /// Makes an update call and answers each HTTPS outcall it makes by forwarding the request to
-    /// the URL it names, which is the local anvil node.
+    /// the URL it names, which is the local anvil node. Like the IC's outcall adapter, it rejects a
+    /// reply larger than the request's `max_response_bytes`.
     fn call_answering_outcalls<R: CandidType + for<'de> Deserialize<'de>>(
         &self,
         sender: Principal,
@@ -149,14 +161,23 @@ impl Ledger {
                     .unwrap();
                 let status = response.status().as_u16();
                 let body = response.bytes().unwrap().to_vec();
-                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
-                    subnet_id: request.subnet_id,
-                    request_id: request.request_id,
-                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                let response = match request.max_response_bytes {
+                    Some(limit) if body.len() as u64 > limit => {
+                        CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+                            reject_code: SYS_FATAL,
+                            message: format!("Http body exceeds size limit of {limit} bytes."),
+                        })
+                    }
+                    _ => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
                         status,
                         headers: Vec::new(),
                         body,
                     }),
+                };
+                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                    subnet_id: request.subnet_id,
+                    request_id: request.request_id,
+                    response,
                     additional_responses: Vec::new(),
                 });
             }
@@ -252,8 +273,35 @@ impl Anvil {
     }
 
     fn send_tokens(&self, token: &str, to: &str, amount: u64) -> String {
-        let data = format!("0xa9059cbb{:0>64}{amount:064x}", to.trim_start_matches("0x"));
-        self.send(json!({ "to": token, "data": data }))
+        self.send(json!({ "to": token, "data": transfer_data(to, amount) }))
+    }
+
+    /// Sends `count` transfers of one base unit of `token` to `to`, all mined in one block.
+    fn flood(&self, token: &str, to: &str, count: usize) {
+        self.rpc("evm_setBlockGasLimit", json!(["0x5f5e100"])).unwrap();
+        self.rpc("evm_setAutomine", json!([false])).unwrap();
+        let transfer = json!({ "from": ANVIL_ACCOUNT, "to": token, "data": transfer_data(to, 1) });
+        let batch: Vec<Value> = (0..count)
+            .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "eth_sendTransaction", "params": [transfer] }))
+            .collect();
+        let replies: Value = reqwest::blocking::Client::new()
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .body(Value::from(batch).to_string())
+            .send()
+            .and_then(|response| response.bytes())
+            .map(|body| serde_json::from_slice(&body).unwrap())
+            .unwrap();
+        let replies = replies.as_array().unwrap();
+        assert!(
+            replies.iter().all(|reply| reply["error"].is_null()),
+            "{:?}",
+            replies.first()
+        );
+        self.rpc("evm_mine", json!([])).unwrap();
+        self.rpc("evm_setAutomine", json!([true])).unwrap();
+        let block = self.rpc("eth_getBlockByNumber", json!(["latest", false])).unwrap();
+        assert_eq!(block["transactions"].as_array().unwrap().len(), count);
     }
 
     fn mine(&self, blocks: u64) {
@@ -298,23 +346,13 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
 
 #[test]
 fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
-    let anvil = Anvil::start();
-    let pic = PocketIcBuilder::new()
-        .with_test_threshold_keys_subnet()
-        .with_application_subnet()
-        .build();
-    let ledger = Ledger::install(pic);
-    ledger.configure(ethereum_payments(&anvil.url));
+    let (anvil, ledger) = ledger_on_devnet();
     let (alice, bob) = (principal(1), principal(2));
-    let address = |account| -> String {
-        let address: DepositAddressResult = ledger.call(account, "deposit_address", ());
-        address.unwrap()
-    };
-    let deposit = address(alice);
+    let deposit = ledger.deposit_address(alice);
     assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
-    assert_eq!(address(alice), deposit);
-    assert_ne!(address(bob), deposit);
-    let claim = |account| -> PurchaseResult { ledger.call_answering_outcalls(account, "claim_deposits", ()) };
+    assert_eq!(ledger.deposit_address(alice), deposit);
+    assert_ne!(ledger.deposit_address(bob), deposit);
+    let claim = |account| ledger.claim(account);
 
     assert_eq!(claim(alice), Err(Error::NothingToClaim));
     anvil.send_tokens(USDC, &deposit, 6_000_000);
@@ -368,13 +406,64 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(-49_999_900))));
 }
 
-/// The log topic that holds `address` as an indexed event argument.
-fn address_topic(address: &str) -> String {
-    format!("0x{:0>64}", address.trim_start_matches("0x").to_lowercase())
+#[test]
+fn a_flood_of_tiny_transfers_cannot_block_claims() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let deposit = ledger.deposit_address(alice);
+
+    // Each transfer log takes about 630 bytes of an eth_getLogs reply, and a reply may take
+    // 1,000,000: 1,000 transfers fit, 2,000 do not.
+    anvil.flood(USDC, &deposit, 1_000);
+    anvil.flood(USDT, &deposit, 1_000);
+    anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.flood(USDC, &deposit, 2_000);
+    anvil.send_tokens(USDT, &deposit, 1_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice),
+        purchase(11 * DOLLAR + 2_000 * 100, 11 * DOLLAR + 2_000 * 100),
+        "the claim narrows its window to read the 1,000-transfer blocks and skips the 2,000-transfer block"
+    );
+
+    anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice),
+        purchase(10 * DOLLAR, 21 * DOLLAR + 2_000 * 100),
+        "later deposits are still claimed"
+    );
 }
 
 #[test]
-fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
+fn a_corrected_payment_config_finds_deposits_the_old_one_missed() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let mut wrong = ethereum_payments(&anvil.url);
+    if let Some(ethereum) = &mut wrong.ethereum {
+        ethereum.usdc_contract = UNKNOWN_TOKEN.to_string();
+    }
+    ledger.configure(wrong);
+    let deposit = ledger.deposit_address(alice);
+    anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice),
+        Err(Error::NothingToClaim),
+        "the config names the wrong USDC contract"
+    );
+
+    ledger.configure(ethereum_payments(&anvil.url));
+    assert_eq!(ledger.claim(alice), purchase(10 * DOLLAR, 10 * DOLLAR));
+}
+
+/// Calldata of `transfer(to, amount)`.
+fn transfer_data(to: &str, amount: u64) -> String {
+    format!("0xa9059cbb{:0>64}{amount:064x}", to.trim_start_matches("0x"))
+}
+
+/// A ledger on a PocketIC with threshold ECDSA keys, taking payments on a fresh anvil devnet.
+fn ledger_on_devnet() -> (Anvil, Ledger) {
     let anvil = Anvil::start();
     let pic = PocketIcBuilder::new()
         .with_test_threshold_keys_subnet()
@@ -382,9 +471,19 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         .build();
     let ledger = Ledger::install(pic);
     ledger.configure(ethereum_payments(&anvil.url));
+    (anvil, ledger)
+}
+
+/// The log topic that holds `address` as an indexed event argument.
+fn address_topic(address: &str) -> String {
+    format!("0x{:0>64}", address.trim_start_matches("0x").to_lowercase())
+}
+
+#[test]
+fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
+    let (anvil, ledger) = ledger_on_devnet();
     let (alice, bob) = (principal(1), principal(2));
-    let deposit: DepositAddressResult = ledger.call(alice, "deposit_address", ());
-    let deposit = deposit.unwrap();
+    let deposit = ledger.deposit_address(alice);
     anvil.send_tokens(USDC, &deposit, 25_000_000);
     anvil.send_tokens(USDT, &deposit, 4_500_000);
     // 1 ETH, which the deposit address spends on gas.

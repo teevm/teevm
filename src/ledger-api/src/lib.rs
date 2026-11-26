@@ -40,8 +40,8 @@ pub enum Error {
     InvalidArgument(String),
     /// The account has never received credits.
     NoAccount,
-    /// The balance, in microcents, is below zero. The account cannot be charged until a grant
-    /// covers the debt.
+    /// The balance, in microcents, is below zero. The account cannot be charged until new credits
+    /// cover the debt.
     BalanceBelowZero(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
@@ -77,7 +77,8 @@ pub struct EthereumPayments {
     /// ERC-20 contract addresses, as 0x-prefixed hex.
     pub usdc_contract: String,
     pub usdt_contract: String,
-    /// The first block a claim looks for deposits in.
+    /// The first block a claim looks for deposits in. A new config makes every account's next
+    /// claim start here again.
     pub start_block: u64,
 }
 
