@@ -241,9 +241,9 @@ which checks the balance and debits it in the same message. The ledger refuses t
 caller has no account or a balance below zero. Otherwise it subtracts the whole price, even if that
 leaves the balance below zero.
 
-A run's price is known only after the guest ran, so `run` makes two ledger calls. Before the guest
-starts, it reads the caller's balance with `balance_of` and stops, free, with `NoCreditAccount` or
-`BalanceBelowZero` if the ledger would refuse the charge. After the guest, it calls `charge` once
+A run's price is known only after the guest ran, so after the opening balance read it reads the
+balance once more, while the caller's other paid calls are refused, and stops if it is no longer
+above zero. After the guest, it calls `charge` once
 for the fuel burned. A debit that left the work done but unpaid would be free work, so nothing may
 change the balance in between: while a run waits between its check and its debit, teeVM refuses
 every other paid call from the same caller with `PaidCallInProgress`, and a run does not start
@@ -251,9 +251,11 @@ while one of the caller's one-step charges is waiting on the ledger. One-step ch
 each other, and other callers are not held up. teeVM keeps this in heap memory; a call that traps
 in a callback releases it during cleanup.
 
-Either way, the balance drops below zero by at most one call's price, and every later call is
-refused until new credits cover the debt. A balance of exactly zero is not below zero, so it still
-pays for one call. The rule is the same for granted and bought credits. A purchase is at least $10,
+A paid call reads `balance_of` once before it starts. The read does not charge. The call continues
+only when that balance is above zero. Zero and a balance below zero both return `BalanceBelowZero`
+and do no work. A call that does start can still be charged for more than its balance, so the
+balance drops below zero by at most one call's price. Every later call is refused until new credits
+cover the debt. The rule is the same for granted and bought credits. A purchase is at least $10,
 so an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
 
 **Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
@@ -267,10 +269,10 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, no account, balance below zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
+| `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
-| `run` | anonymous caller, bad arguments, module not deployed, key not ready, input that does not decrypt, no account or a balance below zero, a module that no longer compiles | the guest run, debited after it, and the signature |
+| `run` | anonymous caller, balance not above zero, bad arguments, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and the signature |
 
 Any paid call is also refused for free with `PaidCallInProgress` while its caller has a run waiting
 on the ledger.
@@ -435,7 +437,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
   being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
-  overlapping paid calls, free failures before the charge, an invalid module charged the deploy fee
+  overlapping paid calls, a zero balance that does not start a call, free failures before the charge,
+  an invalid module charged the deploy fee
   once and not stored, charged guest failures after the run, prices that stay the compiled constants
   across an upgrade, with no method that changes them, calls that do nothing when the ledger cannot
   charge, and a run whose debit fails returning no result. The other tests cover deploy returning a

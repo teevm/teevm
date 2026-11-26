@@ -1023,7 +1023,7 @@ fn a_call_may_take_the_balance_below_zero_once() {
     );
 
     let below_zero = Error::BalanceBelowZero(Int::from(debt));
-    assert_eq!(teevm.run_as(alice, request), Err(below_zero.clone()));
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(below_zero.clone()));
     assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(below_zero.clone()));
     assert_eq!(
         teevm.public_key_as(alice, &vk, SignatureAlgorithm::Ed25519),
@@ -1038,18 +1038,20 @@ fn a_call_may_take_the_balance_below_zero_once() {
     );
     assert_eq!(teevm.credits(alice), Some(debt), "refused calls are not charged");
 
-    // Repaying exactly the debt leaves zero, which is not below zero.
+    // Repaying exactly the debt leaves zero. Zero does not start a call and is not charged.
     teevm.grant(alice, u64::try_from(-debt).unwrap()).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
-    teevm.prepare_as(alice, &vk, &nonce).unwrap();
-    assert_eq!(teevm.credits(alice), Some(-cents(1)));
+    let at_zero = Error::BalanceBelowZero(Int::from(0));
+    assert_eq!(teevm.run_as(alice, request), Err(at_zero.clone()));
+    assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(at_zero.clone()));
     assert_eq!(
         teevm.prepare_as(alice, &vk, &nonce),
         Err(PrepareError {
-            error: Error::BalanceBelowZero(Int::from(-cents(1))),
+            error: at_zero,
             encryption_key: None
         })
     );
+    assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
 }
 
 #[test]

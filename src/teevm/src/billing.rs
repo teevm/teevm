@@ -6,11 +6,12 @@
 //! together. `run` asks the ledger for the balance before the guest starts and debits once after
 //! it, for the fuel it burned. No charge is refunded.
 //!
-//! The ledger refuses an account it does not know or whose balance is already below zero, and
-//! otherwise takes the whole amount, even if that leaves the balance below zero. A run's debit must
-//! not be refused that way after the work is done, so while a run waits between its check and its
-//! debit, every other paid call from the same caller is refused. One-step charges may overlap each
-//! other.
+//! A paid call reads the balance once before it starts and continues only when that balance is above
+//! zero. That read does not charge. The later `charge` still debits, refuses a balance already below
+//! zero, and otherwise takes the whole amount, even if that leaves the balance below zero. A run's
+//! debit must not be refused that way after the work is done, so while a run waits between its check
+//! and its debit, every other paid call from the same caller is refused. One-step charges may
+//! overlap each other.
 
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -78,12 +79,18 @@ impl Drop for InFlightGuard {
 }
 
 /// The caller of a paid method. The anonymous principal is shared by everyone, so it has no account.
-pub fn paying_caller() -> Result<Principal, Error> {
+/// Otherwise this reads the ledger balance once and refuses unless it is above zero. The read does
+/// not charge.
+pub async fn paying_caller() -> Result<Principal, Error> {
     let caller = ic_cdk::api::msg_caller();
     if caller == Principal::anonymous() {
         return Err(Error::Unauthorized(
             "paid methods need an authenticated caller".to_string(),
         ));
+    }
+    let balance = call_ledger("balance_of", caller).await?;
+    if balance <= 0 {
+        return Err(Error::BalanceBelowZero(balance));
     }
     Ok(caller)
 }
@@ -102,7 +109,9 @@ pub struct AdmittedRun(InFlightGuard);
 pub async fn admit_run(account: Principal) -> Result<AdmittedRun, Error> {
     let in_flight = InFlightGuard::run(account)?;
     let balance = call_ledger("balance_of", account).await?;
-    if balance < 0 {
+    // The caller was above zero when the call started. It must still be above zero here, under the
+    // lock, or the guest would start from nothing.
+    if balance <= 0 {
         return Err(Error::BalanceBelowZero(balance));
     }
     Ok(AdmittedRun(in_flight))

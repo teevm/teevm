@@ -72,7 +72,8 @@ burned:
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
 and to nobody else, because a run's charge reveals how much fuel your guest burned. One call may
-take your balance below zero; after that, every call is refused until new credits cover the debt. A
+take your balance below zero. A balance of zero or less does not start a call and is not charged.
+After a call goes below zero, every later call is refused until new credits cover the debt. A
 request that fails its checks, such as an input that does not decrypt, is not charged. A module that
 does not validate is charged the deploy fee and is not stored. A guest that fails after it started
 is charged for the fuel it burned, all 300 million if it runs out. While a run waits on the ledger,
