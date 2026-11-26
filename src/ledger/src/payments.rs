@@ -7,12 +7,13 @@ use ic_cdk_management_canister::{
     EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, SignWithEcdsaArgs, ecdsa_public_key, sign_with_ecdsa,
 };
 use ic_stable_structures::{Cell, StableBTreeMap, Storable, memory_manager::MemoryId, storable::Bound};
-use teevm_ledger_api::{Error, MICRODOLLAR, PaymentConfig, Purchase, PurchaseResult};
+use teevm_ledger_api::{Error, MICRODOLLAR, MINIMUM_PURCHASE, PaymentConfig, Purchase, PurchaseResult};
 
 use crate::{Memory, memory};
 
 const CONFIG_MEMORY: MemoryId = MemoryId::new(2);
 const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(3);
+const SCANNED_MEMORY: MemoryId = MemoryId::new(4);
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct StoredConfig(PaymentConfig);
@@ -50,6 +51,25 @@ thread_local! {
     /// Every deposit credited so far. A deposit is credited at most once.
     static CREDITED_DEPOSITS: RefCell<StableBTreeMap<DepositKey, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CREDITED_DEPOSITS_MEMORY)));
+
+    /// Per account, the first block whose deposits are not all credited yet.
+    static SCANNED: RefCell<StableBTreeMap<Principal, u64, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(SCANNED_MEMORY)));
+}
+
+/// The first block a claim by `account` has to look at.
+pub fn scan_start(account: Principal, start_block: u64) -> u64 {
+    SCANNED
+        .with_borrow(|scanned| scanned.get(&account))
+        .map_or(start_block, |next| next.max(start_block))
+}
+
+fn advance_scan(account: Principal, next_block: u64) {
+    SCANNED.with_borrow_mut(|scanned| {
+        if scanned.get(&account).is_none_or(|next| next < next_block) {
+            scanned.insert(account, next_block);
+        }
+    });
 }
 
 pub fn config() -> PaymentConfig {
@@ -76,11 +96,16 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-/// Credits `account` for `deposits`, which together buy `credited` microcents, and records each
-/// one so it is never credited again. Records nothing if the credit fails.
-pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
+/// Credits `account` for `deposits`, every uncredited deposit before block `next_block`, which
+/// together buy `credited` microcents. Records each one so it is never credited again, and skips
+/// those blocks in later claims. Records nothing if the credit fails or is below the minimum.
+pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128, next_block: u64) -> PurchaseResult {
     if credited == 0 {
+        advance_scan(account, next_block);
         return Err(Error::NothingToClaim);
+    }
+    if credited < u128::from(MINIMUM_PURCHASE) {
+        return Err(Error::PurchaseTooSmall(credited.into()));
     }
     let amount = i64::try_from(credited).map_err(|_| {
         Error::InvalidArgument(format!(
@@ -93,6 +118,7 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
             stored.insert(*deposit, ());
         }
     });
+    advance_scan(account, next_block);
     Ok(Purchase {
         credited: credited.into(),
         balance,
@@ -179,10 +205,39 @@ mod tests {
         assert_ne!(keys[0], keys[2]);
 
         let alice = Principal::self_authenticating([9]);
-        assert_eq!(credit_deposits(alice, &keys[..2], 0), Err(Error::NothingToClaim));
-        assert!(!is_credited(&keys[0]));
-        credit_deposits(alice, &keys[..2], 5).unwrap();
+        let minimum = u128::from(MINIMUM_PURCHASE);
+        credit_deposits(alice, &keys[..2], minimum, 10).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
+    }
+
+    #[test]
+    fn a_claim_credits_at_least_the_minimum_purchase_or_nothing() {
+        let carol = Principal::self_authenticating([11]);
+        let keys = [deposit_key(&[5; 32], 0), deposit_key(&[5; 32], 1)];
+        let minimum = u128::from(MINIMUM_PURCHASE);
+        assert_eq!(MINIMUM_PURCHASE, 10 * DOLLAR);
+
+        assert_eq!(
+            credit_deposits(carol, &keys, minimum - 1, 50),
+            Err(Error::PurchaseTooSmall((minimum - 1).into()))
+        );
+        assert!(!is_credited(&keys[0]), "a refused claim records nothing");
+        assert_eq!(scan_start(carol, 7), 7, "and keeps its blocks for the next claim");
+
+        assert_eq!(credit_deposits(carol, &keys[..0], 0, 40), Err(Error::NothingToClaim));
+        assert_eq!(
+            scan_start(carol, 7),
+            40,
+            "blocks with nothing uncredited are skipped next time"
+        );
+
+        let purchase = credit_deposits(carol, &keys, minimum, 60).unwrap();
+        assert_eq!(purchase.credited, minimum);
+        assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
+        assert_eq!(scan_start(carol, 7), 60);
+        assert_eq!(scan_start(carol, 70), 70, "never before the configured start block");
+        credit_deposits(carol, &keys[..0], 0, 55).unwrap_err();
+        assert_eq!(scan_start(carol, 7), 60, "the scan never moves back");
     }
 
     #[test]
@@ -191,15 +246,15 @@ mod tests {
         let key = deposit_key(&[8; 32], 0);
 
         assert!(matches!(
-            credit_deposits(bob, &[key], i64::MAX as u128 + 1),
+            credit_deposits(bob, &[key], i64::MAX as u128 + 1, 1),
             Err(Error::InvalidArgument(_))
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_deposits(bob, &[deposit_key(&[8; 32], 1)], 1).unwrap();
+        credit_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), 1).unwrap();
         assert!(
             matches!(
-                credit_deposits(bob, &[key], i64::MAX as u128),
+                credit_deposits(bob, &[key], i64::MAX as u128, 1),
                 Err(Error::InvalidArgument(_))
             ),
             "the balance after the credit must fit too"

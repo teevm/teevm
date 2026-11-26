@@ -15,9 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use candid::{
-    CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one, utils::ArgumentEncoder,
-};
+use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
 use common::{ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
@@ -26,9 +24,8 @@ use pocket_ic::{
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ClaimDepositRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments,
-    PaymentConfig, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest,
-    WithdrawResult,
+    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, PaymentConfig, Purchase,
+    PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -67,6 +64,7 @@ fn ethereum_payments(rpc_url: &str) -> PaymentConfig {
             ecdsa_key_name: ECDSA_KEY.to_string(),
             usdc_contract: USDC.to_string(),
             usdt_contract: USDT.to_string(),
+            start_block: 0,
         }),
     }
 }
@@ -130,11 +128,11 @@ impl Ledger {
         &self,
         sender: Principal,
         method: &str,
-        arg: impl CandidType,
+        args: impl ArgumentEncoder,
     ) -> R {
         let message = self
             .pic
-            .submit_call(self.id, sender, method, encode_one(arg).unwrap())
+            .submit_call(self.id, sender, method, encode_args(args).unwrap())
             .unwrap();
         let client = reqwest::blocking::Client::new();
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -258,9 +256,13 @@ impl Anvil {
         self.send(json!({ "to": token, "data": data }))
     }
 
+    fn mine(&self, blocks: u64) {
+        self.rpc("anvil_mine", json!([format!("{blocks:#x}")])).unwrap();
+    }
+
     /// anvil's finalized block trails its head by 64 blocks.
     fn finalize(&self) {
-        self.rpc("anvil_mine", json!(["0x40"])).unwrap();
+        self.mine(64);
     }
 }
 
@@ -277,13 +279,7 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     assert!(matches!(address, Err(Error::Unauthorized(_))));
     let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
     assert!(matches!(address, Err(Error::NotAccepted(_))));
-    let claim: PurchaseResult = ledger.call(
-        alice,
-        "claim_deposit",
-        (ClaimDepositRequest {
-            tx_hash: format!("0x{}", "ab".repeat(32)),
-        },),
-    );
+    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", ());
     assert!(matches!(claim, Err(Error::NotAccepted(_))));
 
     let mut bad_contract = payments.clone();
@@ -318,61 +314,46 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
     assert_eq!(address(alice), deposit);
     assert_ne!(address(bob), deposit);
-    let claim = |account, tx_hash: &str| -> PurchaseResult {
-        ledger.call_answering_outcalls(
-            account,
-            "claim_deposit",
-            ClaimDepositRequest {
-                tx_hash: tx_hash.to_string(),
-            },
-        )
-    };
+    let claim = |account| -> PurchaseResult { ledger.call_answering_outcalls(account, "claim_deposits", ()) };
 
-    let usdc = anvil.send_tokens(USDC, &deposit, 25_000_000);
-    assert!(
-        matches!(claim(alice, &usdc), Err(Error::PaymentFailed(reason)) if reason.contains("not finalized")),
-        "an unfinalized payment is not credited"
-    );
+    assert_eq!(claim(alice), Err(Error::NothingToClaim));
+    anvil.send_tokens(USDC, &deposit, 6_000_000);
     anvil.finalize();
     assert_eq!(
-        claim(bob, &usdc),
-        Err(Error::NothingToClaim),
-        "the payment is not bob's"
+        claim(alice),
+        Err(Error::PurchaseTooSmall(Nat::from(6 * DOLLAR))),
+        "$6 is below the $10 minimum"
     );
-    assert_eq!(
-        claim(alice, &usdc),
-        purchase(25 * DOLLAR, 25 * DOLLAR),
-        "25 USDC: 25,000,000 base units at 100 microcents each"
-    );
-    assert_eq!(
-        claim(alice, &usdc),
-        Err(Error::NothingToClaim),
-        "a payment is credited once"
-    );
+    assert_eq!(ledger.credits(alice), None, "a refused claim credits nothing");
 
-    let usdt = anvil.send_tokens(USDT, &deposit, 4_500_001);
+    anvil.send_tokens(USDT, &deposit, 4_500_001);
     // 0.01 ETH.
-    let eth = anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
-    let unknown = anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 1_000_000);
+    anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
+    anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 50_000_000);
     anvil.finalize();
+    anvil.send_tokens(USDC, &deposit, 20_000_000);
+    assert_eq!(claim(bob), Err(Error::NothingToClaim), "the deposits are not bob's");
     assert_eq!(
-        claim(alice, &usdt),
-        purchase(450_000_100, 2_950_000_100),
-        "4.500001 USDT, exact to the base unit"
+        claim(alice),
+        purchase(1_050_000_100, 1_050_000_100),
+        "one claim sweeps the refused $6 of USDC and $4.500001 of USDT, exact to the base unit"
     );
-    assert_eq!(claim(alice, &eth), Err(Error::NothingToClaim), "ETH is not bought");
     assert_eq!(
-        claim(alice, &unknown),
+        claim(alice),
         Err(Error::NothingToClaim),
-        "a token the ledger does not take"
+        "each deposit is credited once, ETH and other tokens never, and the $20 is not finalized yet"
     );
-    assert!(matches!(
-        claim(alice, &format!("0x{}", "00".repeat(32))),
-        Err(Error::PaymentFailed(_))
-    ));
-    assert_eq!(ledger.credits(alice), Some(Int::from(2_950_000_100_u64)));
+    anvil.finalize();
+    assert_eq!(claim(alice), purchase(20 * DOLLAR, 3_050_000_100));
 
-    // Anyone can open an account by buying a little, so bought credits never go below zero.
+    // A claim reads the chain 10,000 blocks per eth_getLogs call and sums across calls.
+    anvil.send_tokens(USDT, &deposit, 5_000_000);
+    anvil.mine(12_000);
+    anvil.send_tokens(USDC, &deposit, 5_000_000);
+    anvil.finalize();
+    assert_eq!(claim(alice), purchase(10 * DOLLAR, 4_050_000_100));
+
+    // Bought credits may be charged below zero once, like granted ones.
     let charge = |amount: u64| -> BalanceResult {
         ledger.call(
             ledger.teevm,
@@ -383,12 +364,8 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
             },),
         )
     };
-    assert_eq!(
-        charge(30 * DOLLAR),
-        Err(Error::InsufficientBalance(Int::from(2_950_000_100_u64)))
-    );
-    assert_eq!(charge(2_950_000_100), Ok(Int::from(0)));
-    assert_eq!(charge(1), Err(Error::InsufficientBalance(Int::from(0))));
+    assert_eq!(charge(41 * DOLLAR), Ok(Int::from(-49_999_900)));
+    assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(-49_999_900))));
 }
 
 /// The log topic that holds `address` as an indexed event argument.
@@ -423,7 +400,7 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         nonce,
     };
     let withdraw = |sender, request: WithdrawRequest| -> WithdrawResult {
-        ledger.call_answering_outcalls(sender, "withdraw", request)
+        ledger.call_answering_outcalls(sender, "withdraw", (request,))
     };
 
     assert!(matches!(

@@ -179,9 +179,6 @@ pub enum Error {
     NoCreditAccount,
     /// The caller's balance, in microcents, is below zero. A grant must cover the debt first.
     BalanceBelowZero(Int),
-    /// The caller has only bought credits, never received a grant, so its balance must cover the
-    /// whole price. It holds this many microcents.
-    InsufficientCredits(Int),
     /// teeVM could not charge the call through the ledger, so it did not do the work.
     BillingFailed(String),
 }

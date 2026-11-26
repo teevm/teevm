@@ -10,7 +10,7 @@ use ic_cdk_management_canister::{
 };
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
     Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult, Withdrawal,
@@ -31,6 +31,10 @@ const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 pub const TRANSFORM_METHOD: &str = "transform_rpc";
 /// The name of the query method that [`transform_send`] answers.
 pub const SEND_TRANSFORM_METHOD: &str = "transform_send";
+/// Blocks per `eth_getLogs` call. Endpoints cap the range one call may cover.
+const LOG_BLOCK_WINDOW: u64 = 10_000;
+/// The fields of a log that a claim reads.
+const LOG_FIELDS: [&str; 6] = ["address", "topics", "data", "logIndex", "transactionHash", "removed"];
 /// Gas for one USDC or USDT transfer, with room to spare.
 const WITHDRAWAL_GAS: u64 = 100_000;
 /// How nodes answer a transaction they already have. Every replica broadcasts the same signed
@@ -51,19 +55,12 @@ struct RpcError {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Receipt {
-    status: Option<String>,
-    block_number: String,
-    logs: Vec<Log>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Log {
     address: String,
     topics: Vec<String>,
     data: String,
     log_index: String,
+    transaction_hash: String,
     #[serde(default)]
     removed: bool,
 }
@@ -93,7 +90,7 @@ fn parse_tx_hash(text: &str) -> Result<[u8; 32], Error> {
     text.strip_prefix("0x")
         .and_then(|digits| hex::decode(digits).ok())
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| Error::InvalidArgument(format!("{text} is not a 0x-prefixed 32-byte transaction hash")))
+        .ok_or_else(|| Error::PaymentFailed(format!("{text} is not a 0x-prefixed 32-byte transaction hash")))
 }
 
 /// A JSON-RPC quantity or a 32-byte word, as long as it fits in 128 bits.
@@ -243,60 +240,56 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     let envelope = value.as_object_mut()?;
     envelope.retain(|field, _| field == "result" || field == "error");
     if !keep.is_empty()
-        && let Some(Value::Object(result)) = envelope.get_mut("result")
+        && let Some(result) = envelope.get_mut("result")
     {
-        result.retain(|field, _| keep.split(',').any(|kept| kept == field));
+        let objects: Vec<&mut Map<String, Value>> = if let Some(items) = result.as_array_mut() {
+            items.iter_mut().filter_map(Value::as_object_mut).collect()
+        } else {
+            result.as_object_mut().into_iter().collect()
+        };
+        for object in objects {
+            object.retain(|field, _| keep.split(',').any(|kept| kept == field));
+        }
     }
     serde_json::to_vec(&value).ok()
 }
 
-/// Credits the caller for the USDC and USDT transfer logs in transaction `tx_hash` that paid its
-/// deposit address, each once.
-pub async fn claim(tx_hash: String) -> PurchaseResult {
+/// Credits the caller for every finalized USDC and USDT transfer to its deposit address that was
+/// not credited before, if together they reach the minimum purchase.
+pub async fn claim() -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
-    let hash = parse_tx_hash(&tx_hash)?;
     let stablecoins = [
         parse_address(&config.usdc_contract)?,
         parse_address(&config.usdt_contract)?,
     ];
     let address = deposit_address(&config, buyer).await?;
-    let hash_param = json!([format!("0x{}", hex::encode(hash))]);
-
     check_chain(&config).await?;
-    // The finalized height is read before the receipt. A receipt read afterwards from a block at or
-    // below it comes from a block that can no longer be reorganized away.
-    let finalized: Block = rpc(
-        &config,
-        "eth_getBlockByNumber",
-        json!(["finalized", false]),
-        &["number"],
-    )
-    .await?
-    .ok_or_else(|| Error::PaymentFailed("the endpoint has no finalized block".to_string()))?;
-    let finalized = parse_quantity(&finalized.number)?;
-    let receipt: Receipt = rpc(
-        &config,
-        "eth_getTransactionReceipt",
-        hash_param,
-        &["status", "blockNumber", "logs"],
-    )
-    .await?
-    .ok_or_else(|| Error::PaymentFailed(format!("transaction {tx_hash} is not mined yet")))?;
-    if receipt.status.as_deref() != Some("0x1") {
-        return Err(Error::PaymentFailed(format!("transaction {tx_hash} failed")));
-    }
-    let mined_in = parse_quantity(&receipt.block_number)?;
-    if mined_in > finalized {
-        return Err(Error::PaymentFailed(format!(
-            "block {mined_in} is not finalized yet; the latest finalized block is {finalized}"
-        )));
+    // Logs are read only from blocks at or below a finalized height read first, so none of them
+    // can be reorganized away.
+    let finalized = finalized_height(&config).await?;
+    let mut logs: Vec<Log> = Vec::new();
+    let mut from = payments::scan_start(buyer, config.start_block);
+    while from <= finalized {
+        let to = finalized.min(from.saturating_add(LOG_BLOCK_WINDOW - 1));
+        let filter = json!({
+            "address": stablecoins.map(|contract| format!("0x{}", hex::encode(contract))),
+            "topics": [TRANSFER_TOPIC, null, address_topic(&address)],
+            "fromBlock": format!("{from:#x}"),
+            "toBlock": format!("{to:#x}"),
+        });
+        logs.extend(
+            rpc::<Vec<Log>>(&config, "eth_getLogs", json!([filter]), &LOG_FIELDS)
+                .await?
+                .unwrap_or_default(),
+        );
+        from = to + 1;
     }
 
-    // No await from here on, so a concurrent claim cannot credit the same payment.
+    // No await from here on, so a concurrent claim cannot credit the same deposit.
     let mut deposits = Vec::new();
     let mut credited: u128 = 0;
-    for log in &receipt.logs {
+    for log in &logs {
         if log.removed
             || log.topics.len() != 3
             || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
@@ -307,16 +300,24 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
         }
         let index = u32::try_from(parse_quantity(&log.log_index)?)
             .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
-        let key = payments::deposit_key(&hash, index);
-        if payments::is_credited(&key) {
+        let key = payments::deposit_key(&parse_tx_hash(&log.transaction_hash)?, index);
+        if payments::is_credited(&key) || deposits.contains(&key) {
             continue;
         }
         credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
             .checked_add(credited)
-            .ok_or_else(|| Error::InvalidArgument("the payments are worth too much to credit".to_string()))?;
+            .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
         deposits.push(key);
     }
-    payments::credit_deposits(buyer, &deposits, credited)
+    payments::credit_deposits(buyer, &deposits, credited, finalized + 1)
+}
+
+async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
+    let block: Block = rpc(config, "eth_getBlockByNumber", json!(["finalized", false]), &["number"])
+        .await?
+        .ok_or_else(|| Error::PaymentFailed("the endpoint has no finalized block".to_string()))?;
+    u64::try_from(parse_quantity(&block.number)?)
+        .map_err(|_| Error::PaymentFailed(format!("block {} is out of range", block.number)))
 }
 
 async fn check_chain(config: &EthereumPayments) -> Result<(), Error> {
@@ -470,6 +471,13 @@ mod tests {
             Some(br#"{"result":"0x7a69"}"#.to_vec())
         );
         assert_eq!(trimmed(b"not json", ""), None);
+        assert_eq!(
+            trimmed(
+                br#"{"result":[{"data":"0x1","blockHash":"0xab","logIndex":"0x0"},{"data":"0x2"}]}"#,
+                "data,logIndex"
+            ),
+            Some(br#"{"result":[{"data":"0x1","logIndex":"0x0"},{"data":"0x2"}]}"#.to_vec())
+        );
     }
 
     #[test]

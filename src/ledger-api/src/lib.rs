@@ -9,6 +9,8 @@ pub const DOLLAR: u64 = 100_000_000;
 pub const CENT: u64 = DOLLAR / 100;
 /// One base unit of USDC or USDT. Both are taken at $1.00, with no rate table.
 pub const MICRODOLLAR: u64 = DOLLAR / 1_000_000;
+/// The least one claim may credit.
+pub const MINIMUM_PURCHASE: u64 = 10 * DOLLAR;
 
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
 /// `PUBLIC_CANISTER_ID:<name>` in every canister for every canister in `icp.yaml`.
@@ -41,16 +43,16 @@ pub enum Error {
     /// The balance, in microcents, is below zero. The account cannot be charged until a grant
     /// covers the debt.
     BalanceBelowZero(Int),
-    /// The account has bought credits but never received a grant, so a charge may not take it
-    /// below zero, and its balance in microcents is less than the price.
-    InsufficientBalance(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
     /// could not be signed or sent.
     PaymentFailed(String),
-    /// No confirmed deposit is left to credit.
+    /// No finalized deposit is left to credit.
     NothingToClaim,
+    /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
+    /// Nothing was credited or recorded, so they count toward a later claim.
+    PurchaseTooSmall(Nat),
 }
 
 /// The account's balance in microcents after the operation.
@@ -75,18 +77,14 @@ pub struct EthereumPayments {
     /// ERC-20 contract addresses, as 0x-prefixed hex.
     pub usdc_contract: String,
     pub usdt_contract: String,
+    /// The first block a claim looks for deposits in.
+    pub start_block: u64,
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
 
 /// The caller's Ethereum deposit address.
 pub type DepositAddressResult = Result<String, Error>;
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ClaimDepositRequest {
-    /// A finalized Ethereum transaction that sends USDC or USDT to the caller's deposit address.
-    pub tx_hash: String,
-}
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Purchase {

@@ -236,15 +236,9 @@ and debits it in the same message. The ledger refuses the charge if the caller h
 balance below zero. Otherwise it subtracts the whole price, even if that leaves the balance below
 zero. Because nothing runs between the check and the debit, concurrent calls cannot all pass the
 check: the balance drops below zero by at most one call's price, and every later call is refused
-until a grant covers the debt. A balance of exactly zero is not below zero, so it still pays for
-one call.
-
-**Only granted accounts go below zero.** Anyone can open an account by buying a microdollar of
-USDC, so the one-call overdraft would otherwise give every new principal up to $3.10 of free
-work. An account that has never received a grant is prepaid: `charge` refuses it with
-`InsufficientBalance` unless its balance covers the whole price, and teeVM reports that as
-`InsufficientCredits`. The overdraft rule above applies once a controller or granter has granted
-the account anything.
+until new credits cover the debt. A balance of exactly zero is not below zero, so it still pays
+for one call. The rule is the same for granted and bought credits. A purchase is at least $10, so
+an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
 
 teeVM charges after the checks that cost it little and before the work that the price pays for:
 
@@ -281,9 +275,12 @@ of the ledger configures the chain with `set_payment_config`. Until then every p
 with `NotAccepted`. There is no price oracle and no rate table: one base unit of either token is
 one microdollar, so it is credited as exactly 100 microcents, with nothing rounded.
 
-The buyer sends USDC or USDT to its address from `deposit_address`, then calls
-`claim_deposit(tx_hash)`. Once the transaction's block is finalized, the ledger credits every USDC
-or USDT `Transfer` log in it to that address. The tokens stay at the deposit address.
+The buyer sends USDC or USDT to its address from `deposit_address`, as often as it likes, then
+calls `claim_deposits`. One claim finds every USDC or USDT `Transfer` to that address in a
+finalized block that was not credited before, and credits their sum if it is at least the minimum
+purchase of $10 (`MINIMUM_PURCHASE`, 1,000,000,000 microcents). A smaller sum is refused with
+`PurchaseTooSmall` and nothing is recorded, so those deposits count toward a later claim. The tokens
+stay at the deposit address.
 
 **Deposit addresses.** Each principal gets one Ethereum address from the ledger canister's
 threshold ECDSA key, with derivation path `[eth-deposit, principal]`. Only the ledger canister can
@@ -293,14 +290,17 @@ because a claim only looks at the caller's own address.
 **Each deposit is credited once.** The ledger records every credited transfer log, by transaction
 hash and log index, in stable memory. A claim reads the chain first. Then, in one message with no
 await, it skips recorded logs, credits the rest, and records them, so concurrent claims cannot
-credit a deposit twice. If the credit fails, for example because the balance would not fit in an
-`i64`, nothing is recorded.
+credit a deposit twice. If the credit fails, for example because the sum is below the minimum or
+the balance would not fit in an `i64`, nothing is recorded. After a claim that credited everything
+it found, or found nothing left to credit, the ledger remembers the next block for that account,
+and the account's next claim starts there instead of at the configured `start_block`.
 
 **Reading Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the
 configured `rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
-and `eth_getTransactionReceipt`. Only a successful transaction in a finalized block counts. The
-finalized height is read before the receipt, so a receipt that passes the check comes from a block
-that can no longer be reorganized away. A transform drops the headers and the JSON-RPC envelope,
+then `eth_getLogs` for USDC and USDT `Transfer` logs whose recipient is the deposit address, from the
+account's first unscanned block up to that finalized height, 10,000 blocks per call. Every block
+read is at or below a finalized height read first, so no log can be reorganized away, and only
+successful transactions leave logs. A transform drops the headers and the JSON-RPC envelope,
 keeps only the result fields the ledger reads, and sorts the keys, so every replica hands consensus
 the same bytes. The finalized block changes about every 6.4 minutes, far less often than the latest
 block, so replicas rarely see different ones. The ledger trusts that one endpoint: a dishonest RPC
@@ -308,15 +308,18 @@ provider could report payments that never happened. ETH and other tokens sent to
 are not credited.
 
 **Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
-`ecdsa_public_key` and for three HTTPS outcalls. Anyone can make the ledger spend those cycles.
-Rate limits or a claim fee are follow-up work.
+`ecdsa_public_key`, two HTTPS outcalls, and one `eth_getLogs` outcall per 10,000 blocks it scans.
+An account's first claim scans from `start_block`, and a refused claim scans the same blocks again
+next time. Anyone can make the ledger spend those cycles. Rate limits or a claim fee are follow-up
+work.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
 deposit address to empty, the token, an amount in base units, the receiving Ethereum address,
 EIP-1559 fees in wei, and the nonce. The ledger builds an ERC-20 `transfer` in an EIP-1559
 transaction with a gas limit of 100,000, signs the hash with `sign_with_ecdsa` under the deposit
-address's derivation path, and broadcasts it with `eth_sendRawTransaction`. Threshold ECDSA returns only `r ‖ s`, so the ledger normalizes `s` to its
-low form and finds the parity bit by recovering the public key. It returns the deposit address and
+address's derivation path, and broadcasts it with `eth_sendRawTransaction`. Threshold ECDSA
+returns only `r ‖ s`, so the ledger normalizes `s` to its low form and finds the parity bit by
+recovering the public key. It returns the deposit address and
 the transaction hash once a node takes the transaction; the receipt, mined later, says whether the
 transfer succeeded.
 
@@ -401,7 +404,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   must run out of fuel before the instruction limit. Those tests print about how many instructions
   the run used. An upgrade from the previous canister fills a module that stored no signing keys,
   and one that stored only some, without replacing the keys it already had.
-- **Ledger tests** cover overdrawing by one charge, overflow, and amount limits as unit tests, and
+- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
+  purchase as unit tests, and
   on PocketIC who may grant, who may charge, and that balances and granters survive an upgrade.
   Unit tests also pin deposit addresses to EIP-55 vectors, the 100-microcent stablecoin unit, the
   outcall transforms, RLP to the specification's examples, and a signed EIP-1559 withdrawal
@@ -409,16 +413,18 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
-  transactions, so the ledger checks real receipts and logs, but the token contracts are mocks that
-  only emit `Transfer` logs and hold no balances. The test also checks that ETH and an unknown token
-  sent to the deposit address are not credited, and that bought credits cannot be charged below
-  zero. The withdrawal test has a controller withdraw USDC and then USDT from a deposit address
+  transactions, so the ledger checks real logs, but the token contracts are mocks that only emit
+  `Transfer` logs and hold no balances. The purchase test refuses a $6 claim, then credits it with
+  a later USDT deposit in one claim, and leaves an unfinalized deposit for the next claim. It sums
+  deposits more than 10,000 blocks apart, checks that ETH and an unknown token sent to the deposit
+  address are not credited, and that bought credits may be charged below zero once. The withdrawal
+  test has a controller withdraw USDC and then USDT from a deposit address
   funded with ETH, and checks on anvil that both are mined EIP-1559 transactions from that address,
   with nonces 0 and 1, emitting the expected `Transfer`. It retries the first withdrawal with its
   nonce and checks that it fails and that the address sent only two transactions. It also checks
   that other callers are refused, that an address without ETH for gas fails, and that bad requests
-  are refused before anything is signed. Because the mock tokens hold no balances, the test shows that the ledger signs
-  and sends correct transfers, not that a real token's balance moves.
+  are refused before anything is signed. Because the mock tokens hold no balances, the test shows
+  that the ledger signs and sends correct transfers, not that a real token's balance moves.
 
   `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
   to use another build.

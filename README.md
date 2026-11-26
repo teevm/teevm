@@ -54,9 +54,10 @@ signature that proves knowledge of the preimage without revealing it.
 Credits are USD balances kept by a separate ledger canister, one per principal, counted in
 microcents (10⁸ is $1.00). You buy them, or a controller of the ledger, or a granter a controller
 assigns with `set_granters`, grants them. To buy, send USDC or USDT on Ethereum to your address from
-`deposit_address`, then call `claim_deposit` with the transaction hash once its block is finalized.
-Each base unit of either token is a microdollar and buys exactly 100 microcents, and each deposit is
-credited once. teeVM charges each call once, after checking the request and before doing the work:
+`deposit_address`, then call `claim_deposits` once the deposits' blocks are finalized. One claim
+credits every deposit not credited yet, if together they are worth at least $10. Each base unit of
+either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once.
+teeVM charges each call once, after checking the request and before doing the work:
 
 | Method | Price until a controller changes it with `set_prices` |
 | --- | --- |
@@ -65,9 +66,8 @@ credited once. teeVM charges each call once, after checking the request and befo
 | `public_key` | $0.01 |
 | `run` | $0.10 plus $0.01 per mega-fuel (10⁶ Wasmi fuel) you declare in `mega_fuel_limit`, 1 to 300 |
 
-`get_prices` returns the current prices. Credits you bought must cover each call's whole price. Once
-your account has received a grant, one call may take it below zero; after that, every call is
-refused until a grant covers the debt. A request that fails its checks, such as a
+`get_prices` returns the current prices. One call may take your balance below zero; after that,
+every call is refused until new credits cover the debt. A request that fails its checks, such as a
 module that does not validate or an input that does not decrypt, is not charged. A guest that
 fails after it started, for example by running out of fuel, is.
 

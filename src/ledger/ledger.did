@@ -18,16 +18,16 @@ type Error = variant {
   // The balance, in microcents, is below zero. The account cannot be charged until a grant
   // covers the debt.
   BalanceBelowZero : int;
-  // The account has bought credits but never received a grant, so a charge may not take it
-  // below zero, and its balance in microcents is less than the price.
-  InsufficientBalance : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
   // could not be signed or sent.
   PaymentFailed : text;
-  // No confirmed deposit is left to credit.
+  // No finalized deposit is left to credit.
   NothingToClaim;
+  // The deposits left to credit are worth this many microcents, less than the minimum purchase.
+  // Nothing was credited or recorded, so they count toward a later claim.
+  PurchaseTooSmall : nat;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
 type SetGrantersResult = variant { Ok; Err : Error };
@@ -43,14 +43,12 @@ type EthereumPayments = record {
   // ERC-20 contract addresses, as 0x-prefixed hex.
   usdc_contract : text;
   usdt_contract : text;
+  // The first block a claim looks for deposits in.
+  start_block : nat64;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 // The caller's Ethereum deposit address.
 type DepositAddressResult = variant { Ok : text; Err : Error };
-type ClaimDepositRequest = record {
-  // A finalized Ethereum transaction that sends USDC or USDT to the caller's deposit address.
-  tx_hash : text;
-};
 type Purchase = record {
   // Microcents added to the caller's balance.
   credited : nat;
@@ -90,7 +88,9 @@ service : {
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
   // check before any of them debits.
   charge : (ChargeRequest) -> (BalanceResult);
-  claim_deposit : (ClaimDepositRequest) -> (PurchaseResult);
+  // Credits every finalized USDC and USDT deposit to the caller's address that was not credited
+  // before, if together they reach the minimum purchase.
+  claim_deposits : () -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   grant : (GrantRequest) -> (BalanceResult);
   granters : () -> (vec principal) query;
