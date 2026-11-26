@@ -3,7 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-cargo build --release --locked -p teevm -p teevm-ledger --target wasm32-unknown-unknown
+# One canister per build, as `icp deploy` builds them: in one build, Cargo unifies the canisters'
+# dependency features, which can hide a canister that does not build alone.
+cargo build --release --locked -p teevm --target wasm32-unknown-unknown
+cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
 cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
 
 # The previous canister, used to upgrade a module that has empty or partial signing-key slots.
