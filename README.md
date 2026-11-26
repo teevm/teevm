@@ -57,19 +57,22 @@ assigns with `set_granters`, grants them. To buy, send USDC or USDT on Ethereum 
 `deposit_address`, then call `claim_deposits` once the deposits' blocks are finalized. One claim
 credits every deposit not credited yet, if together they are worth at least $10. Each base unit of
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once.
-teeVM charges each call once, after checking the request and before doing the work:
+teeVM charges each call once. `deploy`, `prepare`, and `public_key` are charged after the request
+is checked and before the work. `run` checks your balance before the guest starts and is charged
+once after it, for the fuel the guest burned:
 
 | Method | Price until a controller changes it with `set_prices` |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_key` | $0.01 |
-| `run` | $0.10 plus $0.01 per mega-fuel (10⁶ Wasmi fuel) you declare in `mega_fuel_limit`, 1 to 300 |
+| `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
 
 `get_prices` returns the current prices. One call may take your balance below zero; after that,
 every call is refused until new credits cover the debt. A request that fails its checks, such as a
 module that does not validate or an input that does not decrypt, is not charged. A guest that
-fails after it started, for example by running out of fuel, is.
+fails after it started is charged for the fuel it burned, all 300 million if it runs out. While a
+run waits on the ledger, your other paid calls are refused with `PaidCallInProgress`.
 
 ## What you are trusting
 

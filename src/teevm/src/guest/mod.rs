@@ -7,18 +7,15 @@ use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, S
 /// The most Wasmi fuel one run may have. Ordinary guest code costs 15-27 IC instructions per unit of
 /// fuel, but a `call_indirect` loop costs about 111. At that worst case this is 33 billion
 /// instructions, which leaves about 15% of the 40 billion instruction limit of the message that runs
-/// the guest.
+/// the guest. Every run gets all of it.
 pub const GUEST_FUEL: u64 = 300_000_000;
-/// The unit callers declare and pay for fuel in.
-pub const MEGA_FUEL: u64 = 1_000_000;
-pub const MAX_MEGA_FUEL_LIMIT: u32 = (GUEST_FUEL / MEGA_FUEL) as u32;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room for the signature and public key under the 2 MiB IC response limit.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
 
+/// How a guest that started ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GuestError {
-    Invalid(String),
     Exit(i32),
     Trap(String),
     OutOfFuel,
@@ -30,8 +27,14 @@ pub struct GuestInput {
     /// Passed as `argv[1]`.
     pub argument: Option<String>,
     pub random_seed: [u8; 32],
-    /// Capped at [`GUEST_FUEL`].
-    pub fuel: u64,
+}
+
+/// A guest that started: its stdout or how it failed, and the fuel it burned.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub stdout: Result<Vec<u8>, GuestError>,
+    /// At most [`GUEST_FUEL`], and all of it when the guest ran out.
+    pub fuel_used: u64,
 }
 
 fn engine() -> Engine {
@@ -75,22 +78,22 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
     }
 }
 
-/// Runs the module's `_start` and returns its stdout.
-pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
+/// Runs the module's `_start` with [`GUEST_FUEL`]. Fails, before the guest starts, only if the
+/// module does not compile or is not a WASI command.
+pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
     let engine = engine();
-    let module = Module::new(&engine, wasm).map_err(|e| GuestError::Invalid(e.to_string()))?;
-    check_wasi_command(&module).map_err(GuestError::Invalid)?;
+    let module = Module::new(&engine, wasm).map_err(|e| e.to_string())?;
+    check_wasi_command(&module)?;
 
     let limits = StoreLimitsBuilder::new()
         .memory_size(GUEST_MEMORY_LIMIT)
         .instances(1)
         .memories(1)
         .build();
-    let fuel = input.fuel.min(GUEST_FUEL);
     let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
     let mut store = Store::new(&engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
-    store.set_fuel(fuel).expect("fuel metering is enabled");
+    store.set_fuel(GUEST_FUEL).expect("fuel metering is enabled");
 
     let linker = wasi::linker(&engine).expect("WASI functions are defined once");
     let result = linker
@@ -98,8 +101,9 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
         .and_then(|instance| instance.get_typed_func::<(), ()>(&store, "_start"))
         .and_then(|start| start.call(&mut store, ()));
 
+    let fuel_left = store.get_fuel().expect("fuel metering is enabled");
     let ctx = store.into_data();
-    match result {
+    let stdout = match result {
         Ok(()) => Ok(ctx.stdout),
         Err(_) if ctx.stdout_overflow => Err(GuestError::OutputTooLarge),
         Err(error) => match error.i32_exit_status() {
@@ -107,7 +111,14 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
             Some(code) => Err(GuestError::Exit(code)),
             None => Err(trap(error)),
         },
-    }
+    };
+    // Wasmi stops before an instruction it cannot pay for, which can leave a little fuel unspent.
+    let fuel_used = if stdout == Err(GuestError::OutOfFuel) {
+        GUEST_FUEL
+    } else {
+        GUEST_FUEL - fuel_left
+    };
+    Ok(Ran { stdout, fuel_used })
 }
 
 fn trap(error: Error) -> GuestError {
@@ -165,8 +176,12 @@ mod tests {
             stdin: stdin.to_vec(),
             argument: argument.map(str::to_string),
             random_seed: [7; 32],
-            fuel: GUEST_FUEL,
         }
+    }
+
+    /// The guest's stdout or how it failed.
+    fn stdout(wasm: &[u8], input: GuestInput) -> Result<Vec<u8>, GuestError> {
+        run(wasm, input).expect("the guest starts").stdout
     }
 
     #[test]
@@ -275,20 +290,20 @@ mod tests {
         .unwrap();
 
         assert_eq!(validate(&wasm), Ok(()));
-        assert_eq!(run(&wasm, input(b"", None)), Ok(vec![]));
+        assert_eq!(stdout(&wasm, input(b"", None)), Ok(vec![]));
     }
 
     #[test]
     fn stdin_becomes_stdout() {
         let private = b"the private input".repeat(200);
-        assert_eq!(run(&cat(0), input(&private, None)), Ok(private));
+        assert_eq!(stdout(&cat(0), input(&private, None)), Ok(private));
     }
 
     #[test]
     fn public_input_is_the_only_argument() {
         let wasm = wat::parse_str(ECHO_ARGS).unwrap();
-        assert_eq!(run(&wasm, input(b"", Some("cafe"))), Ok(b"guest\0cafe\0".to_vec()));
-        assert_eq!(run(&wasm, input(b"", None)), Ok(b"guest\0".to_vec()));
+        assert_eq!(stdout(&wasm, input(b"", Some("cafe"))), Ok(b"guest\0cafe\0".to_vec()));
+        assert_eq!(stdout(&wasm, input(b"", None)), Ok(b"guest\0".to_vec()));
     }
 
     #[test]
@@ -334,47 +349,59 @@ mod tests {
         let one_ns = [1, 0, 0, 0, 0, 0, 0, 0, 0].repeat(4);
         let unknown = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, wasi::ERRNO_INVAL as u8];
         assert_eq!(
-            run(&wasm, input(b"", None)),
+            stdout(&wasm, input(b"", None)),
             Ok([frozen.as_slice(), &unknown, &one_ns, &unknown].concat())
         );
     }
 
     #[test]
     fn nonzero_exit_fails() {
-        assert_eq!(run(&cat(3), input(b"x", None)), Err(GuestError::Exit(3)));
+        assert_eq!(stdout(&cat(3), input(b"x", None)), Err(GuestError::Exit(3)));
     }
 
     #[test]
-    fn runaway_guest_runs_out_of_fuel() {
+    fn runaway_guest_runs_out_of_fuel_and_burns_all_of_it() {
         let wasm =
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#)
                 .unwrap();
-        assert_eq!(run(&wasm, input(b"", None)), Err(GuestError::OutOfFuel));
+        assert_eq!(
+            run(&wasm, input(b"", None)),
+            Ok(Ran {
+                stdout: Err(GuestError::OutOfFuel),
+                fuel_used: GUEST_FUEL
+            })
+        );
     }
 
     #[test]
-    fn the_declared_fuel_limits_the_run() {
+    fn a_run_reports_the_fuel_it_burned() {
         // Counts down from two million: at least one unit of fuel per iteration, and well under 25.
-        let wasm = wat::parse_str(
+        let countdown = wat::parse_str(
             r#"(module (memory (export "memory") 1)
                 (func (export "_start") (local $n i32)
                     (local.set $n (i32.const 2000000))
                     (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#,
         )
         .unwrap();
-        let with_fuel = |mega_fuel: u64| {
-            run(
-                &wasm,
-                GuestInput {
-                    fuel: mega_fuel * MEGA_FUEL,
-                    ..input(b"", None)
-                },
-            )
-        };
+        let ran = run(&countdown, input(b"", None)).unwrap();
+        assert_eq!(ran.stdout, Ok(vec![]));
+        assert!((2_000_000..50_000_000).contains(&ran.fuel_used), "{}", ran.fuel_used);
+        assert_eq!(
+            run(&countdown, input(b"", None)).unwrap(),
+            ran,
+            "the same run burns the same fuel"
+        );
 
-        assert_eq!(MAX_MEGA_FUEL_LIMIT, 300);
-        assert_eq!(with_fuel(1), Err(GuestError::OutOfFuel));
-        assert_eq!(with_fuel(50), Ok(vec![]));
+        let failed = run(&cat(3), input(b"x", None)).unwrap();
+        assert_eq!(failed.stdout, Err(GuestError::Exit(3)));
+        assert!((1..1_000_000).contains(&failed.fuel_used), "{}", failed.fuel_used);
+    }
+
+    #[test]
+    fn a_module_that_does_not_compile_never_starts() {
+        assert!(run(b"not wasm", input(b"", None)).is_err());
+        let no_start = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
+        assert!(run(&no_start, input(b"", None)).unwrap_err().contains("_start"));
     }
 
     #[test]
@@ -386,7 +413,7 @@ mod tests {
                 (func (export "_start") (loop $l (drop (call $random (i32.const 0) (i32.const 65536))) (br $l))))"#,
         )
         .unwrap();
-        assert_eq!(run(&wasm, input(b"", None)), Err(GuestError::OutOfFuel));
+        assert_eq!(stdout(&wasm, input(b"", None)), Err(GuestError::OutOfFuel));
     }
 
     #[test]
@@ -400,7 +427,7 @@ mod tests {
         .unwrap();
         let large_argument = "00".repeat(500_000);
         assert_eq!(
-            run(&wasm, input(b"", Some(&large_argument))),
+            stdout(&wasm, input(b"", Some(&large_argument))),
             Err(GuestError::OutOfFuel)
         );
     }
@@ -439,13 +466,13 @@ mod tests {
         let (ok, badf, spipe) = (0, wasi::ERRNO_BADF as u8, wasi::ERRNO_SPIPE as u8);
 
         assert_eq!(
-            run(&guest(""), input(b"x", None)),
+            stdout(&guest(""), input(b"x", None)),
             Ok(vec![ok, badf, badf, badf, ok, badf, badf, spipe])
         );
         let write_after_closing_stdout = r#"(drop (call $close (i32.const 1)))
             (call $exit (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))"#;
         assert_eq!(
-            run(&guest(write_after_closing_stdout), input(b"x", None)),
+            stdout(&guest(write_after_closing_stdout), input(b"x", None)),
             Err(GuestError::Exit(wasi::ERRNO_BADF))
         );
     }
@@ -453,7 +480,7 @@ mod tests {
     #[test]
     fn stdout_is_capped() {
         let big = vec![b'a'; STDOUT_LIMIT + 1];
-        assert_eq!(run(&cat(0), input(&big, None)), Err(GuestError::OutputTooLarge));
+        assert_eq!(stdout(&cat(0), input(&big, None)), Err(GuestError::OutputTooLarge));
     }
 
     #[test]
@@ -464,6 +491,6 @@ mod tests {
                     (if (i32.ne (memory.grow (i32.const 2048)) (i32.const -1)) (then unreachable))))"#,
         )
         .unwrap();
-        assert_eq!(run(&wasm, input(b"", None)), Ok(vec![]));
+        assert_eq!(stdout(&wasm, input(b"", None)), Ok(vec![]));
     }
 }

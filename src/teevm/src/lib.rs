@@ -10,7 +10,7 @@ pub mod signing;
 mod store;
 mod vetkd;
 
-pub use guest::MAX_MEGA_FUEL_LIMIT;
+pub use guest::GUEST_FUEL;
 
 use std::{
     cell::{Cell, RefCell},
@@ -31,7 +31,7 @@ use crate::{
         PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
         SetPricesResult, SignatureAlgorithm,
     },
-    guest::{GuestError, GuestInput, MEGA_FUEL},
+    guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
     store::{Config, DeployedModule, ModuleV0, SealedSigningKey, SigningKeys, Vk},
 };
@@ -146,19 +146,17 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
 
-fn guest_fuel(mega_fuel_limit: u32) -> Result<u64, Error> {
-    if !(1..=MAX_MEGA_FUEL_LIMIT).contains(&mega_fuel_limit) {
-        return Err(Error::InvalidArgument(format!(
-            "mega_fuel_limit must be 1 to {MAX_MEGA_FUEL_LIMIT}, got {mega_fuel_limit}"
-        )));
-    }
-    Ok(u64::from(mega_fuel_limit) * MEGA_FUEL)
-}
-
 #[update]
 fn set_prices(prices: Prices) -> SetPricesResult {
     if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
         return Err(Error::Unauthorized("only a controller can set prices".to_string()));
+    }
+    // A run is debited after the guest burned its fuel, so every possible run charge must be one
+    // the ledger takes.
+    if i64::try_from(prices.run(GUEST_FUEL)).is_err() {
+        return Err(Error::InvalidArgument(format!(
+            "a run that burns all {GUEST_FUEL} fuel would cost more than i64::MAX microcents"
+        )));
     }
     store::set_prices(prices);
     Ok(())
@@ -252,7 +250,6 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::paying_caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
-    let fuel = guest_fuel(request.mega_fuel_limit)?;
     let expected_output = request
         .public_input
         .as_deref()
@@ -276,20 +273,21 @@ async fn run(request: RunRequest) -> RunResult {
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
+    let prices = store::prices();
 
-    billing::charge(caller, store::prices().run(request.mega_fuel_limit)).await?;
-    let committed = guest::run(
+    let admitted = billing::admit_run(caller).await?;
+    let ran = guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
-            fuel,
         },
     )
-    .map_err(|error| match error {
+    .map_err(Error::InvalidModule)?;
+    admitted.debit(prices.run(ran.fuel_used)).await?;
+    let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,
-        GuestError::Invalid(reason) => Error::InvalidModule(reason),
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
         GuestError::OutOfFuel => Error::GuestFailed("ran out of fuel".to_string()),
         GuestError::Trap(reason) => Error::GuestFailed(reason),

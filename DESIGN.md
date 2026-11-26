@@ -37,9 +37,11 @@ proofs.
 
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_key`, and `run`. A
   controller sets their prices with `set_prices`, and `get_prices` returns them.
-- **Billing.** Each paid call is charged to the caller's principal, in one call to a separate ledger
-  canister that checks the balance and debits it together. Anonymous callers and callers without
-  credits are refused. Controllers of the ledger and the granters they assign add credits, and
+- **Billing.** Each paid call is charged to the caller's principal through a separate ledger
+  canister. `deploy`, `prepare`, and `public_key` are charged in one ledger call that checks the
+  balance and debits it together. `run` checks the balance before the guest starts and is debited
+  once after it, for the fuel the guest burned. Anonymous callers and callers without credits are
+  refused. Controllers of the ledger and the granters they assign add credits, and
   callers buy them with USDC or USDT, which the ledger reads through Ethereum JSON-RPC over HTTPS
   outcalls. Payments go to per-caller deposit addresses under the ledger's threshold ECDSA key, and
   each base unit buys 100 microcents. One claim credits every new finalized deposit, if together
@@ -79,8 +81,9 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow first checks the request, which is free if it fails. It then charges the caller once,
-before the work the price pays for. IMPLEMENTATION.md lists what is checked before the charge.
+Each flow first checks the request, which is free if it fails. It then charges the caller once:
+before the work for `deploy`, `prepare`, and `public_key`, and after the guest for `run`, whose price
+depends on the fuel the guest burned. IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK, public keys.** Validate that the bytes are a WASI preview 1 command module:
 valid Wasm, only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it
@@ -95,12 +98,14 @@ slot an older canister left empty, return `NotReady`.
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands.
 
-**run(VK, nonce, encrypted input, public input?, algorithm, mega-fuel limit) → output, signature.**
+**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
 
 1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
-2. Charge the base price plus the declared mega-fuel. Run `_start` with that much fuel, the private
-   input on stdin, and the public input (still hex) as the only argument. A non-zero exit, a trap,
-   running out of fuel, or oversized output fails the run, and the charge stands.
+2. Check that the caller has an account whose balance is not below zero. Run `_start` with 300
+   million units of fuel, the private input on stdin, and the public input (still hex) as the only
+   argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
+   non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
+   stands. If the ledger does not take the charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
    signature. A slot that an upgrade is still filling yields `NotReady`.

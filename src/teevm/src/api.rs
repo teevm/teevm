@@ -105,9 +105,6 @@ pub struct RunRequest {
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
     pub algorithm: SignatureAlgorithm,
-    /// The guest's fuel in millions of Wasmi fuel units, from 1 to 300. The run is charged for all
-    /// of it, used or not.
-    pub mega_fuel_limit: u32,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -119,8 +116,10 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
-/// What each paid method costs, in microcents ($10⁻⁸). Variable parts are whole microcents per byte
-/// or per mega-fuel, so a charge is never rounded.
+/// The unit run fuel is priced in: a million units of Wasmi fuel.
+pub const MEGA_FUEL: u64 = 1_000_000;
+
+/// What each paid method costs, in microcents ($10⁻⁸).
 #[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
@@ -129,7 +128,7 @@ pub struct Prices {
     pub prepare: u64,
     pub public_key: u64,
     pub run_base: u64,
-    /// Per mega-fuel of the run's `mega_fuel_limit`.
+    /// Per million units of fuel the guest burns. 1,000,000 is one microcent per unit of fuel.
     pub run_per_mega_fuel: u64,
 }
 
@@ -148,8 +147,11 @@ impl Prices {
         u128::from(self.deploy_base) + u128::from(self.deploy_per_byte) * wasm_len as u128
     }
 
-    pub fn run(&self, mega_fuel_limit: u32) -> u128 {
-        u128::from(self.run_base) + u128::from(self.run_per_mega_fuel) * u128::from(mega_fuel_limit)
+    /// The base plus the fuel term, which is rounded up to a whole microcent so that a part of a
+    /// microcent is not free.
+    pub fn run(&self, fuel_used: u64) -> u128 {
+        let fuel = (u128::from(self.run_per_mega_fuel) * u128::from(fuel_used)).div_ceil(u128::from(MEGA_FUEL));
+        u128::from(self.run_base) + fuel
     }
 }
 
@@ -175,12 +177,16 @@ pub enum Error {
     PublicInputMismatch,
     /// Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
     Unauthorized(String),
-    /// The ledger has no account for the caller. A controller or granter must grant credits first.
+    /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
-    /// The caller's balance, in microcents, is below zero. A grant must cover the debt first.
+    /// The caller's balance, in microcents, is below zero. New credits must cover the debt first.
     BalanceBelowZero(Int),
-    /// teeVM could not charge the call through the ledger, so it did not do the work.
+    /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
+    /// whose debit failed returns this instead of its result.
     BillingFailed(String),
+    /// Another paid call from the caller is waiting on the ledger. A run's balance check and its
+    /// debit cannot overlap any other paid call from the same caller. Retry once it finishes.
+    PaidCallInProgress,
 }
 
 #[cfg(test)]
@@ -218,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_prices_charge_exactly_per_byte_and_per_mega_fuel() {
+    fn initial_prices_charge_exactly_per_byte_and_per_unit_of_fuel() {
         let prices = Prices::INITIAL;
         let cents = |n: u128| n * u128::from(CENT);
 
@@ -228,8 +234,25 @@ mod tests {
         assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
         assert_eq!(u128::from(prices.prepare), cents(1));
         assert_eq!(u128::from(prices.public_key), cents(1));
-        assert_eq!(prices.run(1), cents(11));
-        assert_eq!(prices.run(300), cents(310));
+        assert_eq!(prices.run(0), cents(10));
+        assert_eq!(prices.run(1), cents(10) + 1, "one microcent per unit of fuel");
+        assert_eq!(prices.run(1_234_567), cents(10) + 1_234_567);
+        assert_eq!(prices.run(300_000_000), cents(310));
+    }
+
+    #[test]
+    fn a_part_of_a_microcent_of_fuel_is_rounded_up() {
+        let prices = Prices {
+            run_base: 7,
+            run_per_mega_fuel: 3,
+            ..Prices::INITIAL
+        };
+        assert_eq!(prices.run(0), 7);
+        assert_eq!(prices.run(1), 8);
+        assert_eq!(prices.run(333_333), 8);
+        assert_eq!(prices.run(333_334), 9);
+        assert_eq!(prices.run(1_000_000), 10);
+        assert_eq!(prices.run(300_000_000), 907);
     }
 
     #[test]
@@ -244,6 +267,6 @@ mod tests {
         };
         let max = u128::from(u64::MAX);
         assert_eq!(prices.deploy(usize::MAX), max + max * usize::MAX as u128);
-        assert_eq!(prices.run(u32::MAX), max + max * u128::from(u32::MAX));
+        assert_eq!(prices.run(u64::MAX), max + (max * max).div_ceil(u128::from(MEGA_FUEL)));
     }
 }
