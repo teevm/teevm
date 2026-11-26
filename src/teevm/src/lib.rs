@@ -171,11 +171,12 @@ fn get_prices() -> Prices {
 async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::paying_caller()?;
     let wasm = request.wasm_module.into_vec();
+    // The decryption key is fetched for free. Validation is the work the price pays for, so an
+    // invalid module stays charged, and a module that validates is charged this once.
+    let decryption_key = decryption_key().await?;
+    billing::charge(caller, store::prices().deploy(wasm.len())).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
-    let decryption_key = decryption_key().await?;
-
-    billing::charge(caller, store::prices().deploy(wasm.len())).await?;
     if let Some(response) = stored_deploy_response(&vk) {
         return Ok(response);
     }

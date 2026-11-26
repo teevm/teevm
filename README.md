@@ -70,8 +70,9 @@ balance before the guest starts and is charged once after it, for the fuel the g
 `get_prices` returns the current prices. `balance_of` shows your balance to you, the ledger's
 controllers, and teeVM, and to nobody else, because a run's charge reveals how much fuel your guest
 burned. One call may take your balance below zero; after that, every call is refused until new
-credits cover the debt. A request that fails its checks, such as a module that does not validate or
-an input that does not decrypt, is not charged. A guest that fails after it started is charged for
+credits cover the debt. A request that fails its checks, such as an input that does not decrypt, is
+not charged. A module that does not validate is charged the deploy fee and is not stored. A guest that
+fails after it started is charged for
 the fuel it burned, all 300 million if it runs out. While a run waits on the ledger, your other paid
 calls are refused with `PaidCallInProgress`.
 

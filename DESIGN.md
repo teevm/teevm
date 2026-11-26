@@ -84,10 +84,12 @@ Each flow first checks the request, which is free if it fails. It then charges t
 before the work for `deploy`, `prepare`, and `public_key`, and after the guest for `run`, whose price
 depends on the fuel the guest burned. IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK, public keys.** Validate that the bytes are a WASI preview 1 command module:
-valid Wasm, only WASI imports with correct signatures, and `_start` and `memory` exports. Hash it
-with BLAKE3 and store it under the hash. Derive a signing key for every algorithm and return the
-VK with each public key. Deploying the same bytes again returns the same VK and keys.
+**deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
+preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
+`memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
+BLAKE3 and store it under the hash. Derive a signing key for every algorithm and return the VK
+with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
+once.
 
 **public_key(VK, algorithm) → public key.** Return the public key stored for that module and
 algorithm. If no module is stored under the VK, return an error. If an upgrade is still filling a

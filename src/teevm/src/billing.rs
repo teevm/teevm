@@ -1,7 +1,8 @@
 //! Charges callers through the credit ledger canister.
 //!
-//! A paid method first checks the request, which is free if it fails. `deploy`, `prepare`, and
-//! `public_key` then charge once, just before the work, in one ledger call that checks and debits
+//! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
+//! before it validates the module, so an invalid module stays charged. `prepare` and `public_key`
+//! charge once, just before their work. Each of those is one ledger call that checks and debits
 //! together. `run` asks the ledger for the balance before the guest starts and debits once after
 //! it, for the fuel it burned. No charge is refunded.
 //!
