@@ -156,7 +156,7 @@ fn prices() -> Prices {
 
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
-    let caller = billing::paying_caller()?;
+    let caller = billing::paying_caller().await?;
     let wasm = request.wasm_module.into_vec();
     // The decryption key is fetched for free. Validation is the work the price pays for, so an
     // invalid module stays charged, and a module that validates is charged this once.
@@ -199,7 +199,7 @@ async fn deploy(request: DeployRequest) -> DeployResult {
 
 #[update]
 async fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
-    let caller = billing::paying_caller()?;
+    let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_key = ByteBuf::from(require_signing_key(&stored, request.algorithm)?.public_key.clone());
@@ -214,7 +214,7 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
         error,
         encryption_key: None,
     };
-    let caller = billing::paying_caller().map_err(without_key)?;
+    let caller = billing::paying_caller().await.map_err(without_key)?;
     let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = decryption_key().await.map_err(without_key)?;
@@ -235,7 +235,7 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
-    let caller = billing::paying_caller()?;
+    let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
     let expected_output = request

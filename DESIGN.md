@@ -81,7 +81,8 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow first checks the request, which is free if it fails. It then charges the caller once:
+Each flow reads the caller's balance once and continues only when it is above zero. That read does
+not charge. It then charges the caller once:
 before the work for `deploy`, `prepare`, and `public_key`, and after the guest for `run`, whose price
 depends on the fuel the guest burned. IMPLEMENTATION.md lists what is checked before the charge.
 
@@ -103,7 +104,7 @@ client encrypt its input before the module lands.
 **run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
 
 1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
-2. Check that the caller has an account whose balance is not below zero. Run `_start` with 300
+2. Check again, under the lock, that the balance is still above zero. Run `_start` with 300
    million units of fuel, the private input on stdin, and the public input (still hex) as the only
    argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
    non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
