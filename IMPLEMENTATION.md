@@ -400,7 +400,11 @@ does.
 
 - **Confidential subnet required.** vetKeys are decrypted in canister memory, and the transport key
   comes from `raw_rand`. On an ordinary subnet, node operators can read private inputs and signing
-  keys.
+  keys. Mainnet creation of teeVM and the ledger is [`scripts/deploy.sh`](scripts/deploy.sh), which
+  runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
+  `--subnet` applies when a canister is created. A canister that already exists stays on its subnet.
+  The script refuses another subnet, engine, or environment. `icp.yaml` has no subnet field, and
+  `icp deploy` without `--subnet` selects an application subnet on its own.
 - **vetKD key types.** vetKD emits only BLS12-381 vetKeys. The ECDSA, BIP-340, Ed25519, and
   Falcon keys are derived from them in the canister, as described above. ICP's threshold
   ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four algorithms.

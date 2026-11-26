@@ -136,6 +136,10 @@ it has credited.
 | A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
 | The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
 
+Mainnet creation places teeVM and the ledger on the public confidential subnet
+`re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, through `scripts/deploy.sh`.
+That choice applies when a canister is created. A canister that already exists stays on its subnet.
+
 The ledger's controllers can create credits, which buy work but no access to inputs or keys. Whoever
 pays for a run learns how much fuel its guest burned, so a guest whose fuel use depends on its
 private input reveals that much to the payer. Only the account, the ledger's controllers, and teeVM

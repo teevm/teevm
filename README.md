@@ -85,7 +85,9 @@ teeVM is only as confidential as the subnet it runs on. Keys come from ICP's
 [vetKeys](https://internetcomputer.org/docs/building-apps/network-features/vetkeys/introduction),
 but the canister decrypts them in its own memory to sign. Private inputs and keys therefore
 stay private only if the subnet's nodes keep canister memory sealed in trusted execution
-environments. On an ordinary subnet, a node operator could read them. You also trust the canister
+environments. On an ordinary subnet, a node operator could read them. Mainnet creation places
+teeVM and the ledger on the public confidential subnet
+`re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. You also trust the canister
 code, since a signature attests "this code produced this output", not a mathematical proof.
 
 ## Quick start
@@ -97,8 +99,15 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
 icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
 icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_000_000_000 })"  # $10
-icp deploy -e production          # mainnet, with the production vetKD key
+./scripts/deploy.sh               # mainnet: both canisters, production vetKD key, public confidential subnet
 ```
+
+`scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
+That creates teeVM and the ledger on the public confidential subnet. `--subnet` applies when a
+canister is created. A canister that already exists stays on its subnet. The script keeps this
+subnet and the `production` environment fixed, and refuses another subnet, engine, or environment.
+`icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an application subnet
+on its own. Local `icp deploy` targets the local network.
 
 `icp deploy` tells each canister the other's ID. The interfaces are in
 [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did).
