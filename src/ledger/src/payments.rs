@@ -13,7 +13,6 @@ use crate::{Memory, memory};
 
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
-const SCANNED_MEMORY: MemoryId = MemoryId::new(3);
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct StoredConfig(PaymentConfig);
@@ -51,25 +50,6 @@ thread_local! {
     /// Every deposit credited so far. A deposit is credited at most once.
     static CREDITED_DEPOSITS: RefCell<StableBTreeMap<DepositKey, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CREDITED_DEPOSITS_MEMORY)));
-
-    /// Per account, the first block whose deposits are not all credited yet.
-    static SCANNED: RefCell<StableBTreeMap<Principal, u64, Memory>> =
-        RefCell::new(StableBTreeMap::init(memory(SCANNED_MEMORY)));
-}
-
-/// The first block a claim by `account` has to look at.
-pub fn scan_start(account: Principal, start_block: u64) -> u64 {
-    SCANNED
-        .with_borrow(|scanned| scanned.get(&account))
-        .map_or(start_block, |next| next.max(start_block))
-}
-
-fn advance_scan(account: Principal, next_block: u64) {
-    SCANNED.with_borrow_mut(|scanned| {
-        if scanned.get(&account).is_none_or(|next| next < next_block) {
-            scanned.insert(account, next_block);
-        }
-    });
 }
 
 pub fn config() -> PaymentConfig {
@@ -81,15 +61,7 @@ pub fn set_config(config: PaymentConfig) -> Result<(), Error> {
         crate::ethereum::parse_address(&ethereum.usdc_contract)?;
         crate::ethereum::parse_address(&ethereum.usdt_contract)?;
     }
-    let config = StoredConfig(config);
-    CONFIG.with_borrow_mut(|stored| {
-        // Scan progress counts blocks of one chain, for one set of contracts and deposit
-        // addresses, so under a new config every account scans again from its `start_block`.
-        if *stored.get() != config {
-            SCANNED.with_borrow_mut(StableBTreeMap::clear_new);
-        }
-        stored.set(config);
-    });
+    CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig(config)));
     Ok(())
 }
 
@@ -104,12 +76,10 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-/// Credits `account` for `deposits`, every uncredited deposit before block `next_block`, which
-/// together buy `credited` microcents. Records each one so it is never credited again, and skips
-/// those blocks in later claims. Records nothing if the credit fails or is below the minimum.
-pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128, next_block: u64) -> PurchaseResult {
+/// Credits `account` for `deposits`, which together buy `credited` microcents, and records each one
+/// so it is never credited again. Records nothing if the credit fails or is below the minimum.
+pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
     if credited == 0 {
-        advance_scan(account, next_block);
         return Err(Error::NothingToClaim);
     }
     if credited < u128::from(MINIMUM_PURCHASE) {
@@ -126,7 +96,6 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
             stored.insert(*deposit, ());
         }
     });
-    advance_scan(account, next_block);
     Ok(Purchase {
         credited: credited.into(),
         balance,
@@ -214,7 +183,7 @@ mod tests {
 
         let alice = Principal::self_authenticating([9]);
         let minimum = u128::from(MINIMUM_PURCHASE);
-        credit_deposits(alice, &keys[..2], minimum, 10).unwrap();
+        credit_deposits(alice, &keys[..2], minimum).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
     }
 
@@ -226,49 +195,57 @@ mod tests {
         assert_eq!(MINIMUM_PURCHASE, 10 * DOLLAR);
 
         assert_eq!(
-            credit_deposits(carol, &keys, minimum - 1, 50),
+            credit_deposits(carol, &keys, minimum - 1),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&keys[0]), "a refused claim records nothing");
-        assert_eq!(scan_start(carol, 7), 7, "and keeps its blocks for the next claim");
+        assert_eq!(credit_deposits(carol, &keys[..0], 0), Err(Error::NothingToClaim));
+        assert_eq!(crate::stored_balance(carol), None);
 
-        assert_eq!(credit_deposits(carol, &keys[..0], 0, 40), Err(Error::NothingToClaim));
-        assert_eq!(
-            scan_start(carol, 7),
-            40,
-            "blocks with nothing uncredited are skipped next time"
-        );
-
-        let purchase = credit_deposits(carol, &keys, minimum, 60).unwrap();
+        let purchase = credit_deposits(carol, &keys, minimum).unwrap();
         assert_eq!(purchase.credited, minimum);
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
-        assert_eq!(scan_start(carol, 7), 60);
-        assert_eq!(scan_start(carol, 70), 70, "never before the configured start block");
-        credit_deposits(carol, &keys[..0], 0, 55).unwrap_err();
-        assert_eq!(scan_start(carol, 7), 60, "the scan never moves back");
     }
 
     #[test]
-    fn a_new_payment_config_scans_again_from_its_start_block() {
-        let dave = Principal::self_authenticating([12]);
-        let payments = |start_block| PaymentConfig {
-            ethereum: Some(EthereumPayments {
+    fn a_config_stored_with_a_start_block_still_decodes() {
+        #[derive(CandidType)]
+        struct EthereumPaymentsWithStartBlock {
+            rpc_url: String,
+            chain_id: u64,
+            ecdsa_key_name: String,
+            usdc_contract: String,
+            usdt_contract: String,
+            start_block: u64,
+        }
+        #[derive(CandidType)]
+        struct PaymentConfigWithStartBlock {
+            ethereum: Option<EthereumPaymentsWithStartBlock>,
+        }
+        #[derive(CandidType)]
+        struct Stored(PaymentConfigWithStartBlock);
+
+        let stored = Stored(PaymentConfigWithStartBlock {
+            ethereum: Some(EthereumPaymentsWithStartBlock {
                 rpc_url: "https://example.com".to_string(),
                 chain_id: 1,
                 ecdsa_key_name: "key".to_string(),
                 usdc_contract: format!("0x{}", "11".repeat(20)),
                 usdt_contract: format!("0x{}", "22".repeat(20)),
-                start_block,
+                start_block: 7,
             }),
-        };
-        set_config(payments(10)).unwrap();
-        credit_deposits(dave, &[], 0, 40).unwrap_err();
-        assert_eq!(scan_start(dave, 10), 40);
-
-        set_config(payments(10)).unwrap();
-        assert_eq!(scan_start(dave, 10), 40, "the same config keeps the progress");
-        set_config(payments(5)).unwrap();
-        assert_eq!(scan_start(dave, 5), 5);
+        });
+        let decoded = StoredConfig::from_bytes(Cow::Owned(candid::encode_one(&stored).unwrap()));
+        assert_eq!(
+            decoded.0.ethereum,
+            Some(EthereumPayments {
+                rpc_url: "https://example.com".to_string(),
+                chain_id: 1,
+                ecdsa_key_name: "key".to_string(),
+                usdc_contract: format!("0x{}", "11".repeat(20)),
+                usdt_contract: format!("0x{}", "22".repeat(20)),
+            })
+        );
     }
 
     #[test]
@@ -277,15 +254,15 @@ mod tests {
         let key = deposit_key(&[8; 32], 0);
 
         assert!(matches!(
-            credit_deposits(bob, &[key], i64::MAX as u128 + 1, 1),
+            credit_deposits(bob, &[key], i64::MAX as u128 + 1),
             Err(Error::InvalidArgument(_))
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), 1).unwrap();
+        credit_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE)).unwrap();
         assert!(
             matches!(
-                credit_deposits(bob, &[key], i64::MAX as u128, 1),
+                credit_deposits(bob, &[key], i64::MAX as u128),
                 Err(Error::InvalidArgument(_))
             ),
             "the balance after the credit must fit too"

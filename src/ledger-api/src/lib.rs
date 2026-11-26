@@ -48,7 +48,8 @@ pub enum Error {
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
     /// could not be signed or sent.
     PaymentFailed(String),
-    /// No finalized deposit is left to credit.
+    /// None of the named transactions adds credit: none is a finalized, successful transfer of USDC
+    /// or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
     NothingToClaim,
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
     /// Nothing was credited or recorded, so they count toward a later claim.
@@ -75,9 +76,6 @@ pub struct EthereumPayments {
     /// ERC-20 contract addresses, as 0x-prefixed hex.
     pub usdc_contract: String,
     pub usdt_contract: String,
-    /// The first block a claim looks for deposits in. A new config makes every account's next
-    /// claim start here again.
-    pub start_block: u64,
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;

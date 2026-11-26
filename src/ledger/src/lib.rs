@@ -27,7 +27,8 @@ use teevm_ledger_api::{
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-// Memories 1 to 3 belong to `payments`.
+// Memories 1 and 2 belong to `payments`. Memory 3 held scan cursors in an earlier build, so it stays
+// unused.
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,11 +130,12 @@ async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
 }
 
-/// Credits every finalized USDC and USDT deposit to the caller's address that was not credited
-/// before, if together they reach the minimum purchase.
+/// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
+/// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
+/// credited once.
 #[update]
-async fn claim_deposits() -> PurchaseResult {
-    ethereum::claim().await
+async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
+    ethereum::claim(tx_hashes).await
 }
 
 /// Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.

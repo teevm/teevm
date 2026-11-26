@@ -43,9 +43,10 @@ proofs.
   once after it, for the fuel the guest burned. Anonymous callers and callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
   the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
-  addresses under the ledger's threshold ECDSA key, and each base unit buys 100 microcents. One
-  claim credits every new finalized deposit, if together they are worth at least $10. A controller
-  withdraws the tokens with transactions the ledger signs with that key.
+  addresses under the ledger's threshold ECDSA key, and each base unit buys 100 microcents. A claim
+  names the transactions that paid, and credits their new finalized transfers if together they are
+  worth at least $10. A controller withdraws the tokens with transactions the ledger signs with that
+  key.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.

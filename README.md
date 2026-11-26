@@ -53,12 +53,14 @@ signature that proves knowledge of the preimage without revealing it.
 
 Credits are USD balances kept by a separate ledger canister, one per principal, counted in
 microcents (10⁸ is $1.00). You buy them, or a controller of the ledger grants them. To buy, send
-USDC or USDT on Ethereum to your address from `deposit_address`, then call `claim_deposits` once the
-deposits' blocks are finalized. One claim credits every deposit not credited yet, if together they
-are worth at least $10. Each base unit of either token is a microdollar and buys exactly 100
-microcents, and each deposit is credited once. teeVM charges each call once. `deploy`, `prepare`,
-and `public_key` are charged after the request is checked and before the work. `run` checks your
-balance before the guest starts and is charged once after it, for the fuel the guest burned:
+USDC or USDT on Ethereum to your address from `deposit_address`, then call `claim_deposits` with the
+hashes of those transactions, at most 20, once their blocks are finalized. A claim credits the
+transfers in them that were not credited yet, if together they are worth at least $10; a smaller sum
+is refused and can be claimed later. Each base unit of either token is a microdollar and buys
+exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
+`prepare`, and `public_key` are charged after the request is checked and before the work. `run`
+checks your balance before the guest starts and is charged once after it, for the fuel the guest
+burned:
 
 | Method | Price until a controller changes it with `set_prices` |
 | --- | --- |
