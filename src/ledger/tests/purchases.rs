@@ -413,24 +413,25 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
     // 1 ETH, which the deposit address spends on gas.
     anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
 
-    let request = |account, token, amount: u64| WithdrawRequest {
+    let request = |account, token, amount: u64, nonce| WithdrawRequest {
         account,
         token,
         amount: Nat::from(amount),
         to: TREASURY.to_string(),
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce,
     };
     let withdraw = |sender, request: WithdrawRequest| -> WithdrawResult {
         ledger.call_answering_outcalls(sender, "withdraw", request)
     };
 
     assert!(matches!(
-        withdraw(alice, request(alice, Stablecoin::Usdc, 25_000_000)),
+        withdraw(alice, request(alice, Stablecoin::Usdc, 25_000_000, 0)),
         Err(Error::Unauthorized(_))
     ));
-    let usdc = withdraw(ledger.controller, request(alice, Stablecoin::Usdc, 25_000_000)).unwrap();
-    let usdt = withdraw(ledger.controller, request(alice, Stablecoin::Usdt, 4_500_000)).unwrap();
+    let usdc = withdraw(ledger.controller, request(alice, Stablecoin::Usdc, 25_000_000, 0)).unwrap();
+    let usdt = withdraw(ledger.controller, request(alice, Stablecoin::Usdt, 4_500_000, 1)).unwrap();
     assert_eq!(usdc.from, deposit);
     assert_eq!(usdt.from, deposit);
 
@@ -453,9 +454,21 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         assert_eq!(transaction["nonce"], format!("{nonce:#x}"));
     }
 
+    // A retry of a withdrawal that was in fact sent reuses its nonce, so it cannot send again.
+    assert!(matches!(
+        withdraw(ledger.controller, request(alice, Stablecoin::Usdc, 25_000_000, 0)),
+        Err(Error::PaymentFailed(reason)) if reason.contains("nonce 0")
+    ));
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x2"
+    );
+
     assert!(
         matches!(
-            withdraw(ledger.controller, request(bob, Stablecoin::Usdc, 1)),
+            withdraw(ledger.controller, request(bob, Stablecoin::Usdc, 1, 0)),
             Err(Error::PaymentFailed(reason)) if reason.to_lowercase().contains("insufficient funds")
         ),
         "bob's deposit address has no ETH for gas"
@@ -463,18 +476,18 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
 
     let refused =
         |request: WithdrawRequest| matches!(withdraw(ledger.controller, request), Err(Error::InvalidArgument(_)));
-    assert!(refused(request(alice, Stablecoin::Usdc, 0)));
+    assert!(refused(request(alice, Stablecoin::Usdc, 0, 2)));
     assert!(refused(WithdrawRequest {
         to: "0x0000000000000000000000000000000000000000".to_string(),
-        ..request(alice, Stablecoin::Usdc, 1)
+        ..request(alice, Stablecoin::Usdc, 1, 2)
     }));
     assert!(refused(WithdrawRequest {
         to: "treasury".to_string(),
-        ..request(alice, Stablecoin::Usdc, 1)
+        ..request(alice, Stablecoin::Usdc, 1, 2)
     }));
     assert!(refused(WithdrawRequest {
         max_priority_fee_per_gas: Nat::from(20_000_000_000_u64),
-        ..request(alice, Stablecoin::Usdc, 1)
+        ..request(alice, Stablecoin::Usdc, 1, 2)
     }));
-    assert!(refused(request(Principal::anonymous(), Stablecoin::Usdc, 1)));
+    assert!(refused(request(Principal::anonymous(), Stablecoin::Usdc, 1, 0)));
 }

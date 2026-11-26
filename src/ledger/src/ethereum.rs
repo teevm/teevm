@@ -160,15 +160,18 @@ async fn rpc<T: DeserializeOwned>(
     keep: &[&str],
 ) -> Result<Option<T>, Error> {
     let transform = transform_context_from_query(TRANSFORM_METHOD.to_string(), keep.join(",").into_bytes());
-    rpc_with(config, method, params, transform).await
+    rpc_with(config, method, params, transform)
+        .await
+        .map_err(Error::PaymentFailed)
 }
 
+/// Makes a JSON-RPC call and returns why it failed, if it did.
 async fn rpc_with<T: DeserializeOwned>(
     config: &EthereumPayments,
     method: &str,
     params: Value,
     transform: TransformContext,
-) -> Result<Option<T>, Error> {
+) -> Result<Option<T>, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
@@ -178,24 +181,21 @@ async fn rpc_with<T: DeserializeOwned>(
         .with_transform(transform)
         .send()
         .await
-        .map_err(|error| Error::PaymentFailed(format!("{method} failed: {error}")))?;
+        .map_err(|error| format!("{method} failed: {error}"))?;
     if response.status != 200_u16 {
-        return Err(Error::PaymentFailed(format!(
-            "{method} returned HTTP {}",
-            response.status
-        )));
+        return Err(format!("{method} returned HTTP {}", response.status));
     }
-    let response: RpcResponse = serde_json::from_slice(&response.body)
-        .map_err(|error| Error::PaymentFailed(format!("{method} returned invalid JSON: {error}")))?;
+    let response: RpcResponse =
+        serde_json::from_slice(&response.body).map_err(|error| format!("{method} returned invalid JSON: {error}"))?;
     if let Some(error) = response.error {
-        return Err(Error::PaymentFailed(format!("{method}: {}", error.message)));
+        return Err(format!("{method}: {}", error.message));
     }
     if response.result.is_null() {
         return Ok(None);
     }
     serde_json::from_value(response.result)
         .map(Some)
-        .map_err(|error| Error::PaymentFailed(format!("{method} returned an unexpected result: {error}")))
+        .map_err(|error| format!("{method} returned an unexpected result: {error}"))
 }
 
 /// Every replica must hand consensus the same bytes, so the transform drops headers and the
@@ -338,8 +338,7 @@ fn natural(field: &str, value: &Nat) -> Result<u128, Error> {
 
 /// Sends `request.amount` of a stablecoin from `request.account`'s deposit address to `request.to`,
 /// in a transaction signed with the deposit key. Returns once a node takes the transaction; its
-/// receipt shows whether the transfer succeeded. The nonce is the address's count of mined
-/// transactions, so a withdrawal should be mined before the next one from the same address.
+/// receipt shows whether the transfer succeeded.
 pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     let config = payments_config()?;
     let token = parse_address(match request.token {
@@ -372,18 +371,9 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, request.account).await?;
     let from = address_from_public_key(&public_key)?;
     check_chain(&config).await?;
-    let nonce: String = rpc(
-        &config,
-        "eth_getTransactionCount",
-        json!([checksummed(&from), "latest"]),
-        &[],
-    )
-    .await?
-    .ok_or_else(|| Error::PaymentFailed("eth_getTransactionCount returned nothing".to_string()))?;
     let transaction = Eip1559Transaction {
         chain_id: config.chain_id,
-        nonce: u64::try_from(parse_quantity(&nonce)?)
-            .map_err(|_| Error::PaymentFailed(format!("nonce {nonce} is out of range")))?,
+        nonce: request.nonce,
         max_priority_fee_per_gas,
         max_fee_per_gas,
         gas_limit: WITHDRAWAL_GAS,
@@ -400,17 +390,21 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     let raw = transaction
         .signed(&signature, &public_key)
         .map_err(Error::PaymentFailed)?;
+    let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
     let send = transform_context_from_query(SEND_TRANSFORM_METHOD.to_string(), Vec::new());
+    // A failed reply does not prove the node dropped the transaction, so the error names it. A
+    // retry with the same nonce cannot send twice.
     rpc_with::<Value>(
         &config,
         "eth_sendRawTransaction",
         json!([format!("0x{}", hex::encode(&raw))]),
         send,
     )
-    .await?;
+    .await
+    .map_err(|reason| Error::PaymentFailed(format!("transaction {tx_hash} with nonce {}: {reason}", request.nonce)))?;
     Ok(Withdrawal {
         from: checksummed(&from),
-        tx_hash: format!("0x{}", hex::encode(keccak256(&raw))),
+        tx_hash,
     })
 }
 

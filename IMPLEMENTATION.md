@@ -312,11 +312,10 @@ are not credited.
 Rate limits or a claim fee are follow-up work.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
-deposit address to empty, the token, an amount in base units, the receiving Ethereum address, and
-EIP-1559 fees in wei. The ledger builds an ERC-20 `transfer` in an EIP-1559 transaction with a gas
-limit of 100,000, sets the nonce from `eth_getTransactionCount(address, "latest")`, signs the hash
-with `sign_with_ecdsa` under the deposit address's derivation path, and broadcasts it with
-`eth_sendRawTransaction`. Threshold ECDSA returns only `r ‖ s`, so the ledger normalizes `s` to its
+deposit address to empty, the token, an amount in base units, the receiving Ethereum address,
+EIP-1559 fees in wei, and the nonce. The ledger builds an ERC-20 `transfer` in an EIP-1559
+transaction with a gas limit of 100,000, signs the hash with `sign_with_ecdsa` under the deposit
+address's derivation path, and broadcasts it with `eth_sendRawTransaction`. Threshold ECDSA returns only `r ‖ s`, so the ledger normalizes `s` to its
 low form and finds the parity bit by recovering the public key. It returns the deposit address and
 the transaction hash once a node takes the transaction; the receipt, mined later, says whether the
 transfer succeeded.
@@ -327,8 +326,11 @@ transfer succeeded.
   with errors such as "already known". A second transform, `transform_send`, reports those as
   accepted, so replicas agree; other errors, such as insufficient funds, come back as
   `PaymentFailed`.
-- **Nonces.** The nonce counts only mined transactions, so a withdrawal should be mined before the
-  next one from the same address. Otherwise both use the same nonce and only one is mined.
+- **Nonces make retries safe.** A broadcast whose reply fails may still have reached a node, so the
+  error names the transaction hash and nonce. Ethereum mines at most one transaction per nonce from
+  an address, so retrying with the same nonce cannot send twice; the node refuses it as "nonce too
+  low" if the first was mined. The controller passes the address's transaction count as the nonce,
+  and the next nonce for a new withdrawal.
 - **Credits are separate.** Withdrawing moves tokens; it does not change any credit balance.
 
 ## Storage
@@ -412,9 +414,10 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   sent to the deposit address are not credited, and that bought credits cannot be charged below
   zero. The withdrawal test has a controller withdraw USDC and then USDT from a deposit address
   funded with ETH, and checks on anvil that both are mined EIP-1559 transactions from that address,
-  with nonces 0 and 1, emitting the expected `Transfer`. It also checks that other callers are
-  refused, that an address without ETH for gas fails, and that bad requests are refused before
-  anything is signed. Because the mock tokens hold no balances, the test shows that the ledger signs
+  with nonces 0 and 1, emitting the expected `Transfer`. It retries the first withdrawal with its
+  nonce and checks that it fails and that the address sent only two transactions. It also checks
+  that other callers are refused, that an address without ETH for gas fails, and that bad requests
+  are refused before anything is signed. Because the mock tokens hold no balances, the test shows that the ledger signs
   and sends correct transfers, not that a real token's balance moves.
 
   `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`

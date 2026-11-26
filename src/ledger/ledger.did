@@ -72,6 +72,10 @@ type WithdrawRequest = record {
   // EIP-1559 fees, in wei.
   max_fee_per_gas : nat;
   max_priority_fee_per_gas : nat;
+  // The deposit address's transaction count, which the transaction must use. Only one
+  // transaction per nonce is ever mined, so retrying an uncertain withdrawal with the same nonce
+  // cannot send twice; a new withdrawal uses the next nonce.
+  nonce : nat64;
 };
 type Withdrawal = record {
   // The deposit address the tokens leave.

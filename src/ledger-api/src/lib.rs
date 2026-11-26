@@ -118,6 +118,10 @@ pub struct WithdrawRequest {
     /// EIP-1559 fees, in wei.
     pub max_fee_per_gas: Nat,
     pub max_priority_fee_per_gas: Nat,
+    /// The deposit address's transaction count, which the transaction must use. Only one
+    /// transaction per nonce is ever mined, so retrying an uncertain withdrawal with the same nonce
+    /// cannot send twice; a new withdrawal uses the next nonce.
+    pub nonce: u64,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
