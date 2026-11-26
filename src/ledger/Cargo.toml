@@ -15,10 +15,10 @@ ic-cdk-management-canister = "0.3.0"
 ic-stable-structures = "0.7.2"
 teevm-ledger-api = { path = "../ledger-api" }
 
-# Ethereum deposit addresses and JSON-RPC. Pinned to the RustCrypto generation teeVM uses
+# Ethereum deposit addresses, withdrawal transactions, and JSON-RPC. Pinned to the RustCrypto generation teeVM uses
 # (digest 0.10).
 hex = "0.4.3"
-k256 = { version = "0.13.4", default-features = false, features = ["arithmetic"] }
+k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "ecdsa"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha3 = "0.10.9"

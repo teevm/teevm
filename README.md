@@ -101,5 +101,6 @@ icp deploy -e production          # mainnet, with the production vetKD key
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
   including platform limits for vetKeys and Falcon.
 
-This is a first iteration. USDC and USDT are taken at $1.00, purchased tokens are not moved on yet,
-and modules cannot be removed. See the limits in IMPLEMENTATION.md before relying on it.
+This is a first iteration. USDC and USDT are taken at $1.00, a controller withdraws them from deposit
+addresses by hand with `withdraw`, and modules cannot be removed. See the limits in
+IMPLEMENTATION.md before relying on it.

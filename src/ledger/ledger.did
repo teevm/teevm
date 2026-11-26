@@ -23,7 +23,8 @@ type Error = variant {
   InsufficientBalance : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
-  // The payment could not be collected or verified, so nothing was credited.
+  // A payment could not be collected or verified, so nothing was credited, or a withdrawal
+  // could not be signed or sent.
   PaymentFailed : text;
   // No confirmed deposit is left to credit.
   NothingToClaim;
@@ -57,6 +58,29 @@ type Purchase = record {
   balance : int;
 };
 type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type Stablecoin = variant { Usdc; Usdt };
+// Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
+// least the gas limit times `max_fee_per_gas`.
+type WithdrawRequest = record {
+  // Whose deposit address to withdraw from.
+  account : principal;
+  token : Stablecoin;
+  // Base units of the token; must be positive.
+  amount : nat;
+  // The Ethereum address that receives the tokens, as 0x-prefixed hex.
+  to : text;
+  // EIP-1559 fees, in wei.
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+};
+type Withdrawal = record {
+  // The deposit address the tokens leave.
+  from : text;
+  // The signed transaction the ledger broadcast. It is mined later; its receipt says whether
+  // the transfer succeeded.
+  tx_hash : text;
+};
+type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
 service : {
   balance_of : (principal) -> (opt int) query;
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
@@ -70,4 +94,6 @@ service : {
   // Replaces the granters.
   set_granters : (vec principal) -> (SetGrantersResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
+  withdraw : (WithdrawRequest) -> (WithdrawResult);
 }

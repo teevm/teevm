@@ -4,6 +4,7 @@
 
 mod ethereum;
 mod payments;
+mod transaction;
 
 use std::{borrow::Cow, cell::RefCell};
 
@@ -21,7 +22,7 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ClaimDepositRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig,
-    PurchaseResult, SetGrantersResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    PurchaseResult, SetGrantersResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -166,9 +167,21 @@ async fn claim_deposit(request: ClaimDepositRequest) -> PurchaseResult {
     ethereum::claim(request.tx_hash).await
 }
 
+/// Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
+#[update]
+async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
+    require_controller("withdraw")?;
+    ethereum::withdraw(request).await
+}
+
 #[query(hidden = true)]
 fn transform_rpc(args: TransformArgs) -> HttpRequestResult {
     ethereum::transform(args)
+}
+
+#[query(hidden = true)]
+fn transform_send(args: TransformArgs) -> HttpRequestResult {
+    ethereum::transform_send(args)
 }
 
 fn is_granter(principal: &Principal) -> bool {

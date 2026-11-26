@@ -1,6 +1,7 @@
-//! Buying credits with USDC and USDT on PocketIC, against a local `anvil` Ethereum devnet that
-//! answers the ledger's HTTPS outcalls. The transfers are real devnet transactions, but the tokens
-//! are mock contracts that only emit ERC-20 `Transfer` logs and hold no balances.
+//! Buying credits with USDC and USDT, and withdrawing them, on PocketIC against a local `anvil`
+//! Ethereum devnet that answers the ledger's HTTPS outcalls. The transfers are real devnet
+//! transactions, but the tokens are mock contracts that only emit ERC-20 `Transfer` logs and hold
+//! no balances.
 //!
 //! They need the ledger build and `anvil`; `scripts/test.sh` provides both.
 
@@ -26,7 +27,8 @@ use pocket_ic::{
 use serde_json::{Value, json};
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ClaimDepositRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments,
-    PaymentConfig, Purchase, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    PaymentConfig, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest,
+    WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -35,6 +37,8 @@ const ECDSA_KEY: &str = "dfx_test_key";
 const USDC: &str = "0x1000000000000000000000000000000000000001";
 const USDT: &str = "0x1000000000000000000000000000000000000002";
 const UNKNOWN_TOKEN: &str = "0x1000000000000000000000000000000000000003";
+/// Where the withdrawal tests send tokens.
+const TREASURY: &str = "0x000000000000000000000000000000000000dEaD";
 /// anvil's first prefunded, unlocked account.
 const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// Runtime code of a mock ERC-20 token: any call emits `Transfer(caller, to, amount)` from the
@@ -385,4 +389,92 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     );
     assert_eq!(charge(2_950_000_100), Ok(Int::from(0)));
     assert_eq!(charge(1), Err(Error::InsufficientBalance(Int::from(0))));
+}
+
+/// The log topic that holds `address` as an indexed event argument.
+fn address_topic(address: &str) -> String {
+    format!("0x{:0>64}", address.trim_start_matches("0x").to_lowercase())
+}
+
+#[test]
+fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(ethereum_payments(&anvil.url));
+    let (alice, bob) = (principal(1), principal(2));
+    let deposit: DepositAddressResult = ledger.call(alice, "deposit_address", ());
+    let deposit = deposit.unwrap();
+    anvil.send_tokens(USDC, &deposit, 25_000_000);
+    anvil.send_tokens(USDT, &deposit, 4_500_000);
+    // 1 ETH, which the deposit address spends on gas.
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+
+    let request = |account, token, amount: u64| WithdrawRequest {
+        account,
+        token,
+        amount: Nat::from(amount),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+    };
+    let withdraw = |sender, request: WithdrawRequest| -> WithdrawResult {
+        ledger.call_answering_outcalls(sender, "withdraw", request)
+    };
+
+    assert!(matches!(
+        withdraw(alice, request(alice, Stablecoin::Usdc, 25_000_000)),
+        Err(Error::Unauthorized(_))
+    ));
+    let usdc = withdraw(ledger.controller, request(alice, Stablecoin::Usdc, 25_000_000)).unwrap();
+    let usdt = withdraw(ledger.controller, request(alice, Stablecoin::Usdt, 4_500_000)).unwrap();
+    assert_eq!(usdc.from, deposit);
+    assert_eq!(usdt.from, deposit);
+
+    for (withdrawal, token, amount, nonce) in [(&usdc, USDC, 25_000_000_u64, 0_u64), (&usdt, USDT, 4_500_000, 1)] {
+        let receipt = anvil
+            .rpc("eth_getTransactionReceipt", json!([withdrawal.tx_hash]))
+            .unwrap();
+        assert_eq!(receipt["status"], "0x1", "{receipt}");
+        assert_eq!(receipt["from"], deposit.to_lowercase());
+        assert_eq!(receipt["to"], token);
+        let log = &receipt["logs"][0];
+        assert_eq!(log["address"], token);
+        assert_eq!(log["topics"][1], address_topic(&deposit));
+        assert_eq!(log["topics"][2], address_topic(TREASURY));
+        assert_eq!(log["data"], format!("0x{amount:064x}"));
+        let transaction = anvil
+            .rpc("eth_getTransactionByHash", json!([withdrawal.tx_hash]))
+            .unwrap();
+        assert_eq!(transaction["type"], "0x2");
+        assert_eq!(transaction["nonce"], format!("{nonce:#x}"));
+    }
+
+    assert!(
+        matches!(
+            withdraw(ledger.controller, request(bob, Stablecoin::Usdc, 1)),
+            Err(Error::PaymentFailed(reason)) if reason.to_lowercase().contains("insufficient funds")
+        ),
+        "bob's deposit address has no ETH for gas"
+    );
+
+    let refused =
+        |request: WithdrawRequest| matches!(withdraw(ledger.controller, request), Err(Error::InvalidArgument(_)));
+    assert!(refused(request(alice, Stablecoin::Usdc, 0)));
+    assert!(refused(WithdrawRequest {
+        to: "0x0000000000000000000000000000000000000000".to_string(),
+        ..request(alice, Stablecoin::Usdc, 1)
+    }));
+    assert!(refused(WithdrawRequest {
+        to: "treasury".to_string(),
+        ..request(alice, Stablecoin::Usdc, 1)
+    }));
+    assert!(refused(WithdrawRequest {
+        max_priority_fee_per_gas: Nat::from(20_000_000_000_u64),
+        ..request(alice, Stablecoin::Usdc, 1)
+    }));
+    assert!(refused(request(Principal::anonymous(), Stablecoin::Usdc, 1)));
 }

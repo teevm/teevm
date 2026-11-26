@@ -14,9 +14,9 @@ P, printed output O", which anyone can check against M's public key. The stateme
 Each call is charged to the caller's identity in USD credits, which callers buy with USDC or USDT
 on Ethereum.
 
-Non-goals for this iteration: other payment assets, a price oracle, moving purchased tokens on
-(sweeps, refunds, withdrawals), removing modules, filesystem or network access for guests, and
-zero-knowledge proofs.
+Non-goals for this iteration: other payment assets, a price oracle, refunds and automatic sweeps of
+purchased tokens, removing modules, filesystem or network access for guests, and zero-knowledge
+proofs.
 
 ## Parts
 
@@ -42,7 +42,8 @@ zero-knowledge proofs.
   credits are refused. Controllers of the ledger and the granters they assign add credits, and
   callers buy them with USDC or USDT, which the ledger reads through Ethereum JSON-RPC over HTTPS
   outcalls. Payments go to per-caller deposit addresses under the ledger's threshold ECDSA key, and
-  each base unit buys 100 microcents. Only an account that received a grant may be charged below
+  each base unit buys 100 microcents. A controller withdraws them with transactions the ledger signs
+  with that key. Only an account that received a grant may be charged below
   zero; bought credits must cover the whole price.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
@@ -130,7 +131,8 @@ configuration, and every deposit it has credited.
 The ledger's controllers and granters can create credits, which buy work but no access to inputs
 or keys. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to charge only
 for calls it serves. When it sells credits, the ledger also trusts the Ethereum RPC endpoint it is
-configured with, and takes USDC and USDT at $1.00.
+configured with, and takes USDC and USDT at $1.00. The ledger's controllers can withdraw every
+deposited token to any address.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.

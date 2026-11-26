@@ -46,7 +46,8 @@ pub enum Error {
     InsufficientBalance(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
-    /// The payment could not be collected or verified, so nothing was credited.
+    /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
+    /// could not be signed or sent.
     PaymentFailed(String),
     /// No confirmed deposit is left to credit.
     NothingToClaim,
@@ -96,3 +97,36 @@ pub struct Purchase {
 }
 
 pub type PurchaseResult = Result<Purchase, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stablecoin {
+    Usdc,
+    Usdt,
+}
+
+/// Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
+/// least the gas limit times `max_fee_per_gas`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawRequest {
+    /// Whose deposit address to withdraw from.
+    pub account: Principal,
+    pub token: Stablecoin,
+    /// Base units of the token; must be positive.
+    pub amount: Nat,
+    /// The Ethereum address that receives the tokens, as 0x-prefixed hex.
+    pub to: String,
+    /// EIP-1559 fees, in wei.
+    pub max_fee_per_gas: Nat,
+    pub max_priority_fee_per_gas: Nat,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// The deposit address the tokens leave.
+    pub from: String,
+    /// The signed transaction the ledger broadcast. It is mined later; its receipt says whether
+    /// the transfer succeeded.
+    pub tx_hash: String,
+}
+
+pub type WithdrawResult = Result<Withdrawal, Error>;

@@ -3,7 +3,9 @@
 use std::{borrow::Cow, cell::RefCell};
 
 use candid::{CandidType, Deserialize, Principal};
-use ic_cdk_management_canister::{EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, ecdsa_public_key};
+use ic_cdk_management_canister::{
+    EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, SignWithEcdsaArgs, ecdsa_public_key, sign_with_ecdsa,
+};
 use ic_stable_structures::{Cell, StableBTreeMap, Storable, memory_manager::MemoryId, storable::Bound};
 use teevm_ledger_api::{Error, MICRODOLLAR, PaymentConfig, Purchase, PurchaseResult};
 
@@ -108,21 +110,47 @@ pub fn buyer() -> Result<Principal, Error> {
     Ok(caller)
 }
 
+fn deposit_key_id(key_name: &str) -> EcdsaKeyId {
+    EcdsaKeyId {
+        curve: EcdsaCurve::Secp256k1,
+        name: key_name.to_string(),
+    }
+}
+
+fn deposit_derivation_path(tag: &[u8], account: Principal) -> Vec<Vec<u8>> {
+    vec![tag.to_vec(), account.as_slice().to_vec()]
+}
+
 /// The SEC1-compressed public key of `account`'s deposit address. The ledger canister holds the
 /// matching threshold key share, so only it can spend what arrives there.
 pub async fn deposit_public_key(key_name: &str, tag: &[u8], account: Principal) -> Result<Vec<u8>, Error> {
     let args = EcdsaPublicKeyArgs {
         canister_id: None,
-        derivation_path: vec![tag.to_vec(), account.as_slice().to_vec()],
-        key_id: EcdsaKeyId {
-            curve: EcdsaCurve::Secp256k1,
-            name: key_name.to_string(),
-        },
+        derivation_path: deposit_derivation_path(tag, account),
+        key_id: deposit_key_id(key_name),
     };
     let response = ecdsa_public_key(&args)
         .await
         .map_err(|error| Error::PaymentFailed(format!("deriving the deposit key failed: {error}")))?;
     Ok(response.public_key)
+}
+
+/// Signs `hash` with `account`'s deposit key. Returns the 64-byte `r ‖ s` signature.
+pub async fn sign_with_deposit_key(
+    key_name: &str,
+    tag: &[u8],
+    account: Principal,
+    hash: [u8; 32],
+) -> Result<Vec<u8>, Error> {
+    let args = SignWithEcdsaArgs {
+        message_hash: hash.to_vec(),
+        derivation_path: deposit_derivation_path(tag, account),
+        key_id: deposit_key_id(key_name),
+    };
+    let response = sign_with_ecdsa(&args)
+        .await
+        .map_err(|error| Error::PaymentFailed(format!("signing with the deposit key failed: {error}")))?;
+    Ok(response.signature)
 }
 
 #[cfg(test)]

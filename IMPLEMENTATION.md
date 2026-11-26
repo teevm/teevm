@@ -288,8 +288,7 @@ or USDT `Transfer` log in it to that address. The tokens stay at the deposit add
 **Deposit addresses.** Each principal gets one Ethereum address from the ledger canister's
 threshold ECDSA key, with derivation path `[eth-deposit, principal]`. Only the ledger canister can
 sign for it. A deposit therefore shows who paid without a memo, and nobody else can claim it,
-because a claim only looks at the caller's own address. Moving tokens out of deposit addresses
-(sweeping, refunds, withdrawals) is not built yet.
+because a claim only looks at the caller's own address.
 
 **Each deposit is credited once.** The ledger records every credited transfer log, by transaction
 hash and log index, in stable memory. A claim reads the chain first. Then, in one message with no
@@ -311,6 +310,26 @@ are not credited.
 **Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
 `ecdsa_public_key` and for three HTTPS outcalls. Anyone can make the ledger spend those cycles.
 Rate limits or a claim fee are follow-up work.
+
+**Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
+deposit address to empty, the token, an amount in base units, the receiving Ethereum address, and
+EIP-1559 fees in wei. The ledger builds an ERC-20 `transfer` in an EIP-1559 transaction with a gas
+limit of 100,000, sets the nonce from `eth_getTransactionCount(address, "latest")`, signs the hash
+with `sign_with_ecdsa` under the deposit address's derivation path, and broadcasts it with
+`eth_sendRawTransaction`. Threshold ECDSA returns only `r ‖ s`, so the ledger normalizes `s` to its
+low form and finds the parity bit by recovering the public key. It returns the deposit address and
+the transaction hash once a node takes the transaction; the receipt, mined later, says whether the
+transfer succeeded.
+
+- **Gas.** The deposit address pays for gas in ETH, so it must hold at least 100,000 times
+  `max_fee_per_gas` first. The controller sends that ETH there.
+- **Duplicates.** Every replica broadcasts the same signed transaction, and nodes answer the copies
+  with errors such as "already known". A second transform, `transform_send`, reports those as
+  accepted, so replicas agree; other errors, such as insufficient funds, come back as
+  `PaymentFailed`.
+- **Nonces.** The nonce counts only mined transactions, so a withdrawal should be mined before the
+  next one from the same address. Otherwise both use the same nonce and only one is mined.
+- **Credits are separate.** Withdrawing moves tokens; it does not change any credit balance.
 
 ## Storage
 
@@ -353,9 +372,9 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
   40 billion instruction limit bounds guest work, which is why fuel exists. `run` now runs the guest
   after the ledger call returns, in a response callback, which has its own 40 billion limit.
-- **Payments stay where they land.** USDC and USDT sit in deposit addresses only the ledger can
-  spend, but nothing moves them on yet. Both are taken at $1.00, and the Ethereum RPC endpoint is
-  trusted. Modules, once deployed, are stored for good.
+- **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
+  them, one token and one address at a time, after funding the address's gas. Both tokens are taken
+  at $1.00, and the Ethereum RPC endpoint is trusted. Modules, once deployed, are stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
@@ -382,15 +401,21 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   and one that stored only some, without replacing the keys it already had.
 - **Ledger tests** cover overdrawing by one charge, overflow, and amount limits as unit tests, and
   on PocketIC who may grant, who may charge, and that balances and granters survive an upgrade.
-  Unit tests also pin deposit addresses to EIP-55 vectors, the 100-microcent stablecoin unit, and
-  the outcall transform.
+  Unit tests also pin deposit addresses to EIP-55 vectors, the 100-microcent stablecoin unit, the
+  outcall transforms, RLP to the specification's examples, and a signed EIP-1559 withdrawal
+  transaction to the bytes anvil produces for the same key.
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
   transactions, so the ledger checks real receipts and logs, but the token contracts are mocks that
   only emit `Transfer` logs and hold no balances. The test also checks that ETH and an unknown token
   sent to the deposit address are not credited, and that bought credits cannot be charged below
-  zero.
+  zero. The withdrawal test has a controller withdraw USDC and then USDT from a deposit address
+  funded with ETH, and checks on anvil that both are mined EIP-1559 transactions from that address,
+  with nonces 0 and 1, emitting the expected `Transfer`. It also checks that other callers are
+  refused, that an address without ETH for gas fails, and that bad requests are refused before
+  anything is signed. Because the mock tokens hold no balances, the test shows that the ledger signs
+  and sends correct transfers, not that a real token's balance moves.
 
   `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
   to use another build.

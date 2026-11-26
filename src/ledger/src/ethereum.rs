@@ -1,19 +1,25 @@
 //! Buying credits with USDC or USDT on Ethereum: each account gets an Ethereum deposit address under
 //! the ledger's threshold ECDSA key. A claim names a transaction, and the ledger reads it over
 //! JSON-RPC through HTTPS outcalls and credits the USDC and USDT it sent to the caller's address
-//! once its block is finalized.
+//! once its block is finalized. A controller withdraws the tokens with transactions the ledger
+//! signs with the same key.
 
-use candid::Principal;
+use candid::{Nat, Principal};
 use ic_cdk_management_canister::{
-    HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, transform_context_from_query,
+    HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, TransformContext, transform_context_from_query,
 };
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
-use teevm_ledger_api::{Error, EthereumPayments, PurchaseResult};
+use teevm_ledger_api::{
+    Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult, Withdrawal,
+};
 
-use crate::payments;
+use crate::{
+    payments,
+    transaction::{Eip1559Transaction, erc20_transfer, keccak256},
+};
 
 const DERIVATION_TAG: &[u8] = b"eth-deposit";
 /// keccak256("Transfer(address,address,uint256)"), the first topic of every ERC-20 transfer log.
@@ -23,6 +29,13 @@ const TRANSFER_TOPIC: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a116
 const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 /// The name of the query method that [`transform`] answers.
 pub const TRANSFORM_METHOD: &str = "transform_rpc";
+/// The name of the query method that [`transform_send`] answers.
+pub const SEND_TRANSFORM_METHOD: &str = "transform_send";
+/// Gas for one USDC or USDT transfer, with room to spare.
+const WITHDRAWAL_GAS: u64 = 100_000;
+/// How nodes answer a transaction they already have. Every replica broadcasts the same signed
+/// transaction, so all but the first usually get one of these.
+const ALREADY_KNOWN: [&str; 3] = ["already known", "known transaction", "alreadyknown"];
 
 #[derive(Deserialize)]
 struct RpcResponse {
@@ -146,16 +159,23 @@ async fn rpc<T: DeserializeOwned>(
     params: Value,
     keep: &[&str],
 ) -> Result<Option<T>, Error> {
+    let transform = transform_context_from_query(TRANSFORM_METHOD.to_string(), keep.join(",").into_bytes());
+    rpc_with(config, method, params, transform).await
+}
+
+async fn rpc_with<T: DeserializeOwned>(
+    config: &EthereumPayments,
+    method: &str,
+    params: Value,
+    transform: TransformContext,
+) -> Result<Option<T>, Error> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
         .with_header("Content-Type", "application/json")
         .with_body(body.to_string().into_bytes())
         .with_max_response_bytes(MAX_RESPONSE_BYTES)
-        .with_transform(transform_context_from_query(
-            TRANSFORM_METHOD.to_string(),
-            keep.join(",").into_bytes(),
-        ))
+        .with_transform(transform)
         .send()
         .await
         .map_err(|error| Error::PaymentFailed(format!("{method} failed: {error}")))?;
@@ -191,6 +211,33 @@ pub fn transform(args: TransformArgs) -> HttpRequestResult {
     }
 }
 
+/// Reduces an `eth_sendRawTransaction` response to whether the node took the transaction. A node
+/// that already had it counts as taking it.
+pub fn transform_send(args: TransformArgs) -> HttpRequestResult {
+    HttpRequestResult {
+        status: args.response.status,
+        headers: Vec::new(),
+        body: send_outcome(&args.response.body).to_string().into_bytes(),
+    }
+}
+
+fn send_outcome(body: &[u8]) -> Value {
+    let response: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let error = response["error"]["message"].as_str();
+    match error {
+        Some(message)
+            if ALREADY_KNOWN
+                .iter()
+                .any(|known| message.to_ascii_lowercase().contains(known)) =>
+        {
+            json!({ "result": true })
+        }
+        Some(message) => json!({ "error": { "message": message } }),
+        None if !response["result"].is_null() => json!({ "result": true }),
+        None => json!({ "error": { "message": "the node returned no result" } }),
+    }
+}
+
 fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
     let envelope = value.as_object_mut()?;
@@ -216,15 +263,7 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
     let address = deposit_address(&config, buyer).await?;
     let hash_param = json!([format!("0x{}", hex::encode(hash))]);
 
-    let chain_id: String = rpc(&config, "eth_chainId", json!([]), &[])
-        .await?
-        .ok_or_else(|| Error::PaymentFailed("eth_chainId returned nothing".to_string()))?;
-    if parse_quantity(&chain_id)? != u128::from(config.chain_id) {
-        return Err(Error::PaymentFailed(format!(
-            "the RPC endpoint serves chain {chain_id}, not {}",
-            config.chain_id
-        )));
-    }
+    check_chain(&config).await?;
     // The finalized height is read before the receipt. A receipt read afterwards from a block at or
     // below it comes from a block that can no longer be reorganized away.
     let finalized: Block = rpc(
@@ -278,6 +317,101 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
         deposits.push(key);
     }
     payments::credit_deposits(buyer, &deposits, credited)
+}
+
+async fn check_chain(config: &EthereumPayments) -> Result<(), Error> {
+    let chain_id: String = rpc(config, "eth_chainId", json!([]), &[])
+        .await?
+        .ok_or_else(|| Error::PaymentFailed("eth_chainId returned nothing".to_string()))?;
+    if parse_quantity(&chain_id)? != u128::from(config.chain_id) {
+        return Err(Error::PaymentFailed(format!(
+            "the RPC endpoint serves chain {chain_id}, not {}",
+            config.chain_id
+        )));
+    }
+    Ok(())
+}
+
+fn natural(field: &str, value: &Nat) -> Result<u128, Error> {
+    u128::try_from(&value.0).map_err(|_| Error::InvalidArgument(format!("{field} {value} is too large")))
+}
+
+/// Sends `request.amount` of a stablecoin from `request.account`'s deposit address to `request.to`,
+/// in a transaction signed with the deposit key. Returns once a node takes the transaction; its
+/// receipt shows whether the transfer succeeded. The nonce is the address's count of mined
+/// transactions, so a withdrawal should be mined before the next one from the same address.
+pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
+    let config = payments_config()?;
+    let token = parse_address(match request.token {
+        Stablecoin::Usdc => &config.usdc_contract,
+        Stablecoin::Usdt => &config.usdt_contract,
+    })?;
+    let to = parse_address(&request.to)?;
+    if to == [0; 20] {
+        return Err(Error::InvalidArgument(
+            "refusing to send to the zero address".to_string(),
+        ));
+    }
+    if request.account == Principal::anonymous() {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal has no deposit address".to_string(),
+        ));
+    }
+    let amount = natural("amount", &request.amount)?;
+    if amount == 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    let max_fee_per_gas = natural("max_fee_per_gas", &request.max_fee_per_gas)?;
+    let max_priority_fee_per_gas = natural("max_priority_fee_per_gas", &request.max_priority_fee_per_gas)?;
+    if max_priority_fee_per_gas > max_fee_per_gas {
+        return Err(Error::InvalidArgument(
+            "max_priority_fee_per_gas exceeds max_fee_per_gas".to_string(),
+        ));
+    }
+
+    let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, request.account).await?;
+    let from = address_from_public_key(&public_key)?;
+    check_chain(&config).await?;
+    let nonce: String = rpc(
+        &config,
+        "eth_getTransactionCount",
+        json!([checksummed(&from), "latest"]),
+        &[],
+    )
+    .await?
+    .ok_or_else(|| Error::PaymentFailed("eth_getTransactionCount returned nothing".to_string()))?;
+    let transaction = Eip1559Transaction {
+        chain_id: config.chain_id,
+        nonce: u64::try_from(parse_quantity(&nonce)?)
+            .map_err(|_| Error::PaymentFailed(format!("nonce {nonce} is out of range")))?,
+        max_priority_fee_per_gas,
+        max_fee_per_gas,
+        gas_limit: WITHDRAWAL_GAS,
+        to: token,
+        data: erc20_transfer(&to, amount),
+    };
+    let signature = payments::sign_with_deposit_key(
+        &config.ecdsa_key_name,
+        DERIVATION_TAG,
+        request.account,
+        transaction.signing_hash(),
+    )
+    .await?;
+    let raw = transaction
+        .signed(&signature, &public_key)
+        .map_err(Error::PaymentFailed)?;
+    let send = transform_context_from_query(SEND_TRANSFORM_METHOD.to_string(), Vec::new());
+    rpc_with::<Value>(
+        &config,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(&raw))]),
+        send,
+    )
+    .await?;
+    Ok(Withdrawal {
+        from: checksummed(&from),
+        tx_hash: format!("0x{}", hex::encode(keccak256(&raw))),
+    })
 }
 
 #[cfg(test)]
@@ -342,5 +476,25 @@ mod tests {
             Some(br#"{"result":"0x7a69"}"#.to_vec())
         );
         assert_eq!(trimmed(b"not json", ""), None);
+    }
+
+    #[test]
+    fn a_node_that_already_has_the_transaction_counts_as_taking_it() {
+        let outcome = |body: &str| send_outcome(body.as_bytes());
+        let taken = json!({ "result": true });
+        assert_eq!(outcome(r#"{"jsonrpc":"2.0","id":1,"result":"0xab"}"#), taken);
+        assert_eq!(
+            outcome(r#"{"id":1,"error":{"code":-32000,"message":"already known"}}"#),
+            taken
+        );
+        assert_eq!(outcome(r#"{"error":{"message":"Known transaction"}}"#), taken);
+        assert_eq!(
+            outcome(r#"{"error":{"message":"insufficient funds for gas * price + value"}}"#),
+            json!({ "error": { "message": "insufficient funds for gas * price + value" } })
+        );
+        assert_eq!(
+            outcome("bad gateway"),
+            json!({ "error": { "message": "the node returned no result" } })
+        );
     }
 }
