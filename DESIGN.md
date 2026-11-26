@@ -133,11 +133,13 @@ configuration, and every deposit it has credited.
 | A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
 | The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
 
-The ledger's controllers and granters can create credits, which buy work but no access to inputs
-or keys. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to charge only
-for calls it serves. When it sells credits, the ledger also trusts the Ethereum RPC endpoint it is
-configured with, and takes USDC and USDT at $1.00. The ledger's controllers can withdraw every
-deposited token to any address.
+The ledger's controllers and granters can create credits, which buy work but no access to inputs or
+keys. Whoever pays for a run learns how much fuel its guest burned, so a guest whose fuel use
+depends on its private input reveals that much to the payer. Only the account, the ledger's
+controllers, and teeVM can read a balance. teeVM trusts the ledger to charge correctly, and the
+ledger trusts teeVM to charge only for calls it serves. When it sells credits, the ledger also
+trusts the Ethereum RPC endpoint it is configured with, and takes USDC and USDT at $1.00. The
+ledger's controllers can withdraw every deposited token to any address.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.

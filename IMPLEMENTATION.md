@@ -259,6 +259,13 @@ refused until new credits cover the debt. A balance of exactly zero is not below
 pays for one call. The rule is the same for granted and bought credits. A purchase is at least $10,
 so an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
 
+**Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
+branches or loops on its private input burns fuel that depends on it. A public balance would let
+anyone who watched an account learn that. So `balance_of` answers only the account itself, a
+controller of the ledger, and teeVM; anyone else gets `Unauthorized`, even for an account that does
+not exist. The caller who pays for a run still sees its charge, so a guest that must hide
+input-dependent work from that caller has to burn the same fuel whatever the input.
+
 teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
@@ -282,10 +289,10 @@ balance check, but for no key derivation and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
-`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` only from the canister in
-`PUBLIC_CANISTER_ID:teevm`. Environment variables are canister settings, so only controllers can
-change them. If either one is missing or wrong, paid calls fail with `BillingFailed` and are not
-charged.
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge`, and `balance_of` for any account, only
+from the canister in `PUBLIC_CANISTER_ID:teevm`. Environment variables are canister settings, so
+only controllers can change them. If either one is missing or wrong, paid calls fail with
+`BillingFailed` and are not charged.
 
 **When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
 always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the

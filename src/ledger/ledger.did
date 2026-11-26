@@ -85,7 +85,9 @@ type Withdrawal = record {
 };
 type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
 service : {
-  balance_of : (principal) -> (opt int) query;
+  // Only the account itself, a controller, or teeVM may read a balance: a run's charge follows the
+  // fuel its guest burned, which can depend on its private input.
+  balance_of : (principal) -> (BalanceResult) query;
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
   // check before any of them debits.
   charge : (ChargeRequest) -> (BalanceResult);

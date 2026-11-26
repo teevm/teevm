@@ -104,8 +104,21 @@ fn charge(request: ChargeRequest) -> BalanceResult {
     debit(request.account, amount(request.amount)?)
 }
 
+/// Only the account itself, a controller, and teeVM may read a balance. A run's charge follows the
+/// fuel its guest burned, which can depend on the run's private input, so a public balance would
+/// leak it.
 #[query]
-fn balance_of(account: Principal) -> Option<Int> {
+fn balance_of(account: Principal) -> BalanceResult {
+    let caller = ic_cdk::api::msg_caller();
+    if caller != account && !ic_cdk::api::is_controller(&caller) && Some(caller) != charger() {
+        return Err(Error::Unauthorized(
+            "only the account, a controller, or teeVM can read a balance".to_string(),
+        ));
+    }
+    stored_balance(account).ok_or(Error::NoAccount)
+}
+
+fn stored_balance(account: Principal) -> Option<Int> {
     BALANCES
         .with_borrow(|balances| balances.get(&account))
         .map(|balance| Int::from(balance.0))
@@ -274,10 +287,10 @@ mod tests {
     #[test]
     fn grants_create_accounts_and_add_up() {
         let alice = account(1);
-        assert_eq!(balance_of(alice), None);
+        assert_eq!(stored_balance(alice), None);
         assert_eq!(credit(alice, 5), Ok(int(5)));
         assert_eq!(credit(alice, 7), Ok(int(12)));
-        assert_eq!(balance_of(alice), Some(int(12)));
+        assert_eq!(stored_balance(alice), Some(int(12)));
 
         assert!(matches!(credit(alice, 0), Err(Error::InvalidArgument(_))));
         assert!(matches!(
@@ -285,10 +298,10 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(credit(alice, i64::MAX), Err(Error::InvalidArgument(_))));
-        assert_eq!(balance_of(alice), Some(int(12)));
+        assert_eq!(stored_balance(alice), Some(int(12)));
         assert_eq!(credit(alice, i64::MAX - 12), Ok(int(i64::MAX)));
         assert!(matches!(credit(alice, 1), Err(Error::InvalidArgument(_))));
-        assert_eq!(balance_of(alice), Some(int(i64::MAX)));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
     }
 
     #[test]

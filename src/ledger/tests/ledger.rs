@@ -1,4 +1,5 @@
-//! The ledger canister on PocketIC: who may grant, who may charge, and what survives an upgrade.
+//! The ledger canister on PocketIC: who may grant, who may charge, who may read a balance, and what
+//! survives an upgrade.
 //! teeVM's own tests charge it end to end.
 //!
 //! They need the canister build; `scripts/test.sh` builds it and runs everything.
@@ -7,7 +8,7 @@ mod common;
 
 use candid::{Int, Nat, Principal, encode_args};
 use common::{ledger_wasm, principal};
-use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid, update_candid_as};
+use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid, query_candid_as, update_candid_as};
 use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, SetGrantersResult, TEEVM_ID_VAR};
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -59,10 +60,19 @@ impl Ledger {
             .0
     }
 
-    fn balance(&self, account: Principal) -> Option<Int> {
-        query_candid::<_, (Option<Int>,)>(&self.pic, self.id, "balance_of", (account,))
+    fn balance_as(&self, sender: Principal, account: Principal) -> BalanceResult {
+        query_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "balance_of", (account,))
             .unwrap()
             .0
+    }
+
+    /// The account's balance, read as a controller.
+    fn balance(&self, account: Principal) -> Option<Int> {
+        match self.balance_as(self.controller, account) {
+            Ok(balance) => Some(balance),
+            Err(Error::NoAccount) => None,
+            Err(error) => panic!("a controller reads every balance: {error:?}"),
+        }
     }
 
     fn set_granters(&self, sender: Principal, granters: Vec<Principal>) -> SetGrantersResult {
@@ -121,6 +131,25 @@ fn only_the_teevm_canister_can_charge() {
     unwired.grant(unwired.controller, alice, DOLLAR).unwrap();
     assert!(unauthorized(unwired.charge(teevm, alice, 1)));
     assert_eq!(unwired.balance(alice), Some(Int::from(DOLLAR)));
+}
+
+#[test]
+fn only_the_account_a_controller_or_teevm_can_read_a_balance() {
+    let teevm = principal(0x7E);
+    let (alice, bob) = (principal(3), principal(4));
+    let ledger = Ledger::install(Some(teevm));
+    ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
+
+    for reader in [alice, ledger.controller, teevm] {
+        assert_eq!(ledger.balance_as(reader, alice), Ok(Int::from(DOLLAR)), "{reader}");
+    }
+    assert!(unauthorized(ledger.balance_as(bob, alice)));
+    assert!(unauthorized(ledger.balance_as(Principal::anonymous(), alice)));
+    assert_eq!(ledger.balance_as(bob, bob), Err(Error::NoAccount));
+    assert!(
+        unauthorized(ledger.balance_as(bob, principal(5))),
+        "nobody else learns whether an account exists"
+    );
 }
 
 #[test]

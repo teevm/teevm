@@ -7,8 +7,8 @@ use std::{path::PathBuf, time::Duration};
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use pocket_ic::{
-    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, update_candid,
-    update_candid_as,
+    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
+    update_candid, update_candid_as,
 };
 use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
@@ -244,12 +244,17 @@ impl TeeVm {
         .0
     }
 
-    /// The account's ledger balance in microcents.
+    /// The account's ledger balance in microcents, read as the ledger's controller.
     fn credits(&self, account: Principal) -> Option<i128> {
-        query_candid::<_, (Option<Int>,)>(&self.pic, self.ledger, "balance_of", (account,))
-            .unwrap()
-            .0
-            .map(|balance| i128::from(i64::try_from(balance.0).expect("a balance fits in an i64")))
+        let balance =
+            query_candid_as::<_, (BalanceResult,)>(&self.pic, self.ledger, self.controller, "balance_of", (account,))
+                .unwrap()
+                .0;
+        match balance {
+            Ok(balance) => Some(i128::from(i64::try_from(balance.0).expect("a balance fits in an i64"))),
+            Err(LedgerError::NoAccount) => None,
+            Err(error) => panic!("a controller reads every balance: {error:?}"),
+        }
     }
 
     fn prices(&self) -> Prices {

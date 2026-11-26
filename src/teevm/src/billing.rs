@@ -13,7 +13,7 @@
 
 use std::{cell::RefCell, collections::BTreeMap};
 
-use candid::{Int, Nat, Principal};
+use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
 use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGER_ID_VAR};
 
@@ -100,19 +100,11 @@ pub struct AdmittedRun(InFlightGuard);
 /// Checks, before the guest starts, that the ledger may charge `account` for a run.
 pub async fn admit_run(account: Principal) -> Result<AdmittedRun, Error> {
     let in_flight = InFlightGuard::run(account)?;
-    let ledger = ledger_id()?;
-    let response = Call::unbounded_wait(ledger, "balance_of")
-        .with_arg(account)
-        .await
-        .map_err(|error| Error::BillingFailed(format!("the ledger call failed: {error}")))?;
-    let balance: Option<Int> = response
-        .candid()
-        .map_err(|error| Error::BillingFailed(format!("the ledger replied with an unexpected type: {error}")))?;
-    match balance {
-        None => Err(Error::NoCreditAccount),
-        Some(balance) if balance < 0 => Err(Error::BalanceBelowZero(balance)),
-        Some(_) => Ok(AdmittedRun(in_flight)),
+    let balance = call_ledger("balance_of", account).await?;
+    if balance < 0 {
+        return Err(Error::BalanceBelowZero(balance));
     }
+    Ok(AdmittedRun(in_flight))
 }
 
 impl AdmittedRun {
@@ -123,21 +115,26 @@ impl AdmittedRun {
 }
 
 async fn debit(account: Principal, amount: u128) -> Result<(), Error> {
-    let ledger = ledger_id()?;
     let request = ChargeRequest {
         account,
         amount: Nat::from(amount),
     };
+    call_ledger("charge", request).await.map(drop)
+}
+
+/// Calls a ledger method that answers with a balance.
+async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
+    let ledger = ledger_id()?;
     // An unbounded-wait call has no unknown outcome: when it fails, the ledger committed no debit.
-    let response = Call::unbounded_wait(ledger, "charge")
-        .with_arg(request)
+    let response = Call::unbounded_wait(ledger, method)
+        .with_arg(arg)
         .await
         .map_err(|error| Error::BillingFailed(format!("the ledger call failed: {error}")))?;
     let result: BalanceResult = response
         .candid()
         .map_err(|error| Error::BillingFailed(format!("the ledger replied with an unexpected type: {error}")))?;
     match result {
-        Ok(_) => Ok(()),
+        Ok(balance) => Ok(balance),
         Err(LedgerError::NoAccount) => Err(Error::NoCreditAccount),
         Err(LedgerError::BalanceBelowZero(balance)) => Err(Error::BalanceBelowZero(balance)),
         Err(LedgerError::Unauthorized(reason)) => {

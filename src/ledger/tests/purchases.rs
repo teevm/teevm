@@ -20,7 +20,7 @@ use common::{ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
-    query_candid, query_candid_as, update_candid_as,
+    query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
@@ -118,10 +118,17 @@ impl Ledger {
         assert_eq!(configured, Ok(()));
     }
 
+    /// The account's balance, read as a controller.
     fn credits(&self, account: Principal) -> Option<Int> {
-        query_candid::<_, (Option<Int>,)>(&self.pic, self.id, "balance_of", (account,))
-            .unwrap()
-            .0
+        let balance =
+            query_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, self.controller, "balance_of", (account,))
+                .unwrap()
+                .0;
+        match balance {
+            Ok(balance) => Some(balance),
+            Err(Error::NoAccount) => None,
+            Err(error) => panic!("a controller reads every balance: {error:?}"),
+        }
     }
 
     fn deposit_address(&self, account: Principal) -> String {
