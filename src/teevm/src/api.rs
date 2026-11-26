@@ -1,7 +1,6 @@
 //! Candid types of the canister interface.
 
 use candid::{CandidType, Deserialize, Int};
-use serde::Serialize;
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
 
@@ -120,7 +119,7 @@ pub type RunResult = Result<RunResponse, Error>;
 pub const MEGA_FUEL: u64 = 1_000_000;
 
 /// What each paid method costs, in microcents ($10⁻⁸).
-#[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
     /// Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
@@ -132,36 +131,28 @@ pub struct Prices {
     pub run_per_mega_fuel: u64,
 }
 
-impl Prices {
-    /// Until a controller calls `set_prices`.
-    pub const INITIAL: Prices = Prices {
-        deploy_base: 70 * CENT,
-        deploy_per_byte: DOLLAR / 1_000_000,
-        prepare: CENT,
-        public_key: CENT,
-        run_base: 10 * CENT,
-        run_per_mega_fuel: CENT,
-    };
+/// The prices teeVM charges. Only a new build changes them.
+pub const PRICES: Prices = Prices {
+    deploy_base: 70 * CENT,
+    deploy_per_byte: DOLLAR / 1_000_000,
+    prepare: CENT,
+    public_key: CENT,
+    run_base: 10 * CENT,
+    run_per_mega_fuel: CENT,
+};
 
-    pub fn deploy(&self, wasm_len: usize) -> u128 {
-        u128::from(self.deploy_base) + u128::from(self.deploy_per_byte) * wasm_len as u128
+impl Prices {
+    pub const fn deploy(&self, wasm_len: usize) -> u128 {
+        self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128
     }
 
     /// The base plus the fuel term, which is rounded up to a whole microcent so that a part of a
     /// microcent is not free.
-    pub fn run(&self, fuel_used: u64) -> u128 {
-        let fuel = (u128::from(self.run_per_mega_fuel) * u128::from(fuel_used)).div_ceil(u128::from(MEGA_FUEL));
-        u128::from(self.run_base) + fuel
+    pub const fn run(&self, fuel_used: u64) -> u128 {
+        let fuel = (self.run_per_mega_fuel as u128 * fuel_used as u128).div_ceil(MEGA_FUEL as u128);
+        self.run_base as u128 + fuel
     }
 }
-
-impl Default for Prices {
-    fn default() -> Self {
-        Self::INITIAL
-    }
-}
-
-pub type SetPricesResult = Result<(), Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -175,7 +166,7 @@ pub enum Error {
     GuestFailed(String),
     OutputTooLarge,
     PublicInputMismatch,
-    /// Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+    /// Paid methods refuse the anonymous principal.
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
@@ -208,10 +199,10 @@ mod tests {
     }
 
     #[test]
-    fn initial_prices_are_whole_microcents() {
+    fn prices_are_whole_microcents() {
         assert_eq!(DOLLAR, 100_000_000);
         assert_eq!(
-            Prices::INITIAL,
+            PRICES,
             Prices {
                 deploy_base: 70_000_000,
                 deploy_per_byte: 100,
@@ -224,8 +215,8 @@ mod tests {
     }
 
     #[test]
-    fn initial_prices_charge_exactly_per_byte_and_per_unit_of_fuel() {
-        let prices = Prices::INITIAL;
+    fn prices_charge_exactly_per_byte_and_per_unit_of_fuel() {
+        let prices = PRICES;
         let cents = |n: u128| n * u128::from(CENT);
 
         assert_eq!(prices.deploy(0), cents(70));
@@ -245,7 +236,7 @@ mod tests {
         let prices = Prices {
             run_base: 7,
             run_per_mega_fuel: 3,
-            ..Prices::INITIAL
+            ..PRICES
         };
         assert_eq!(prices.run(0), 7);
         assert_eq!(prices.run(1), 8);

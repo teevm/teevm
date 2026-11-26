@@ -27,9 +27,9 @@ use serde_bytes::ByteBuf;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SetPricesResult, SignatureAlgorithm,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
+        RunResult, SignatureAlgorithm,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
@@ -114,7 +114,6 @@ fn init(args: InitArgs) {
     }
     store::set_config(Config {
         vetkd_key_name: args.vetkd_key_name,
-        prices: Prices::INITIAL,
     });
     schedule_decryption_key_fetch();
 }
@@ -146,25 +145,13 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
 
-#[update]
-fn set_prices(prices: Prices) -> SetPricesResult {
-    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
-        return Err(Error::Unauthorized("only a controller can set prices".to_string()));
-    }
-    // A run is debited after the guest burned its fuel, so every possible run charge must be one
-    // the ledger takes.
-    if i64::try_from(prices.run(GUEST_FUEL)).is_err() {
-        return Err(Error::InvalidArgument(format!(
-            "a run that burns all {GUEST_FUEL} fuel would cost more than i64::MAX microcents"
-        )));
-    }
-    store::set_prices(prices);
-    Ok(())
-}
+// A run is debited after its guest burned its fuel, so every possible run charge must be one the
+// ledger takes.
+const _: () = assert!(PRICES.run(GUEST_FUEL) <= i64::MAX as u128);
 
 #[query]
-fn get_prices() -> Prices {
-    store::prices()
+fn prices() -> Prices {
+    PRICES
 }
 
 #[update]
@@ -175,7 +162,7 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     let vk = module_hash(&wasm);
     let decryption_key = decryption_key().await?;
 
-    billing::charge(caller, store::prices().deploy(wasm.len())).await?;
+    billing::charge(caller, PRICES.deploy(wasm.len())).await?;
     if let Some(response) = stored_deploy_response(&vk) {
         return Ok(response);
     }
@@ -216,7 +203,7 @@ async fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_key = ByteBuf::from(require_signing_key(&stored, request.algorithm)?.public_key.clone());
 
-    billing::charge(caller, store::prices().public_key.into()).await?;
+    billing::charge(caller, PRICES.public_key.into()).await?;
     Ok(public_key)
 }
 
@@ -231,7 +218,7 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = decryption_key().await.map_err(without_key)?;
 
-    billing::charge(caller, store::prices().prepare.into())
+    billing::charge(caller, PRICES.prepare.into())
         .await
         .map_err(without_key)?;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
@@ -273,7 +260,6 @@ async fn run(request: RunRequest) -> RunResult {
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
-    let prices = store::prices();
 
     let admitted = billing::admit_run(caller).await?;
     let ran = guest::run(
@@ -285,7 +271,7 @@ async fn run(request: RunRequest) -> RunResult {
         },
     )
     .map_err(Error::InvalidModule)?;
-    admitted.debit(prices.run(ran.fuel_used)).await?;
+    admitted.debit(PRICES.run(ran.fuel_used)).await?;
     let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),

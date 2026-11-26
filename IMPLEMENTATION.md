@@ -216,11 +216,10 @@ microcent, and that part is rounded up. An account exists once it receives credi
 a [purchase](#buying-credits). Only a controller of the ledger can grant, any positive amount to any
 principal except the anonymous one.
 
-**Prices.** They are stored in teeVM's stable config and survive upgrades. A controller changes them
-with `set_prices`, and anyone can read them with the `get_prices` query. A config that an earlier
-canister wrote decodes with the initial prices:
+**Prices.** They are compile-time constants (`api::PRICES`), not stored state, so no call can
+change them and only a new build does. Anyone can read them with the `prices` query:
 
-| Method | Initial price |
+| Method | Price |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
@@ -229,14 +228,13 @@ canister wrote decodes with the initial prices:
 
 **Run fuel.** Every run gets `GUEST_FUEL`, 300 million units of fuel; callers declare no limit. A
 run costs `run_base + ceil(fuel_used × run_per_mega_fuel / 1,000,000)` microcents, where `fuel_used`
-is the fuel the guest burned. At the initial $0.01 per million, one unit of fuel is exactly one
-microcent, so nothing is rounded. Under a price that does not divide evenly, the fuel term is
-rounded up, so a part of a microcent is not free. A guest that runs out of fuel burned all of it:
-Wasmi stops before an instruction it cannot pay for, which can leave a few units unspent, so
-running out counts as the full 300 million. At the initial prices that run costs $3.10, the most
-any run costs. The same module on the same inputs always burns the same fuel. `set_prices` refuses
-prices under which a run that burns all its fuel would cost more than `i64::MAX` microcents, so
-the ledger can take every run's charge.
+is the fuel the guest burned. At $0.01 per million, one unit of fuel is exactly one microcent, so
+nothing is rounded. Under a price that does not divide evenly, the fuel term is rounded up, so a
+part of a microcent is not free. A guest that runs out of fuel burned all of it: Wasmi stops before
+an instruction it cannot pay for, which can leave a few units unspent, so running out counts as the
+full 300 million. That run costs $3.10, the most any run costs. The same module on the same inputs
+always burns the same fuel. A compile-time assertion checks that a run that burns all its fuel costs
+at most `i64::MAX` microcents, so the ledger can take every run's charge.
 
 **When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`,
 which checks the balance and debits it in the same message. The ledger refuses the charge if the
@@ -384,7 +382,8 @@ transfer succeeded.
 The `ic-stable-structures` memory manager holds two structures:
 
 - **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
-- **Memory 1** is a `Cell<Config>`: the vetKD key name and the prices.
+- **Memory 1** is a `Cell<Config>`: the vetKD key name. A config an earlier canister wrote may also
+  hold prices; decoding ignores them.
 
 Values are CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
@@ -441,17 +440,16 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   300 million when the guest runs out, one charge taking the balance below zero and the next call
   being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
   overlapping paid calls, free failures before the charge and charged guest failures after it,
-  `set_prices` and `get_prices` across an upgrade with a fuel price that rounds up and one too high
-  to set, calls that do nothing when the ledger cannot charge, and a run whose debit fails returning
-  no result. The other tests cover deploy returning a public key per algorithm, `public_key` for a
-  stored module and for a missing one, `prepare` before deploy, runs with all four algorithms where
-  public input matches stdout and the signature verifies with the key from deploy, mismatch and
-  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades
-  that keep modules, keys, and encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the
-  costliest per unit of fuel, must run out of fuel before the instruction limit. Those tests print
-  about how many instructions the run used. An upgrade from the previous canister fills a module
-  that stored no signing keys, and one that stored only some, without replacing the keys it already
-  had.
+  prices that stay the compiled constants across an upgrade, with no method that changes them, calls
+  that do nothing when the ledger cannot charge, and a run whose debit fails returning no result.
+  The other tests cover deploy returning a public key per algorithm, `public_key` for a stored
+  module and for a missing one, `prepare` before deploy, runs with all four algorithms where public
+  input matches stdout and the signature verifies with the key from deploy, mismatch and decryption
+  failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep
+  modules, keys, and encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the costliest
+  per unit of fuel, must run out of fuel before the instruction limit. Those tests print about how
+  many instructions the run used. An upgrade from the previous canister fills a module that stored
+  no signing keys, and one that stored only some, without replacing the keys it already had.
 - **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
   purchase as unit tests, and on PocketIC that only a controller may grant, who may charge, who may
   read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
