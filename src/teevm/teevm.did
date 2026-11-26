@@ -24,7 +24,7 @@ type Error = variant {
   PublicInputMismatch;
   OutputTooLarge;
   DecryptionFailed;
-  // Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+  // Paid methods refuse the anonymous principal.
   Unauthorized : text;
   // The ledger has no account for the caller. The caller must buy credits or be granted them.
   NoCreditAccount;
@@ -55,7 +55,6 @@ type DeployResult = variant { Ok : DeployResponse; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
 type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
-type SetPricesResult = variant { Ok; Err : Error };
 type RunRequest = record {
   vk : blob;
   algorithm : SignatureAlgorithm;
@@ -65,7 +64,7 @@ type RunRequest = record {
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
   encrypted_input : blob;
 };
-// What each paid method costs, in microcents ($10⁻⁸).
+// What each paid method costs, in microcents ($10⁻⁸). Only a new build changes them.
 type Prices = record {
   deploy_base : nat64;
   // Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
@@ -90,9 +89,8 @@ type SignatureAlgorithm = variant {
 };
 service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);
-  get_prices : () -> (Prices) query;
   prepare : (PrepareRequest) -> (PrepareResult);
+  prices : () -> (Prices) query;
   public_key : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
-  set_prices : (Prices) -> (SetPricesResult);
 }
