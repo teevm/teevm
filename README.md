@@ -71,8 +71,9 @@ once. teeVM charges each call once, after checking the request and before doing 
 | `public_key` | $0.01 |
 | `run` | $0.10 plus $0.01 per mega-fuel (10⁶ Wasmi fuel) you declare in `mega_fuel_limit`, 1 to 300 |
 
-`get_prices` returns the current prices. One call may take your balance below zero. After that,
-every call is refused until a grant covers the debt. A request that fails its checks, such as a
+`get_prices` returns the current prices. Credits you bought must cover each call's whole price. Once
+your account has received a grant, one call may take it below zero; after that, every call is
+refused until a grant covers the debt. A request that fails its checks, such as a
 module that does not validate or an input that does not decrypt, is not charged. A guest that
 fails after it started, for example by running out of fuel, is.
 

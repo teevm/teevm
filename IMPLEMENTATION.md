@@ -237,6 +237,13 @@ check: the balance drops below zero by at most one call's price, and every later
 until a grant covers the debt. A balance of exactly zero is not below zero, so it still pays for
 one call.
 
+**Only granted accounts go below zero.** Anyone can open an account by buying a few picodollars of
+credit, so the one-call overdraft would otherwise give every new principal up to $3.10 of free
+work. An account that has never received a grant is prepaid: `charge` refuses it with
+`InsufficientBalance` unless its balance covers the whole price, and teeVM reports that as
+`InsufficientCredits`. The overdraft rule above applies once a controller or granter has granted
+the account anything.
+
 teeVM charges after the checks that cost it little and before the work that the price pays for:
 
 | Method | Refused for free, before the charge | Paid for, after the charge |
@@ -294,12 +301,16 @@ concurrent claims cannot credit a deposit twice. If the credit fails, for exampl
 has no rate yet, nothing is recorded and the deposit can be claimed later.
 
 **Bitcoin.** A claim reads UTXOs from the Bitcoin canister with `bitcoin_get_utxos` and a
-`min_confirmations` filter of 1 to 144.
+`min_confirmations` filter of 1 to 144. Deposits are never swept, so every claim reads all of an
+address's outputs, including those already credited, and its cost grows with the address's
+history.
 
 **Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the configured
-`rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getTransactionReceipt`,
-`eth_getBlockByNumber("finalized")`, and, when the transaction went to the deposit address,
+`rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
+`eth_getTransactionReceipt`, and, when the transaction went to the deposit address,
 `eth_getTransactionByHash` for its value. Only a successful transaction in a finalized block counts.
+The finalized height is read before the receipt, so a receipt that passes the check comes from a
+block that can no longer be reorganized away.
 A transform drops the headers and the JSON-RPC envelope, keeps only the result fields the ledger
 reads, and sorts the keys, so every replica hands consensus the same bytes. The finalized block
 changes about every 6.4 minutes, far less often than the latest block, so replicas rarely see
@@ -390,7 +401,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 - **Purchase tests** run the ledger on PocketIC against local chains. Nothing touches mainnet or a
   public testnet, and no real funds exist anywhere in them.
   - **ICP is settled** on the ICP ledger canister that PocketIC deploys: the buyer approves, the
-    ledger collects with ICRC-2, and the balances on the ICP ledger move.
+    ledger collects with ICRC-2, and the balances on the ICP ledger move. The bought credits then
+    cannot be charged below zero.
   - **BTC is settled on regtest.** PocketIC's Bitcoin canister syncs from a local `bitcoind`. The
     test sends regtest BTC to the deposit address and mines blocks.
   - **ETH is settled on a devnet.** The test answers the ledger's HTTPS outcalls by forwarding them

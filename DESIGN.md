@@ -41,7 +41,8 @@ oracle, removing modules, filesystem or network access for guests, and zero-know
   credits are refused. Controllers of the ledger and the granters they assign add credits, and
   callers buy them: ICP through the ICP ledger, BTC through the Bitcoin canister, and ETH, USDC, or
   USDT through Ethereum JSON-RPC over HTTPS outcalls. BTC and Ethereum payments go to per-caller
-  deposit addresses under the ledger's threshold ECDSA key.
+  deposit addresses under the ledger's threshold ECDSA key. Only an account that received a grant
+  may be charged below zero; bought credits must cover the whole price.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.
