@@ -146,12 +146,23 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
 }
 
 pub fn credit(account: Principal, credited: u128) -> PurchaseResult {
-    let amount = i128::try_from(credited)
-        .map_err(|_| Error::InvalidArgument(format!("a credit of {credited} microcents is too large")))?;
-    let balance = crate::credit(account, amount)?;
+    let balance = crate::credit(account, ledger_amount(credited)?)?;
     Ok(Purchase {
         credited: credited.into(),
         balance,
+    })
+}
+
+/// Refuses a credit that `account`'s balance could not hold, without storing anything.
+pub fn check_credit(account: Principal, credited: u128) -> Result<(), Error> {
+    crate::credited_balance(account, ledger_amount(credited)?).map(|_| ())
+}
+
+fn ledger_amount(credited: u128) -> Result<i64, Error> {
+    i64::try_from(credited).map_err(|_| {
+        Error::InvalidArgument(format!(
+            "a credit of {credited} microcents does not fit in a 64-bit balance"
+        ))
     })
 }
 
@@ -249,5 +260,31 @@ mod tests {
         assert!(!is_credited(&keys[0]));
         credit_deposits(alice, &keys[..2], 5).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
+    }
+
+    #[test]
+    fn purchases_that_do_not_fit_in_an_i64_are_refused() {
+        let bob = Principal::self_authenticating([10]);
+        let key = deposit_key(BITCOIN, &[8; 32], 0);
+        let too_large = i64::MAX as u128 + 1;
+
+        assert!(matches!(check_credit(bob, too_large), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            credit_deposits(bob, &[key], too_large),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!is_credited(&key), "a refused credit records no deposit");
+
+        assert_eq!(check_credit(bob, i64::MAX as u128), Ok(()));
+        credit(bob, 1).unwrap();
+        assert!(
+            matches!(check_credit(bob, i64::MAX as u128), Err(Error::InvalidArgument(_))),
+            "the balance after the credit must fit too"
+        );
+        assert!(matches!(
+            credit_deposits(bob, &[key], i64::MAX as u128),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!is_credited(&key));
     }
 }

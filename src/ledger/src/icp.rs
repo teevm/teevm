@@ -51,6 +51,9 @@ pub async fn buy(amount: Nat) -> PurchaseResult {
             "{amount} e8s buys less than a microcent"
         )));
     }
+    // Checked before the ICP moves. Afterwards the credit can fail only if the balance grows past
+    // i64::MAX microcents (about $92 billion) while the transfer is in flight.
+    payments::check_credit(buyer, credited)?;
 
     let args = TransferFromArgs {
         spender_subaccount: None,

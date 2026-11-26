@@ -1,6 +1,7 @@
 //! Candid types of the teeVM credit ledger, shared by the ledger canister and the teeVM canister.
 //!
-//! Credits are USD, counted in microcents ($10⁻⁸): [`DOLLAR`] microcents are $1.00.
+//! Credits are USD, counted in microcents ($10⁻⁸): [`DOLLAR`] microcents are $1.00. A balance is an
+//! `i64`, about $92 billion at most, so a grant, purchase, or charge that does not fit is refused.
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal};
 
@@ -16,14 +17,15 @@ pub const TEEVM_ID_VAR: &str = "PUBLIC_CANISTER_ID:teevm";
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GrantRequest {
     pub account: Principal,
-    /// Microcents; must be positive.
+    /// Microcents; must be positive, and the balance after it must fit in an `i64`.
     pub amount: Nat,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChargeRequest {
     pub account: Principal,
-    /// Microcents. The whole amount is taken, even if that leaves the balance below zero.
+    /// Microcents, at most `i64::MAX`. The whole amount is taken, even if that leaves the balance
+    /// below zero.
     pub amount: Nat,
 }
 

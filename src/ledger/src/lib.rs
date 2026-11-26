@@ -35,7 +35,7 @@ const GRANTED_MEMORY: MemoryId = MemoryId::new(4);
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Balance(i128);
+struct Balance(i64);
 
 impl Storable for Balance {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
@@ -47,13 +47,13 @@ impl Storable for Balance {
     }
 
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
-        Balance(i128::from_be_bytes(
-            bytes.as_ref().try_into().expect("a stored balance is 16 bytes"),
+        Balance(i64::from_be_bytes(
+            bytes.as_ref().try_into().expect("a stored balance is 8 bytes"),
         ))
     }
 
     const BOUND: Bound = Bound::Bounded {
-        max_size: 16,
+        max_size: 8,
         is_fixed_size: true,
     };
 }
@@ -99,7 +99,7 @@ fn grant(request: GrantRequest) -> BalanceResult {
     grant_credits(request.account, amount(request.amount)?)
 }
 
-fn grant_credits(account: Principal, amount: i128) -> BalanceResult {
+fn grant_credits(account: Principal, amount: i64) -> BalanceResult {
     let balance = credit(account, amount)?;
     GRANTED.with_borrow_mut(|granted| granted.insert(account, ()));
     Ok(balance)
@@ -212,34 +212,40 @@ fn charger() -> Option<Principal> {
     Principal::from_text(ic_cdk::api::env_var_value(TEEVM_ID_VAR)).ok()
 }
 
-fn amount(amount: Nat) -> Result<i128, Error> {
-    i128::try_from(&amount.0).map_err(|_| Error::InvalidArgument(format!("amount {amount} is too large")))
+fn amount(amount: Nat) -> Result<i64, Error> {
+    i64::try_from(&amount.0)
+        .map_err(|_| Error::InvalidArgument(format!("amount {amount} does not fit in a 64-bit balance")))
 }
 
-fn credit(account: Principal, amount: i128) -> BalanceResult {
+/// The balance `account` would have after receiving `amount`, without storing it.
+fn credited_balance(account: Principal, amount: i64) -> Result<i64, Error> {
     if account == Principal::anonymous() {
         return Err(Error::InvalidArgument(
             "the anonymous principal cannot hold credits".to_string(),
         ));
     }
-    if amount == 0 {
+    if amount <= 0 {
         return Err(Error::InvalidArgument("amount must be positive".to_string()));
     }
-    BALANCES.with_borrow_mut(|balances| {
-        let balance = balances.get(&account).map_or(0, |balance| balance.0);
-        let next = balance
-            .checked_add(amount)
-            .ok_or_else(|| Error::InvalidArgument("the balance would overflow".to_string()))?;
-        balances.insert(account, Balance(next));
-        Ok(Int::from(next))
-    })
+    let balance = BALANCES
+        .with_borrow(|balances| balances.get(&account))
+        .map_or(0, |balance| balance.0);
+    balance
+        .checked_add(amount)
+        .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))
+}
+
+fn credit(account: Principal, amount: i64) -> BalanceResult {
+    let next = credited_balance(account, amount)?;
+    BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
+    Ok(Int::from(next))
 }
 
 /// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
 /// below zero by at most `amount`, so an account never owes more than its last charge. Only an
 /// account that received a grant may end below zero; one that only bought credits must cover the
 /// whole amount.
-fn debit(account: Principal, amount: i128) -> BalanceResult {
+fn debit(account: Principal, amount: i64) -> BalanceResult {
     let granted = GRANTED.with_borrow(|granted| granted.contains_key(&account));
     BALANCES.with_borrow_mut(|balances| {
         let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
@@ -249,7 +255,7 @@ fn debit(account: Principal, amount: i128) -> BalanceResult {
         if !granted && balance < amount {
             return Err(Error::InsufficientBalance(Int::from(balance)));
         }
-        // `balance` is at least 0 and `amount` at most `i128::MAX`, so this cannot overflow.
+        // `balance` is at least 0 and `amount` at most `i64::MAX`, so this cannot overflow.
         let next = balance - amount;
         balances.insert(account, Balance(next));
         Ok(Int::from(next))
@@ -268,7 +274,7 @@ mod tests {
         Principal::self_authenticating([tag])
     }
 
-    fn int(value: i128) -> Int {
+    fn int(value: i64) -> Int {
         Int::from(value)
     }
 
@@ -280,8 +286,8 @@ mod tests {
     }
 
     #[test]
-    fn balance_is_sixteen_big_endian_bytes() {
-        for value in [i128::MIN, -1, 0, 1, i128::MAX] {
+    fn balance_is_eight_big_endian_bytes() {
+        for value in [i64::MIN, -1, 0, 1, i64::MAX] {
             let bytes = Balance(value).to_bytes().into_owned();
             assert_eq!(bytes, value.to_be_bytes());
             assert_eq!(Balance::from_bytes(Cow::Owned(bytes)), Balance(value));
@@ -289,10 +295,10 @@ mod tests {
     }
 
     #[test]
-    fn amounts_must_fit_in_an_i128() {
-        assert_eq!(amount(Nat::from(i128::MAX as u128)), Ok(i128::MAX));
+    fn amounts_must_fit_in_an_i64() {
+        assert_eq!(amount(Nat::from(i64::MAX as u64)), Ok(i64::MAX));
         assert!(matches!(
-            amount(Nat::from(i128::MAX as u128 + 1)),
+            amount(Nat::from(i64::MAX as u64 + 1)),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -310,8 +316,11 @@ mod tests {
             credit(Principal::anonymous(), 1),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(matches!(credit(alice, i128::MAX), Err(Error::InvalidArgument(_))));
+        assert!(matches!(credit(alice, i64::MAX), Err(Error::InvalidArgument(_))));
         assert_eq!(balance_of(alice), Some(int(12)));
+        assert_eq!(credit(alice, i64::MAX - 12), Ok(int(i64::MAX)));
+        assert!(matches!(credit(alice, 1), Err(Error::InvalidArgument(_))));
+        assert_eq!(balance_of(alice), Some(int(i64::MAX)));
     }
 
     #[test]
@@ -352,6 +361,6 @@ mod tests {
         let carol = account(3);
         grant_credits(carol, 1).unwrap();
         debit(carol, 1).unwrap();
-        assert_eq!(debit(carol, i128::MAX), Ok(int(-i128::MAX)));
+        assert_eq!(debit(carol, i64::MAX), Ok(int(-i64::MAX)));
     }
 }

@@ -207,7 +207,9 @@ USD credits, which a separate ledger canister (`src/ledger`) holds. There are no
 call is authorized by who makes it and by that principal's ledger balance. Anonymous callers are
 refused with `Unauthorized`, because everyone shares the anonymous principal.
 
-**Credits.** The ledger keeps one balance per principal, in microcents ($10⁻⁸), as an `i128`.
+**Credits.** The ledger keeps one balance per principal, in microcents ($10⁻⁸), as an `i64`, which
+holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
+not fit is refused with `InvalidArgument`. An ICP purchase is checked before the ICP moves.
 Every price is a whole number of microcents, so no charge is rounded. $1.00 per MB is 100
 microcents per byte and $0.50 per MB is 50; per-byte prices move in steps of $0.01 per MB. An
 account exists once it receives credits, from a grant or a [purchase](#buying-credits). A controller

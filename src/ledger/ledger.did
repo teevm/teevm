@@ -1,11 +1,12 @@
 type GrantRequest = record {
   account : principal;
-  // Microcents; must be positive.
+  // Microcents; must be positive, and the balance after it must fit in an `i64`.
   amount : nat;
 };
 type ChargeRequest = record {
   account : principal;
-  // Microcents. The whole amount is taken, even if that leaves the balance below zero.
+  // Microcents, at most `i64::MAX`. The whole amount is taken, even if that leaves the balance
+  // below zero.
   amount : nat;
 };
 type Error = variant {

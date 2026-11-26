@@ -535,6 +535,18 @@ fn buying_with_icp_settles_on_the_icp_ledger() {
     );
     assert_eq!(icp_balance(ledger.id), 5 * E8S_PER_ICP / 2);
 
+    // A credit, or a balance after it, beyond i64::MAX is refused before any ICP moves.
+    assert!(
+        matches!(buy(2_000_000_000_000_000_000), Err(Error::InvalidArgument(_))),
+        "a credit of 10^19 microcents"
+    );
+    assert!(
+        matches!(buy(i64::MAX as u64 / 5), Err(Error::InvalidArgument(_))),
+        "a credit that fits, on top of the $12.50 balance"
+    );
+    assert_eq!(icp_balance(ledger.id), 5 * E8S_PER_ICP / 2);
+    assert_eq!(ledger.credits(alice), Some(Int::from(1_250 * CENT)));
+
     // Anyone can open an account by buying a little, so bought credits never go below zero.
     let charge = |amount: u64| -> BalanceResult {
         ledger.call(

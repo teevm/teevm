@@ -241,7 +241,7 @@ impl TeeVm {
         query_candid::<_, (Option<Int>,)>(&self.pic, self.ledger, "balance_of", (account,))
             .unwrap()
             .0
-            .map(|balance| i128::try_from(balance.0).expect("a balance fits in an i128"))
+            .map(|balance| i128::from(i64::try_from(balance.0).expect("a balance fits in an i64")))
     }
 
     fn prices(&self) -> Prices {

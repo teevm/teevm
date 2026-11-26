@@ -143,9 +143,33 @@ fn balances_and_granters_survive_upgrade() {
         .unwrap();
 
     assert_eq!(ledger.granters(), vec![granter]);
-    assert_eq!(ledger.balance(alice), Some(Int::from(-2 * DOLLAR as i128)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(-2 * DOLLAR as i64)));
     assert_eq!(
         ledger.charge(teevm, alice, 1),
-        Err(Error::BalanceBelowZero(Int::from(-2 * DOLLAR as i128)))
+        Err(Error::BalanceBelowZero(Int::from(-2 * DOLLAR as i64)))
     );
+}
+
+#[test]
+fn amounts_beyond_64_bits_are_refused() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let too_large = i64::MAX as u64 + 1;
+    let invalid = |result: BalanceResult| matches!(result, Err(Error::InvalidArgument(_)));
+
+    assert!(invalid(ledger.grant(ledger.controller, alice, too_large)));
+    assert_eq!(ledger.balance(alice), None);
+    assert_eq!(
+        ledger.grant(ledger.controller, alice, i64::MAX as u64 - 1),
+        Ok(Int::from(i64::MAX - 1))
+    );
+    assert!(
+        invalid(ledger.grant(ledger.controller, alice, 2)),
+        "the balance would pass i64::MAX"
+    );
+
+    assert!(invalid(ledger.charge(teevm, alice, too_large)));
+    assert_eq!(ledger.charge(teevm, alice, i64::MAX as u64), Ok(Int::from(-1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(-1)));
 }
