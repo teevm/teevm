@@ -24,6 +24,18 @@ type Error = variant {
   PublicInputMismatch;
   OutputTooLarge;
   DecryptionFailed;
+  // Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+  Unauthorized : text;
+  // The ledger has no account for the caller. The caller must buy credits or be granted them.
+  NoCreditAccount;
+  // The caller's balance, in microcents, is below zero. New credits must cover the debt first.
+  BalanceBelowZero : int;
+  // teeVM could not check or charge the call through the ledger. Nothing was charged; a run
+  // whose debit failed returns this instead of its result.
+  BillingFailed : text;
+  // Another paid call from the caller is waiting on the ledger. A run's balance check and its
+  // debit cannot overlap any other paid call from the same caller. Retry once it finishes.
+  PaidCallInProgress;
 };
 type InitArgs = record {
   // vetKD master key name: `key_1` in production, `test_key_1` for testing.
@@ -43,6 +55,7 @@ type DeployResult = variant { Ok : DeployResponse; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
 type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
+type SetPricesResult = variant { Ok; Err : Error };
 type RunRequest = record {
   vk : blob;
   algorithm : SignatureAlgorithm;
@@ -51,6 +64,17 @@ type RunRequest = record {
   nonce : blob;
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
   encrypted_input : blob;
+};
+// What each paid method costs, in microcents ($10⁻⁸).
+type Prices = record {
+  deploy_base : nat64;
+  // Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+  deploy_per_byte : nat64;
+  prepare : nat64;
+  public_key : nat64;
+  run_base : nat64;
+  // Per million units of fuel the guest burns. 1,000,000 is one microcent per unit of fuel.
+  run_per_mega_fuel : nat64;
 };
 type RunResponse = record {
   signature : blob;
@@ -66,7 +90,9 @@ type SignatureAlgorithm = variant {
 };
 service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);
+  get_prices : () -> (Prices) query;
   prepare : (PrepareRequest) -> (PrepareResult);
   public_key : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
+  set_prices : (Prices) -> (SetPricesResult);
 }

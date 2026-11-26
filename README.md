@@ -34,6 +34,8 @@ Signing keys are created when the module is deployed, then kept encrypted. The s
 signs with the same keys, and a different module can never sign with them. `run` does not create
 keys.
 
+Every call is charged to your identity in USD credits. Anonymous calls are refused.
+
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
 secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
 signature that proves knowledge of the preimage without revealing it.
@@ -46,6 +48,32 @@ signature that proves knowledge of the preimage without revealing it.
 | `Schnorr_Secp256k1` | Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
 | `Ed25519` | Ed25519 | 32 bytes | 64 bytes |
 | `Falcon_1024` | Falcon-1024 (FN-DSA) | 1793 bytes | 1280 bytes |
+
+## Credits
+
+Credits are USD balances kept by a separate ledger canister, one per principal, counted in
+microcents (10⁸ is $1.00). You buy them, or a controller of the ledger grants them. To buy, send
+USDC or USDT on Ethereum to your address from `deposit_address`, then call `claim_deposits` once the
+deposits' blocks are finalized. One claim credits every deposit not credited yet, if together they
+are worth at least $10. Each base unit of either token is a microdollar and buys exactly 100
+microcents, and each deposit is credited once. teeVM charges each call once. `deploy`, `prepare`,
+and `public_key` are charged after the request is checked and before the work. `run` checks your
+balance before the guest starts and is charged once after it, for the fuel the guest burned:
+
+| Method | Price until a controller changes it with `set_prices` |
+| --- | --- |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `prepare` | $0.01 |
+| `public_key` | $0.01 |
+| `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
+
+`get_prices` returns the current prices. `balance_of` shows your balance to you, the ledger's
+controllers, and teeVM, and to nobody else, because a run's charge reveals how much fuel your guest
+burned. One call may take your balance below zero; after that, every call is refused until new
+credits cover the debt. A request that fails its checks, such as a module that does not validate or
+an input that does not decrypt, is not charged. A guest that fails after it started is charged for
+the fuel it burned, all 300 million if it runs out. While a run waits on the ledger, your other paid
+calls are refused with `PaidCallInProgress`.
 
 ## What you are trusting
 
@@ -63,11 +91,13 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 
 ```bash
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
-icp network start -d && icp deploy  # local deployment with the test vetKD key
+icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
+icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_000_000_000 })"  # $10
 icp deploy -e production          # mainnet, with the production vetKD key
 ```
 
-The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
+`icp deploy` tells each canister the other's ID. The interfaces are in
+[`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did).
 
 ## Learn more
 
@@ -75,5 +105,6 @@ The interface is in [`src/teevm/teevm.did`](src/teevm/teevm.did).
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
   including platform limits for vetKeys and Falcon.
 
-This is a first iteration. Anyone can deploy and run, nothing is charged, and modules cannot be
-removed. See the limits in IMPLEMENTATION.md before relying on it.
+This is a first iteration. USDC and USDT are taken at $1.00, a controller withdraws them from deposit
+addresses by hand with `withdraw`, and modules cannot be removed. See the limits in
+IMPLEMENTATION.md before relying on it.

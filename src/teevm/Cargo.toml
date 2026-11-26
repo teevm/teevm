@@ -16,6 +16,7 @@ ic-cdk-management-canister = "0.3.0"
 ic-cdk-timers = "1.0.0"
 ic-stable-structures = "0.7.2"
 ic-vetkeys = "0.9.0"
+teevm-ledger-api = { path = "../ledger-api" }
 
 # Guest execution. `portable-dispatch` and `indirect-dispatch` together are Wasmi's
 # switch-loop, the dispatcher Wasmi 1.0 used. `prefer-btree-collections` keeps Wasmi

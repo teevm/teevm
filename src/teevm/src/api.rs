@@ -1,7 +1,9 @@
 //! Candid types of the canister interface.
 
-use candid::{CandidType, Deserialize};
+use candid::{CandidType, Deserialize, Int};
+use serde::Serialize;
 use serde_bytes::ByteBuf;
+use teevm_ledger_api::{CENT, DOLLAR};
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InitArgs {
@@ -114,6 +116,53 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
+/// The unit run fuel is priced in: a million units of Wasmi fuel.
+pub const MEGA_FUEL: u64 = 1_000_000;
+
+/// What each paid method costs, in microcents ($10⁻⁸).
+#[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prices {
+    pub deploy_base: u64,
+    /// Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+    pub deploy_per_byte: u64,
+    pub prepare: u64,
+    pub public_key: u64,
+    pub run_base: u64,
+    /// Per million units of fuel the guest burns. 1,000,000 is one microcent per unit of fuel.
+    pub run_per_mega_fuel: u64,
+}
+
+impl Prices {
+    /// Until a controller calls `set_prices`.
+    pub const INITIAL: Prices = Prices {
+        deploy_base: 70 * CENT,
+        deploy_per_byte: DOLLAR / 1_000_000,
+        prepare: CENT,
+        public_key: CENT,
+        run_base: 10 * CENT,
+        run_per_mega_fuel: CENT,
+    };
+
+    pub fn deploy(&self, wasm_len: usize) -> u128 {
+        u128::from(self.deploy_base) + u128::from(self.deploy_per_byte) * wasm_len as u128
+    }
+
+    /// The base plus the fuel term, which is rounded up to a whole microcent so that a part of a
+    /// microcent is not free.
+    pub fn run(&self, fuel_used: u64) -> u128 {
+        let fuel = (u128::from(self.run_per_mega_fuel) * u128::from(fuel_used)).div_ceil(u128::from(MEGA_FUEL));
+        u128::from(self.run_base) + fuel
+    }
+}
+
+impl Default for Prices {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+pub type SetPricesResult = Result<(), Error>;
+
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidArgument(String),
@@ -126,6 +175,18 @@ pub enum Error {
     GuestFailed(String),
     OutputTooLarge,
     PublicInputMismatch,
+    /// Paid methods refuse the anonymous principal, and `set_prices` needs a controller.
+    Unauthorized(String),
+    /// The ledger has no account for the caller. The caller must buy credits or be granted them.
+    NoCreditAccount,
+    /// The caller's balance, in microcents, is below zero. New credits must cover the debt first.
+    BalanceBelowZero(Int),
+    /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
+    /// whose debit failed returns this instead of its result.
+    BillingFailed(String),
+    /// Another paid call from the caller is waiting on the ledger. A run's balance check and its
+    /// debit cannot overlap any other paid call from the same caller. Retry once it finishes.
+    PaidCallInProgress,
 }
 
 #[cfg(test)]
@@ -144,5 +205,68 @@ mod tests {
             SignatureAlgorithm::ALL.map(SignatureAlgorithm::path_segment),
             ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
         );
+    }
+
+    #[test]
+    fn initial_prices_are_whole_microcents() {
+        assert_eq!(DOLLAR, 100_000_000);
+        assert_eq!(
+            Prices::INITIAL,
+            Prices {
+                deploy_base: 70_000_000,
+                deploy_per_byte: 100,
+                prepare: 1_000_000,
+                public_key: 1_000_000,
+                run_base: 10_000_000,
+                run_per_mega_fuel: 1_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn initial_prices_charge_exactly_per_byte_and_per_unit_of_fuel() {
+        let prices = Prices::INITIAL;
+        let cents = |n: u128| n * u128::from(CENT);
+
+        assert_eq!(prices.deploy(0), cents(70));
+        assert_eq!(prices.deploy(1), cents(70) + 100);
+        assert_eq!(prices.deploy(1_000_000), cents(170));
+        assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
+        assert_eq!(u128::from(prices.prepare), cents(1));
+        assert_eq!(u128::from(prices.public_key), cents(1));
+        assert_eq!(prices.run(0), cents(10));
+        assert_eq!(prices.run(1), cents(10) + 1, "one microcent per unit of fuel");
+        assert_eq!(prices.run(1_234_567), cents(10) + 1_234_567);
+        assert_eq!(prices.run(300_000_000), cents(310));
+    }
+
+    #[test]
+    fn a_part_of_a_microcent_of_fuel_is_rounded_up() {
+        let prices = Prices {
+            run_base: 7,
+            run_per_mega_fuel: 3,
+            ..Prices::INITIAL
+        };
+        assert_eq!(prices.run(0), 7);
+        assert_eq!(prices.run(1), 8);
+        assert_eq!(prices.run(333_333), 8);
+        assert_eq!(prices.run(333_334), 9);
+        assert_eq!(prices.run(1_000_000), 10);
+        assert_eq!(prices.run(300_000_000), 907);
+    }
+
+    #[test]
+    fn the_largest_prices_do_not_overflow() {
+        let prices = Prices {
+            deploy_base: u64::MAX,
+            deploy_per_byte: u64::MAX,
+            prepare: u64::MAX,
+            public_key: u64::MAX,
+            run_base: u64::MAX,
+            run_per_mega_fuel: u64::MAX,
+        };
+        let max = u128::from(u64::MAX);
+        assert_eq!(prices.deploy(usize::MAX), max + max * usize::MAX as u128);
+        assert_eq!(prices.run(u64::MAX), max + (max * max).div_ceil(u128::from(MEGA_FUEL)));
     }
 }

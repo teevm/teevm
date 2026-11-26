@@ -1,0 +1,104 @@
+type GrantRequest = record {
+  account : principal;
+  // Microcents; must be positive, and the balance after it must fit in an `i64`.
+  amount : nat;
+};
+type ChargeRequest = record {
+  account : principal;
+  // Microcents, at most `i64::MAX`. The whole amount is taken, even if that leaves the balance
+  // below zero.
+  amount : nat;
+};
+type Error = variant {
+  // The caller may not call this method.
+  Unauthorized : text;
+  InvalidArgument : text;
+  // The account has never received credits.
+  NoAccount;
+  // The balance, in microcents, is below zero. The account cannot be charged until new credits
+  // cover the debt.
+  BalanceBelowZero : int;
+  // The ledger takes no payments yet: Ethereum payments are not configured.
+  NotAccepted : text;
+  // A payment could not be collected or verified, so nothing was credited, or a withdrawal
+  // could not be signed or sent.
+  PaymentFailed : text;
+  // No finalized deposit is left to credit.
+  NothingToClaim;
+  // The deposits left to credit are worth this many microcents, less than the minimum purchase.
+  // Nothing was credited or recorded, so they count toward a later claim.
+  PurchaseTooSmall : nat;
+};
+type BalanceResult = variant { Ok : int; Err : Error };
+// Where the ledger looks for payments. Left out, it takes none.
+type PaymentConfig = record { ethereum : opt EthereumPayments };
+// USDC and USDT on an Ethereum chain.
+type EthereumPayments = record {
+  // JSON-RPC endpoint. The ledger trusts what it reports about the chain.
+  rpc_url : text;
+  chain_id : nat64;
+  // Threshold ECDSA key that controls the deposit addresses.
+  ecdsa_key_name : text;
+  // ERC-20 contract addresses, as 0x-prefixed hex.
+  usdc_contract : text;
+  usdt_contract : text;
+  // The first block a claim looks for deposits in. A new config makes every account's next claim
+  // start here again.
+  start_block : nat64;
+};
+type SetPaymentConfigResult = variant { Ok; Err : Error };
+// The caller's Ethereum deposit address.
+type DepositAddressResult = variant { Ok : text; Err : Error };
+type Purchase = record {
+  // Microcents added to the caller's balance.
+  credited : nat;
+  // The caller's balance in microcents afterwards.
+  balance : int;
+};
+type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type Stablecoin = variant { Usdc; Usdt };
+// Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
+// least the gas limit times `max_fee_per_gas`.
+type WithdrawRequest = record {
+  // Whose deposit address to withdraw from.
+  account : principal;
+  token : Stablecoin;
+  // Base units of the token; must be positive.
+  amount : nat;
+  // The Ethereum address that receives the tokens, as 0x-prefixed hex.
+  to : text;
+  // EIP-1559 fees, in wei.
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  // The deposit address's transaction count, which the transaction must use. Only one
+  // transaction per nonce is ever mined, so retrying an uncertain withdrawal with the same nonce
+  // cannot send twice; a new withdrawal uses the next nonce.
+  nonce : nat64;
+};
+type Withdrawal = record {
+  // The deposit address the tokens leave.
+  from : text;
+  // The signed transaction the ledger broadcast. It is mined later; its receipt says whether
+  // the transfer succeeded.
+  tx_hash : text;
+};
+type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
+service : {
+  // Only the account itself, a controller, or teeVM may read a balance: a run's charge follows the
+  // fuel its guest burned, which can depend on its private input.
+  balance_of : (principal) -> (BalanceResult) query;
+  // Checks and debits in one message, so concurrent charges for one account cannot all pass the
+  // check before any of them debits.
+  charge : (ChargeRequest) -> (BalanceResult);
+  // Credits every finalized USDC and USDT deposit to the caller's address that was not credited
+  // before, if together they reach the minimum purchase. A block whose transfers to the address
+  // are too large for one HTTPS outcall reply is skipped.
+  claim_deposits : () -> (PurchaseResult);
+  deposit_address : () -> (DepositAddressResult);
+  // Only a controller may.
+  grant : (GrantRequest) -> (BalanceResult);
+  payment_config : () -> (PaymentConfig) query;
+  set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
+  withdraw : (WithdrawRequest) -> (WithdrawResult);
+}

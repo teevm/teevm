@@ -196,16 +196,195 @@ stdout pay nothing extra, because those streams' total size bounds them. A guest
 cleanly with `GuestFailed("ran out of fuel")`. If the platform limit is ever hit first, the call is
 rejected and no state changes, but the canister still pays for the 40 billion instructions.
 
-A larger budget needs resumable execution: about 300 million units per message, resumed across
-messages up to 1–2 billion in total. Every message is paid from the canister's cycles, so this waits
-for per-run payment or access control.
+Every run gets the whole budget and pays for the fuel its guest burns (see [Billing](#billing)). A
+larger budget needs resumable execution: about 300 million units per message, resumed across
+messages up to 1–2 billion in total.
+
+## Billing
+
+Every call to `deploy`, `prepare`, `public_key`, and `run` is charged to the caller's principal in
+USD credits, which a separate ledger canister (`src/ledger`) holds. There are no payment proofs. A
+call is authorized by who makes it and by that principal's ledger balance. Anonymous callers are
+refused with `Unauthorized`, because everyone shares the anonymous principal.
+
+**Credits.** The ledger keeps one balance per principal, in microcents ($10⁻⁸), as an `i64`, which
+holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
+not fit is refused with `InvalidArgument`.
+Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
+MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's fuel can cost a part of a
+microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
+a [purchase](#buying-credits). Only a controller of the ledger can grant, any positive amount to any
+principal except the anonymous one.
+
+**Prices.** They are stored in teeVM's stable config and survive upgrades. A controller changes them
+with `set_prices`, and anyone can read them with the `get_prices` query. A config that an earlier
+canister wrote decodes with the initial prices:
+
+| Method | Initial price |
+| --- | --- |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `prepare` | $0.01 |
+| `public_key` | $0.01 |
+| `run` | $0.10 plus $0.01 per million units of fuel the guest burns |
+
+**Run fuel.** Every run gets `GUEST_FUEL`, 300 million units of fuel; callers declare no limit. A
+run costs `run_base + ceil(fuel_used × run_per_mega_fuel / 1,000,000)` microcents, where `fuel_used`
+is the fuel the guest burned. At the initial $0.01 per million, one unit of fuel is exactly one
+microcent, so nothing is rounded. Under a price that does not divide evenly, the fuel term is
+rounded up, so a part of a microcent is not free. A guest that runs out of fuel burned all of it:
+Wasmi stops before an instruction it cannot pay for, which can leave a few units unspent, so
+running out counts as the full 300 million. At the initial prices that run costs $3.10, the most
+any run costs. The same module on the same inputs always burns the same fuel. `set_prices` refuses
+prices under which a run that burns all its fuel would cost more than `i64::MAX` microcents, so
+the ledger can take every run's charge.
+
+**When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`,
+which checks the balance and debits it in the same message. The ledger refuses the charge if the
+caller has no account or a balance below zero. Otherwise it subtracts the whole price, even if that
+leaves the balance below zero.
+
+A run's price is known only after the guest ran, so `run` makes two ledger calls. Before the guest
+starts, it reads the caller's balance with `balance_of` and stops, free, with `NoCreditAccount` or
+`BalanceBelowZero` if the ledger would refuse the charge. After the guest, it calls `charge` once
+for the fuel burned. A debit that left the work done but unpaid would be free work, so nothing may
+change the balance in between: while a run waits between its check and its debit, teeVM refuses
+every other paid call from the same caller with `PaidCallInProgress`, and a run does not start
+while one of the caller's one-step charges is waiting on the ledger. One-step charges may overlap
+each other, and other callers are not held up. teeVM keeps this in heap memory; a call that traps
+in a callback releases it during cleanup.
+
+Either way, the balance drops below zero by at most one call's price, and every later call is
+refused until new credits cover the debt. A balance of exactly zero is not below zero, so it still
+pays for one call. The rule is the same for granted and bought credits. A purchase is at least $10,
+so an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
+
+**Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
+branches or loops on its private input burns fuel that depends on it. A public balance would let
+anyone who watched an account learn that. So `balance_of` answers only the account itself, a
+controller of the ledger, and teeVM; anyone else gets `Unauthorized`, even for an account that does
+not exist. The caller who pays for a run still sees its charge, so a guest that must hide
+input-dependent work from that caller has to burn the same fuel whatever the input.
+
+teeVM checks what costs it little first:
+
+| Method | Refused for free, before the charge | Paid for |
+| --- | --- | --- |
+| `deploy` | anonymous caller, invalid module, decryption key not ready | storing the module and deriving its keys, or returning the stored keys |
+| `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
+| `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
+| `run` | anonymous caller, bad arguments, module not deployed, key not ready, input that does not decrypt, no account or a balance below zero, a module that no longer compiles | the guest run, debited after it, and the signature |
+
+Any paid call is also refused for free with `PaidCallInProgress` while its caller has a run waiting
+on the ledger.
+
+A charge is never refunded. A guest that traps, exits non-zero, runs out of fuel, prints too much,
+or does not match the public input is charged for the fuel it burned. A vetKD failure while
+`deploy` derives keys also stays charged. It is the one failure after the charge that the caller
+does not cause.
+
+The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
+every message it receives. A caller without credits can make teeVM pay for those, and for a run's
+balance check, but for no key derivation and no guest.
+
+**How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
+variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge`, and `balance_of` for any account, only
+from the canister in `PUBLIC_CANISTER_ID:teevm`. Environment variables are canister settings, so
+only controllers can change them. If either one is missing or wrong, paid calls fail with
+`BillingFailed` and are not charged.
+
+**When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
+always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
+work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
+the same call. A run's guest has already run when teeVM debits it. If that debit fails, teeVM returns
+`BillingFailed` instead of the output and signature, so a run that was not charged returns nothing.
+
+## Buying credits
+
+Any authenticated principal can buy credits for itself with USDC or USDT on Ethereum. A controller
+of the ledger configures the chain with `set_payment_config`. Until then every purchase is refused
+with `NotAccepted`. There is no price oracle and no rate table: one base unit of either token is
+one microdollar, so it is credited as exactly 100 microcents, with nothing rounded.
+
+The buyer sends USDC or USDT to its address from `deposit_address`, as often as it likes, then
+calls `claim_deposits`. One claim finds every USDC or USDT `Transfer` to that address in a
+finalized block that was not credited before, and credits their sum if it is at least the minimum
+purchase of $10 (`MINIMUM_PURCHASE`, 1,000,000,000 microcents). A smaller sum is refused with
+`PurchaseTooSmall` and nothing is recorded, so those deposits count toward a later claim. The tokens
+stay at the deposit address.
+
+**Deposit addresses.** Each principal gets one Ethereum address from the ledger canister's
+threshold ECDSA key, with derivation path `[eth-deposit, principal]`. Only the ledger canister can
+sign for it. A deposit therefore shows who paid without a memo, and nobody else can claim it,
+because a claim only looks at the caller's own address.
+
+**Each deposit is credited once.** The ledger records every credited transfer log, by transaction
+hash and log index, in stable memory. A claim reads the chain first. Then, in one message with no
+await, it skips recorded logs, credits the rest, and records them, so concurrent claims cannot
+credit a deposit twice. If the credit fails, for example because the sum is below the minimum or
+the balance would not fit in an `i64`, nothing is recorded. After a claim that credited everything
+it found, or found nothing left to credit, the ledger remembers the next block for that account,
+and the account's next claim starts there instead of at the configured `start_block`. Those block
+numbers belong to one chain, contracts, and key, so `set_payment_config` with a different config
+forgets them all, and every account scans again from the new `start_block`. A claim that started
+under the old config is refused before it credits anything.
+
+**Reading Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the
+configured `rpc_url`: `eth_chainId` (it must equal `chain_id`), `eth_getBlockByNumber("finalized")`,
+then `eth_getLogs` for USDC and USDT `Transfer` logs whose recipient is the deposit address, from the
+account's first unscanned block up to that finalized height, 10,000 blocks per call. Every block
+read is at or below a finalized height read first, so no log can be reorganized away, and only
+successful transactions leave logs. A transform drops the headers and the JSON-RPC envelope, keeps
+only the result fields the ledger reads, and sorts the keys, so every replica hands consensus the
+same bytes. The finalized block changes about every 6.4 minutes, far less often than the latest
+block, so replicas rarely see different ones. The ledger trusts that one endpoint: a dishonest RPC
+provider could report payments that never happened. ETH and other tokens sent to a deposit address
+are not credited.
+
+**Oversized replies.** An outcall reply may be at most 1,000,000 bytes, about 1,600 transfer logs.
+Anyone can send a deposit address that many tiny transfers, and a claim that kept retrying the
+same window would then fail for that account forever. So when the IC rejects a reply as too large,
+the claim halves its window and tries again, and it doubles the window back after each reply that
+fits. A single block whose transfers to the address still do not fit is skipped and written to the
+canister log; its tokens stay at the deposit address, where a controller can withdraw them and
+grant the credits by hand. The ckETH minter also halves oversized `eth_getLogs` ranges and skips
+a single block that does not fit.
+
+**Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
+`ecdsa_public_key`, two HTTPS outcalls, and one `eth_getLogs` outcall per 10,000 blocks it scans,
+plus about 30 more for each block flooded past the reply limit. An account's first claim scans from
+`start_block`, and a refused claim scans the same blocks again next time. Anyone can make the ledger
+spend those cycles. Rate limits or a claim fee are follow-up work.
+
+**Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
+deposit address to empty, the token, an amount in base units, the receiving Ethereum address,
+EIP-1559 fees in wei, and the nonce. The ledger builds an ERC-20 `transfer` in an EIP-1559
+transaction with a gas limit of 100,000, signs the hash with `sign_with_ecdsa` under the deposit
+address's derivation path, and broadcasts it with `eth_sendRawTransaction`. Threshold ECDSA
+returns only `r ‖ s`, so the ledger normalizes `s` to its low form and finds the parity bit by
+recovering the public key. It returns the deposit address and
+the transaction hash once a node takes the transaction; the receipt, mined later, says whether the
+transfer succeeded.
+
+- **Gas.** The deposit address pays for gas in ETH, so it must hold at least 100,000 times
+  `max_fee_per_gas` first. The controller sends that ETH there.
+- **Duplicates.** Every replica broadcasts the same signed transaction, and nodes answer the copies
+  with errors such as "already known". A second transform, `transform_send`, reports those as
+  accepted, so replicas agree; other errors, such as insufficient funds, come back as
+  `PaymentFailed`.
+- **Nonces make retries safe.** A broadcast whose reply fails may still have reached a node, so the
+  error names the transaction hash and nonce. Ethereum mines at most one transaction per nonce from
+  an address, so retrying with the same nonce cannot send twice; the node refuses it as "nonce too
+  low" if the first was mined. The controller passes the address's transaction count as the nonce,
+  and the next nonce for a new withdrawal.
+- **Credits are separate.** Withdrawing moves tokens; it does not change any credit balance.
 
 ## Storage
 
 The `ic-stable-structures` memory manager holds two structures:
 
 - **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
-- **Memory 1** is a `Cell<Config>`.
+- **Memory 1** is a `Cell<Config>`: the vetKD key name and the prices.
 
 Values are CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
@@ -216,8 +395,9 @@ slots stays compatible. Deploying an existing VK keeps the stored entry and its 
 
 `prepare` returns `variant { Ok : PrepareResponse; Err : PrepareError }`, where `PrepareError` is
 `record { error : Error; encryption_key : opt blob }`. This is how it reports "not deployed" and
-still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures) carry `null`. A unit
-test fails if `teevm.did` drifts from the code.
+still returns the key. Other errors (bad lengths, `NotReady`, vetKD failures, billing errors) carry
+`null`. A unit test fails if `teevm.did` drifts from the code, and another fails if `ledger.did`
+does.
 
 ## Platform limits
 
@@ -238,26 +418,66 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
-  40 billion instruction limit bounds guest work, which is why fuel exists.
-- **No access control or charging.** Anyone can deploy modules (stored permanently) and trigger
-  runs and key derivations paid from the canister's cycles. This must change before production
-  use.
+  40 billion instruction limit bounds guest work, which is why fuel exists. `run` runs the guest in
+  the response callback of its balance check, which has its own 40 billion limit, and signs in the
+  callback of its debit.
+- **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
+  them, one token and one address at a time, after funding the address's gas. Both tokens are taken
+  at $1.00, and the Ethereum RPC endpoint is trusted. Modules, once deployed, are stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
 
-`./scripts/test.sh` builds the canister and the example guest, then runs all tests.
+`./scripts/test.sh` builds both canisters and the example guest, then runs all tests.
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
-  Wasmi, clocks frozen at 0, fuel and output limits, HPKE and at-rest encryption, and golden values
+  Wasmi, clocks frozen at 0, the fuel a run burns, output limits, run prices rounded up to a whole
+  microcent, which paid calls a waiting run refuses, HPKE and at-rest encryption, and golden values
   for key derivation and signatures.
-- **End-to-end tests** run the real canister on PocketIC with the `test_key_1` vetKD key. Nothing
-  is mocked. They cover deploy returning a public key per algorithm, `public_key` for a stored
-  module and for a missing one, `prepare` before deploy, runs with all four algorithms where
+- **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
+  key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
+  tests cover refusing anonymous callers and callers without an account, grants only by a ledger
+  controller, the exact price of each method, with runs charged for the fuel they burned and for all
+  300 million when the guest runs out, one charge taking the balance below zero and the next call
+  being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
+  overlapping paid calls, free failures before the charge and charged guest failures after it,
+  `set_prices` and `get_prices` across an upgrade with a fuel price that rounds up and one too high
+  to set, calls that do nothing when the ledger cannot charge, and a run whose debit fails returning
+  no result. The other tests cover deploy returning a public key per algorithm, `public_key` for a
+  stored module and for a missing one, `prepare` before deploy, runs with all four algorithms where
   public input matches stdout and the signature verifies with the key from deploy, mismatch and
-  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, the fuel
-  limit, and upgrades that keep modules, keys, and encryption keys. `call_indirect` and 1-byte
-  `memory.copy` loops, the costliest per unit of fuel, must run out of fuel before the instruction
-  limit. Those tests print about how many instructions the run used. An upgrade from the previous
-  canister fills a module that stored no signing keys, and one that stored only some, without
-  replacing the keys it already had.
+  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades
+  that keep modules, keys, and encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the
+  costliest per unit of fuel, must run out of fuel before the instruction limit. Those tests print
+  about how many instructions the run used. An upgrade from the previous canister fills a module
+  that stored no signing keys, and one that stored only some, without replacing the keys it already
+  had.
+- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
+  purchase as unit tests, and on PocketIC that only a controller may grant, who may charge, who may
+  read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
+  EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
+  specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
+  for the same key.
+- **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
+  touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
+  the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
+  transactions, so the ledger checks real logs, but the token contracts are mocks that only emit
+  `Transfer` logs and hold no balances. The purchase test refuses a $6 claim, then credits it with a
+  later USDT deposit in one claim, and leaves an unfinalized deposit for the next claim. It sums
+  deposits more than 10,000 blocks apart, checks that ETH and an unknown token sent to the deposit
+  address are not credited, and that bought credits may be charged below zero once. The test's
+  outcall proxy rejects a reply over `max_response_bytes` as the IC does, and a flood test sends a
+  deposit address blocks of 1,000 and 2,000 one-unit transfers: one claim reads the 1,000-transfer
+  blocks through narrower windows, skips the 2,000-transfer block, and a later claim still credits a
+  new deposit. Another test configures the wrong USDC contract, claims nothing, and then finds the
+  deposit after the controller corrects the config. The withdrawal test has a controller withdraw
+  USDC and then USDT from a deposit address funded with ETH, and checks on anvil that both are mined
+  EIP-1559 transactions from that address, with nonces 0 and 1, emitting the expected `Transfer`. It
+  retries the first withdrawal with its nonce and checks that it fails and that the address sent
+  only two transactions. It also checks that other callers are refused, that an address without ETH
+  for gas fails, and that bad requests are refused before anything is signed. Because the mock
+  tokens hold no balances, the test shows that the ledger signs and sends correct transfers, not
+  that a real token's balance moves.
+
+  `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
+  to use another build.

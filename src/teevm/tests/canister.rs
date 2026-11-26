@@ -1,21 +1,28 @@
-//! End-to-end tests of the canister on PocketIC, with a real vetKD test key.
+//! End-to-end tests of the canister on PocketIC, with a real vetKD test key and the credit ledger.
 //!
-//! They need the canister and guest builds; `scripts/test.sh` builds both and runs everything.
+//! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
+//! everything.
 
 use std::{path::PathBuf, time::Duration};
 
-use candid::{CandidType, Deserialize, Principal, encode_one};
-use pocket_ic::{PocketIc, PocketIcBuilder, RejectResponse, update_candid};
+use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
+use pocket_ic::{
+    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
+    update_candid, update_candid_as,
+};
 use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
+    GUEST_FUEL,
     api::{
         DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureAlgorithm,
+        PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult, SetPricesResult,
+        SignatureAlgorithm,
     },
     envelope, module_hash, signing,
 };
+use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
@@ -82,6 +89,17 @@ const CLOCKS: &str = r#"(module
         (i32.store (i32.const 4) (i32.const 32))
         (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
 
+/// A WASI command that never exits.
+const SPIN: &str = r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#;
+
+/// A WASI command that counts down from two million and prints nothing. It burns between 2 and 50
+/// million fuel.
+const COUNTDOWN: &str = r#"(module
+    (memory (export "memory") 1)
+    (func (export "_start") (local $n i32)
+        (local.set $n (i32.const 2000000))
+        (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#;
+
 fn artifact(env: &str, relative: &str) -> Vec<u8> {
     let path = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -105,6 +123,10 @@ fn legacy_canister_wasm() -> Vec<u8> {
     artifact("TEEVM_LEGACY_WASM", "wasm32-unknown-unknown/release/teevm-legacy.wasm")
 }
 
+fn ledger_wasm() -> Vec<u8> {
+    artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
+}
+
 /// Reads a preimage on stdin and prints its SHA-256.
 fn sha256_guest() -> Vec<u8> {
     artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm")
@@ -120,9 +142,27 @@ fn bytes(slice: &[u8]) -> ByteBuf {
     ByteBuf::from(slice.to_vec())
 }
 
+fn principal(tag: u8) -> Principal {
+    Principal::self_authenticating([tag])
+}
+
+fn cents(n: i128) -> i128 {
+    n * i128::from(CENT)
+}
+
+/// What a run that burns all its fuel costs at the initial prices: $0.10 plus a microcent per unit.
+fn full_run() -> i128 {
+    cents(10) + i128::from(GUEST_FUEL)
+}
+
 struct TeeVm {
     pic: PocketIc,
     id: Principal,
+    ledger: Principal,
+    /// Controls both canisters.
+    controller: Principal,
+    /// The funded identity the helpers without `_as` call as.
+    user: Principal,
 }
 
 impl TeeVm {
@@ -130,17 +170,89 @@ impl TeeVm {
         Self::install_wasm(canister_wasm())
     }
 
+    /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
+    /// grants [`TeeVm::user`] $1,000.
     fn install_wasm(wasm: Vec<u8>) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
             .build();
-        let id = pic.create_canister();
+        let controller = principal(0xC0);
+        let id = pic.create_canister_with_settings(Some(controller), None);
+        let ledger = pic.create_canister_with_settings(Some(controller), None);
         pic.add_cycles(id, 100_000_000_000_000);
-        pic.install_canister(id, wasm, encode_one(init_args()).unwrap(), None);
-        let teevm = Self { pic, id };
+        let teevm = Self {
+            pic,
+            id,
+            ledger,
+            controller,
+            user: principal(0x05),
+        };
+        teevm.set_env_var(id, LEDGER_ID_VAR, Some(ledger));
+        teevm.set_env_var(ledger, TEEVM_ID_VAR, Some(id));
+        teevm
+            .pic
+            .install_canister(ledger, ledger_wasm(), encode_args(()).unwrap(), Some(controller));
+        teevm
+            .pic
+            .install_canister(id, wasm, encode_one(init_args()).unwrap(), Some(controller));
+        teevm.grant(teevm.user, 1_000 * DOLLAR).unwrap();
         teevm.wait_until_ready();
         teevm
+    }
+
+    /// Sets `canister`'s only environment variable, or removes it.
+    fn set_env_var(&self, canister: Principal, name: &str, value: Option<Principal>) {
+        let variables = value.map(|value| EnvironmentVariable {
+            name: name.to_string(),
+            value: value.to_text(),
+        });
+        let settings = CanisterSettings {
+            environment_variables: Some(variables.into_iter().collect()),
+            ..CanisterSettings::default()
+        };
+        self.pic
+            .update_canister_settings(canister, Some(self.controller), settings)
+            .unwrap();
+    }
+
+    fn grant(&self, account: Principal, amount: u64) -> BalanceResult {
+        self.grant_as(self.controller, account, amount)
+    }
+
+    fn grant_as(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
+        let request = GrantRequest {
+            account,
+            amount: Nat::from(amount),
+        };
+        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.ledger, sender, "grant", (request,))
+            .unwrap()
+            .0
+    }
+
+    /// The account's ledger balance in microcents, read as the ledger's controller.
+    fn credits(&self, account: Principal) -> Option<i128> {
+        let balance =
+            query_candid_as::<_, (BalanceResult,)>(&self.pic, self.ledger, self.controller, "balance_of", (account,))
+                .unwrap()
+                .0;
+        match balance {
+            Ok(balance) => Some(i128::from(i64::try_from(balance.0).expect("a balance fits in an i64"))),
+            Err(LedgerError::NoAccount) => None,
+            Err(error) => panic!("a controller reads every balance: {error:?}"),
+        }
+    }
+
+    fn prices(&self) -> Prices {
+        query_candid::<_, (Prices,)>(&self.pic, self.id, "get_prices", ())
+            .unwrap()
+            .0
+    }
+
+    fn set_prices_as(&self, sender: Principal, prices: Prices) -> SetPricesResult {
+        update_candid_as::<_, (SetPricesResult,)>(&self.pic, self.id, sender, "set_prices", (prices,))
+            .unwrap()
+            .0
     }
 
     /// The decryption key is fetched by a timer after install and upgrade.
@@ -157,7 +269,8 @@ impl TeeVm {
     }
 
     fn upgrade(&self, args: Vec<u8>) -> Result<(), RejectResponse> {
-        self.pic.upgrade_canister(self.id, canister_wasm(), args, None)?;
+        self.pic
+            .upgrade_canister(self.id, canister_wasm(), args, Some(self.controller))?;
         self.wait_until_ready();
         Ok(())
     }
@@ -188,36 +301,52 @@ impl TeeVm {
     }
 
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
+        self.deploy_as(self.user, wasm)
+    }
+
+    fn deploy_as(&self, sender: Principal, wasm: &[u8]) -> DeployResult {
         let request = DeployRequest {
             wasm_module: bytes(wasm),
         };
-        update_candid::<_, (DeployResult,)>(&self.pic, self.id, "deploy", (request,))
+        update_candid_as::<_, (DeployResult,)>(&self.pic, self.id, sender, "deploy", (request,))
             .unwrap()
             .0
     }
 
     fn public_key(&self, vk: &[u8], algorithm: SignatureAlgorithm) -> PublicKeyResult {
+        self.public_key_as(self.user, vk, algorithm)
+    }
+
+    fn public_key_as(&self, sender: Principal, vk: &[u8], algorithm: SignatureAlgorithm) -> PublicKeyResult {
         let request = PublicKeyRequest {
             vk: bytes(vk),
             algorithm,
         };
-        update_candid::<_, (PublicKeyResult,)>(&self.pic, self.id, "public_key", (request,))
+        update_candid_as::<_, (PublicKeyResult,)>(&self.pic, self.id, sender, "public_key", (request,))
             .unwrap()
             .0
     }
 
     fn prepare(&self, vk: &[u8], nonce: &[u8]) -> PrepareResult {
+        self.prepare_as(self.user, vk, nonce)
+    }
+
+    fn prepare_as(&self, sender: Principal, vk: &[u8], nonce: &[u8]) -> PrepareResult {
         let request = PrepareRequest {
             vk: bytes(vk),
             nonce: bytes(nonce),
         };
-        update_candid::<_, (PrepareResult,)>(&self.pic, self.id, "prepare", (request,))
+        update_candid_as::<_, (PrepareResult,)>(&self.pic, self.id, sender, "prepare", (request,))
             .unwrap()
             .0
     }
 
     fn run(&self, request: RunRequest) -> RunResult {
-        update_candid::<_, (RunResult,)>(&self.pic, self.id, "run", (request,))
+        self.run_as(self.user, request)
+    }
+
+    fn run_as(&self, sender: Principal, request: RunRequest) -> RunResult {
+        update_candid_as::<_, (RunResult,)>(&self.pic, self.id, sender, "run", (request,))
             .unwrap()
             .0
     }
@@ -226,7 +355,7 @@ impl TeeVm {
     /// it burned. Panics if the call is rejected, for example at the instruction limit.
     fn run_metered(&self, request: RunRequest) -> (RunResult, u128) {
         let before = self.pic.cycle_balance(self.id);
-        let reply = update_candid::<_, (RunResult,)>(&self.pic, self.id, "run", (request,));
+        let reply = update_candid_as::<_, (RunResult,)>(&self.pic, self.id, self.user, "run", (request,));
         let instructions = (before - self.pic.cycle_balance(self.id)) / CYCLES_PER_INSTRUCTION;
         match reply {
             Ok((result,)) => (result, instructions),
@@ -554,25 +683,32 @@ fn guest_clocks_read_zero_whatever_the_ic_time() {
 #[test]
 fn runaway_guest_fails_cleanly() {
     let teevm = TeeVm::install();
-    let spin =
-        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#).unwrap();
-    let vk = deployed_vk(&teevm, &spin);
+    let vk = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let before = teevm.credits(teevm.user).unwrap();
 
     assert_eq!(
         teevm.prove(&vk, &[8; 32], b"", None, SignatureAlgorithm::Ed25519),
         Err(Error::GuestFailed("ran out of fuel".to_string()))
     );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before - cents(1) - full_run()),
+        "the prepare, and a run charged for all {GUEST_FUEL} fuel"
+    );
 }
 
 /// Deploys a guest that never exits, runs it, and prints about how many instructions the run used.
+/// The run is charged for all its fuel.
 fn assert_runs_out_of_fuel(name: &str, guest: &str) {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(guest).unwrap());
     let request = teevm.sealed_request(&vk, &[15; 32], b"", None, SignatureAlgorithm::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
 
     let (result, instructions) = teevm.run_metered(request);
     println!("{name}: about {instructions} IC instructions");
     assert_eq!(result, Err(Error::GuestFailed("ran out of fuel".to_string())));
+    assert_eq!(teevm.credits(teevm.user), Some(before - full_run()));
 }
 
 #[test]
@@ -611,10 +747,17 @@ fn repeated_argument_copies_run_out_of_fuel() {
     .unwrap();
     let vk = deployed_vk(&teevm, &copy_args);
     let large_argument = "00".repeat(500_000);
+    let request = teevm.sealed_request(&vk, &[10; 32], b"", Some(large_argument), SignatureAlgorithm::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
 
     assert_eq!(
-        teevm.prove(&vk, &[10; 32], b"", Some(large_argument), SignatureAlgorithm::Ed25519),
+        teevm.run(request),
         Err(Error::GuestFailed("ran out of fuel".to_string()))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before - full_run()),
+        "fuel a host call could not pay for counts as burned"
     );
 }
 
@@ -711,4 +854,499 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         let response = teevm.prove(&vk, &[23; 32], SECRET, None, algorithm).unwrap();
         assert_signed(algorithm, &public_key, &response);
     }
+}
+
+#[test]
+fn anonymous_callers_are_refused() {
+    let teevm = TeeVm::install();
+    let anonymous = Principal::anonymous();
+    let guest = sha256_guest();
+    let vk = deployed_vk(&teevm, &guest);
+    let nonce = [30; 32];
+    let request = teevm.sealed_request(&vk, &nonce, SECRET, None, SignatureAlgorithm::Ed25519);
+
+    assert!(matches!(
+        teevm.deploy_as(anonymous, &guest),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        teevm.public_key_as(anonymous, &vk, SignatureAlgorithm::Ed25519),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        teevm.prepare_as(anonymous, &vk, &nonce),
+        Err(PrepareError {
+            error: Error::Unauthorized(_),
+            encryption_key: None
+        })
+    ));
+    assert!(matches!(teevm.run_as(anonymous, request), Err(Error::Unauthorized(_))));
+}
+
+#[test]
+fn callers_need_credits_from_a_controller() {
+    let teevm = TeeVm::install();
+    let stranger = principal(0x51);
+    let guest = sha256_guest();
+    let vk = module_hash(&guest);
+    let nonce = [31; 32];
+    let algorithm = SignatureAlgorithm::Ed25519;
+
+    assert_eq!(teevm.deploy_as(stranger, &guest), Err(Error::NoCreditAccount));
+    assert_eq!(
+        teevm.public_key(&vk, algorithm),
+        Err(Error::ModuleNotFound),
+        "a refused deploy stores nothing"
+    );
+    assert_eq!(
+        teevm.prepare_as(stranger, &vk, &nonce),
+        Err(PrepareError {
+            error: Error::NoCreditAccount,
+            encryption_key: None
+        })
+    );
+    teevm.deploy(&guest).unwrap();
+    let request = teevm.sealed_request(&vk, &nonce, SECRET, None, algorithm);
+    assert_eq!(
+        teevm.public_key_as(stranger, &vk, algorithm),
+        Err(Error::NoCreditAccount)
+    );
+    assert_eq!(teevm.run_as(stranger, request.clone()), Err(Error::NoCreditAccount));
+    assert_eq!(teevm.credits(stranger), None);
+
+    for sender in [stranger, teevm.user, teevm.id] {
+        assert!(
+            matches!(
+                teevm.grant_as(sender, stranger, DOLLAR),
+                Err(LedgerError::Unauthorized(_))
+            ),
+            "{sender} is not a controller of the ledger"
+        );
+    }
+    assert_eq!(teevm.grant(stranger, DOLLAR), Ok(Int::from(DOLLAR)));
+
+    let response = teevm.run_as(stranger, request).unwrap();
+    assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
+    let fuel_used = i128::from(DOLLAR) - cents(10) - teevm.credits(stranger).unwrap();
+    assert!(
+        (1..i128::from(GUEST_FUEL)).contains(&fuel_used),
+        "$0.10 plus a microcent per unit of fuel the guest burned, not per unit it had ({fuel_used})"
+    );
+}
+
+#[test]
+fn each_paid_method_charges_its_price() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x61);
+    teevm.grant(alice, 100 * DOLLAR).unwrap();
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    let guest = sha256_guest();
+    assert_ne!(guest.len() % 1_000_000, 0);
+    let deploy_price = cents(70) + guest.len() as i128 * i128::from(DOLLAR) / 1_000_000;
+    teevm.deploy_as(alice, &guest).unwrap();
+    assert_eq!(
+        charged(),
+        deploy_price,
+        "$0.70 plus $1.00 per 10^6 bytes, prorated per byte"
+    );
+    teevm.deploy_as(alice, &guest).unwrap();
+    assert_eq!(
+        charged(),
+        deploy_price,
+        "deploying a stored module again is charged again"
+    );
+
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [32; 32];
+    let algorithm = SignatureAlgorithm::Ed25519;
+    assert_eq!(charged(), 0, "the user paid for that deploy");
+    let encryption_key = teevm.prepare_as(alice, &vk, &nonce).unwrap().encryption_key;
+    assert_eq!(charged(), cents(1));
+    teevm.public_key_as(alice, &vk, algorithm).unwrap();
+    assert_eq!(charged(), cents(1));
+
+    let request = |private_input: &[u8]| RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(&seal(&encryption_key, &vk, &nonce, private_input)),
+        public_input: None,
+        algorithm,
+    };
+    assert_eq!(
+        teevm.run_as(alice, request(SECRET)).unwrap().committed.as_slice(),
+        SECRET
+    );
+    let fuel_used = charged() - cents(10);
+    assert!(
+        (1..1_000_000).contains(&fuel_used),
+        "$0.10 plus a microcent per unit of fuel ({fuel_used})"
+    );
+    teevm.run_as(alice, request(SECRET)).unwrap();
+    assert_eq!(charged(), cents(10) + fuel_used, "the same run burns the same fuel");
+    let longer = SECRET.repeat(100);
+    assert_eq!(
+        teevm.run_as(alice, request(&longer)).unwrap().committed.as_slice(),
+        longer
+    );
+    assert!(charged() > cents(10) + fuel_used, "copying more input burns more fuel");
+
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    charged();
+    let request = teevm.sealed_request(&spin, &nonce, b"", None, algorithm);
+    charged();
+    assert!(matches!(teevm.run_as(alice, request), Err(Error::GuestFailed(_))));
+    assert_eq!(
+        charged(),
+        full_run(),
+        "$3.10 when the guest burns all {GUEST_FUEL} fuel"
+    );
+}
+
+#[test]
+fn a_call_may_take_the_balance_below_zero_once() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x62);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [33; 32];
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
+
+    teevm.grant(alice, 1).unwrap();
+    assert!(matches!(
+        teevm.run_as(alice, request.clone()),
+        Err(Error::GuestFailed(_))
+    ));
+    let debt = 1 - full_run();
+    assert_eq!(
+        teevm.credits(alice),
+        Some(debt),
+        "the whole price is debited after the run, not just the balance"
+    );
+
+    let below_zero = Error::BalanceBelowZero(Int::from(debt));
+    assert_eq!(teevm.run_as(alice, request), Err(below_zero.clone()));
+    assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(below_zero.clone()));
+    assert_eq!(
+        teevm.public_key_as(alice, &vk, SignatureAlgorithm::Ed25519),
+        Err(below_zero.clone())
+    );
+    assert_eq!(
+        teevm.prepare_as(alice, &vk, &nonce),
+        Err(PrepareError {
+            error: below_zero,
+            encryption_key: None
+        })
+    );
+    assert_eq!(teevm.credits(alice), Some(debt), "refused calls are not charged");
+
+    // Repaying exactly the debt leaves zero, which is not below zero.
+    teevm.grant(alice, u64::try_from(-debt).unwrap()).unwrap();
+    assert_eq!(teevm.credits(alice), Some(0));
+    teevm.prepare_as(alice, &vk, &nonce).unwrap();
+    assert_eq!(teevm.credits(alice), Some(-cents(1)));
+    assert_eq!(
+        teevm.prepare_as(alice, &vk, &nonce),
+        Err(PrepareError {
+            error: Error::BalanceBelowZero(Int::from(-cents(1))),
+            encryption_key: None
+        })
+    );
+}
+
+#[test]
+fn concurrent_calls_take_the_balance_below_zero_by_at_most_one_charge() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x63);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    teevm.grant(alice, 2 * CENT + 1).unwrap();
+
+    let calls: Vec<_> = (0..5u8)
+        .map(|i| {
+            let request = PrepareRequest {
+                vk: bytes(&vk),
+                nonce: bytes(&[40 + i; 32]),
+            };
+            teevm
+                .pic
+                .submit_call(teevm.id, alice, "prepare", encode_one(request).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let results: Vec<PrepareResult> = calls
+        .into_iter()
+        .map(|call| decode_one(&teevm.pic.await_call(call).unwrap()).unwrap())
+        .collect();
+
+    // 2¢ + 1, then 1¢ + 1, then 1, then below zero: three charges succeed and two are refused.
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3, "{results:?}");
+    assert!(results.iter().all(|result| match result {
+        Ok(_) => true,
+        Err(PrepareError { error, .. }) => matches!(error, Error::BalanceBelowZero(_)),
+    }));
+    assert_eq!(teevm.credits(alice), Some(1 - cents(1)));
+}
+
+#[test]
+fn a_run_excludes_its_callers_other_paid_calls_until_it_is_debited() {
+    let teevm = TeeVm::install();
+    let (alice, bob) = (principal(0x65), principal(0x66));
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [34; 32];
+    let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
+    teevm.grant(alice, 1).unwrap();
+    teevm.grant(bob, DOLLAR).unwrap();
+
+    let submit = |sender, method: &str, arg: Vec<u8>| teevm.pic.submit_call(teevm.id, sender, method, arg).unwrap();
+    let calls = [
+        submit(alice, "run", encode_one(request.clone()).unwrap()),
+        submit(alice, "run", encode_one(request.clone()).unwrap()),
+        submit(
+            alice,
+            "prepare",
+            encode_one(PrepareRequest {
+                vk: bytes(&cat),
+                nonce: bytes(&nonce),
+            })
+            .unwrap(),
+        ),
+        submit(bob, "run", encode_one(request).unwrap()),
+    ];
+    let [first, second, prepare, other]: [Vec<u8>; 4] = calls.map(|call| teevm.pic.await_call(call).unwrap());
+    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
+    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out);
+    assert_eq!(
+        decode_one::<RunResult>(&second).unwrap(),
+        Err(Error::PaidCallInProgress)
+    );
+    assert_eq!(
+        decode_one::<PrepareResult>(&prepare).unwrap(),
+        Err(PrepareError {
+            error: Error::PaidCallInProgress,
+            encryption_key: None
+        })
+    );
+    assert_eq!(
+        decode_one::<RunResult>(&other).unwrap(),
+        ran_out,
+        "other callers are not held up"
+    );
+    assert_eq!(
+        teevm.credits(alice),
+        Some(1 - full_run()),
+        "only the first run went below zero"
+    );
+    assert_eq!(teevm.credits(bob), Some(i128::from(DOLLAR) - full_run()));
+}
+
+#[test]
+fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x64);
+    teevm.grant(alice, 10 * DOLLAR).unwrap();
+    let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let countdown = deployed_vk(&teevm, &wat::parse_str(COUNTDOWN).unwrap());
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let algorithm = SignatureAlgorithm::Ed25519;
+    let nonce = [35; 32];
+    let request = |vk: &[u8; 32]| teevm.sealed_request(vk, &nonce, SECRET, None, algorithm);
+    let start = teevm.credits(alice).unwrap();
+
+    let not_hex = RunRequest {
+        public_input: Some("not hex".to_string()),
+        ..request(&cat)
+    };
+    assert!(matches!(teevm.run_as(alice, not_hex), Err(Error::InvalidArgument(_))));
+    let missing = RunRequest {
+        vk: bytes(&[9; 32]),
+        ..request(&cat)
+    };
+    assert_eq!(teevm.run_as(alice, missing), Err(Error::ModuleNotFound));
+    let wrong_nonce = RunRequest {
+        nonce: bytes(&[36; 32]),
+        ..request(&cat)
+    };
+    assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
+    assert!(matches!(
+        teevm.deploy_as(alice, b"not wasm"),
+        Err(Error::InvalidModule(_))
+    ));
+    assert_eq!(
+        teevm.public_key_as(alice, &[9; 32], algorithm),
+        Err(Error::ModuleNotFound)
+    );
+    assert!(matches!(
+        teevm.prepare_as(alice, &[9; 31], &nonce),
+        Err(PrepareError {
+            error: Error::InvalidArgument(_),
+            ..
+        })
+    ));
+    assert_eq!(
+        teevm.credits(alice),
+        Some(start),
+        "requests refused before the charge are free"
+    );
+
+    let mut balance = start;
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+    assert_eq!(
+        teevm.run_as(alice, request(&spin)),
+        Err(Error::GuestFailed("ran out of fuel".to_string()))
+    );
+    assert_eq!(charged(), full_run());
+    let mismatch = RunRequest {
+        public_input: Some(hex::encode(b"not the secret")),
+        ..request(&cat)
+    };
+    assert_eq!(teevm.run_as(alice, mismatch), Err(Error::PublicInputMismatch));
+    let cat_fuel = charged() - cents(10);
+    assert!((1..1_000_000).contains(&cat_fuel), "{cat_fuel}");
+    assert_eq!(
+        teevm.run_as(alice, request(&countdown)).unwrap().committed.as_slice(),
+        b""
+    );
+    let countdown_fuel = charged() - cents(10);
+    assert!((2_000_000..50_000_000).contains(&countdown_fuel), "{countdown_fuel}");
+}
+
+#[test]
+fn controllers_set_prices_that_survive_upgrade() {
+    let teevm = TeeVm::install();
+    assert_eq!(teevm.prices(), Prices::INITIAL);
+    // $0.50 per MB is 50 microcents per byte.
+    let changed = Prices {
+        deploy_per_byte: 50,
+        prepare: 3,
+        ..Prices::INITIAL
+    };
+
+    assert!(matches!(
+        teevm.set_prices_as(teevm.user, changed),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        teevm.set_prices_as(Principal::anonymous(), changed),
+        Err(Error::Unauthorized(_))
+    ));
+    assert_eq!(teevm.prices(), Prices::INITIAL);
+    assert_eq!(teevm.set_prices_as(teevm.controller, changed), Ok(()));
+    assert_eq!(teevm.prices(), changed);
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    assert_eq!(teevm.prices(), changed);
+
+    let cat = wat::parse_str(CAT).unwrap();
+    let before = teevm.credits(teevm.user).unwrap();
+    let vk = deployed_vk(&teevm, &cat);
+    let deploy_price = cents(70) + cat.len() as i128 * 50;
+    assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price));
+    teevm.prepare(&vk, &[37; 32]).unwrap();
+    assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price - 3));
+
+    // 3 microcents per million fuel does not divide evenly into the fuel a short run burns.
+    let per_mega = Prices {
+        run_base: 7,
+        run_per_mega_fuel: 3,
+        ..changed
+    };
+    assert_eq!(teevm.set_prices_as(teevm.controller, per_mega), Ok(()));
+    let before = teevm.credits(teevm.user).unwrap();
+    teevm
+        .prove(&vk, &[38; 32], SECRET, None, SignatureAlgorithm::Ed25519)
+        .unwrap();
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before - 3 - 7 - 1),
+        "the prepare, the base, and under a million fuel rounded up to one microcent"
+    );
+
+    let too_dear = Prices {
+        run_per_mega_fuel: i64::MAX as u64 / 300 + 1,
+        ..changed
+    };
+    assert!(matches!(
+        teevm.set_prices_as(teevm.controller, too_dear),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        teevm.prices(),
+        per_mega,
+        "a full run must cost at most i64::MAX microcents"
+    );
+    let dearest = Prices {
+        run_base: 0,
+        run_per_mega_fuel: i64::MAX as u64 / 300,
+        ..changed
+    };
+    assert_eq!(teevm.set_prices_as(teevm.controller, dearest), Ok(()));
+}
+
+#[test]
+fn nothing_is_done_when_the_ledger_cannot_charge() {
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let before = teevm.credits(teevm.user);
+
+    teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, None);
+    assert!(
+        matches!(teevm.deploy(&guest), Err(Error::BillingFailed(_))),
+        "the ledger does not know teeVM"
+    );
+    teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, Some(teevm.id));
+
+    teevm.set_env_var(teevm.id, LEDGER_ID_VAR, None);
+    assert!(
+        matches!(teevm.deploy(&guest), Err(Error::BillingFailed(_))),
+        "teeVM does not know the ledger"
+    );
+    teevm.set_env_var(teevm.id, LEDGER_ID_VAR, Some(teevm.ledger));
+
+    teevm.pic.stop_canister(teevm.ledger, Some(teevm.controller)).unwrap();
+    assert!(
+        matches!(teevm.deploy(&guest), Err(Error::BillingFailed(_))),
+        "the ledger rejects the call"
+    );
+    teevm.pic.start_canister(teevm.ledger, Some(teevm.controller)).unwrap();
+
+    assert_eq!(teevm.credits(teevm.user), before);
+    assert_eq!(
+        teevm.public_key(&module_hash(&guest), SignatureAlgorithm::Ed25519),
+        Err(Error::ModuleNotFound),
+        "no refused deploy stored the module"
+    );
+}
+
+#[test]
+fn a_run_the_ledger_cannot_debit_returns_no_result() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let request = teevm.sealed_request(&vk, &[39; 32], SECRET, None, SignatureAlgorithm::Ed25519);
+    let before = teevm.credits(teevm.user);
+
+    teevm.pic.stop_canister(teevm.ledger, Some(teevm.controller)).unwrap();
+    assert!(
+        matches!(teevm.run(request.clone()), Err(Error::BillingFailed(_))),
+        "the balance check fails, so the guest never starts"
+    );
+    teevm.pic.start_canister(teevm.ledger, Some(teevm.controller)).unwrap();
+
+    // Anyone may read a balance, but only teeVM may charge.
+    teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, None);
+    assert!(
+        matches!(teevm.run(request.clone()), Err(Error::BillingFailed(_))),
+        "the guest ran, but its debit was refused, so its output is withheld"
+    );
+    teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, Some(teevm.id));
+    assert_eq!(teevm.credits(teevm.user), before);
+
+    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
 }
