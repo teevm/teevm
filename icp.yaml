@@ -18,6 +18,10 @@ canisters:
         shrink: true
         compress: true
 
+# Mainnet creation is scripts/deploy.sh, which runs
+# `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`
+# for teeVM and the ledger. This file has no subnet field. --subnet applies only
+# when a canister is created; an existing canister stays on its subnet.
 environments:
   - name: production
     network: ic
