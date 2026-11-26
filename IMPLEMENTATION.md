@@ -267,13 +267,16 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, invalid module, decryption key not ready | storing the module and deriving its keys, or returning the stored keys |
+| `deploy` | anonymous caller, no account, balance below zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
 | `run` | anonymous caller, bad arguments, module not deployed, key not ready, input that does not decrypt, no account or a balance below zero, a module that no longer compiles | the guest run, debited after it, and the signature |
 
 Any paid call is also refused for free with `PaidCallInProgress` while its caller has a run waiting
 on the ledger.
+
+`deploy` charges before it validates, because validation is the work the fee pays for. A module that
+validates is charged that once, not again.
 
 A charge is never refunded. A guest that traps, exits non-zero, runs out of fuel, prints too much,
 or does not match the public input is charged for the fuel it burned. A vetKD failure while
@@ -432,17 +435,18 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
   being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
-  overlapping paid calls, free failures before the charge and charged guest failures after it,
-  prices that stay the compiled constants across an upgrade, with no method that changes them, calls
-  that do nothing when the ledger cannot charge, and a run whose debit fails returning no result.
-  The other tests cover deploy returning a public key per algorithm, `public_key` for a stored
-  module and for a missing one, `prepare` before deploy, runs with all four algorithms where public
-  input matches stdout and the signature verifies with the key from deploy, mismatch and decryption
-  failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep
-  modules, keys, and encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the costliest
-  per unit of fuel, must run out of fuel before the instruction limit. Those tests print about how
-  many instructions the run used. An upgrade from the previous canister fills a module that stored
-  no signing keys, and one that stored only some, without replacing the keys it already had.
+  overlapping paid calls, free failures before the charge, an invalid module charged the deploy fee
+  once and not stored, charged guest failures after the run, prices that stay the compiled constants
+  across an upgrade, with no method that changes them, calls that do nothing when the ledger cannot
+  charge, and a run whose debit fails returning no result. The other tests cover deploy returning a
+  public key per algorithm, `public_key` for a stored module and for a missing one, `prepare` before
+  deploy, runs with all four algorithms where public input matches stdout and the signature verifies
+  with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks that
+  read 0 while IC time moves, and upgrades that keep modules, keys, and encryption keys.
+  `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
+  fuel before the instruction limit. Those tests print about how many instructions the run used. An
+  upgrade from the previous canister fills a module that stored no signing keys, and one that stored
+  only some, without replacing the keys it already had.
 - **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
   purchase as unit tests, and on PocketIC that only a controller may grant, who may charge, who may
   read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to

@@ -1166,10 +1166,6 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         ..request(&cat)
     };
     assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
-    assert!(matches!(
-        teevm.deploy_as(alice, b"not wasm"),
-        Err(Error::InvalidModule(_))
-    ));
     assert_eq!(
         teevm.public_key_as(alice, &[9; 32], algorithm),
         Err(Error::ModuleNotFound)
@@ -1187,7 +1183,27 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         "requests refused before the charge are free"
     );
 
-    let mut balance = start;
+    let junk = b"not wasm";
+    let junk_price = cents(70) + junk.len() as i128 * 100;
+    assert!(matches!(teevm.deploy_as(alice, junk), Err(Error::InvalidModule(_))));
+    assert_eq!(
+        teevm.credits(alice),
+        Some(start - junk_price),
+        "an invalid module costs the deploy fee"
+    );
+    assert_eq!(
+        teevm.public_key(&module_hash(junk), algorithm),
+        Err(Error::ModuleNotFound),
+        "a refused module is not stored"
+    );
+    assert!(matches!(teevm.deploy_as(alice, junk), Err(Error::InvalidModule(_))));
+    assert_eq!(
+        teevm.credits(alice),
+        Some(start - 2 * junk_price),
+        "each deploy is charged once"
+    );
+
+    let mut balance = teevm.credits(alice).unwrap();
     let mut charged = || {
         let now = teevm.credits(alice).unwrap();
         std::mem::replace(&mut balance, now) - now
