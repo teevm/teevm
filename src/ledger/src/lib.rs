@@ -30,6 +30,8 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
 const GRANTERS_MEMORY: MemoryId = MemoryId::new(1);
+// Memories 2 and 3 belong to `payments`.
+const GRANTED_MEMORY: MemoryId = MemoryId::new(4);
 
 /// Picodollars. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,11 @@ thread_local! {
     /// Used as a set: the identities, besides controllers, that may grant credits.
     static GRANTERS: RefCell<StableBTreeMap<Principal, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(GRANTERS_MEMORY)));
+
+    /// Used as a set: accounts that have received a grant. Only they may be charged below zero,
+    /// because anyone can open an account by buying a few picodollars of credit.
+    static GRANTED: RefCell<StableBTreeMap<Principal, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(GRANTED_MEMORY)));
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -89,7 +96,13 @@ fn grant(request: GrantRequest) -> BalanceResult {
             "only a controller or a granter can grant credits".to_string(),
         ));
     }
-    credit(request.account, amount(request.amount)?)
+    grant_credits(request.account, amount(request.amount)?)
+}
+
+fn grant_credits(account: Principal, amount: i128) -> BalanceResult {
+    let balance = credit(account, amount)?;
+    GRANTED.with_borrow_mut(|granted| granted.insert(account, ()));
+    Ok(balance)
 }
 
 /// Checks and debits in one message, so concurrent charges for one account cannot all pass the
@@ -223,12 +236,18 @@ fn credit(account: Principal, amount: i128) -> BalanceResult {
 }
 
 /// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
-/// below zero by at most `amount`, so an account never owes more than its last charge.
+/// below zero by at most `amount`, so an account never owes more than its last charge. Only an
+/// account that received a grant may end below zero; one that only bought credits must cover the
+/// whole amount.
 fn debit(account: Principal, amount: i128) -> BalanceResult {
+    let granted = GRANTED.with_borrow(|granted| granted.contains_key(&account));
     BALANCES.with_borrow_mut(|balances| {
         let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
         if balance < 0 {
             return Err(Error::BalanceBelowZero(Int::from(balance)));
+        }
+        if !granted && balance < amount {
+            return Err(Error::InsufficientBalance(Int::from(balance)));
         }
         // `balance` is at least 0 and `amount` at most `i128::MAX`, so this cannot overflow.
         let next = balance - amount;
@@ -300,7 +319,7 @@ mod tests {
         let bob = account(2);
         assert_eq!(debit(bob, 1), Err(Error::NoAccount));
 
-        credit(bob, 10).unwrap();
+        grant_credits(bob, 10).unwrap();
         assert_eq!(debit(bob, 4), Ok(int(6)));
         assert_eq!(debit(bob, 100), Ok(int(-94)));
         assert_eq!(debit(bob, 1), Err(Error::BalanceBelowZero(int(-94))));
@@ -316,9 +335,22 @@ mod tests {
     }
 
     #[test]
+    fn an_account_that_only_bought_credits_cannot_overdraw() {
+        let dave = account(4);
+        credit(dave, 10).unwrap();
+        assert_eq!(debit(dave, 11), Err(Error::InsufficientBalance(int(10))));
+        assert_eq!(debit(dave, 10), Ok(int(0)));
+        assert_eq!(debit(dave, 1), Err(Error::InsufficientBalance(int(0))));
+        assert_eq!(balance_of(dave), Some(int(0)));
+
+        grant_credits(dave, 1).unwrap();
+        assert_eq!(debit(dave, 5), Ok(int(-4)), "a grant extends the overdraft");
+    }
+
+    #[test]
     fn the_largest_charge_from_zero_does_not_overflow() {
         let carol = account(3);
-        credit(carol, 1).unwrap();
+        grant_credits(carol, 1).unwrap();
         debit(carol, 1).unwrap();
         assert_eq!(debit(carol, i128::MAX), Ok(int(-i128::MAX)));
     }

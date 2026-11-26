@@ -233,6 +233,17 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
             config.chain_id
         )));
     }
+    // The finalized height is read before the receipt. A receipt read afterwards from a block at or
+    // below it comes from a block that can no longer be reorganized away.
+    let finalized: Block = rpc(
+        &config,
+        "eth_getBlockByNumber",
+        json!(["finalized", false]),
+        &["number"],
+    )
+    .await?
+    .ok_or_else(|| Error::PaymentFailed("the endpoint has no finalized block".to_string()))?;
+    let finalized = parse_quantity(&finalized.number)?;
     let receipt: Receipt = rpc(
         &config,
         "eth_getTransactionReceipt",
@@ -245,15 +256,6 @@ pub async fn claim(tx_hash: String) -> PurchaseResult {
         return Err(Error::PaymentFailed(format!("transaction {tx_hash} failed")));
     }
     let mined_in = parse_quantity(&receipt.block_number)?;
-    let finalized: Block = rpc(
-        &config,
-        "eth_getBlockByNumber",
-        json!(["finalized", false]),
-        &["number"],
-    )
-    .await?
-    .ok_or_else(|| Error::PaymentFailed("the endpoint has no finalized block".to_string()))?;
-    let finalized = parse_quantity(&finalized.number)?;
     if mined_in > finalized {
         return Err(Error::PaymentFailed(format!(
             "block {mined_in} is not finalized yet; the latest finalized block is {finalized}"

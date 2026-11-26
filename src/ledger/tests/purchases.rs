@@ -21,15 +21,15 @@ use candid::{
 use common::{ledger_wasm, principal};
 use ic_cdk_bitcoin_canister::{GetUtxosRequest, GetUtxosResponse, Network, UtxosFilterInRequest};
 use pocket_ic::{
-    PocketIc, PocketIcBuilder,
+    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReply, CanisterHttpResponse, IcpFeatures, IcpFeaturesConfig, MockCanisterHttpResponse},
     query_candid, query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    Asset, BitcoinNetwork, BitcoinPayments, BuyWithIcpRequest, CENT, ClaimEthRequest, DOLLAR, DepositAddressResult,
-    Error, EthereumPayments, IcpPayments, PaymentConfig, Purchase, PurchaseResult, Rate, SetPaymentConfigResult,
-    SetRatesResult,
+    Asset, BalanceResult, BitcoinNetwork, BitcoinPayments, BuyWithIcpRequest, CENT, ChargeRequest, ClaimEthRequest,
+    DOLLAR, DepositAddressResult, Error, EthereumPayments, IcpPayments, PaymentConfig, Purchase, PurchaseResult, Rate,
+    SetPaymentConfigResult, SetRatesResult, TEEVM_ID_VAR,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -73,16 +73,31 @@ struct Ledger {
     pic: PocketIc,
     id: Principal,
     controller: Principal,
+    /// Stands in for the teeVM canister: its calls may charge.
+    teevm: Principal,
 }
 
 impl Ledger {
     fn install(pic: PocketIc) -> Self {
         let controller = principal(0xC0);
+        let teevm = principal(0x7E);
+        let settings = CanisterSettings {
+            environment_variables: Some(vec![EnvironmentVariable {
+                name: TEEVM_ID_VAR.to_string(),
+                value: teevm.to_text(),
+            }]),
+            ..CanisterSettings::default()
+        };
         let subnet = pic.topology().get_app_subnets()[0];
-        let id = pic.create_canister_on_subnet(Some(controller), None, subnet);
+        let id = pic.create_canister_on_subnet(Some(controller), Some(settings), subnet);
         pic.add_cycles(id, 1_000_000_000_000_000);
         pic.install_canister(id, ledger_wasm(), encode_args(()).unwrap(), Some(controller));
-        Self { pic, id, controller }
+        Self {
+            pic,
+            id,
+            controller,
+            teevm,
+        }
     }
 
     fn call<R: CandidType + for<'de> Deserialize<'de>>(
@@ -519,6 +534,24 @@ fn buying_with_icp_settles_on_the_icp_ledger() {
         "0.5 ICP at $5"
     );
     assert_eq!(icp_balance(ledger.id), 5 * E8S_PER_ICP / 2);
+
+    // Anyone can open an account by buying a little, so bought credits never go below zero.
+    let charge = |amount: u64| -> BalanceResult {
+        ledger.call(
+            ledger.teevm,
+            "charge",
+            (ChargeRequest {
+                account: alice,
+                amount: Nat::from(amount),
+            },),
+        )
+    };
+    assert_eq!(
+        charge(13 * DOLLAR),
+        Err(Error::InsufficientBalance(Int::from(1_250 * CENT)))
+    );
+    assert_eq!(charge(1_250 * CENT), Ok(Int::from(0)));
+    assert_eq!(charge(1), Err(Error::InsufficientBalance(Int::from(0))));
 }
 
 #[test]

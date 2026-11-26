@@ -37,6 +37,9 @@ pub enum Error {
     /// The balance, in picodollars, is below zero. The account cannot be charged until a grant
     /// covers the debt.
     BalanceBelowZero(Int),
+    /// The account has bought credits but never received a grant, so a charge may not take it
+    /// below zero, and its balance in picodollars is less than the price.
+    InsufficientBalance(Int),
     /// The ledger does not take this asset yet: it has no rate, or its chain is not configured.
     NotAccepted(String),
     /// The payment could not be collected or verified, so nothing was credited.

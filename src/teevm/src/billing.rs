@@ -23,7 +23,8 @@ pub fn paying_caller() -> Result<Principal, Error> {
 
 /// Charges `amount` picodollars to `account` in one ledger call that checks and debits together.
 /// The ledger refuses an account it does not know or whose balance is already below zero, and
-/// otherwise takes the whole amount, even if that leaves the balance below zero.
+/// otherwise takes the whole amount, even if that leaves the balance below zero. An account that
+/// never received a grant must cover the whole amount.
 pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
     let ledger = ledger_id()?;
     let request = ChargeRequest {
@@ -42,6 +43,7 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
         Ok(_) => Ok(()),
         Err(LedgerError::NoAccount) => Err(Error::NoCreditAccount),
         Err(LedgerError::BalanceBelowZero(balance)) => Err(Error::BalanceBelowZero(balance)),
+        Err(LedgerError::InsufficientBalance(balance)) => Err(Error::InsufficientCredits(balance)),
         Err(LedgerError::Unauthorized(reason)) => {
             Err(Error::BillingFailed(format!("the ledger refused teeVM: {reason}")))
         }
