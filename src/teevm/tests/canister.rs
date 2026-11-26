@@ -236,7 +236,7 @@ impl TeeVm {
         .0
     }
 
-    /// The account's ledger balance in picodollars.
+    /// The account's ledger balance in microcents.
     fn credits(&self, account: Principal) -> Option<i128> {
         query_candid::<_, (Option<Int>,)>(&self.pic, self.ledger, "balance_of", (account,))
             .unwrap()
@@ -1141,9 +1141,9 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
 fn controllers_set_prices_that_survive_upgrade() {
     let teevm = TeeVm::install();
     assert_eq!(teevm.prices(), Prices::INITIAL);
-    // $0.50 per MB is half a microdollar per byte, still a whole number of picodollars.
+    // $0.50 per MB is 50 microcents per byte.
     let changed = Prices {
-        deploy_per_byte: 500_000,
+        deploy_per_byte: 50,
         prepare: 3,
         ..Prices::INITIAL
     };
@@ -1166,7 +1166,7 @@ fn controllers_set_prices_that_survive_upgrade() {
     let cat = wat::parse_str(CAT).unwrap();
     let before = teevm.credits(teevm.user).unwrap();
     let vk = deployed_vk(&teevm, &cat);
-    let deploy_price = cents(70) + cat.len() as i128 * 500_000;
+    let deploy_price = cents(70) + cat.len() as i128 * 50;
     assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price));
     teevm.prepare(&vk, &[37; 32]).unwrap();
     assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price - 3));

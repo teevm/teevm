@@ -88,7 +88,7 @@ pub fn set_rates(rates: Vec<Rate>) -> Result<(), Error> {
         if rates[..i].iter().any(|earlier| earlier.asset == rate.asset) {
             return Err(Error::InvalidArgument(format!("{:?} has two rates", rate.asset)));
         }
-        if u128::try_from(&rate.picodollars_per_token.0).is_err() {
+        if u128::try_from(&rate.microcents_per_token.0).is_err() {
             return Err(Error::InvalidArgument(format!(
                 "the {:?} rate is too large",
                 rate.asset
@@ -102,18 +102,18 @@ pub fn set_rates(rates: Vec<Rate>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Picodollars per whole token of `asset`.
+/// Microcents per whole token of `asset`.
 pub fn rate(asset: Asset) -> Result<u128, Error> {
     rates()
         .into_iter()
         .find(|rate| rate.asset == asset)
-        .and_then(|rate| u128::try_from(&rate.picodollars_per_token.0).ok())
+        .and_then(|rate| u128::try_from(&rate.microcents_per_token.0).ok())
         .ok_or_else(|| Error::NotAccepted(format!("there is no rate for {asset:?}")))
 }
 
-/// What `amount` base units of an asset with `decimals` buy at `rate` picodollars per whole token,
+/// What `amount` base units of an asset with `decimals` buy at `rate` microcents per whole token,
 /// rounded down. `None` if it overflows.
-pub fn picodollars(amount: u128, rate: u128, decimals: u32) -> Option<u128> {
+pub fn microcents(amount: u128, rate: u128, decimals: u32) -> Option<u128> {
     let unit = 10_u128.pow(decimals);
     let whole = (amount / unit).checked_mul(rate)?;
     let fraction = (amount % unit).checked_mul(rate)? / unit;
@@ -122,7 +122,7 @@ pub fn picodollars(amount: u128, rate: u128, decimals: u32) -> Option<u128> {
 
 /// What `amount` base units of `asset` buy at the current rate.
 pub fn quote(asset: Asset, amount: u128) -> Result<u128, Error> {
-    picodollars(amount, rate(asset)?, asset.decimals())
+    microcents(amount, rate(asset)?, asset.decimals())
         .ok_or_else(|| Error::InvalidArgument(format!("{amount} {asset:?} base units is too large")))
 }
 
@@ -130,7 +130,7 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-/// Credits `account` for `deposits`, which together buy `credited` picodollars, and records each
+/// Credits `account` for `deposits`, which together buy `credited` microcents, and records each
 /// one so it is never credited again. Records nothing if the credit fails.
 pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
     if credited == 0 {
@@ -147,7 +147,7 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
 
 pub fn credit(account: Principal, credited: u128) -> PurchaseResult {
     let amount = i128::try_from(credited)
-        .map_err(|_| Error::InvalidArgument(format!("a credit of {credited} picodollars is too large")))?;
+        .map_err(|_| Error::InvalidArgument(format!("a credit of {credited} microcents is too large")))?;
     let balance = crate::credit(account, amount)?;
     Ok(Purchase {
         credited: credited.into(),
@@ -186,31 +186,36 @@ pub async fn deposit_public_key(key_name: &str, chain: &[u8], account: Principal
 #[cfg(test)]
 mod tests {
     use candid::Nat;
+    use teevm_ledger_api::DOLLAR;
 
     use super::*;
 
     #[test]
-    fn purchases_round_down_to_a_picodollar() {
-        let usd = 1_000_000_000_000;
-        // At $3,000 per ETH a wei is worth 0.003 picodollars and a gwei 3,000,000.
-        assert_eq!(picodollars(1, 3_000 * usd, 18), Some(0));
-        assert_eq!(picodollars(10_u128.pow(9), 3_000 * usd, 18), Some(3_000_000));
-        assert_eq!(picodollars(10_u128.pow(16), 3_000 * usd, 18), Some(30 * usd));
-        assert_eq!(picodollars(1, usd, 6), Some(1_000_000));
-        assert_eq!(picodollars(1, 1, 18), Some(0));
+    fn purchases_round_down_to_a_microcent() {
+        let usd = u128::from(DOLLAR);
+        // At $3,000 per ETH a wei is worth 0.0000003 microcents, so 3,333,334 wei is the least that
+        // buys one, and a gwei buys 300.
+        assert_eq!(microcents(1, 3_000 * usd, 18), Some(0));
+        assert_eq!(microcents(3_333_333, 3_000 * usd, 18), Some(0));
+        assert_eq!(microcents(3_333_334, 3_000 * usd, 18), Some(1));
+        assert_eq!(microcents(10_u128.pow(9), 3_000 * usd, 18), Some(300));
+        assert_eq!(microcents(10_u128.pow(16), 3_000 * usd, 18), Some(30 * usd));
+        assert_eq!(microcents(1, usd, 6), Some(100), "one USDC base unit at $1");
+        assert_eq!(microcents(1, 1, 18), Some(0));
         assert_eq!(
-            picodollars(123_456_789, 100_000 * usd, 8),
-            Some(123_456_789_000_000_000)
+            microcents(123_456_789, 100_000 * usd, 8),
+            Some(12_345_678_900_000),
+            "1.23456789 BTC at $100,000"
         );
-        assert_eq!(picodollars(u128::MAX, 2, 0), None);
-        assert_eq!(picodollars(10_u128.pow(30), 10_u128.pow(15), 18), Some(10_u128.pow(27)));
+        assert_eq!(microcents(u128::MAX, 2, 0), None);
+        assert_eq!(microcents(10_u128.pow(30), 10_u128.pow(15), 18), Some(10_u128.pow(27)));
     }
 
     #[test]
     fn rates_are_replaced_and_must_be_unique() {
         let rate = |asset, value: u128| Rate {
             asset,
-            picodollars_per_token: Nat::from(value),
+            microcents_per_token: Nat::from(value),
         };
         assert_eq!(set_rates(vec![rate(Asset::Btc, 5), rate(Asset::Icp, 7)]), Ok(()));
         assert_eq!(super::rate(Asset::Icp), Ok(7));
@@ -222,7 +227,7 @@ mod tests {
         ));
         let too_large = Rate {
             asset: Asset::Usdc,
-            picodollars_per_token: Nat::from(u128::MAX) + Nat::from(1_u8),
+            microcents_per_token: Nat::from(u128::MAX) + Nat::from(1_u8),
         };
         assert!(matches!(set_rates(vec![too_large]), Err(Error::InvalidArgument(_))));
         assert_eq!(super::rate(Asset::Eth), Ok(9));

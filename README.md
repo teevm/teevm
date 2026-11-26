@@ -52,7 +52,7 @@ signature that proves knowledge of the preimage without revealing it.
 ## Credits
 
 Credits are USD balances kept by a separate ledger canister, one per principal, counted in
-picodollars (10¹² is $1.00). You buy them, or a controller of the ledger, or a granter a controller
+microcents (10⁸ is $1.00). You buy them, or a controller of the ledger, or a granter a controller
 assigns with `set_granters`, grants them. To buy:
 
 - **ICP:** approve the ledger canister on the ICP ledger, then call `buy_with_icp`.
@@ -94,7 +94,7 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 ```bash
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
 icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
-icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 10_000_000_000_000 })"  # $10
+icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_000_000_000 })"  # $10
 icp deploy -e production          # mainnet, with the production vetKD key
 ```
 

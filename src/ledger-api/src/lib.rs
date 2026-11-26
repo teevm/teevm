@@ -1,10 +1,10 @@
 //! Candid types of the teeVM credit ledger, shared by the ledger canister and the teeVM canister.
 //!
-//! Credits are USD, counted in picodollars: [`DOLLAR`] picodollars are $1.00.
+//! Credits are USD, counted in microcents ($10⁻⁸): [`DOLLAR`] microcents are $1.00.
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal};
 
-pub const DOLLAR: u64 = 1_000_000_000_000;
+pub const DOLLAR: u64 = 100_000_000;
 pub const CENT: u64 = DOLLAR / 100;
 
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
@@ -16,14 +16,14 @@ pub const TEEVM_ID_VAR: &str = "PUBLIC_CANISTER_ID:teevm";
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GrantRequest {
     pub account: Principal,
-    /// Picodollars; must be positive.
+    /// Microcents; must be positive.
     pub amount: Nat,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChargeRequest {
     pub account: Principal,
-    /// Picodollars. The whole amount is taken, even if that leaves the balance below zero.
+    /// Microcents. The whole amount is taken, even if that leaves the balance below zero.
     pub amount: Nat,
 }
 
@@ -34,11 +34,11 @@ pub enum Error {
     InvalidArgument(String),
     /// The account has never received credits.
     NoAccount,
-    /// The balance, in picodollars, is below zero. The account cannot be charged until a grant
+    /// The balance, in microcents, is below zero. The account cannot be charged until a grant
     /// covers the debt.
     BalanceBelowZero(Int),
     /// The account has bought credits but never received a grant, so a charge may not take it
-    /// below zero, and its balance in picodollars is less than the price.
+    /// below zero, and its balance in microcents is less than the price.
     InsufficientBalance(Int),
     /// The ledger does not take this asset yet: it has no rate, or its chain is not configured.
     NotAccepted(String),
@@ -48,7 +48,7 @@ pub enum Error {
     NothingToClaim,
 }
 
-/// The account's balance in picodollars after the operation.
+/// The account's balance in microcents after the operation.
 pub type BalanceResult = Result<Int, Error>;
 
 pub type SetGrantersResult = Result<(), Error>;
@@ -82,11 +82,11 @@ impl Asset {
 }
 
 /// What one whole token buys. A purchase credits the paid amount times this rate, rounded down to a
-/// whole picodollar.
+/// whole microcent.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Rate {
     pub asset: Asset,
-    pub picodollars_per_token: Nat,
+    pub microcents_per_token: Nat,
 }
 
 pub type SetRatesResult = Result<(), Error>;
@@ -153,9 +153,9 @@ pub struct ClaimEthRequest {
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Purchase {
-    /// Picodollars added to the caller's balance.
+    /// Microcents added to the caller's balance.
     pub credited: Nat,
-    /// The caller's balance in picodollars afterwards.
+    /// The caller's balance in microcents afterwards.
     pub balance: Int,
 }
 

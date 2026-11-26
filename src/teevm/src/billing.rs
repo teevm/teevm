@@ -21,7 +21,7 @@ pub fn paying_caller() -> Result<Principal, Error> {
     Ok(caller)
 }
 
-/// Charges `amount` picodollars to `account` in one ledger call that checks and debits together.
+/// Charges `amount` microcents to `account` in one ledger call that checks and debits together.
 /// The ledger refuses an account it does not know or whose balance is already below zero, and
 /// otherwise takes the whole amount, even if that leaves the balance below zero. An account that
 /// never received a grant must cover the whole amount.

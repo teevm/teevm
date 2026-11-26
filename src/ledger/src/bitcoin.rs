@@ -82,7 +82,7 @@ fn uncredited(utxos: &[Utxo], rate: u128) -> Result<(Vec<DepositKey>, u128), Err
         if payments::is_credited(&key) || deposits.contains(&key) {
             continue;
         }
-        let value = payments::picodollars(u128::from(utxo.value), rate, Asset::Btc.decimals())
+        let value = payments::microcents(u128::from(utxo.value), rate, Asset::Btc.decimals())
             .and_then(|value| credited.checked_add(value))
             .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
         credited = value;

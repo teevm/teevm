@@ -119,12 +119,12 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
-/// What each paid method costs, in picodollars ($10⁻¹²). Variable parts are whole picodollars per
-/// byte or per mega-fuel, so a charge is never rounded.
+/// What each paid method costs, in microcents ($10⁻⁸). Variable parts are whole microcents per byte
+/// or per mega-fuel, so a charge is never rounded.
 #[derive(CandidType, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
-    /// Per byte of Wasm. 1_000_000 is $1.00 per MB of 10⁶ bytes.
+    /// Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
     pub deploy_per_byte: u64,
     pub prepare: u64,
     pub public_key: u64,
@@ -177,10 +177,10 @@ pub enum Error {
     Unauthorized(String),
     /// The ledger has no account for the caller. A controller or granter must grant credits first.
     NoCreditAccount,
-    /// The caller's balance, in picodollars, is below zero. A grant must cover the debt first.
+    /// The caller's balance, in microcents, is below zero. A grant must cover the debt first.
     BalanceBelowZero(Int),
     /// The caller has only bought credits, never received a grant, so its balance must cover the
-    /// whole price. It holds this many picodollars.
+    /// whole price. It holds this many microcents.
     InsufficientCredits(Int),
     /// teeVM could not charge the call through the ledger, so it did not do the work.
     BillingFailed(String),
@@ -205,15 +205,30 @@ mod tests {
     }
 
     #[test]
+    fn initial_prices_are_whole_microcents() {
+        assert_eq!(DOLLAR, 100_000_000);
+        assert_eq!(
+            Prices::INITIAL,
+            Prices {
+                deploy_base: 70_000_000,
+                deploy_per_byte: 100,
+                prepare: 1_000_000,
+                public_key: 1_000_000,
+                run_base: 10_000_000,
+                run_per_mega_fuel: 1_000_000,
+            }
+        );
+    }
+
+    #[test]
     fn initial_prices_charge_exactly_per_byte_and_per_mega_fuel() {
         let prices = Prices::INITIAL;
         let cents = |n: u128| n * u128::from(CENT);
-        let micro_dollar = u128::from(DOLLAR) / 1_000_000;
 
         assert_eq!(prices.deploy(0), cents(70));
-        assert_eq!(prices.deploy(1), cents(70) + micro_dollar);
+        assert_eq!(prices.deploy(1), cents(70) + 100);
         assert_eq!(prices.deploy(1_000_000), cents(170));
-        assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * micro_dollar);
+        assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
         assert_eq!(u128::from(prices.prepare), cents(1));
         assert_eq!(u128::from(prices.public_key), cents(1));
         assert_eq!(prices.run(1), cents(11));

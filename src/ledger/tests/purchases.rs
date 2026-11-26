@@ -55,10 +55,10 @@ const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// ```
 const MOCK_TOKEN_CODE: &str = "0x602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005260206000f3";
 
-fn rate(asset: Asset, picodollars_per_token: u64) -> Rate {
+fn rate(asset: Asset, microcents_per_token: u64) -> Rate {
     Rate {
         asset,
-        picodollars_per_token: Nat::from(picodollars_per_token),
+        microcents_per_token: Nat::from(microcents_per_token),
     }
 }
 

@@ -48,7 +48,7 @@ pub async fn buy(amount: Nat) -> PurchaseResult {
     let credited = payments::quote(Asset::Icp, e8s)?;
     if credited == 0 {
         return Err(Error::InvalidArgument(format!(
-            "{amount} e8s buys less than a picodollar"
+            "{amount} e8s buys less than a microcent"
         )));
     }
 

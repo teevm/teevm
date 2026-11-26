@@ -1,4 +1,4 @@
-//! teeVM's credit ledger: one USD balance per principal, in picodollars. Controllers and the
+//! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers and the
 //! granters they assign add credits, and anyone can buy them with ICP, BTC, ETH, USDC, or USDT.
 //! Only the teeVM canister charges them.
 
@@ -33,7 +33,7 @@ const GRANTERS_MEMORY: MemoryId = MemoryId::new(1);
 // Memories 2 and 3 belong to `payments`.
 const GRANTED_MEMORY: MemoryId = MemoryId::new(4);
 
-/// Picodollars. Below zero after a charge larger than the balance.
+/// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Balance(i128);
 
@@ -71,7 +71,7 @@ thread_local! {
         RefCell::new(StableBTreeMap::init(memory(GRANTERS_MEMORY)));
 
     /// Used as a set: accounts that have received a grant. Only they may be charged below zero,
-    /// because anyone can open an account by buying a few picodollars of credit.
+    /// because anyone can open an account by buying a few microcents of credit.
     static GRANTED: RefCell<StableBTreeMap<Principal, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(GRANTED_MEMORY)));
 }

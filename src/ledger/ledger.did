@@ -1,11 +1,11 @@
 type GrantRequest = record {
   account : principal;
-  // Picodollars; must be positive.
+  // Microcents; must be positive.
   amount : nat;
 };
 type ChargeRequest = record {
   account : principal;
-  // Picodollars. The whole amount is taken, even if that leaves the balance below zero.
+  // Microcents. The whole amount is taken, even if that leaves the balance below zero.
   amount : nat;
 };
 type Error = variant {
@@ -14,11 +14,11 @@ type Error = variant {
   InvalidArgument : text;
   // The account has never received credits.
   NoAccount;
-  // The balance, in picodollars, is below zero. The account cannot be charged until a grant
+  // The balance, in microcents, is below zero. The account cannot be charged until a grant
   // covers the debt.
   BalanceBelowZero : int;
   // The account has bought credits but never received a grant, so a charge may not take it
-  // below zero, and its balance in picodollars is less than the price.
+  // below zero, and its balance in microcents is less than the price.
   InsufficientBalance : int;
   // The ledger does not take this asset yet: it has no rate, or its chain is not configured.
   NotAccepted : text;
@@ -43,8 +43,8 @@ type Asset = variant {
   Icp;
 };
 // What one whole token buys. A purchase credits the paid amount times this rate, rounded down to a
-// whole picodollar.
-type Rate = record { asset : Asset; picodollars_per_token : nat };
+// whole microcent.
+type Rate = record { asset : Asset; microcents_per_token : nat };
 type SetRatesResult = variant { Ok; Err : Error };
 // Where the ledger looks for payments. A chain left out takes no payments.
 type PaymentConfig = record {
@@ -87,9 +87,9 @@ type ClaimEthRequest = record {
   tx_hash : text;
 };
 type Purchase = record {
-  // Picodollars added to the caller's balance.
+  // Microcents added to the caller's balance.
   credited : nat;
-  // The caller's balance in picodollars afterwards.
+  // The caller's balance in microcents afterwards.
   balance : int;
 };
 type PurchaseResult = variant { Ok : Purchase; Err : Error };

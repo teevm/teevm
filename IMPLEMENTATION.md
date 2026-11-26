@@ -207,12 +207,12 @@ USD credits, which a separate ledger canister (`src/ledger`) holds. There are no
 call is authorized by who makes it and by that principal's ledger balance. Anonymous callers are
 refused with `Unauthorized`, because everyone shares the anonymous principal.
 
-**Credits.** The ledger keeps one balance per principal, in picodollars ($10⁻¹²), as an `i128`.
-That is the smallest unit that keeps every price exact: $1.00 per MB is 1,000,000 picodollars per
-byte, and a per-byte price can go down to $0.000001 per MB. An account exists once it receives
-credits, from a grant or a [purchase](#buying-credits). A controller of the ledger, or a granter that
-a controller assigned with `set_granters`, can grant any positive amount to any principal except the
-anonymous one.
+**Credits.** The ledger keeps one balance per principal, in microcents ($10⁻⁸), as an `i128`.
+Every price is a whole number of microcents, so no charge is rounded. $1.00 per MB is 100
+microcents per byte and $0.50 per MB is 50; per-byte prices move in steps of $0.01 per MB. An
+account exists once it receives credits, from a grant or a [purchase](#buying-credits). A controller
+of the ledger, or a granter that a controller assigned with `set_granters`, can grant any positive
+amount to any principal except the anonymous one.
 
 **Prices.** They are stored in teeVM's stable config and survive upgrades. A controller changes them
 with `set_prices`, and anyone can read them with the `get_prices` query. A config that an earlier
@@ -237,7 +237,7 @@ check: the balance drops below zero by at most one call's price, and every later
 until a grant covers the debt. A balance of exactly zero is not below zero, so it still pays for
 one call.
 
-**Only granted accounts go below zero.** Anyone can open an account by buying a few picodollars of
+**Only granted accounts go below zero.** Anyone can open an account by buying a few microcents of
 credit, so the one-call overdraft would otherwise give every new principal up to $3.10 of free
 work. An account that has never received a grant is prepaid: `charge` refuses it with
 `InsufficientBalance` unless its balance covers the whole price, and teeVM reports that as
@@ -277,9 +277,9 @@ the same call.
 Any authenticated principal can buy credits for itself with ICP, BTC, ETH, USDC, or USDT. A
 controller of the ledger configures each chain with `set_payment_config` and sets one USD rate per
 asset with `set_rates`. An asset without a rate, or on a chain that is not configured, is refused
-with `NotAccepted`. A rate is picodollars per whole token. A purchase credits the amount paid times
-the rate, rounded down to a whole picodollar. There is no price oracle: the controller keeps the
-rates current.
+with `NotAccepted`. A rate is microcents per whole token. A purchase credits the amount paid times
+the rate, rounded down to a whole microcent: at $3,000 per ETH a gwei buys 300 microcents, and less
+than 3,333,334 wei buys nothing. There is no price oracle: the controller keeps the rates current.
 
 | Asset | How the buyer pays | What is credited, and when | Where the funds stay |
 | --- | --- | --- | --- |
