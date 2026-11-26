@@ -1,16 +1,16 @@
 //! Buying credits with USDC or USDT on Ethereum: each account gets an Ethereum deposit address under
-//! the ledger's threshold ECDSA key. A claim reads the transfers to the caller's address from
-//! finalized blocks over JSON-RPC through HTTPS outcalls, and credits those not credited before. A
-//! controller withdraws the tokens with transactions the ledger signs with the same key.
+//! the ledger's threshold ECDSA key. A claim names transactions, and the ledger reads their receipts
+//! over JSON-RPC through HTTPS outcalls and credits the USDC and USDT they sent to the caller's
+//! address once their blocks are finalized. A controller withdraws the tokens with transactions the
+//! ledger signs with the same key.
 
 use candid::{Nat, Principal};
-use ic_cdk::call::{CallRejected, Error as CallError, RejectCode};
 use ic_cdk_management_canister::{
     HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, TransformContext, transform_context_from_query,
 };
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
     Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult, Withdrawal,
@@ -31,10 +31,11 @@ const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 pub const TRANSFORM_METHOD: &str = "transform_rpc";
 /// The name of the query method that [`transform_send`] answers.
 pub const SEND_TRANSFORM_METHOD: &str = "transform_send";
-/// Blocks per `eth_getLogs` call. Endpoints cap the range one call may cover.
-const LOG_BLOCK_WINDOW: u64 = 10_000;
-/// The fields of a log that a claim reads.
-const LOG_FIELDS: [&str; 6] = ["address", "topics", "data", "logIndex", "transactionHash", "removed"];
+/// The fields of a transaction receipt that a claim reads.
+const RECEIPT_FIELDS: [&str; 3] = ["status", "blockNumber", "logs"];
+/// The most transactions one claim may name. Each costs the ledger an HTTPS outcall, and a claim
+/// is free for the caller.
+pub const MAX_CLAIM_TRANSACTIONS: usize = 20;
 /// Gas for one USDC or USDT transfer, with room to spare.
 const WITHDRAWAL_GAS: u64 = 100_000;
 /// How nodes answer a transaction they already have. Every replica broadcasts the same signed
@@ -55,12 +56,19 @@ struct RpcError {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Receipt {
+    status: Option<String>,
+    block_number: String,
+    logs: Vec<Log>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Log {
     address: String,
     topics: Vec<String>,
     data: String,
     log_index: String,
-    transaction_hash: String,
     #[serde(default)]
     removed: bool,
 }
@@ -90,7 +98,7 @@ fn parse_tx_hash(text: &str) -> Result<[u8; 32], Error> {
     text.strip_prefix("0x")
         .and_then(|digits| hex::decode(digits).ok())
         .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| Error::PaymentFailed(format!("{text} is not a 0x-prefixed 32-byte transaction hash")))
+        .ok_or_else(|| Error::InvalidArgument(format!("{text} is not a 0x-prefixed 32-byte transaction hash")))
 }
 
 /// A JSON-RPC quantity or a 32-byte word, as long as it fits in 128 bits.
@@ -149,11 +157,6 @@ pub async fn caller_deposit_address() -> Result<String, Error> {
     Ok(checksummed(&deposit_address(&payments_config()?, buyer).await?))
 }
 
-/// The [`transform`] that keeps the fields `keep` lists of each result object.
-fn keeping(keep: &[&str]) -> TransformContext {
-    transform_context_from_query(TRANSFORM_METHOD.to_string(), keep.join(",").into_bytes())
-}
-
 /// Makes a JSON-RPC call. `keep` lists the fields of an object result that the transform keeps.
 async fn rpc<T: DeserializeOwned>(
     config: &EthereumPayments,
@@ -161,7 +164,8 @@ async fn rpc<T: DeserializeOwned>(
     params: Value,
     keep: &[&str],
 ) -> Result<Option<T>, Error> {
-    rpc_with(config, method, params, keeping(keep))
+    let transform = transform_context_from_query(TRANSFORM_METHOD.to_string(), keep.join(",").into_bytes());
+    rpc_with(config, method, params, transform)
         .await
         .map_err(Error::PaymentFailed)
 }
@@ -173,20 +177,8 @@ async fn rpc_with<T: DeserializeOwned>(
     params: Value,
     transform: TransformContext,
 ) -> Result<Option<T>, String> {
-    let response = post(config, method, params, transform)
-        .await
-        .map_err(|error| format!("{method} failed: {error}"))?;
-    rpc_result(method, response)
-}
-
-async fn post(
-    config: &EthereumPayments,
-    method: &str,
-    params: Value,
-    transform: TransformContext,
-) -> Result<HttpRequestResult, CallError> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    HttpRequest::new(&config.rpc_url)
+    let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
         .with_header("Content-Type", "application/json")
         .with_body(body.to_string().into_bytes())
@@ -194,14 +186,7 @@ async fn post(
         .with_transform(transform)
         .send()
         .await
-}
-
-/// Whether the IC refused an outcall because the raw reply was larger than `MAX_RESPONSE_BYTES`.
-fn is_response_too_large(reject: &CallRejected) -> bool {
-    matches!(reject.reject_code(), Ok(RejectCode::SysFatal)) && reject.reject_message().contains("size limit")
-}
-
-fn rpc_result<T: DeserializeOwned>(method: &str, response: HttpRequestResult) -> Result<Option<T>, String> {
+        .map_err(|error| format!("{method} failed: {error}"))?;
     if response.status != 200_u16 {
         return Err(format!("{method} returned HTTP {}", response.status));
     }
@@ -263,58 +248,55 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     let envelope = value.as_object_mut()?;
     envelope.retain(|field, _| field == "result" || field == "error");
     if !keep.is_empty()
-        && let Some(result) = envelope.get_mut("result")
+        && let Some(Value::Object(result)) = envelope.get_mut("result")
     {
-        let objects: Vec<&mut Map<String, Value>> = if let Some(items) = result.as_array_mut() {
-            items.iter_mut().filter_map(Value::as_object_mut).collect()
-        } else {
-            result.as_object_mut().into_iter().collect()
-        };
-        for object in objects {
-            object.retain(|field, _| keep.split(',').any(|kept| kept == field));
-        }
+        result.retain(|field, _| keep.split(',').any(|kept| kept == field));
     }
     serde_json::to_vec(&value).ok()
 }
 
-/// Credits the caller for every finalized USDC and USDT transfer to its deposit address that was
-/// not credited before, if together they reach the minimum purchase.
-pub async fn claim() -> PurchaseResult {
+/// Credits the caller for the USDC and USDT transfers to its deposit address in the transactions
+/// `tx_hashes`, once each, if together they reach the minimum purchase. A transaction that is not
+/// mined, failed, or is not finalized yet adds nothing.
+pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
+    let mut hashes: Vec<[u8; 32]> = Vec::new();
+    for text in &tx_hashes {
+        let hash = parse_tx_hash(text)?;
+        if hashes.contains(&hash) {
+            continue;
+        }
+        // Refusing at the first hash over the cap keeps deduplication linear in the list's length.
+        if hashes.len() == MAX_CLAIM_TRANSACTIONS {
+            return Err(Error::InvalidArgument(format!(
+                "a claim may name at most {MAX_CLAIM_TRANSACTIONS} distinct transactions"
+            )));
+        }
+        hashes.push(hash);
+    }
+    if hashes.is_empty() {
+        return Err(Error::NothingToClaim);
+    }
     let stablecoins = [
         parse_address(&config.usdc_contract)?,
         parse_address(&config.usdt_contract)?,
     ];
     let address = deposit_address(&config, buyer).await?;
     check_chain(&config).await?;
-    // Logs are read only from blocks at or below a finalized height read first, so none of them
-    // can be reorganized away.
+    // The finalized height is read before the receipts. A receipt read afterwards from a block at or
+    // below it comes from a block that can no longer be reorganized away.
     let finalized = finalized_height(&config).await?;
-    let mut logs: Vec<Log> = Vec::new();
-    let mut from = payments::scan_start(buyer, config.start_block);
-    let mut window = LOG_BLOCK_WINDOW;
-    // Anyone can send a deposit address enough tiny transfers that the logs of a window no longer
-    // fit in an outcall reply. Retrying the same window would then fail this account's claims
-    // forever, so the window halves until the reply fits, and a single block that still does not
-    // fit is skipped. Its tokens stay at the deposit address.
-    while from <= finalized {
-        let to = finalized.min(from.saturating_add(window - 1));
-        match transfer_logs(&config, &stablecoins, &address, from, to).await? {
-            Some(found) => {
-                logs.extend(found);
-                from = to + 1;
-                window = window.saturating_mul(2).min(LOG_BLOCK_WINDOW);
-            }
-            None if to > from => window = (to - from).div_ceil(2),
-            None => {
-                ic_cdk::println!(
-                    "skipped block {from} for {buyer}: its transfers to {} exceed {MAX_RESPONSE_BYTES} bytes",
-                    checksummed(&address)
-                );
-                from = to + 1;
-            }
-        }
+    let mut receipts = Vec::new();
+    for hash in &hashes {
+        let receipt: Option<Receipt> = rpc(
+            &config,
+            "eth_getTransactionReceipt",
+            json!([format!("0x{}", hex::encode(hash))]),
+            &RECEIPT_FIELDS,
+        )
+        .await?;
+        receipts.extend(receipt.map(|receipt| (hash, receipt)));
     }
 
     // No await from here on, so a concurrent claim cannot credit the same deposit.
@@ -325,52 +307,32 @@ pub async fn claim() -> PurchaseResult {
     }
     let mut deposits = Vec::new();
     let mut credited: u128 = 0;
-    for log in &logs {
-        if log.removed
-            || log.topics.len() != 3
-            || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
-            || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
-            || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
-        {
+    for (hash, receipt) in &receipts {
+        if receipt.status.as_deref() != Some("0x1") || u128::from(finalized) < parse_quantity(&receipt.block_number)? {
             continue;
         }
-        let index = u32::try_from(parse_quantity(&log.log_index)?)
-            .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
-        let key = payments::deposit_key(&parse_tx_hash(&log.transaction_hash)?, index);
-        if payments::is_credited(&key) || deposits.contains(&key) {
-            continue;
+        for log in &receipt.logs {
+            if log.removed
+                || log.topics.len() != 3
+                || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
+                || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
+                || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
+            {
+                continue;
+            }
+            let index = u32::try_from(parse_quantity(&log.log_index)?)
+                .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
+            let key = payments::deposit_key(hash, index);
+            if payments::is_credited(&key) || deposits.contains(&key) {
+                continue;
+            }
+            credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
+                .checked_add(credited)
+                .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
+            deposits.push(key);
         }
-        credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
-            .checked_add(credited)
-            .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
-        deposits.push(key);
     }
-    payments::credit_deposits(buyer, &deposits, credited, finalized + 1)
-}
-
-/// The USDC and USDT `Transfer` logs to `address` in blocks `from` to `to`, or `None` if the raw
-/// reply is larger than an outcall may return.
-async fn transfer_logs(
-    config: &EthereumPayments,
-    stablecoins: &[[u8; 20]; 2],
-    address: &[u8; 20],
-    from: u64,
-    to: u64,
-) -> Result<Option<Vec<Log>>, Error> {
-    let filter = json!({
-        "address": stablecoins.map(|contract| format!("0x{}", hex::encode(contract))),
-        "topics": [TRANSFER_TOPIC, null, address_topic(address)],
-        "fromBlock": format!("{from:#x}"),
-        "toBlock": format!("{to:#x}"),
-    });
-    match post(config, "eth_getLogs", json!([filter]), keeping(&LOG_FIELDS)).await {
-        Ok(response) => rpc_result("eth_getLogs", response)
-            .map(Option::unwrap_or_default)
-            .map(Some)
-            .map_err(Error::PaymentFailed),
-        Err(CallError::CallRejected(reject)) if is_response_too_large(&reject) => Ok(None),
-        Err(error) => Err(Error::PaymentFailed(format!("eth_getLogs failed: {error}"))),
-    }
+    payments::credit_deposits(buyer, &deposits, credited)
 }
 
 async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
@@ -534,28 +496,11 @@ mod tests {
         assert_eq!(trimmed(b"not json", ""), None);
         assert_eq!(
             trimmed(
-                br#"{"result":[{"data":"0x1","blockHash":"0xab","logIndex":"0x0"},{"data":"0x2"}]}"#,
-                "data,logIndex"
+                br#"{"result":{"status":"0x1","gasUsed":"0x5208","logs":[],"blockNumber":"0x5"}}"#,
+                &RECEIPT_FIELDS.join(",")
             ),
-            Some(br#"{"result":[{"data":"0x1","logIndex":"0x0"},{"data":"0x2"}]}"#.to_vec())
+            Some(br#"{"result":{"blockNumber":"0x5","logs":[],"status":"0x1"}}"#.to_vec())
         );
-    }
-
-    #[test]
-    fn only_an_oversized_reply_counts_as_too_large() {
-        let reject = |code: RejectCode, message: &str| CallRejected::with_rejection(code as u32, message.to_string());
-        assert!(is_response_too_large(&reject(
-            RejectCode::SysFatal,
-            "Http body exceeds size limit of 1000000 bytes."
-        )));
-        assert!(!is_response_too_large(&reject(
-            RejectCode::SysTransient,
-            "Http body exceeds size limit of 1000000 bytes."
-        )));
-        assert!(!is_response_too_large(&reject(
-            RejectCode::SysFatal,
-            "Connecting to example.com failed"
-        )));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_ar
 use common::{ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
-    common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
+    common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
     query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
@@ -48,8 +48,19 @@ const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// PUSH1 1 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 /// ```
 const MOCK_TOKEN_CODE: &str = "0x602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005260206000f3";
-/// The `SYS_FATAL` reject code, which the IC gives an outcall whose reply is too large.
-const SYS_FATAL: u64 = 1;
+/// A contract that forwards its calldata to the USDC mock twice, so one transaction emits two
+/// USDC `Transfer` logs. It reverts if either call fails.
+const TWICE_TO_USDC: &str = "0x1000000000000000000000000000000000000004";
+/// Runtime code of [`TWICE_TO_USDC`].
+///
+/// ```text
+/// CALLDATASIZE PUSH1 0 PUSH1 0 CALLDATACOPY                       ; memory = calldata
+/// 2 × (PUSH1 0 PUSH1 0 CALLDATASIZE PUSH1 0 PUSH1 0 PUSH20 <USDC> GAS CALL
+///      ISZERO PUSH1 0x4f JUMPI)                                  ; call USDC, revert on failure
+/// STOP
+/// 0x4f: JUMPDEST PUSH1 0 DUP1 REVERT
+/// ```
+const TWICE_TO_USDC_CODE: &str = "0x3660006000376000600036600060007310000000000000000000000000000000000000015af115604f576000600036600060007310000000000000000000000000000000000000015af115604f57005b600080fd";
 
 fn purchase(credited: u64, balance: u64) -> PurchaseResult {
     Ok(Purchase {
@@ -66,7 +77,6 @@ fn ethereum_payments(rpc_url: &str) -> PaymentConfig {
             ecdsa_key_name: ECDSA_KEY.to_string(),
             usdc_contract: USDC.to_string(),
             usdt_contract: USDT.to_string(),
-            start_block: 0,
         }),
     }
 }
@@ -136,13 +146,13 @@ impl Ledger {
         address.unwrap()
     }
 
-    fn claim(&self, account: Principal) -> PurchaseResult {
-        self.call_answering_outcalls(account, "claim_deposits", ())
+    fn claim(&self, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+        let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
+        self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,))
     }
 
     /// Makes an update call and answers each HTTPS outcall it makes by forwarding the request to
-    /// the URL it names, which is the local anvil node. Like the IC's outcall adapter, it rejects a
-    /// reply larger than the request's `max_response_bytes`.
+    /// the URL it names, which is the local anvil node.
     fn call_answering_outcalls<R: CandidType + for<'de> Deserialize<'de>>(
         &self,
         sender: Principal,
@@ -168,23 +178,14 @@ impl Ledger {
                     .unwrap();
                 let status = response.status().as_u16();
                 let body = response.bytes().unwrap().to_vec();
-                let response = match request.max_response_bytes {
-                    Some(limit) if body.len() as u64 > limit => {
-                        CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
-                            reject_code: SYS_FATAL,
-                            message: format!("Http body exceeds size limit of {limit} bytes."),
-                        })
-                    }
-                    _ => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                    subnet_id: request.subnet_id,
+                    request_id: request.request_id,
+                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
                         status,
                         headers: Vec::new(),
                         body,
                     }),
-                };
-                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
-                    subnet_id: request.subnet_id,
-                    request_id: request.request_id,
-                    response,
                     additional_responses: Vec::new(),
                 });
             }
@@ -265,6 +266,9 @@ impl Anvil {
             anvil.rpc("anvil_setCode", json!([token, MOCK_TOKEN_CODE])).unwrap();
         }
         anvil
+            .rpc("anvil_setCode", json!([TWICE_TO_USDC, TWICE_TO_USDC_CODE]))
+            .unwrap();
+        anvil
     }
 
     fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -281,34 +285,6 @@ impl Anvil {
 
     fn send_tokens(&self, token: &str, to: &str, amount: u64) -> String {
         self.send(json!({ "to": token, "data": transfer_data(to, amount) }))
-    }
-
-    /// Sends `count` transfers of one base unit of `token` to `to`, all mined in one block.
-    fn flood(&self, token: &str, to: &str, count: usize) {
-        self.rpc("evm_setBlockGasLimit", json!(["0x5f5e100"])).unwrap();
-        self.rpc("evm_setAutomine", json!([false])).unwrap();
-        let transfer = json!({ "from": ANVIL_ACCOUNT, "to": token, "data": transfer_data(to, 1) });
-        let batch: Vec<Value> = (0..count)
-            .map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "eth_sendTransaction", "params": [transfer] }))
-            .collect();
-        let replies: Value = reqwest::blocking::Client::new()
-            .post(&self.url)
-            .header("Content-Type", "application/json")
-            .body(Value::from(batch).to_string())
-            .send()
-            .and_then(|response| response.bytes())
-            .map(|body| serde_json::from_slice(&body).unwrap())
-            .unwrap();
-        let replies = replies.as_array().unwrap();
-        assert!(
-            replies.iter().all(|reply| reply["error"].is_null()),
-            "{:?}",
-            replies.first()
-        );
-        self.rpc("evm_mine", json!([])).unwrap();
-        self.rpc("evm_setAutomine", json!([true])).unwrap();
-        let block = self.rpc("eth_getBlockByNumber", json!(["latest", false])).unwrap();
-        assert_eq!(block["transactions"].as_array().unwrap().len(), count);
     }
 
     fn mine(&self, blocks: u64) {
@@ -334,7 +310,7 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     assert!(matches!(address, Err(Error::Unauthorized(_))));
     let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
     assert!(matches!(address, Err(Error::NotAccepted(_))));
-    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", ());
+    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
     assert!(matches!(claim, Err(Error::NotAccepted(_))));
 
     let mut bad_contract = payments.clone();
@@ -358,45 +334,66 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     let deposit = ledger.deposit_address(alice);
     assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
     assert_eq!(ledger.deposit_address(alice), deposit);
-    assert_ne!(ledger.deposit_address(bob), deposit);
-    let claim = |account| ledger.claim(account);
+    let bobs_deposit = ledger.deposit_address(bob);
+    assert_ne!(bobs_deposit, deposit);
 
-    assert_eq!(claim(alice), Err(Error::NothingToClaim));
-    anvil.send_tokens(USDC, &deposit, 6_000_000);
+    assert_eq!(ledger.claim(alice, &[]), Err(Error::NothingToClaim), "an empty list");
+    assert!(matches!(ledger.claim(alice, &["0x12"]), Err(Error::InvalidArgument(_))));
+    let usdc_6 = anvil.send_tokens(USDC, &deposit, 6_000_000);
     anvil.finalize();
     assert_eq!(
-        claim(alice),
+        ledger.claim(alice, &[&usdc_6]),
         Err(Error::PurchaseTooSmall(Nat::from(6 * DOLLAR))),
         "$6 is below the $10 minimum"
     );
     assert_eq!(ledger.credits(alice), None, "a refused claim credits nothing");
 
-    anvil.send_tokens(USDT, &deposit, 4_500_001);
+    let usdt = anvil.send_tokens(USDT, &deposit, 4_500_001);
     // 0.01 ETH.
-    anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
-    anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 50_000_000);
+    let eth = anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
+    let unknown_token = anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 50_000_000);
+    let to_bob = anvil.send_tokens(USDC, &bobs_deposit, 30_000_000);
     anvil.finalize();
-    anvil.send_tokens(USDC, &deposit, 20_000_000);
-    assert_eq!(claim(bob), Err(Error::NothingToClaim), "the deposits are not bob's");
+    let usdc_20 = anvil.send_tokens(USDC, &deposit, 20_000_000);
+    let never_sent = format!("0x{}", "ab".repeat(32));
     assert_eq!(
-        claim(alice),
-        purchase(1_050_000_100, 1_050_000_100),
-        "one claim sweeps the refused $6 of USDC and $4.500001 of USDT, exact to the base unit"
-    );
-    assert_eq!(
-        claim(alice),
+        ledger.claim(bob, &[&usdc_6, &usdt]),
         Err(Error::NothingToClaim),
-        "each deposit is credited once, ETH and other tokens never, and the $20 is not finalized yet"
+        "those transfers paid alice's address"
+    );
+    assert_eq!(
+        ledger.claim(
+            alice,
+            &[
+                &usdc_6,
+                &usdt,
+                &eth,
+                &unknown_token,
+                &to_bob,
+                &usdc_20,
+                &never_sent,
+                &usdc_6
+            ]
+        ),
+        purchase(1_050_000_100, 1_050_000_100),
+        "the refused $6 of USDC and $4.500001 of USDT, exact to the base unit, and nothing for ETH, \
+         another token, bob's deposit, an unfinalized or unknown transaction, or a repeated hash"
+    );
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_6, &usdt]),
+        Err(Error::NothingToClaim),
+        "each transfer is credited once"
     );
     anvil.finalize();
-    assert_eq!(claim(alice), purchase(20 * DOLLAR, 3_050_000_100));
+    assert_eq!(ledger.claim(alice, &[&usdc_20]), purchase(20 * DOLLAR, 3_050_000_100));
+    assert_eq!(ledger.claim(bob, &[&to_bob]), purchase(30 * DOLLAR, 30 * DOLLAR));
 
-    // A claim reads the chain 10,000 blocks per eth_getLogs call and sums across calls.
-    anvil.send_tokens(USDT, &deposit, 5_000_000);
-    anvil.mine(12_000);
-    anvil.send_tokens(USDC, &deposit, 5_000_000);
-    anvil.finalize();
-    assert_eq!(claim(alice), purchase(10 * DOLLAR, 4_050_000_100));
+    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
+    let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
+    assert!(
+        matches!(ledger.claim(alice, &too_many), Err(Error::InvalidArgument(_))),
+        "a claim names at most 20 transactions"
+    );
 
     // Bought credits may be charged below zero once, like granted ones.
     let charge = |amount: u64| -> BalanceResult {
@@ -409,41 +406,34 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
             },),
         )
     };
-    assert_eq!(charge(41 * DOLLAR), Ok(Int::from(-49_999_900)));
+    assert_eq!(charge(31 * DOLLAR), Ok(Int::from(-49_999_900)));
     assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(-49_999_900))));
 }
 
 #[test]
-fn a_flood_of_tiny_transfers_cannot_block_claims() {
+fn a_transaction_with_two_transfers_is_credited_for_both_once() {
     let (anvil, ledger) = ledger_on_devnet();
     let alice = principal(1);
     let deposit = ledger.deposit_address(alice);
-
-    // Each transfer log takes about 630 bytes of an eth_getLogs reply, and a reply may take
-    // 1,000,000: 1,000 transfers fit, 2,000 do not.
-    anvil.flood(USDC, &deposit, 1_000);
-    anvil.flood(USDT, &deposit, 1_000);
-    anvil.send_tokens(USDC, &deposit, 10_000_000);
-    anvil.flood(USDC, &deposit, 2_000);
-    anvil.send_tokens(USDT, &deposit, 1_000_000);
+    let twice = anvil.send_tokens(TWICE_TO_USDC, &deposit, 5_000_000);
     anvil.finalize();
+    let logs = anvil.rpc("eth_getTransactionReceipt", json!([twice])).unwrap()["logs"].clone();
+    assert_eq!(logs.as_array().map(Vec::len), Some(2), "{logs}");
+
     assert_eq!(
-        ledger.claim(alice),
-        purchase(11 * DOLLAR + 2_000 * 100, 11 * DOLLAR + 2_000 * 100),
-        "the claim narrows its window to read the 1,000-transfer blocks and skips the 2,000-transfer block"
+        ledger.claim(alice, &[&twice]),
+        purchase(10 * DOLLAR, 10 * DOLLAR),
+        "two $5 transfers in one transaction"
     );
-
-    anvil.send_tokens(USDC, &deposit, 10_000_000);
-    anvil.finalize();
     assert_eq!(
-        ledger.claim(alice),
-        purchase(10 * DOLLAR, 21 * DOLLAR + 2_000 * 100),
-        "later deposits are still claimed"
+        ledger.claim(alice, &[&twice]),
+        Err(Error::NothingToClaim),
+        "neither transfer is credited twice"
     );
 }
 
 #[test]
-fn a_corrected_payment_config_finds_deposits_the_old_one_missed() {
+fn a_transaction_that_added_nothing_can_be_claimed_once_the_config_is_corrected() {
     let (anvil, ledger) = ledger_on_devnet();
     let alice = principal(1);
     let mut wrong = ethereum_payments(&anvil.url);
@@ -452,16 +442,16 @@ fn a_corrected_payment_config_finds_deposits_the_old_one_missed() {
     }
     ledger.configure(wrong);
     let deposit = ledger.deposit_address(alice);
-    anvil.send_tokens(USDC, &deposit, 10_000_000);
+    let usdc = anvil.send_tokens(USDC, &deposit, 10_000_000);
     anvil.finalize();
     assert_eq!(
-        ledger.claim(alice),
+        ledger.claim(alice, &[&usdc]),
         Err(Error::NothingToClaim),
         "the config names the wrong USDC contract"
     );
 
     ledger.configure(ethereum_payments(&anvil.url));
-    assert_eq!(ledger.claim(alice), purchase(10 * DOLLAR, 10 * DOLLAR));
+    assert_eq!(ledger.claim(alice, &[&usdc]), purchase(10 * DOLLAR, 10 * DOLLAR));
 }
 
 /// Calldata of `transfer(to, amount)`.

@@ -23,7 +23,8 @@ type Error = variant {
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
   // could not be signed or sent.
   PaymentFailed : text;
-  // No finalized deposit is left to credit.
+  // None of the named transactions adds credit: none is a finalized, successful transfer of USDC
+  // or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
   NothingToClaim;
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
   // Nothing was credited or recorded, so they count toward a later claim.
@@ -42,9 +43,6 @@ type EthereumPayments = record {
   // ERC-20 contract addresses, as 0x-prefixed hex.
   usdc_contract : text;
   usdt_contract : text;
-  // The first block a claim looks for deposits in. A new config makes every account's next claim
-  // start here again.
-  start_block : nat64;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 // The caller's Ethereum deposit address.
@@ -90,10 +88,10 @@ service : {
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
   // check before any of them debits.
   charge : (ChargeRequest) -> (BalanceResult);
-  // Credits every finalized USDC and USDT deposit to the caller's address that was not credited
-  // before, if together they reach the minimum purchase. A block whose transfers to the address
-  // are too large for one HTTPS outcall reply is skipped.
-  claim_deposits : () -> (PurchaseResult);
+  // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
+  // caller's deposit address, once their blocks are finalized, if together they reach the minimum
+  // purchase. Each transfer is credited once.
+  claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
