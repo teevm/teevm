@@ -9,7 +9,7 @@ use ic_stable_structures::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::api::{Prices, SignatureAlgorithm};
+use crate::api::SignatureAlgorithm;
 
 /// BLAKE3 hash of a deployed Wasm module.
 pub type Vk = [u8; 32];
@@ -80,12 +80,10 @@ pub struct SealedSigningKey {
     pub sealed_secret: Vec<u8>,
 }
 
+/// A config an earlier canister wrote may also hold prices. Decoding ignores them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
-    /// A config an older canister wrote has none and gets [`Prices::INITIAL`].
-    #[serde(default)]
-    pub prices: Prices,
 }
 
 /// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
@@ -152,14 +150,6 @@ pub fn config() -> Config {
 
 pub fn set_config(config: Config) {
     CONFIG.with_borrow_mut(|cell| cell.set(config));
-}
-
-pub fn prices() -> Prices {
-    CONFIG.with_borrow(|cell| cell.get().prices)
-}
-
-pub fn set_prices(prices: Prices) {
-    set_config(Config { prices, ..config() });
 }
 
 pub fn get_module(vk: &Vk) -> Option<DeployedModule> {
@@ -281,25 +271,31 @@ mod tests {
     }
 
     #[test]
-    fn config_without_prices_gets_the_initial_prices() {
+    fn a_config_with_stored_prices_still_decodes() {
         #[derive(Serialize)]
-        struct OlderConfig {
-            vetkd_key_name: String,
+        struct StoredPrices {
+            deploy_base: u64,
+            prepare: u64,
         }
-        let config: Config = from_cbor(&to_cbor(&OlderConfig {
+        #[derive(Serialize)]
+        struct ConfigWithPrices {
+            vetkd_key_name: String,
+            prices: StoredPrices,
+        }
+        let config: Config = from_cbor(&to_cbor(&ConfigWithPrices {
             vetkd_key_name: "key_1".to_string(),
-        }));
-        assert_eq!(config.vetkd_key_name, "key_1");
-        assert_eq!(config.prices, Prices::INITIAL);
-
-        let changed = Config {
-            prices: Prices {
+            prices: StoredPrices {
+                deploy_base: 1,
                 prepare: 7,
-                ..Prices::INITIAL
             },
-            ..config
-        };
-        assert_eq!(Config::from_bytes(changed.to_bytes()), changed);
+        }));
+        assert_eq!(
+            config,
+            Config {
+                vetkd_key_name: "key_1".to_string()
+            }
+        );
+        assert_eq!(Config::from_bytes(config.to_bytes()), config);
     }
 
     #[test]

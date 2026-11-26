@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use teevm::{
     GUEST_FUEL,
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult, SetPricesResult,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
         SignatureAlgorithm,
     },
     envelope, module_hash, signing,
@@ -150,7 +150,7 @@ fn cents(n: i128) -> i128 {
     n * i128::from(CENT)
 }
 
-/// What a run that burns all its fuel costs at the initial prices: $0.10 plus a microcent per unit.
+/// What a run that burns all its fuel costs: $0.10 plus a microcent per unit.
 fn full_run() -> i128 {
     cents(10) + i128::from(GUEST_FUEL)
 }
@@ -244,13 +244,7 @@ impl TeeVm {
     }
 
     fn prices(&self) -> Prices {
-        query_candid::<_, (Prices,)>(&self.pic, self.id, "get_prices", ())
-            .unwrap()
-            .0
-    }
-
-    fn set_prices_as(&self, sender: Principal, prices: Prices) -> SetPricesResult {
-        update_candid_as::<_, (SetPricesResult,)>(&self.pic, self.id, sender, "set_prices", (prices,))
+        query_candid::<_, (Prices,)>(&self.pic, self.id, "prices", ())
             .unwrap()
             .0
     }
@@ -1235,75 +1229,36 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
 }
 
 #[test]
-fn controllers_set_prices_that_survive_upgrade() {
+fn prices_are_constants_that_no_caller_can_change() {
     let teevm = TeeVm::install();
-    assert_eq!(teevm.prices(), Prices::INITIAL);
-    // $0.50 per MB is 50 microcents per byte.
-    let changed = Prices {
-        deploy_per_byte: 50,
-        prepare: 3,
-        ..Prices::INITIAL
-    };
-
-    assert!(matches!(
-        teevm.set_prices_as(teevm.user, changed),
-        Err(Error::Unauthorized(_))
-    ));
-    assert!(matches!(
-        teevm.set_prices_as(Principal::anonymous(), changed),
-        Err(Error::Unauthorized(_))
-    ));
-    assert_eq!(teevm.prices(), Prices::INITIAL);
-    assert_eq!(teevm.set_prices_as(teevm.controller, changed), Ok(()));
-    assert_eq!(teevm.prices(), changed);
+    assert_eq!(teevm.prices(), PRICES);
+    for (method, call) in [
+        (
+            "set_prices",
+            teevm
+                .pic
+                .update_call(teevm.id, teevm.controller, "set_prices", encode_one(PRICES).unwrap()),
+        ),
+        (
+            "get_prices",
+            teevm
+                .pic
+                .query_call(teevm.id, teevm.controller, "get_prices", encode_args(()).unwrap()),
+        ),
+    ] {
+        assert!(call.is_err(), "teeVM has no {method} method");
+    }
 
     teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
-    assert_eq!(teevm.prices(), changed);
+    assert_eq!(teevm.prices(), PRICES);
 
     let cat = wat::parse_str(CAT).unwrap();
     let before = teevm.credits(teevm.user).unwrap();
     let vk = deployed_vk(&teevm, &cat);
-    let deploy_price = cents(70) + cat.len() as i128 * 50;
+    let deploy_price = cents(70) + cat.len() as i128 * 100;
     assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price));
     teevm.prepare(&vk, &[37; 32]).unwrap();
-    assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price - 3));
-
-    // 3 microcents per million fuel does not divide evenly into the fuel a short run burns.
-    let per_mega = Prices {
-        run_base: 7,
-        run_per_mega_fuel: 3,
-        ..changed
-    };
-    assert_eq!(teevm.set_prices_as(teevm.controller, per_mega), Ok(()));
-    let before = teevm.credits(teevm.user).unwrap();
-    teevm
-        .prove(&vk, &[38; 32], SECRET, None, SignatureAlgorithm::Ed25519)
-        .unwrap();
-    assert_eq!(
-        teevm.credits(teevm.user),
-        Some(before - 3 - 7 - 1),
-        "the prepare, the base, and under a million fuel rounded up to one microcent"
-    );
-
-    let too_dear = Prices {
-        run_per_mega_fuel: i64::MAX as u64 / 300 + 1,
-        ..changed
-    };
-    assert!(matches!(
-        teevm.set_prices_as(teevm.controller, too_dear),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert_eq!(
-        teevm.prices(),
-        per_mega,
-        "a full run must cost at most i64::MAX microcents"
-    );
-    let dearest = Prices {
-        run_base: 0,
-        run_per_mega_fuel: i64::MAX as u64 / 300,
-        ..changed
-    };
-    assert_eq!(teevm.set_prices_as(teevm.controller, dearest), Ok(()));
+    assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price - cents(1)));
 }
 
 #[test]

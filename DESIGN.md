@@ -35,8 +35,8 @@ proofs.
                                           (USD credits)            (vetKD)
 ```
 
-- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_key`, and `run`. A
-  controller sets their prices with `set_prices`, and `get_prices` returns them.
+- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_key`, and `run`. Their
+  prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_key` are charged in one ledger call that checks the
   balance and debits it together. `run` checks the balance before the guest starts and is debited
@@ -119,7 +119,7 @@ Stable memory holds two structures:
   `V0`: the Wasm bytes plus one slot per signature algorithm. A slot holds the public key and the
   encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
   fills slots that an older canister left empty.
-- **Config:** the vetKD key name chosen at install, and the prices.
+- **Config:** the vetKD key name chosen at install.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
 keeps its own stable memory: one balance per principal, the payment configuration, and every deposit
