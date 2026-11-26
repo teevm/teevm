@@ -58,8 +58,6 @@ pub enum Error {
 /// The account's balance in microcents after the operation.
 pub type BalanceResult = Result<Int, Error>;
 
-pub type SetGrantersResult = Result<(), Error>;
-
 /// Where the ledger looks for payments. Left out, it takes none.
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaymentConfig {

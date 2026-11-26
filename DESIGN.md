@@ -41,12 +41,11 @@ proofs.
   canister. `deploy`, `prepare`, and `public_key` are charged in one ledger call that checks the
   balance and debits it together. `run` checks the balance before the guest starts and is debited
   once after it, for the fuel the guest burned. Anonymous callers and callers without credits are
-  refused. Controllers of the ledger and the granters they assign add credits, and
-  callers buy them with USDC or USDT, which the ledger reads through Ethereum JSON-RPC over HTTPS
-  outcalls. Payments go to per-caller deposit addresses under the ledger's threshold ECDSA key, and
-  each base unit buys 100 microcents. One claim credits every new finalized deposit, if together
-  they are worth at least $10. A controller withdraws the tokens with transactions the ledger signs
-  with that key.
+  refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
+  the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
+  addresses under the ledger's threshold ECDSA key, and each base unit buys 100 microcents. One
+  claim credits every new finalized deposit, if together they are worth at least $10. A controller
+  withdraws the tokens with transactions the ledger signs with that key.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.
@@ -121,8 +120,8 @@ Stable memory holds two structures:
 - **Config:** the vetKD key name chosen at install, and the prices.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
-keeps its own stable memory: one balance per principal, the set of granters, the payment
-configuration, and every deposit it has credited.
+keeps its own stable memory: one balance per principal, the payment configuration, and every deposit
+it has credited.
 
 ## Trust model
 
@@ -133,13 +132,13 @@ configuration, and every deposit it has credited.
 | A node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys in its own memory. |
 | The canister's controllers | Yes, by upgrading the code | A signature attests the code, so controllers must be trusted. |
 
-The ledger's controllers and granters can create credits, which buy work but no access to inputs or
-keys. Whoever pays for a run learns how much fuel its guest burned, so a guest whose fuel use
-depends on its private input reveals that much to the payer. Only the account, the ledger's
-controllers, and teeVM can read a balance. teeVM trusts the ledger to charge correctly, and the
-ledger trusts teeVM to charge only for calls it serves. When it sells credits, the ledger also
-trusts the Ethereum RPC endpoint it is configured with, and takes USDC and USDT at $1.00. The
-ledger's controllers can withdraw every deposited token to any address.
+The ledger's controllers can create credits, which buy work but no access to inputs or keys. Whoever
+pays for a run learns how much fuel its guest burned, so a guest whose fuel use depends on its
+private input reveals that much to the payer. Only the account, the ledger's controllers, and teeVM
+can read a balance. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to
+charge only for calls it serves. When it sells credits, the ledger also trusts the Ethereum RPC
+endpoint it is configured with, and takes USDC and USDT at $1.00. The ledger's controllers can
+withdraw every deposited token to any address.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.

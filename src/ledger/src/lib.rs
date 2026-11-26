@@ -1,6 +1,5 @@
-//! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers and the
-//! granters they assign add credits, and anyone can buy them with USDC or USDT on Ethereum. Only
-//! the teeVM canister charges them.
+//! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers grant credits,
+//! and anyone can buy them with USDC or USDT on Ethereum. Only the teeVM canister charges them.
 
 mod ethereum;
 mod payments;
@@ -22,14 +21,13 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig, PurchaseResult,
-    SetGrantersResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-const GRANTERS_MEMORY: MemoryId = MemoryId::new(1);
-// Memories 2 to 4 belong to `payments`.
+// Memories 1 to 3 belong to `payments`.
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,10 +61,6 @@ thread_local! {
     /// An account exists once it has received a grant or bought credits, and is never removed.
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
-
-    /// Used as a set: the identities, besides controllers, that may grant credits.
-    static GRANTERS: RefCell<StableBTreeMap<Principal, (), Memory>> =
-        RefCell::new(StableBTreeMap::init(memory(GRANTERS_MEMORY)));
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -83,12 +77,7 @@ fn require_controller(action: &str) -> Result<(), Error> {
 
 #[update]
 fn grant(request: GrantRequest) -> BalanceResult {
-    let caller = ic_cdk::api::msg_caller();
-    if !ic_cdk::api::is_controller(&caller) && !is_granter(&caller) {
-        return Err(Error::Unauthorized(
-            "only a controller or a granter can grant credits".to_string(),
-        ));
-    }
+    require_controller("grant credits")?;
     credit(request.account, amount(request.amount)?)
 }
 
@@ -122,29 +111,6 @@ fn stored_balance(account: Principal) -> Option<Int> {
     BALANCES
         .with_borrow(|balances| balances.get(&account))
         .map(|balance| Int::from(balance.0))
-}
-
-/// Replaces the granters.
-#[update]
-fn set_granters(granters: Vec<Principal>) -> SetGrantersResult {
-    require_controller("set granters")?;
-    if granters.contains(&Principal::anonymous()) {
-        return Err(Error::InvalidArgument(
-            "the anonymous principal cannot be a granter".to_string(),
-        ));
-    }
-    GRANTERS.with_borrow_mut(|stored| {
-        stored.clear_new();
-        for granter in granters {
-            stored.insert(granter, ());
-        }
-    });
-    Ok(())
-}
-
-#[query]
-fn granters() -> Vec<Principal> {
-    GRANTERS.with_borrow(|granters| granters.keys().collect())
 }
 
 #[update]
@@ -185,10 +151,6 @@ fn transform_rpc(args: TransformArgs) -> HttpRequestResult {
 #[query(hidden = true)]
 fn transform_send(args: TransformArgs) -> HttpRequestResult {
     ethereum::transform_send(args)
-}
-
-fn is_granter(principal: &Principal) -> bool {
-    GRANTERS.with_borrow(|granters| granters.contains_key(principal))
 }
 
 /// Canister environment variables are canister settings, so only a controller can change this.

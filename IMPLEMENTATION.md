@@ -212,10 +212,9 @@ holds about $92 billion. A grant, purchase, or charge whose amount, or the balan
 not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
 MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's fuel can cost a part of a
-microcent, and that part is rounded up. An
-account exists once it receives credits, from a grant or a [purchase](#buying-credits). A controller
-of the ledger, or a granter that a controller assigned with `set_granters`, can grant any positive
-amount to any principal except the anonymous one.
+microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
+a [purchase](#buying-credits). Only a controller of the ledger can grant, any positive amount to any
+principal except the anonymous one.
 
 **Prices.** They are stored in teeVM's stable config and survive upgrades. A controller changes them
 with `set_prices`, and anyone can read them with the `get_prices` query. A config that an earlier
@@ -437,28 +436,28 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   for key derivation and signatures.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
-  tests cover refusing anonymous callers and callers without an account, grants by controllers and
-  granters, the exact price of each method, with runs charged for the fuel they burned and for all
+  tests cover refusing anonymous callers and callers without an account, grants only by a ledger
+  controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
   being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
   overlapping paid calls, free failures before the charge and charged guest failures after it,
   `set_prices` and `get_prices` across an upgrade with a fuel price that rounds up and one too high
-  to set, calls that do nothing when the ledger cannot charge, and a run whose debit fails
-  returning no result. The other tests cover deploy returning a
-  public key per algorithm, `public_key` for a stored module and for a missing one, `prepare`
-  before deploy, runs with all four algorithms where public input matches stdout and the signature
-  verifies with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks
-  that read 0 while IC time moves, and upgrades that keep modules, keys, and
-  encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel,
-  must run out of fuel before the instruction limit. Those tests print about how many instructions
-  the run used. An upgrade from the previous canister fills a module that stored no signing keys,
-  and one that stored only some, without replacing the keys it already had.
+  to set, calls that do nothing when the ledger cannot charge, and a run whose debit fails returning
+  no result. The other tests cover deploy returning a public key per algorithm, `public_key` for a
+  stored module and for a missing one, `prepare` before deploy, runs with all four algorithms where
+  public input matches stdout and the signature verifies with the key from deploy, mismatch and
+  decryption failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades
+  that keep modules, keys, and encryption keys. `call_indirect` and 1-byte `memory.copy` loops, the
+  costliest per unit of fuel, must run out of fuel before the instruction limit. Those tests print
+  about how many instructions the run used. An upgrade from the previous canister fills a module
+  that stored no signing keys, and one that stored only some, without replacing the keys it already
+  had.
 - **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
-  purchase as unit tests, and
-  on PocketIC who may grant, who may charge, and that balances and granters survive an upgrade.
-  Unit tests also pin deposit addresses to EIP-55 vectors, the 100-microcent stablecoin unit, the
-  outcall transforms, RLP to the specification's examples, and a signed EIP-1559 withdrawal
-  transaction to the bytes anvil produces for the same key.
+  purchase as unit tests, and on PocketIC that only a controller may grant, who may charge, who may
+  read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
+  EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
+  specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
+  for the same key.
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet

@@ -30,7 +30,6 @@ type Error = variant {
   PurchaseTooSmall : nat;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
-type SetGrantersResult = variant { Ok; Err : Error };
 // Where the ledger looks for payments. Left out, it takes none.
 type PaymentConfig = record { ethereum : opt EthereumPayments };
 // USDC and USDT on an Ethereum chain.
@@ -96,11 +95,9 @@ service : {
   // are too large for one HTTPS outcall reply is skipped.
   claim_deposits : () -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
+  // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
-  granters : () -> (vec principal) query;
   payment_config : () -> (PaymentConfig) query;
-  // Replaces the granters.
-  set_granters : (vec principal) -> (SetGrantersResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

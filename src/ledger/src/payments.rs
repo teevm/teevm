@@ -11,9 +11,9 @@ use teevm_ledger_api::{Error, MICRODOLLAR, MINIMUM_PURCHASE, PaymentConfig, Purc
 
 use crate::{Memory, memory};
 
-const CONFIG_MEMORY: MemoryId = MemoryId::new(2);
-const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(3);
-const SCANNED_MEMORY: MemoryId = MemoryId::new(4);
+const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
+const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
+const SCANNED_MEMORY: MemoryId = MemoryId::new(3);
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct StoredConfig(PaymentConfig);

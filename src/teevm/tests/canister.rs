@@ -22,9 +22,7 @@ use teevm::{
     },
     envelope, module_hash, signing,
 };
-use teevm_ledger_api::{
-    BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, SetGrantersResult, TEEVM_ID_VAR,
-};
+use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
@@ -230,18 +228,6 @@ impl TeeVm {
         update_candid_as::<_, (BalanceResult,)>(&self.pic, self.ledger, sender, "grant", (request,))
             .unwrap()
             .0
-    }
-
-    fn set_granters(&self, granters: Vec<Principal>) -> SetGrantersResult {
-        update_candid_as::<_, (SetGrantersResult,)>(
-            &self.pic,
-            self.ledger,
-            self.controller,
-            "set_granters",
-            (granters,),
-        )
-        .unwrap()
-        .0
     }
 
     /// The account's ledger balance in microcents, read as the ledger's controller.
@@ -898,9 +884,9 @@ fn anonymous_callers_are_refused() {
 }
 
 #[test]
-fn callers_need_credits_from_a_controller_or_a_granter() {
+fn callers_need_credits_from_a_controller() {
     let teevm = TeeVm::install();
-    let (stranger, granter) = (principal(0x51), principal(0x52));
+    let stranger = principal(0x51);
     let guest = sha256_guest();
     let vk = module_hash(&guest);
     let nonce = [31; 32];
@@ -928,12 +914,16 @@ fn callers_need_credits_from_a_controller_or_a_granter() {
     assert_eq!(teevm.run_as(stranger, request.clone()), Err(Error::NoCreditAccount));
     assert_eq!(teevm.credits(stranger), None);
 
-    assert!(matches!(
-        teevm.grant_as(granter, stranger, DOLLAR),
-        Err(LedgerError::Unauthorized(_))
-    ));
-    teevm.set_granters(vec![granter]).unwrap();
-    assert_eq!(teevm.grant_as(granter, stranger, DOLLAR), Ok(Int::from(DOLLAR)));
+    for sender in [stranger, teevm.user, teevm.id] {
+        assert!(
+            matches!(
+                teevm.grant_as(sender, stranger, DOLLAR),
+                Err(LedgerError::Unauthorized(_))
+            ),
+            "{sender} is not a controller of the ledger"
+        );
+    }
+    assert_eq!(teevm.grant(stranger, DOLLAR), Ok(Int::from(DOLLAR)));
 
     let response = teevm.run_as(stranger, request).unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());

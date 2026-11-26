@@ -8,8 +8,8 @@ mod common;
 
 use candid::{Int, Nat, Principal, encode_args};
 use common::{ledger_wasm, principal};
-use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid, query_candid_as, update_candid_as};
-use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, SetGrantersResult, TEEVM_ID_VAR};
+use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid_as, update_candid_as};
+use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, TEEVM_ID_VAR};
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Unauthorized(_)))
@@ -74,44 +74,27 @@ impl Ledger {
             Err(error) => panic!("a controller reads every balance: {error:?}"),
         }
     }
-
-    fn set_granters(&self, sender: Principal, granters: Vec<Principal>) -> SetGrantersResult {
-        update_candid_as::<_, (SetGrantersResult,)>(&self.pic, self.id, sender, "set_granters", (granters,))
-            .unwrap()
-            .0
-    }
-
-    fn granters(&self) -> Vec<Principal> {
-        query_candid::<_, (Vec<Principal>,)>(&self.pic, self.id, "granters", ())
-            .unwrap()
-            .0
-    }
 }
 
 #[test]
-fn only_controllers_and_granters_can_grant() {
-    let ledger = Ledger::install(None);
-    let (granter, stranger, alice) = (principal(1), principal(2), principal(3));
+fn only_controllers_can_grant() {
+    let teevm = principal(0x7E);
+    let (stranger, alice) = (principal(2), principal(3));
+    let ledger = Ledger::install(Some(teevm));
 
     assert!(unauthorized(ledger.grant(stranger, alice, DOLLAR)));
     assert!(unauthorized(ledger.grant(Principal::anonymous(), alice, DOLLAR)));
+    assert!(unauthorized(ledger.grant(teevm, alice, DOLLAR)), "teeVM only charges");
     assert_eq!(ledger.balance(alice), None);
     assert_eq!(ledger.grant(ledger.controller, alice, DOLLAR), Ok(Int::from(DOLLAR)));
-
-    assert!(unauthorized(ledger.set_granters(stranger, vec![stranger])));
-    assert!(matches!(
-        ledger.set_granters(ledger.controller, vec![Principal::anonymous()]),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert_eq!(ledger.set_granters(ledger.controller, vec![granter]), Ok(()));
-    assert_eq!(ledger.granters(), vec![granter]);
-
-    assert_eq!(ledger.grant(granter, alice, DOLLAR), Ok(Int::from(2 * DOLLAR)));
-    assert_eq!(ledger.grant(granter, stranger, 1), Ok(Int::from(1)));
-    assert!(unauthorized(ledger.set_granters(granter, vec![granter, stranger])));
-
-    assert_eq!(ledger.set_granters(ledger.controller, vec![]), Ok(()));
-    assert!(unauthorized(ledger.grant(granter, alice, DOLLAR)));
+    assert!(
+        unauthorized(ledger.grant(alice, alice, DOLLAR)),
+        "an account with credits cannot grant itself more"
+    );
+    assert_eq!(
+        ledger.grant(ledger.controller, alice, DOLLAR),
+        Ok(Int::from(2 * DOLLAR))
+    );
     assert_eq!(ledger.balance(alice), Some(Int::from(2 * DOLLAR)));
 }
 
@@ -153,12 +136,11 @@ fn only_the_account_a_controller_or_teevm_can_read_a_balance() {
 }
 
 #[test]
-fn balances_and_granters_survive_upgrade() {
+fn balances_survive_upgrade() {
     let teevm = principal(0x7E);
-    let (granter, alice) = (principal(1), principal(3));
+    let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
-    ledger.set_granters(ledger.controller, vec![granter]).unwrap();
-    ledger.grant(granter, alice, DOLLAR).unwrap();
+    ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
     ledger.charge(teevm, alice, 3 * DOLLAR).unwrap();
 
     ledger
@@ -171,7 +153,6 @@ fn balances_and_granters_survive_upgrade() {
         )
         .unwrap();
 
-    assert_eq!(ledger.granters(), vec![granter]);
     assert_eq!(ledger.balance(alice), Some(Int::from(-2 * DOLLAR as i64)));
     assert_eq!(
         ledger.charge(teevm, alice, 1),
