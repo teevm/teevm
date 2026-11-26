@@ -264,18 +264,19 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     for text in &tx_hashes {
         let hash = parse_tx_hash(text)?;
-        if !hashes.contains(&hash) {
-            hashes.push(hash);
+        if hashes.contains(&hash) {
+            continue;
         }
+        // Refusing at the first hash over the cap keeps deduplication linear in the list's length.
+        if hashes.len() == MAX_CLAIM_TRANSACTIONS {
+            return Err(Error::InvalidArgument(format!(
+                "a claim may name at most {MAX_CLAIM_TRANSACTIONS} distinct transactions"
+            )));
+        }
+        hashes.push(hash);
     }
     if hashes.is_empty() {
         return Err(Error::NothingToClaim);
-    }
-    if hashes.len() > MAX_CLAIM_TRANSACTIONS {
-        return Err(Error::InvalidArgument(format!(
-            "a claim may name at most {MAX_CLAIM_TRANSACTIONS} transactions, not {}",
-            hashes.len()
-        )));
     }
     let stablecoins = [
         parse_address(&config.usdc_contract)?,

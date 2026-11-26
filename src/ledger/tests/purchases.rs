@@ -48,6 +48,19 @@ const ANVIL_ACCOUNT: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 /// PUSH1 1 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
 /// ```
 const MOCK_TOKEN_CODE: &str = "0x602435600052600435337fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a3600160005260206000f3";
+/// A contract that forwards its calldata to the USDC mock twice, so one transaction emits two
+/// USDC `Transfer` logs. It reverts if either call fails.
+const TWICE_TO_USDC: &str = "0x1000000000000000000000000000000000000004";
+/// Runtime code of [`TWICE_TO_USDC`].
+///
+/// ```text
+/// CALLDATASIZE PUSH1 0 PUSH1 0 CALLDATACOPY                       ; memory = calldata
+/// 2 × (PUSH1 0 PUSH1 0 CALLDATASIZE PUSH1 0 PUSH1 0 PUSH20 <USDC> GAS CALL
+///      ISZERO PUSH1 0x4f JUMPI)                                  ; call USDC, revert on failure
+/// STOP
+/// 0x4f: JUMPDEST PUSH1 0 DUP1 REVERT
+/// ```
+const TWICE_TO_USDC_CODE: &str = "0x3660006000376000600036600060007310000000000000000000000000000000000000015af115604f576000600036600060007310000000000000000000000000000000000000015af115604f57005b600080fd";
 
 fn purchase(credited: u64, balance: u64) -> PurchaseResult {
     Ok(Purchase {
@@ -253,6 +266,9 @@ impl Anvil {
             anvil.rpc("anvil_setCode", json!([token, MOCK_TOKEN_CODE])).unwrap();
         }
         anvil
+            .rpc("anvil_setCode", json!([TWICE_TO_USDC, TWICE_TO_USDC_CODE]))
+            .unwrap();
+        anvil
     }
 
     fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -392,6 +408,28 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     };
     assert_eq!(charge(31 * DOLLAR), Ok(Int::from(-49_999_900)));
     assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(-49_999_900))));
+}
+
+#[test]
+fn a_transaction_with_two_transfers_is_credited_for_both_once() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let deposit = ledger.deposit_address(alice);
+    let twice = anvil.send_tokens(TWICE_TO_USDC, &deposit, 5_000_000);
+    anvil.finalize();
+    let logs = anvil.rpc("eth_getTransactionReceipt", json!([twice])).unwrap()["logs"].clone();
+    assert_eq!(logs.as_array().map(Vec::len), Some(2), "{logs}");
+
+    assert_eq!(
+        ledger.claim(alice, &[&twice]),
+        purchase(10 * DOLLAR, 10 * DOLLAR),
+        "two $5 transfers in one transaction"
+    );
+    assert_eq!(
+        ledger.claim(alice, &[&twice]),
+        Err(Error::NothingToClaim),
+        "neither transfer is credited twice"
+    );
 }
 
 #[test]

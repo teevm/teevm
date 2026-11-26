@@ -461,16 +461,17 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   unfinalized transaction, a hash that was never sent, and a repeated hash, none of which adds
   credit. It checks that credited transfers are not credited again, that the unfinalized one is
   credited once finalized, that the other caller can claim its own deposit, that a claim names at
-  most 20 transactions, and that bought credits may be charged below zero once. Another test
-  configures the wrong USDC contract, claims nothing, and then claims the same transaction after the
-  controller corrects the config. The withdrawal test has a controller withdraw USDC and then USDT
-  from a deposit address funded with ETH, and checks on anvil that both are mined EIP-1559
-  transactions from that address, with nonces 0 and 1, emitting the expected `Transfer`. It retries
-  the first withdrawal with its nonce and checks that it fails and that the address sent only two
-  transactions. It also checks that other callers are refused, that an address without ETH for gas
-  fails, and that bad requests are refused before anything is signed. Because the mock tokens hold
-  no balances, the test shows that the ledger signs and sends correct transfers, not that a real
-  token's balance moves.
+  most 20 transactions, and that bought credits may be charged below zero once. A test with a
+  contract that sends USDC twice in one transaction checks that both transfers are credited, and
+  neither twice. Another test configures the wrong USDC contract, claims nothing, and then claims
+  the same transaction after the controller corrects the config. The withdrawal test has a
+  controller withdraw USDC and then USDT from a deposit address funded with ETH, and checks on anvil
+  that both are mined EIP-1559 transactions from that address, with nonces 0 and 1, emitting the
+  expected `Transfer`. It retries the first withdrawal with its nonce and checks that it fails and
+  that the address sent only two transactions. It also checks that other callers are refused, that
+  an address without ETH for gas fails, and that bad requests are refused before anything is signed.
+  Because the mock tokens hold no balances, the test shows that the ledger signs and sends correct
+  transfers, not that a real token's balance moves.
 
   `scripts/test.sh` downloads Foundry 1.10.0's `anvil` and checks its SHA-256 hash. Set `ANVIL_BIN`
   to use another build.
