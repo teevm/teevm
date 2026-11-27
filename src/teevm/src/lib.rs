@@ -1,5 +1,5 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
-//! stdout under a key bound to the exact Wasm module.
+//! stdout under keys bound to the exact Wasm module.
 
 pub mod api;
 mod billing;
@@ -24,6 +24,7 @@ use ic_dummy_getrandom_for_wasm as _;
 
 use ic_cdk::{init, post_upgrade, query, update};
 use serde_bytes::ByteBuf;
+use zeroize::Zeroizing;
 
 use crate::{
     api::{
@@ -233,8 +234,18 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     }
 }
 
+/// The IC response limit. A run's stdout is capped at [`guest::STDOUT_LIMIT`], and the signatures
+/// have to fit in what remains.
+const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+/// Candid framing around the stdout blob and the signature vector, with slack for the reply envelope.
+const RESPONSE_ENVELOPE: usize = 1024;
+/// Longest LEB128 length prefix Candid uses for a blob or a vector.
+const CANDID_LEN_PREFIX: usize = 5;
+
 #[update]
 async fn run(request: RunRequest) -> RunResult {
+    // An algorithm this build does not define fails while the argument is decoded, before this
+    // function runs, so the guest does not start and the caller is not charged.
     let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
@@ -244,19 +255,15 @@ async fn run(request: RunRequest) -> RunResult {
         .map(hex::decode)
         .transpose()
         .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
+    if !signatures_fit(&request.algorithms) {
+        return Err(Error::InvalidArgument(
+            "signatures do not fit in the response".to_string(),
+        ));
+    }
     let key = decryption_key().await?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let algorithm = request.algorithm;
-    let stored = require_signing_key(&module.signing_keys, algorithm)?;
-    let path = signing::derivation_path(&vk, algorithm);
-    let secret_key = key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-        if signing_keys_pending() {
-            Error::NotReady
-        } else {
-            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
-        }
-    })?;
+    let signing_keys = open_signing_secrets(&key, &vk, &module.signing_keys, &request.algorithms)?;
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
@@ -283,11 +290,82 @@ async fn run(request: RunRequest) -> RunResult {
         return Err(Error::PublicInputMismatch);
     }
 
-    let signature = signing::sign(algorithm, &secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
+    let mut signatures = Vec::with_capacity(signing_keys.len());
+    for opened in &signing_keys {
+        let signature =
+            signing::sign(opened.algorithm, &opened.secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
+        signatures.push(ByteBuf::from(signature));
+    }
 
     Ok(RunResponse {
         committed: ByteBuf::from(committed),
-        signature: ByteBuf::from(signature),
+        signatures,
+    })
+}
+
+/// Whether `algorithms` can be returned with a committed output of [`guest::STDOUT_LIMIT`] bytes.
+fn signatures_fit(algorithms: &[SignatureAlgorithm]) -> bool {
+    let mut total = guest::STDOUT_LIMIT.saturating_add(RESPONSE_ENVELOPE);
+    for algorithm in algorithms {
+        total = total.saturating_add(signing::signature_len(*algorithm).saturating_add(CANDID_LEN_PREFIX));
+    }
+    total = total.saturating_add(CANDID_LEN_PREFIX);
+    total <= RESPONSE_LIMIT
+}
+
+struct OpenedSigningKey {
+    algorithm: SignatureAlgorithm,
+    secret_key: Zeroizing<Vec<u8>>,
+}
+
+/// Unseals each requested key before the guest starts. A repeated algorithm reuses the key already
+/// opened for that slot. A missing or unreadable key fails here, so the guest does not start and
+/// the caller is not charged.
+fn open_signing_secrets(
+    key: &DecryptionKey,
+    vk: &Vk,
+    keys: &SigningKeys,
+    algorithms: &[SignatureAlgorithm],
+) -> Result<Vec<OpenedSigningKey>, Error> {
+    let mut cached: [Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()] = Default::default();
+    let mut secrets = Vec::with_capacity(algorithms.len());
+    for algorithm in algorithms.iter().copied() {
+        let slot = algorithm_slot(algorithm);
+        let secret_key = if let Some(secret) = &cached[slot] {
+            secret.clone()
+        } else {
+            let secret = unseal_signing_key(key, vk, keys, algorithm)?;
+            cached[slot] = Some(secret.clone());
+            secret
+        };
+        secrets.push(OpenedSigningKey { algorithm, secret_key });
+    }
+    Ok(secrets)
+}
+
+fn algorithm_slot(algorithm: SignatureAlgorithm) -> usize {
+    match algorithm {
+        SignatureAlgorithm::Ecdsa_Secp256k1 => 0,
+        SignatureAlgorithm::Schnorr_Secp256k1 => 1,
+        SignatureAlgorithm::Ed25519 => 2,
+        SignatureAlgorithm::Falcon_1024 => 3,
+    }
+}
+
+fn unseal_signing_key(
+    key: &DecryptionKey,
+    vk: &Vk,
+    keys: &SigningKeys,
+    algorithm: SignatureAlgorithm,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let stored = require_signing_key(keys, algorithm)?;
+    let path = signing::derivation_path(vk, algorithm);
+    key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
+        if signing_keys_pending() {
+            Error::NotReady
+        } else {
+            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+        }
     })
 }
 
@@ -438,6 +516,7 @@ ic_cdk::export_candid!();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{RunResponse, RunResult, SignatureAlgorithm};
 
     #[test]
     fn module_hash_is_blake3() {
@@ -458,15 +537,87 @@ mod tests {
     }
 
     #[test]
-    fn run_response_has_a_signature_and_no_public_key() {
+    fn run_takes_algorithms_and_returns_signatures() {
         let service = __export_service();
-        let start = service.find("type RunResponse").expect("RunResponse");
+        let request = candid_type_body(&service, "RunRequest");
+        let response = candid_type_body(&service, "RunResponse");
+        assert!(request.contains("algorithms : vec SignatureAlgorithm"), "{request}");
+        assert!(!request.contains("algorithm :"), "{request}");
+        assert!(response.contains("signatures : vec blob"), "{response}");
+        assert!(response.contains("committed"), "{response}");
+        assert!(!response.contains("public_key"), "{response}");
+        assert!(!response.contains("signature :"), "{response}");
+    }
+
+    fn candid_type_body<'a>(service: &'a str, name: &str) -> &'a str {
+        let start = service
+            .find(&format!("type {name}"))
+            .unwrap_or_else(|| panic!("{name}"));
         let body = &service[start..];
-        let end = body.find("};").expect("end of RunResponse");
-        let body = &body[..end];
-        assert!(body.contains("signature"));
-        assert!(body.contains("committed"));
-        assert!(!body.contains("public_key"), "{body}");
+        let end = body.find("};").unwrap_or_else(|| panic!("end of {name}"));
+        &body[..end]
+    }
+
+    #[test]
+    fn algorithm_slots_cover_every_algorithm_once() {
+        let mut seen = [false; SignatureAlgorithm::ALL.len()];
+        for algorithm in SignatureAlgorithm::ALL {
+            let slot = super::algorithm_slot(algorithm);
+            assert!(slot < seen.len() && !seen[slot], "{algorithm:?} slot {slot}");
+            seen[slot] = true;
+        }
+    }
+
+    #[test]
+    fn signature_lists_that_fit_beside_a_full_stdout_are_the_ones_a_response_can_carry() {
+        use candid::encode_one;
+
+        assert!(super::signatures_fit(&[]));
+        assert!(super::signatures_fit(&SignatureAlgorithm::ALL));
+        assert!(super::signatures_fit(&[
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Ed25519
+        ]));
+
+        for algorithm in SignatureAlgorithm::ALL {
+            let count = largest_fitting(algorithm);
+            assert!(count >= 1, "{algorithm:?}");
+            let fitting = encode_one(sample_response(algorithm, count)).expect("encode");
+            assert!(
+                fitting.len() <= super::RESPONSE_LIMIT,
+                "{algorithm:?} x {count} encoded to {} bytes",
+                fitting.len()
+            );
+        }
+        assert!(largest_fitting(SignatureAlgorithm::Ed25519) > largest_fitting(SignatureAlgorithm::Falcon_1024));
+        assert!(!super::signatures_fit(&vec![
+            SignatureAlgorithm::Falcon_1024;
+            largest_fitting(
+                SignatureAlgorithm::Falcon_1024
+            ) + 1
+        ]));
+    }
+
+    fn largest_fitting(algorithm: SignatureAlgorithm) -> usize {
+        let mut low: usize = 0;
+        let mut high: usize = 100_000;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if super::signatures_fit(&vec![algorithm; mid]) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
+    fn sample_response(algorithm: SignatureAlgorithm, count: usize) -> RunResult {
+        let signature = serde_bytes::ByteBuf::from(vec![0u8; signing::signature_len(algorithm)]);
+        Ok(RunResponse {
+            committed: serde_bytes::ByteBuf::from(vec![0u8; crate::guest::STDOUT_LIMIT]),
+            signatures: vec![signature; count],
+        })
     }
 
     #[test]

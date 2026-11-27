@@ -9,7 +9,7 @@ P, printed output O", which anyone can check against M's public key. The stateme
   the same module keeps its keys across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
-  Falcon-1024, chosen per run.
+  Falcon-1024. A run names the algorithms it wants and signs its stdout once for each.
 
 Each call is charged to the caller's identity in USD credits, which callers buy with USDC or USDT
 on Ethereum.
@@ -101,17 +101,26 @@ slot an older canister left empty, return `NotReady`.
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands.
 
-**run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
+**run(VK, nonce, encrypted input, public input?, algorithms) → output, signatures.**
 
-1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
+`algorithms` is a list. The signatures in the result follow it: one signature per entry, over the
+same stdout. An empty list is valid. The guest still runs, and the result has no signatures. Naming
+the same algorithm twice produces two signatures under that key, in the order requested.
+
+1. An algorithm this build does not define fails while the request is decoded, before the guest
+   starts, and the caller is not charged. A list whose signatures cannot sit beside a full stdout
+   under the 2 MiB response limit is `InvalidArgument`, and it is not charged either. Otherwise load
+   the module and open each requested signing key. A missing or unreadable key returns `NotReady` or
+   `KeyDerivationFailed` and does not start the guest. Then decrypt the private input with the key
+   pair for (VK, nonce).
 2. Check again, under the lock, that the balance is still above zero. Run `_start` with 300
    million units of fuel, the private input on stdin, and the public input (still hex) as the only
    argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
    non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
    stands. If the ledger does not take the charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
-   signature. A slot that an upgrade is still filling yields `NotReady`.
+4. Sign stdout once per requested algorithm, in that order, and return the output and the
+   signatures.
 
 ## Storage
 
