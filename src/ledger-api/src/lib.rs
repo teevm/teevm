@@ -68,7 +68,8 @@ pub struct PaymentConfig {
 /// USDC and USDT on an Ethereum chain.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthereumPayments {
-    /// JSON-RPC endpoint. The ledger trusts what it reports about the chain.
+    /// JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
+    /// an API key. Only a controller can read it back from `payment_config`.
     pub rpc_url: String,
     pub chain_id: u64,
     /// Threshold ECDSA key that controls the deposit addresses.
@@ -79,6 +80,10 @@ pub struct EthereumPayments {
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
+
+/// `payment_config` returns this. Only a controller receives `Ok`. The URL inside may contain an
+/// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.
+pub type PaymentConfigResult = Result<PaymentConfig, Error>;
 
 /// The caller's Ethereum deposit address.
 pub type DepositAddressResult = Result<String, Error>;

@@ -1,20 +1,34 @@
 #!/usr/bin/env bash
 # Deploys teeVM and the ledger to mainnet. With no canister names, that is both.
-# A new canister is created on the public confidential subnet. --subnet applies
-# only at creation, so a canister that already exists stays where it is.
+# Canisters already recorded in .icp/data/mappings/production.ids.json are upgraded
+# in place. A canister that is not recorded yet is created on the public confidential
+# subnet. --subnet applies only at creation, so a canister that already exists stays
+# where it is. Reinstall is refused: it would wipe stable memory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # icp.yaml cannot record a subnet. Without --subnet, icp deploy picks one.
 subnet=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
 
+previous=
 for arg in "$@"; do
     case "$arg" in
         --subnet|--subnet=*|--engine|--engine=*|-e|-e*|--environment|--environment=*)
             printf 'refusing %s\nmainnet deploy is: icp deploy -e production --subnet %s\n' "$arg" "$subnet" >&2
             exit 1
             ;;
+        --mode=reinstall)
+            printf 'refusing %s\n%s upgrades an existing canister and keeps its stable memory\n' "$arg" "$0" >&2
+            exit 1
+            ;;
+        reinstall)
+            if [[ "$previous" == "--mode" ]]; then
+                printf 'refusing --mode reinstall\n%s upgrades an existing canister and keeps its stable memory\n' "$0" >&2
+                exit 1
+            fi
+            ;;
     esac
+    previous=$arg
 done
 
 exec icp deploy -e production --subnet "$subnet" "$@"

@@ -19,13 +19,14 @@ use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_ar
 use common::{ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
-    common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
+    common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
     query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, PaymentConfig, Purchase,
-    PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, PaymentConfig,
+    PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest,
+    WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -321,10 +322,115 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     assert!(matches!(refused, Err(Error::InvalidArgument(_))));
 
     ledger.configure(payments.clone());
-    let stored = query_candid_as::<_, (PaymentConfig,)>(&ledger.pic, ledger.id, alice, "payment_config", ())
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(payments));
+    let refused = query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, alice, "payment_config", ())
         .unwrap()
         .0;
-    assert_eq!(stored, payments);
+    assert!(matches!(refused, Err(Error::Unauthorized(_))));
+}
+
+/// The stored RPC URL may contain an API key. Only a controller's `payment_config` returns it.
+/// Anonymous and other callers get `Unauthorized`. That error, a failed outcall, a trap, and the
+/// canister logs do not contain the key. The outcall uses the stored URL.
+#[test]
+fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
+    let key = "k7Qm2pL9xR4vN8sT3wY6";
+    let url = format!("https://eth-mainnet.g.alchemy.com/v2/{key}");
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    let alice = principal(1);
+    let payments = ethereum_payments(&url);
+    ledger.configure(payments.clone());
+
+    let refused = |caller: Principal| match query_candid_as::<_, (PaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        caller,
+        "payment_config",
+        (),
+    ) {
+        Ok((result,)) => {
+            let text = format!("{result:?}");
+            assert!(!text.contains(key), "{text}");
+            assert!(matches!(result, Err(Error::Unauthorized(_))), "{text}");
+        }
+        Err(reject) => {
+            let text = format!("{reject:?}");
+            assert!(!text.contains(key), "a trap contains the API key: {text}");
+            panic!("payment_config trapped: {text}");
+        }
+    };
+    refused(Principal::anonymous());
+    refused(alice);
+
+    let visible =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(visible, Ok(payments));
+
+    let tx = format!("0x{}", "ab".repeat(32));
+    let message = ledger
+        .pic
+        .submit_call(ledger.id, alice, "claim_deposits", encode_args((vec![tx],)).unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let result = loop {
+        if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
+            let bytes = match reply {
+                Ok(bytes) => bytes,
+                Err(reject) => {
+                    let text = format!("{reject:?}");
+                    assert!(!text.contains(key), "a trap contains the API key: {text}");
+                    panic!("claim_deposits trapped: {text}");
+                }
+            };
+            break decode_one::<PurchaseResult>(&bytes).unwrap();
+        }
+        for request in ledger.pic.get_canister_http() {
+            assert_eq!(request.url, url, "the outcall uses the stored URL");
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: request.subnet_id,
+                request_id: request.request_id,
+                response: CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+                    reject_code: 2,
+                    message: format!("Failed to directly connect to {}: timed out", request.url),
+                }),
+                additional_responses: Vec::new(),
+            });
+        }
+        assert!(Instant::now() < deadline, "claim_deposits did not finish");
+        ledger.pic.tick();
+    };
+    let Err(Error::PaymentFailed(message)) = &result else {
+        panic!("the rejected outcall should fail the claim, got {result:?}");
+    };
+    assert!(!message.contains(key), "{message}");
+    assert!(
+        message.contains("eth-mainnet.g.alchemy.com"),
+        "the error keeps the host: {message}"
+    );
+    assert!(!format!("{result:?}").contains(key));
+
+    let logs = ledger
+        .pic
+        .fetch_canister_logs(ledger.id, ledger.controller)
+        .unwrap_or_else(|reject| {
+            let text = format!("{reject:?}");
+            assert!(!text.contains(key), "a trap contains the API key: {text}");
+            panic!("fetching logs trapped: {text}");
+        });
+    for record in logs {
+        let text = String::from_utf8_lossy(&record.content);
+        assert!(!text.contains(key), "a log contains the API key: {text}");
+    }
 }
 
 #[test]

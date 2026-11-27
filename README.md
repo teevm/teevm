@@ -103,11 +103,20 @@ icp canister call ledger grant "(record { account = principal \"$(icp identity p
 ```
 
 `scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
-That creates teeVM and the ledger on the public confidential subnet. `--subnet` applies when a
-canister is created. A canister that already exists stays on its subnet. The script keeps this
-subnet and the `production` environment fixed, and refuses another subnet, engine, or environment.
-`icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an application subnet
-on its own. Local `icp deploy` targets the local network.
+That creates teeVM and the ledger on the public confidential subnet when they are not recorded yet.
+The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-qqaaa-aaaay-aae4a-cai`
+(ledger), both on that subnet, in
+[`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
+`./scripts/deploy.sh` upgrades them and keeps stable memory. `--subnet` applies when a canister is
+created. A canister that already exists stays on its subnet. The script keeps this subnet and the
+`production` environment fixed, refuses another subnet, engine, or environment, and refuses
+`--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an
+application subnet on its own. Local `icp deploy` targets the local network.
+
+The ledger's Ethereum RPC URL may contain an API key. `payment_config` returns that URL only to a
+controller. Anonymous callers and everyone else get `Unauthorized`. Outcall errors name the host.
+The deployed ledger is upgraded with `./scripts/deploy.sh ledger`, which keeps stable memory. Do
+not reinstall. The steps are in [IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "The RPC URL".
 
 `icp deploy` tells each canister the other's ID. The interfaces are in
 [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did).

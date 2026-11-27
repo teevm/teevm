@@ -157,6 +157,124 @@ pub async fn caller_deposit_address() -> Result<String, Error> {
     Ok(checksummed(&deposit_address(&payments_config()?, buyer).await?))
 }
 
+/// A path segment or query value at least this long is treated as an API key when an error quotes it.
+const MIN_SECRET_LEN: usize = 8;
+
+/// Whether `byte` continues a token, so a secret that is only a prefix of a longer word stays put.
+/// `.` is a boundary: a key used as its own hostname label is still removed.
+fn continues_token(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~')
+}
+
+/// Scheme and host of `url`. Outcall errors name this and drop the path, query, and userinfo,
+/// which is where an API key sits.
+fn rpc_host(url: &str) -> &str {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or(without_scheme);
+    authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority)
+}
+
+fn outcall_failure(method: &str, rpc_url: &str, detail: &str) -> String {
+    let host = rpc_host(rpc_url);
+    let detail = redact_endpoint(detail, rpc_url);
+    if host.is_empty() {
+        format!("{method} failed: {detail}")
+    } else {
+        format!("{method} failed calling {host}: {detail}")
+    }
+}
+
+/// Drops the endpoint from `detail`, and any userinfo, path segment, or query value long enough to
+/// be an API key. The host stays. A missing payment config never reaches this: the caller has a URL.
+fn redact_endpoint(detail: &str, rpc_url: &str) -> String {
+    let host = rpc_host(rpc_url);
+    let mut detail = detail.replace(rpc_url, host);
+    let trimmed = rpc_url.trim_end_matches('/');
+    if trimmed != rpc_url {
+        detail = detail.replace(trimmed, host);
+    }
+    if let Some(info) = userinfo(rpc_url)
+        && !info.is_empty()
+    {
+        detail = detail.replace(info, "[redacted]");
+    }
+    let path = path_and_query(rpc_url);
+    if path.len() > 1 {
+        detail = detail.replace(path, "");
+    }
+    for secret in endpoint_secrets(rpc_url) {
+        detail = redact_token(&detail, &secret);
+        if secret.contains(['.', '~']) {
+            let encoded: String = secret
+                .bytes()
+                .map(|byte| match byte {
+                    b'.' => "%2E".to_string(),
+                    b'~' => "%7E".to_string(),
+                    _ => (byte as char).to_string(),
+                })
+                .collect();
+            if encoded != secret {
+                detail = redact_token(&detail, &encoded);
+            }
+        }
+    }
+    detail
+}
+
+fn userinfo(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority.split_once('@').map(|(info, _)| info)
+}
+
+fn path_and_query(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let after_user = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+    after_user
+        .find(['/', '?', '#'])
+        .map(|index| &after_user[index..])
+        .unwrap_or("")
+}
+
+fn endpoint_secrets(url: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let (path, query) = path_and_query(url).split_once('?').unwrap_or((path_and_query(url), ""));
+    let path = path.split('#').next().unwrap_or(path);
+    for segment in path.split('/').filter(|segment| segment.len() >= MIN_SECRET_LEN) {
+        secrets.push(segment.to_string());
+    }
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let value = pair.split_once('=').map(|(_, value)| value).unwrap_or(pair);
+        if value.len() >= MIN_SECRET_LEN {
+            secrets.push(value.to_string());
+        }
+    }
+    secrets
+}
+
+fn redact_token(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        return text.to_string();
+    }
+    let mut result = String::new();
+    let mut rest = text;
+    while let Some(index) = rest.find(token) {
+        let end = index + token.len();
+        let before_ok = index == 0 || !continues_token(rest.as_bytes()[index - 1]);
+        let after_ok = end == rest.len() || !continues_token(rest.as_bytes()[end]);
+        result.push_str(&rest[..index]);
+        if before_ok && after_ok {
+            result.push_str("[redacted]");
+        } else {
+            result.push_str(token);
+        }
+        rest = &rest[end..];
+    }
+    result.push_str(rest);
+    result
+}
+
 /// Makes a JSON-RPC call. `keep` lists the fields of an object result that the transform keeps.
 async fn rpc<T: DeserializeOwned>(
     config: &EthereumPayments,
@@ -178,6 +296,8 @@ async fn rpc_with<T: DeserializeOwned>(
     transform: TransformContext,
 ) -> Result<Option<T>, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    // The stored URL may contain an API key. Errors name the host and drop the rest of the URL,
+    // including when the replica's reject message quotes it. Nothing here is logged.
     let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
         .with_header("Content-Type", "application/json")
@@ -186,21 +306,25 @@ async fn rpc_with<T: DeserializeOwned>(
         .with_transform(transform)
         .send()
         .await
-        .map_err(|error| format!("{method} failed: {error}"))?;
+        .map_err(|error| outcall_failure(method, &config.rpc_url, &error.to_string()))?;
     if response.status != 200_u16 {
-        return Err(format!("{method} returned HTTP {}", response.status));
+        return Err(outcall_failure(
+            method,
+            &config.rpc_url,
+            &format!("HTTP {}", response.status),
+        ));
     }
-    let response: RpcResponse =
-        serde_json::from_slice(&response.body).map_err(|error| format!("{method} returned invalid JSON: {error}"))?;
+    let response: RpcResponse = serde_json::from_slice(&response.body)
+        .map_err(|error| outcall_failure(method, &config.rpc_url, &format!("invalid JSON: {error}")))?;
     if let Some(error) = response.error {
-        return Err(format!("{method}: {}", error.message));
+        return Err(outcall_failure(method, &config.rpc_url, &error.message));
     }
     if response.result.is_null() {
         return Ok(None);
     }
     serde_json::from_value(response.result)
         .map(Some)
-        .map_err(|error| format!("{method} returned an unexpected result: {error}"))
+        .map_err(|error| outcall_failure(method, &config.rpc_url, &format!("unexpected result: {error}")))
 }
 
 /// Every replica must hand consensus the same bytes, so the transform drops headers and the
@@ -521,5 +645,25 @@ mod tests {
             outcome("bad gateway"),
             json!({ "error": { "message": "the node returned no result" } })
         );
+    }
+
+    #[test]
+    fn errors_name_the_host_and_drop_the_api_key() {
+        let key = "k7Qm2pL9xR4vN8sT3wY6";
+        let url = format!("https://eth-mainnet.g.alchemy.com/v2/{key}");
+        assert_eq!(rpc_host(&url), "eth-mainnet.g.alchemy.com");
+        assert_eq!(rpc_host("https://user:secret@example.com/v2"), "example.com");
+        assert_eq!(rpc_host("http://localhost:8545"), "localhost:8545");
+
+        let detail = format!("Failed to directly connect to {url}: timed out, key {key}");
+        let sanitized = redact_endpoint(&detail, &url);
+        assert!(!sanitized.contains(key), "{sanitized}");
+        assert!(sanitized.contains("eth-mainnet.g.alchemy.com"), "{sanitized}");
+
+        let dotted = "ab.cd~ef12";
+        let dotted_url = format!("https://rpc.example/{dotted}");
+        let hidden = redact_endpoint(&format!("host/{dotted}/tail and ab%2Ecd%7Eef12"), &dotted_url);
+        assert!(!hidden.contains(dotted), "{hidden}");
+        assert!(!hidden.contains("ab%2Ecd%7Eef12"), "{hidden}");
     }
 }
