@@ -571,8 +571,9 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   charge, and a run whose debit fails returning no result. The other tests cover deploy returning a
   public key per algorithm, `public_key` for a stored module and for a missing one, `prepare` before
   deploy, runs with all four algorithms where public input matches stdout and each signature verifies
-  with the key from deploy, one run that signs several algorithms including a repeat and a run that
-  signs none, an unknown algorithm rejected before the guest starts, mismatch and decryption
+  with the key from deploy, one run that signs several algorithms and a run that signs none, a
+  repeated algorithm rejected before the guest starts and not charged, an unknown algorithm
+  rejected before the guest starts, mismatch and decryption
   failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep
   modules, keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
