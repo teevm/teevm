@@ -104,11 +104,12 @@ client encrypt its input before the module lands.
 **run(VK, nonce, encrypted input, public input?, algorithm) → output, signature.**
 
 1. Load the module, then decrypt the private input with the key pair for (VK, nonce).
-2. Check again, under the lock, that the balance is still above zero. Run `_start` with 300
-   million units of fuel, the private input on stdin, and the public input (still hex) as the only
-   argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
-   non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
-   stands. If the ledger does not take the charge, return no output.
+2. Reserve the run on the ledger, which refuses unless the balance is still above zero. Two paid
+   calls from the same caller may overlap. Run `_start` with 300 million units of fuel, the private
+   input on stdin, and the public input (still hex) as the only argument. Then charge the base price
+   plus the fuel the guest burned, all of it if it ran out. A non-zero exit, a trap, running out of
+   fuel, or oversized output fails the run, and the charge stands. If the ledger does not take the
+   charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Decrypt the module's stored key for the algorithm, sign stdout, and return the output and
    signature. A slot that an upgrade is still filling yields `NotReady`.

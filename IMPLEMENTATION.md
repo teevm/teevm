@@ -249,15 +249,11 @@ leaves the balance below zero. A pointless claim is the exception: it may debit 
 zero or already negative, and it may open the account to do so. teeVM's paid calls do not use that
 path. They still require a balance above zero.
 
-A run's price is known only after the guest ran, so after the opening balance read it reads the
-balance once more, while the caller's other paid calls are refused, and stops if it is no longer
-above zero. After the guest, it calls `charge` once
-for the fuel burned. A debit that left the work done but unpaid would be free work, so nothing may
-change the balance in between: while a run waits between its check and its debit, teeVM refuses
-every other paid call from the same caller with `PaidCallInProgress`, and a run does not start
-while one of the caller's one-step charges is waiting on the ledger. One-step charges may overlap
-each other, and other callers are not held up. teeVM keeps this in heap memory; a call that traps
-in a callback releases it during cleanup.
+A run's price is known only after the guest ran, so after the opening balance read teeVM calls
+`reserve_run`. That call refuses unless the balance is still above zero, and records the account in
+the same message. After the guest, teeVM calls `charge` once for the fuel burned. Two paid calls
+from the same caller may overlap. Each `charge` may take a balance that is not already below zero
+further down, including below zero. `charge` still refuses a balance that is already below zero.
 
 A paid call reads `balance_of` once before it starts. The read does not charge. The call continues
 only when that balance is above zero. Zero and a balance below zero both return `BalanceBelowZero`
@@ -281,9 +277,6 @@ teeVM checks what costs it little first:
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
 | `run` | anonymous caller, balance not above zero, bad arguments, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and the signature |
-
-Any paid call is also refused for free with `PaidCallInProgress` while its caller has a run waiting
-on the ledger.
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -417,9 +410,8 @@ and there is no `ecdsa_public_key` call and no HTTPS outcall.
 A caller with no account is refused with `NoAccount` before any debit and before any outcall. No
 account is created. A first deposit does not open one. The fee applies only to an account that
 already exists.
-`RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
-the same way, with no debit and no outcall, so the fee cannot land between that reservation and
-the run's charge.
+`RunAdmitted` is an account whose run teeVM has reserved and not yet cleared. The claim returns it
+the same way, with no debit and no outcall, while that record is set.
 `InvalidArgument` is also returned, with the balance unchanged and with no outcall, when subtracting
 the fee itself would overflow `i64`. That balance is already within one fee of `i64::MIN`.
 
@@ -428,12 +420,13 @@ or below still pays, and goes further negative, once the account exists. teeVM's
 refuses a balance that is already below zero. `paying_caller` still requires a balance above zero
 for teeVM's paid calls.
 
-teeVM admits a run with `reserve_run` after its local guard is set. That call refuses a balance
-that is not above zero and records the account in the same message. `charge` clears the record in
-the same message as the debit, so a claim cannot debit between the check and the debit. If the
-guest fails before the debit, teeVM calls `release_run`. The record is a `StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no
-reservations starts it empty and the older memories still decode. A reservation survives a ledger
-upgrade. After the run has been charged, a claim fee may drive the balance negative.
+teeVM admits a run with `reserve_run`. That call refuses a balance that is not above zero and
+records the account in the same message. `charge` clears the record in the same message as the
+debit. A second paid call from the same caller may overlap that run, and its `charge` clears the
+same record. If the guest fails before the debit, teeVM calls `release_run`. The record is a
+`StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no reservations starts
+it empty and the older memories still decode. A reservation survives a ledger upgrade. After the
+run has been charged, a claim fee may drive the balance negative.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -554,19 +547,19 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
   Wasmi, clocks frozen at 0, the fuel a run burns, output limits, run prices rounded up to a whole
-  microcent, which paid calls a waiting run refuses, HPKE and at-rest encryption, and golden values
+  microcent, HPKE and at-rest encryption, and golden values
   for key derivation and signatures.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
   tests cover refusing anonymous callers and callers without an account, grants only by a ledger
   controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
-  being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
-  overlapping paid calls, a zero balance that does not start a call, free failures before the charge,
-  an invalid module charged the deploy fee
-  once and not stored, charged guest failures after the run, prices that stay the compiled constants
-  across an upgrade, with no method that changes them, calls that do nothing when the ledger cannot
-  charge, and a run whose debit fails returning no result. The other tests cover deploy returning a
+  being refused, concurrent calls that overdraw by only one charge, overlapping paid calls from one
+  caller that are all charged and leave the balance below zero, a zero balance that does not start
+  a call, free failures before the charge, an invalid module charged the deploy fee once and not
+  stored, charged guest failures after the run, prices that stay the compiled constants across an
+  upgrade, with no method that changes them, calls that do nothing when the ledger cannot charge,
+  and a run whose debit fails returning no result. The other tests cover deploy returning a
   public key per algorithm, `public_key` for a stored module and for a missing one, `prepare` before
   deploy, runs with all four algorithms where public input matches stdout and the signature verifies
   with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks that

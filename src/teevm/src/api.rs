@@ -177,9 +177,6 @@ pub enum Error {
     /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
     /// whose debit failed returns this instead of its result.
     BillingFailed(String),
-    /// Another paid call from the caller is waiting on the ledger. A run's balance check and its
-    /// debit cannot overlap any other paid call from the same caller. Retry once it finishes.
-    PaidCallInProgress,
 }
 
 #[cfg(test)]

@@ -82,16 +82,14 @@ The `prices` query returns these prices. They are constants in the build: no cal
 only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
 of `prices`, because teeVM does not charge it, and teeVM still requires a balance above zero.
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
-and to nobody else, because a run's charge reveals how much fuel your guest burned. One teeVM call
-may take your balance below zero. A balance of zero or less does not start a teeVM call and is not
+and to nobody else, because a run's charge reveals how much fuel your guest burned. Two paid
+calls from you may overlap. Each charge may take a balance that is not already below zero further
+down, including below zero. A balance of zero or less does not start a teeVM call and is not
 charged. The ledger's pointless-claim fee is the exception: it can charge a balance that is not
-positive.
-After a teeVM call goes below zero, every later teeVM call is refused until new credits cover the
-debt. A
+positive. A teeVM call that starts at zero or below is refused until new credits cover the debt. A
 request that fails its checks, such as an input that does not decrypt, is not charged. A module that
 does not validate is charged the deploy fee and is not stored. A guest that fails after it started
-is charged for the fuel it burned, all 300 million if it runs out. While a run waits on the ledger,
-your other paid calls are refused with `PaidCallInProgress`.
+is charged for the fuel it burned, all 300 million if it runs out.
 
 ## What you are trusting
 

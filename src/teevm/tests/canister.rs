@@ -1088,14 +1088,15 @@ fn concurrent_calls_take_the_balance_below_zero_by_at_most_one_charge() {
 }
 
 #[test]
-fn a_run_excludes_its_callers_other_paid_calls_until_it_is_debited() {
+fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let teevm = TeeVm::install();
     let (alice, bob) = (principal(0x65), principal(0x66));
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [34; 32];
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
-    teevm.grant(alice, 1).unwrap();
+    let granted = u64::try_from(2 * full_run() + cents(1) - 1).unwrap();
+    teevm.grant(alice, granted).unwrap();
     teevm.grant(bob, DOLLAR).unwrap();
 
     let submit = |sender, method: &str, arg: Vec<u8>| teevm.pic.submit_call(teevm.id, sender, method, arg).unwrap();
@@ -1115,28 +1116,11 @@ fn a_run_excludes_its_callers_other_paid_calls_until_it_is_debited() {
     ];
     let [first, second, prepare, other]: [Vec<u8>; 4] = calls.map(|call| teevm.pic.await_call(call).unwrap());
     let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
-    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out);
-    assert_eq!(
-        decode_one::<RunResult>(&second).unwrap(),
-        Err(Error::PaidCallInProgress)
-    );
-    assert_eq!(
-        decode_one::<PrepareResult>(&prepare).unwrap(),
-        Err(PrepareError {
-            error: Error::PaidCallInProgress,
-            encryption_key: None
-        })
-    );
-    assert_eq!(
-        decode_one::<RunResult>(&other).unwrap(),
-        ran_out,
-        "other callers are not held up"
-    );
-    assert_eq!(
-        teevm.credits(alice),
-        Some(1 - full_run()),
-        "only the first run went below zero"
-    );
+    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
+    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
+    assert!(decode_one::<PrepareResult>(&prepare).unwrap().is_ok());
+    assert_eq!(decode_one::<RunResult>(&other).unwrap(), ran_out);
+    assert_eq!(teevm.credits(alice), Some(-1));
     assert_eq!(teevm.credits(bob), Some(i128::from(DOLLAR) - full_run()));
 }
 

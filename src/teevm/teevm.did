@@ -35,9 +35,6 @@ type Error = variant {
   // teeVM could not check or charge the call through the ledger. Nothing was charged; a run
   // whose debit failed returns this instead of its result.
   BillingFailed : text;
-  // Another paid call from the caller is waiting on the ledger. A run's balance check and its
-  // debit cannot overlap any other paid call from the same caller. Retry once it finishes.
-  PaidCallInProgress;
 };
 type InitArgs = record {
   // vetKD master key name: `key_1` in production, `test_key_1` for testing.
