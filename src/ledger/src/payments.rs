@@ -82,11 +82,6 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
     settle_deposits(account, deposits, credited, false)
 }
 
-/// Credits `deposits` and adds the pointless-claim fee back in the same balance write.
-///
-/// A claim debits that fee before it reads the chain. This is the only path that gives it back,
-/// and only when something is actually credited. The returned `credited` is the deposit value,
-/// not the deposit plus the fee.
 pub fn credit_claimed_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
     settle_deposits(account, deposits, credited, true)
 }
@@ -230,8 +225,6 @@ mod tests {
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
     }
 
-    /// Candid bytes of `StoredConfig { ethereum: None }` at 8719e40. The fee is not stored, so an
-    /// upgrade still has to read this cell.
     #[test]
     fn an_empty_payment_config_decodes_from_the_bytes_stored_at_8719e40() {
         let bytes = hex::decode(

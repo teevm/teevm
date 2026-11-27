@@ -59,8 +59,6 @@ thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
 
-    /// An account exists once it has received a grant, bought credits, or been charged a
-    /// pointless-claim fee, and is never removed.
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
 }
@@ -205,11 +203,6 @@ const CLAIM_FEE: i64 = {
     POINTLESS_CLAIM_FEE as i64
 };
 
-/// Debits the pointless-claim fee, creating a missing account at `-POINTLESS_CLAIM_FEE`.
-///
-/// Unlike [`debit`], this runs when the balance is zero or negative, and it may do so on every
-/// call. The anonymous principal is refused and not recorded. If the next balance would not fit
-/// in an `i64`, the stored balance is left unchanged.
 pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
     if account == Principal::anonymous() {
         return Err(Error::Unauthorized(
@@ -226,10 +219,6 @@ pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
     })
 }
 
-/// Adds a purchase and returns the pointless-claim fee in one balance write.
-///
-/// The account is the one [`charge_pointless_claim`] debited. On overflow the balance is unchanged,
-/// so the fee stays and the caller records no deposit.
 pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> BalanceResult {
     if amount <= 0 {
         return Err(Error::InvalidArgument("amount must be positive".to_string()));

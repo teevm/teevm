@@ -157,7 +157,6 @@ impl Ledger {
             .0
     }
 
-    /// The claim's result, and the caller's balance while the first HTTPS outcall is waiting.
     fn claim_at_outcall(&self, account: Principal, tx_hashes: &[&str]) -> (PurchaseResult, Int) {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
         let (result, at_outcall) = self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,), Some(account));
@@ -165,8 +164,7 @@ impl Ledger {
     }
 
     /// Makes an update call and answers each HTTPS outcall it makes by forwarding the request to
-    /// the URL it names, which is the local anvil node. When `watch` is set, the second value is
-    /// that account's balance at the first HTTPS outcall.
+    /// the URL it names, which is the local anvil node.
     fn call_answering_outcalls<R: CandidType + for<'de> Deserialize<'de>>(
         &self,
         sender: Principal,

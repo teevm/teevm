@@ -132,10 +132,6 @@ pub struct Prices {
 }
 
 /// The prices teeVM charges. Only a new build changes them.
-///
-/// A pointless `claim_deposits` costs [`teevm_ledger_api::POINTLESS_CLAIM_FEE`] on the ledger,
-/// also a compile-time constant. It is not one of these prices: `prices` is what teeVM charges,
-/// and teeVM still requires a balance above zero. A flat fee needs no `set_prices`.
 pub const PRICES: Prices = Prices {
     deploy_base: 70 * CENT,
     deploy_per_byte: DOLLAR / 1_000_000,

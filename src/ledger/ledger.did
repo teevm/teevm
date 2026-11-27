@@ -16,21 +16,19 @@ type Error = variant {
   // The ledger has no balance for this account.
   NoAccount;
   // The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-  // the debt. A pointless `claim_deposits` is not this check.
+  // the debt.
   BalanceBelowZero : int;
-  // The ledger takes no payments yet: Ethereum payments are not configured. The pointless-claim
-  // fee still stands.
+  // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
-  // could not be signed or sent. A claim keeps the pointless-claim fee.
+  // could not be signed or sent.
   PaymentFailed : text;
   // None of the named transactions adds credit: none is a finalized, successful transfer of USDC
   // or USDT to the caller's deposit address that was not credited before. No deposit was
-  // recorded. The pointless-claim fee stands.
+  // recorded.
   NothingToClaim;
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
-  // No deposit was credited or recorded, so they count toward a later claim. The pointless-claim
-  // fee stands.
+  // No deposit was credited or recorded, so they count toward a later claim.
   PurchaseTooSmall : nat;
 };
 type BalanceResult = variant { Ok : int; Err : Error };

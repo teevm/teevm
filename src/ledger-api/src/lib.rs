@@ -11,11 +11,7 @@ pub const CENT: u64 = DOLLAR / 100;
 pub const MICRODOLLAR: u64 = DOLLAR / 1_000_000;
 /// The least one claim may credit.
 pub const MINIMUM_PURCHASE: u64 = 10 * DOLLAR;
-/// Flat fee for one `claim_deposits` that credits nothing. $0.25 is 25,000,000 microcents.
-///
-/// A worst-case claim makes about 23 HTTPS outcalls, about 129 billion cycles, about $0.18.
-/// This is a compile-time constant, like teeVM's `prices`. It is not a field of that query:
-/// teeVM does not charge it, and a flat fee does not need a setter.
+/// Flat fee for one `claim_deposits` that credits nothing.
 pub const POINTLESS_CLAIM_FEE: u64 = 25 * CENT;
 
 const _: () = assert!(POINTLESS_CLAIM_FEE == 25_000_000 && POINTLESS_CLAIM_FEE == DOLLAR / 4);
@@ -49,21 +45,19 @@ pub enum Error {
     /// The ledger has no balance for this account.
     NoAccount,
     /// The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-    /// the debt. A pointless `claim_deposits` is not this check.
+    /// the debt.
     BalanceBelowZero(Int),
-    /// The ledger takes no payments yet: Ethereum payments are not configured. The pointless-claim
-    /// fee still stands.
+    /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
-    /// could not be signed or sent. A claim keeps the pointless-claim fee.
+    /// could not be signed or sent.
     PaymentFailed(String),
     /// None of the named transactions adds credit: none is a finalized, successful transfer of USDC
     /// or USDT to the caller's deposit address that was not credited before. No deposit was
-    /// recorded. The pointless-claim fee stands.
+    /// recorded.
     NothingToClaim,
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
-    /// No deposit was credited or recorded, so they count toward a later claim. The pointless-claim
-    /// fee stands.
+    /// No deposit was credited or recorded, so they count toward a later claim.
     PurchaseTooSmall(Nat),
 }
 
