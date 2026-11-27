@@ -3,16 +3,16 @@ type DeployRequest = record {
   wasm_module : blob;
 };
 type PublicKey = record {
-  algorithm : SignatureAlgorithm;
+  scheme : SignatureScheme;
   public_key : blob;
 };
 type DeployResponse = record {
   // BLAKE3 of the Wasm bytes.
   vk : blob;
-  // Public keys in `SignatureAlgorithm::ALL` order.
+  // Public keys in `SignatureScheme::ALL` order.
   public_keys : vec PublicKey;
 };
-type PublicKeyRequest = record { vk : blob; algorithm : SignatureAlgorithm };
+type PublicKeyRequest = record { vk : blob; scheme : SignatureScheme };
 type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
@@ -59,10 +59,10 @@ type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
-  // Signature algorithms, in the order of the signatures to return. Empty runs the guest and
-  // returns no signatures. Each algorithm may appear only once; a repeat is rejected before the
+  // Signature schemes, in the order of the signatures to return. Empty runs the guest and
+  // returns no signatures. Each scheme may appear only once; a repeat is rejected before the
   // guest starts and is not charged.
-  algorithms : vec SignatureAlgorithm;
+  schemes : vec SignatureScheme;
   // Hex-encoded; passed to the guest as its only argument and must equal its stdout.
   public_input : opt text;
   nonce : blob;
@@ -81,12 +81,12 @@ type Prices = record {
   run_per_mega_fuel : nat64;
 };
 type RunResponse = record {
-  // One signature per requested algorithm, over `committed`, in request order.
+  // One signature per requested scheme, over `committed`, in request order.
   signatures : vec blob;
   // The guest's stdout.
   committed : blob;
 };
-type SignatureAlgorithm = variant {
+type SignatureScheme = variant {
   Falcon_1024;
   Ed25519;
   Ecdsa_Secp256k1;

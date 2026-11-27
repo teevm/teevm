@@ -9,7 +9,7 @@ P, printed output O", which anyone can check against M's public key. The stateme
   the same module keeps its keys across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
-  Falcon-1024. A run names the algorithms it wants and signs its stdout once for each.
+  Falcon-1024. A run names the schemes it wants and signs its stdout once for each.
 
 Each call is charged to the caller's identity in USD credits, which callers buy with USDC or USDT
 on Ethereum.
@@ -63,17 +63,17 @@ vetKD master key (subnet)
 │     ├─ input key pair for (VK, nonce)       prepare / run
 │     ├─ at-rest key                          encrypts signing keys in stable memory
 │     └─ guest randomness seed for (VK, private input, public input)
-└─ vetKey("teevm:signing-key", "v0/<VK hex>/<algorithm>")  ──▶  one signing key per module and algorithm
+└─ vetKey("teevm:signing-key", "v0/<VK hex>/<scheme>")  ──▶  one signing key per module and scheme
 ```
 
 - The **canister decryption key** is fetched from vetKD right after install or upgrade and held
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
   the same canister every time, so an upgrade loses nothing.
 - **Signing keys** come from separate vetKeys, one per derivation path
-  `v0/<wasm_hash>/<signing_algo>`. `<signing_algo>` is the `SignatureAlgorithm` variant name in
+  `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in
   lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `falcon-1024`. vetKD only produces BLS-based key material, so the canister turns each vetKey
-  into a seed and generates the algorithm's key pair from it. `deploy` derives every algorithm's
+  into a seed and generates the scheme's key pair from it. `deploy` derives every scheme's
   key, stores the secret encrypted under the decryption key, and stores the public key in the
   clear. `run` signs with that stored key.
 - **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
@@ -89,26 +89,26 @@ depends on the fuel the guest burned. IMPLEMENTATION.md lists what is checked be
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
 `memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
-BLAKE3 and store it under the hash. Derive a signing key for every algorithm and return the VK
+BLAKE3 and store it under the hash. Derive a signing key for every scheme and return the VK
 with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
 once.
 
-**public_key(VK, algorithm) → public key.** Return the public key stored for that module and
-algorithm. If no module is stored under the VK, return an error. If an upgrade is still filling a
+**public_key(VK, scheme) → public key.** Return the public key stored for that module and
+scheme. If no module is stored under the VK, return an error. If an upgrade is still filling a
 slot an older canister left empty, return `NotReady`.
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands.
 
-**run(VK, nonce, encrypted input, public input?, algorithms) → output, signatures.**
+**run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
 
-`algorithms` is a list. The signatures in the result follow it: one signature per entry, over the
+`schemes` is a list. The signatures in the result follow it: one signature per entry, over the
 same stdout. An empty list is valid. The guest still runs, and the result has no signatures. Each
-algorithm may appear only once.
+scheme may appear only once.
 
-1. An algorithm this build does not define fails while the request is decoded, before the guest
-   starts, and the caller is not charged. A repeated algorithm is `InvalidArgument` before the
+1. A scheme this build does not define fails while the request is decoded, before the guest
+   starts, and the caller is not charged. A repeated scheme is `InvalidArgument` before the
    guest starts, and the caller is not charged. A list whose signatures cannot sit beside a full
    stdout under the 2 MiB response limit is `InvalidArgument`, and it is not charged either.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
@@ -120,14 +120,14 @@ algorithm may appear only once.
    non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
    stands. If the ledger does not take the charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Sign stdout for each requested algorithm, in that order. Return the output and the signatures.
+4. Sign stdout for each requested scheme, in that order. Return the output and the signatures.
 
 ## Storage
 
 Stable memory holds two structures:
 
 - **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
-  `V0`: the Wasm bytes plus one slot per signature algorithm. A slot holds the public key and the
+  `V0`: the Wasm bytes plus one slot per signature scheme. A slot holds the public key and the
   encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
   fills slots that an older canister left empty.
 - **Config:** the vetKD key name chosen at install.
