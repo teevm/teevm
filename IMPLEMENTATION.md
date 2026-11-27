@@ -245,8 +245,8 @@ always burns the same fuel. A compile-time assertion checks that a run that burn
 at most `i64::MAX` microcents, so the ledger can take every run's charge.
 
 **When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
-`public_keys` makes that one call for the whole list. Naming several schemes, or none, costs the
-same $0.01. A repeated scheme and an unknown scheme are refused before it.
+`public_keys` makes that one call for the whole list. Naming several schemes costs the same
+$0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
 teeVM makes that call only after it has read a balance above zero. A run makes it only after a
 second read of at least $5 (`MIN_RUN_BALANCE`, 500,000,000 microcents), and only after the guest.
 The ledger applies the amount it is given, even when the balance is already below zero. A pointless
@@ -281,8 +281,8 @@ teeVM checks what costs it little first:
 | --- | --- | --- |
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order. An empty list returns none |
-| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
+| `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
+| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -560,12 +560,13 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
   result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
-  module in the requested order, for a missing module, and for an empty list, a repeated scheme
-  rejected before any key is read and not charged, an unknown scheme rejected the same way `run`
-  rejects one, `prepare` before deploy, runs with all four schemes where public
-  input matches stdout and each signature verifies with the key from deploy, one run that signs
-  several schemes and a run that signs none, a repeated scheme rejected before the guest starts and
-  not charged, an unknown scheme rejected before the guest starts, mismatch and decryption failures,
+  module in the requested order, for a missing module, an empty list rejected before any key is
+  read and not charged, a repeated scheme rejected before any key is read and not charged, an
+  unknown scheme rejected the same way `run` rejects one, `prepare` before deploy, runs with all
+  four schemes where public input matches stdout and each signature verifies with the key from
+  deploy, one run that signs several schemes, an empty list rejected before the guest starts and
+  not charged, a repeated scheme rejected before the guest starts and not charged, an unknown
+  scheme rejected before the guest starts, mismatch and decryption failures,
   per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
   keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of

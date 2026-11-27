@@ -14,9 +14,9 @@ type DeployResponse = record {
 };
 type PublicKeyRequest = record {
   vk : blob;
-  // Signature schemes, in the order of the public keys to return. Empty returns no keys.
-  // Each scheme may appear only once; a repeat is rejected before any key is read and is not
-  // charged.
+  // Signature schemes, in the order of the public keys to return. At least one is required.
+  // An empty list is rejected before any key is read and is not charged. Each scheme may appear
+  // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
 };
 type Error = variant {
@@ -65,9 +65,9 @@ type PublicKeyResult = variant { Ok : vec blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
-  // Signature schemes, in the order of the signatures to return. Empty runs the guest and
-  // returns no signatures. Each scheme may appear only once; a repeat is rejected before the
-  // guest starts and is not charged.
+  // Signature schemes, in the order of the signatures to return. At least one is required.
+  // An empty list is rejected before the guest starts and is not charged. Each scheme may appear
+  // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
   // Hex-encoded; passed to the guest as its only argument and must equal its stdout.
   public_input : opt text;

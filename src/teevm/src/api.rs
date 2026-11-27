@@ -69,9 +69,9 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
-    /// Signature schemes, in the order of the public keys to return. Empty returns no keys.
-    /// Each scheme may appear only once; a repeat is rejected before any key is read and is not
-    /// charged.
+    /// Signature schemes, in the order of the public keys to return. At least one is required.
+    /// An empty list is rejected before any key is read and is not charged. Each scheme may appear
+    /// only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
 }
 
@@ -106,9 +106,9 @@ pub struct RunRequest {
     pub encrypted_input: ByteBuf,
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
-    /// Signature schemes, in the order of the signatures to return. Empty runs the guest and
-    /// returns no signatures. Each scheme may appear only once; a repeat is rejected before the
-    /// guest starts and is not charged.
+    /// Signature schemes, in the order of the signatures to return. At least one is required.
+    /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
+    /// only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
 }
 

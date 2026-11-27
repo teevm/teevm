@@ -656,11 +656,9 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         SignatureScheme::Ecdsa_Secp256k1,
     ];
 
-    let before = teevm.credits(teevm.user).unwrap();
     let response = teevm
         .prove_with(&vk, &[51; 32], SECRET, public_input.clone(), &schemes)
         .unwrap();
-    let signed_cost = before - teevm.credits(teevm.user).unwrap();
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
     for (scheme, signature) in schemes.iter().zip(&response.signatures) {
@@ -670,14 +668,32 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         );
     }
 
+    let empty = teevm.sealed_request_with(&vk, &[52; 32], SECRET, public_input, &[]);
     let balance = teevm.credits(teevm.user).unwrap();
-    let empty = teevm.prove_with(&vk, &[52; 32], SECRET, public_input, &[]).unwrap();
-    assert_eq!(empty.committed, response.committed);
-    assert!(empty.signatures.is_empty(), "an empty list returns no signatures");
     assert_eq!(
-        balance - teevm.credits(teevm.user).unwrap(),
-        signed_cost,
-        "an empty list still runs the guest and costs the same fuel"
+        teevm.run(empty),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string()))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "an empty list does not start the guest and is not charged"
+    );
+    assert_eq!(
+        teevm.run(RunRequest {
+            vk: bytes(&[0xab; 32]),
+            nonce: bytes(&[55; 32]),
+            encrypted_input: ByteBuf::from(vec![]),
+            public_input: None,
+            schemes: vec![],
+        }),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string())),
+        "an empty list is rejected before the module is loaded"
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "rejecting an empty list for a missing module is not charged"
     );
 
     let repeated = vec![SignatureScheme::Falcon_1024; 4_000];
@@ -736,12 +752,14 @@ fn public_keys_follow_the_requested_schemes() {
     }
 
     let balance = teevm.credits(teevm.user).unwrap();
-    let empty = teevm.public_keys(&vk, &[]).unwrap();
-    assert!(empty.is_empty(), "an empty list returns no keys");
     assert_eq!(
-        balance - teevm.credits(teevm.user).unwrap(),
-        cents(1),
-        "an empty list costs the same $0.01"
+        teevm.public_keys(&vk, &[]),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string()))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "an empty list does not read a key and is not charged"
     );
 
     let balance = teevm.credits(teevm.user).unwrap();
@@ -762,7 +780,11 @@ fn public_keys_follow_the_requested_schemes() {
         Err(Error::InvalidArgument("scheme falcon-1024 is repeated".to_string())),
         "a repeated scheme is rejected before the module is loaded"
     );
-    assert_eq!(teevm.public_keys(&[0xab; 32], &[]), Err(Error::ModuleNotFound));
+    assert_eq!(
+        teevm.public_keys(&[0xab; 32], &[]),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string())),
+        "an empty list is rejected before the module is loaded"
+    );
 
     let balance = teevm.credits(teevm.user).unwrap();
     let unknown = UnknownPublicKeyRequest {
@@ -1191,8 +1213,11 @@ fn each_paid_method_charges_its_price() {
     assert_eq!(charged(), cents(1));
     teevm.public_keys_as(alice, &vk, &SignatureScheme::ALL).unwrap();
     assert_eq!(charged(), cents(1), "several schemes cost the same $0.01");
-    assert!(teevm.public_keys_as(alice, &vk, &[]).unwrap().is_empty());
-    assert_eq!(charged(), cents(1), "an empty list costs the same $0.01");
+    assert_eq!(
+        teevm.public_keys_as(alice, &vk, &[]),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string()))
+    );
+    assert_eq!(charged(), 0, "an empty list is not charged");
 
     let request = |private_input: &[u8]| RunRequest {
         vk: bytes(&vk),
@@ -1464,6 +1489,20 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     assert_eq!(
         teevm.public_keys_as(alice, &cat, &[scheme, scheme]),
         Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+    );
+    assert_eq!(
+        teevm.public_keys_as(alice, &cat, &[]),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string()))
+    );
+    assert_eq!(
+        teevm.run_as(
+            alice,
+            RunRequest {
+                schemes: vec![],
+                ..request(&cat)
+            }
+        ),
+        Err(Error::InvalidArgument("schemes must name at least one".to_string()))
     );
     assert!(matches!(
         teevm.prepare_as(alice, &[9; 31], &nonce),
