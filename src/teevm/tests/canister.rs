@@ -1125,6 +1125,27 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
 }
 
 #[test]
+fn overlapping_runs_from_one_microcent_are_both_charged() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x67);
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let nonce = [37; 32];
+    let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
+    teevm.grant(alice, 1).unwrap();
+
+    let submit = |arg: Vec<u8>| teevm.pic.submit_call(teevm.id, alice, "run", arg).unwrap();
+    let calls = [
+        submit(encode_one(request.clone()).unwrap()),
+        submit(encode_one(request).unwrap()),
+    ];
+    let [first, second]: [Vec<u8>; 2] = calls.map(|call| teevm.pic.await_call(call).unwrap());
+    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
+    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
+    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
+    assert_eq!(teevm.credits(alice), Some(1 - 2 * full_run()));
+}
+
+#[test]
 fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     let teevm = TeeVm::install();
     let alice = principal(0x64);

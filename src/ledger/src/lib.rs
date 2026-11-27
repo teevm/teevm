@@ -122,14 +122,34 @@ fn charge(request: ChargeRequest) -> BalanceResult {
         )));
     }
     let debited = amount(request.amount)?;
-    ADMITTED_RUNS.with_borrow_mut(|runs| {
-        runs.remove(&request.account);
-    });
+    clear_admitted_run(request.account);
     debit(request.account, debited)
 }
 
+/// Debits a run teeVM admitted while the balance was above zero. Takes the whole amount even when
+/// another charge has already left the balance below zero. Clears a run reservation in that same
+/// message.
+#[update]
+fn charge_run(request: ChargeRequest) -> BalanceResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can charge a run"
+        )));
+    }
+    let debited = amount(request.amount)?;
+    clear_admitted_run(request.account);
+    debit_admitted_run(request.account, debited)
+}
+
+fn clear_admitted_run(account: Principal) {
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.remove(&account);
+    });
+}
+
 /// Records that teeVM has admitted a run for `account`. The balance must be above zero. Until
-/// `charge` or `release_run`, a claim for this account does not debit and does not read the chain.
+/// `charge`, `charge_run`, or `release_run`, a claim for this account does not debit and does not
+/// read the chain.
 #[update]
 fn reserve_run(account: Principal) -> BalanceResult {
     if Some(ic_cdk::api::msg_caller()) != charger() {
@@ -324,6 +344,19 @@ fn debit(account: Principal, amount: i64) -> BalanceResult {
     })
 }
 
+/// Takes the whole `amount` from a run that was admitted above zero. The balance may already be
+/// below zero. The result must fit in an `i64`.
+fn debit_admitted_run(account: Principal, amount: i64) -> BalanceResult {
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        let next = balance
+            .checked_sub(amount)
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
+}
+
 ic_cdk::export_candid!();
 
 #[cfg(test)]
@@ -403,6 +436,22 @@ mod tests {
             "a balance of exactly zero may still be charged"
         );
         assert_eq!(debit(bob, 3), Err(Error::BalanceBelowZero(int(-3))));
+    }
+
+    #[test]
+    fn an_admitted_run_is_charged_again_below_zero() {
+        let bob = account(4);
+        assert_eq!(debit_admitted_run(bob, 1), Err(Error::NoAccount));
+
+        credit(bob, 1).unwrap();
+        assert_eq!(debit_admitted_run(bob, 5), Ok(int(-4)));
+        assert_eq!(debit(bob, 1), Err(Error::BalanceBelowZero(int(-4))));
+        assert_eq!(debit_admitted_run(bob, 7), Ok(int(-11)));
+        assert!(matches!(
+            debit_admitted_run(bob, i64::MAX),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(bob), Some(int(-11)));
     }
 
     #[test]

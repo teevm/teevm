@@ -107,7 +107,8 @@ client encrypt its input before the module lands.
 2. Reserve the run on the ledger, which refuses unless the balance is still above zero. Two paid
    calls from the same caller may overlap. Run `_start` with 300 million units of fuel, the private
    input on stdin, and the public input (still hex) as the only argument. Then charge the base price
-   plus the fuel the guest burned, all of it if it ran out. A non-zero exit, a trap, running out of
+   plus the fuel the guest burned, all of it if it ran out. That charge takes the whole price even
+   if another call already took the balance below zero. A non-zero exit, a trap, running out of
    fuel, or oversized output fails the run, and the charge stands. If the ledger does not take the
    charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.

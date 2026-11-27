@@ -45,7 +45,7 @@ pub enum Error {
     /// The ledger has no balance for this account.
     NoAccount,
     /// The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-    /// the debt.
+    /// the debt. `charge_run` still debits.
     BalanceBelowZero(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),

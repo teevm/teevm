@@ -7,8 +7,10 @@
 //! it, for the fuel it burned. No charge is refunded.
 //!
 //! A paid call reads the balance once before it starts and continues only when that balance is above
-//! zero. That read does not charge. The later `charge` still debits, refuses a balance already below
-//! zero, and otherwise takes the whole amount, even if that leaves the balance below zero.
+//! zero. That read does not charge. `deploy`, `prepare`, and `public_key` then call `charge`, which
+//! refuses a balance already below zero and otherwise takes the whole amount. A run calls
+//! `charge_run` after the guest. That debit takes the whole price even when another charge has
+//! already left the balance below zero.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
@@ -46,10 +48,14 @@ pub async fn admit_run(account: Principal) -> Result<AdmittedRun, Error> {
 }
 
 impl AdmittedRun {
-    /// Debits `amount` microcents once, after the guest ran. The ledger clears the reservation in
-    /// that charge.
+    /// Debits `amount` microcents once, after the guest ran, even if the balance is already below
+    /// zero. The ledger clears the reservation in that charge.
     pub async fn debit(self, amount: u128) -> Result<(), Error> {
-        debit(self.0, amount).await
+        let request = ChargeRequest {
+            account: self.0,
+            amount: Nat::from(amount),
+        };
+        call_ledger("charge_run", request).await.map(drop)
     }
 
     /// Drops the ledger reservation when the run will not be charged.

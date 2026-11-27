@@ -171,8 +171,8 @@ pub enum Error {
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
     /// The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-    /// was charged. Zero is included. The charge also returns this when the balance is already below
-    /// zero.
+    /// was charged. Zero is included. A one-step `charge` also returns this when the balance is
+    /// already below zero. A run's debit does not.
     BalanceBelowZero(Int),
     /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
     /// whose debit failed returns this instead of its result.

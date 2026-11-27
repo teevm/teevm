@@ -16,7 +16,7 @@ type Error = variant {
   // The ledger has no balance for this account.
   NoAccount;
   // The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-  // the debt.
+  // the debt. `charge_run` still debits.
   BalanceBelowZero : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
@@ -97,6 +97,9 @@ service : {
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
   // check before any of them debits. Clears a run reservation for the account in that same message.
   charge : (ChargeRequest) -> (BalanceResult);
+  // Debits a run admitted while the balance was above zero. Takes the whole amount even when the
+  // balance is already below zero, and clears a run reservation in that same message. Only teeVM may.
+  charge_run : (ChargeRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call
@@ -113,8 +116,8 @@ service : {
   payment_config : () -> (PaymentConfigResult) query;
   // Drops a run reservation when the run will not be charged. Only teeVM may.
   release_run : (principal) -> (ReleaseRunResult);
-  // Records that teeVM has admitted a run. The balance must be above zero. Until charge or
-  // release_run, a claim for this account does not debit. Only teeVM may.
+  // Records that teeVM has admitted a run. The balance must be above zero. Until charge, charge_run,
+  // or release_run, a claim for this account does not debit. Only teeVM may.
   reserve_run : (principal) -> (BalanceResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.

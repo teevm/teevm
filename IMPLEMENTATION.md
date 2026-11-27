@@ -251,16 +251,20 @@ path. They still require a balance above zero.
 
 A run's price is known only after the guest ran, so after the opening balance read teeVM calls
 `reserve_run`. That call refuses unless the balance is still above zero, and records the account in
-the same message. After the guest, teeVM calls `charge` once for the fuel burned. Two paid calls
-from the same caller may overlap. Each `charge` may take a balance that is not already below zero
-further down, including below zero. `charge` still refuses a balance that is already below zero.
+the same message. After the guest, teeVM calls `charge_run` once for the fuel burned. Two paid calls
+from the same caller may overlap. `charge` still refuses a balance that is already below zero.
+`charge_run` takes the whole price even then, so each admitted run can drive the balance further
+negative.
 
 A paid call reads `balance_of` once before it starts. The read does not charge. The call continues
 only when that balance is above zero. Zero and a balance below zero both return `BalanceBelowZero`
-and do no work. A call that does start can still be charged for more than its balance, so the
-balance drops below zero by at most one call's price. Every later call is refused until new credits
-cover the debt. The rule is the same for granted and bought credits. A purchase is at least $10,
-so an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
+and do no work. A one-step `charge` that does start can still take more than the balance, so that
+charge drops the balance below zero by at most its own price, and the next `charge` is refused. An
+admitted run is charged with `charge_run` after the guest, including when another charge already
+left the balance below zero, so overlapping runs can each add their price to the debt. A call that
+starts after the balance is zero or below is refused until new credits cover the debt. The rule for
+starting a call is the same for granted and bought credits. A purchase is at least $10. Overlapping
+runs that each pass that check are each charged in full.
 
 **Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
 branches or loops on its private input burns fuel that depends on it. A public balance would let
@@ -421,12 +425,13 @@ refuses a balance that is already below zero. `paying_caller` still requires a b
 for teeVM's paid calls.
 
 teeVM admits a run with `reserve_run`. That call refuses a balance that is not above zero and
-records the account in the same message. `charge` clears the record in the same message as the
-debit. A second paid call from the same caller may overlap that run, and its `charge` clears the
-same record. If the guest fails before the debit, teeVM calls `release_run`. The record is a
-`StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no reservations starts
-it empty and the older memories still decode. A reservation survives a ledger upgrade. After the
-run has been charged, a claim fee may drive the balance negative.
+records the account in the same message. `charge` and `charge_run` clear the record in the same
+message as the debit. A second paid call from the same caller may overlap that run. `charge_run`
+takes the run's price even when the balance is already below zero. If the guest fails before the
+debit, teeVM calls `release_run`. The record is a `StableBTreeMap` in memory 4, which 8719e40 did
+not use, so an upgrade with no reservations starts it empty and the older memories still decode. A
+reservation survives a ledger upgrade. After the run has been charged, a claim fee may drive the
+balance negative.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -555,12 +560,13 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
   being refused, concurrent calls that overdraw by only one charge, overlapping paid calls from one
-  caller that are all charged and leave the balance below zero, a zero balance that does not start
-  a call, free failures before the charge, an invalid module charged the deploy fee once and not
-  stored, charged guest failures after the run, prices that stay the compiled constants across an
-  upgrade, with no method that changes them, calls that do nothing when the ledger cannot charge,
-  and a run whose debit fails returning no result. The other tests cover deploy returning a
-  public key per algorithm, `public_key` for a stored module and for a missing one, `prepare` before
+  caller that are all charged, two overlapping runs from one microcent that are both charged, a
+  zero balance that does not start a call, free failures before the charge, an invalid module
+  charged the deploy fee once and not stored, charged guest failures after the run, prices that stay
+  the compiled constants across an upgrade, with no method that changes them, calls that do nothing
+  when the ledger cannot charge, and a run whose debit fails returning no result. The other tests
+  cover deploy returning a public key per algorithm, `public_key` for a stored module and for a
+  missing one, `prepare` before
   deploy, runs with all four algorithms where public input matches stdout and the signature verifies
   with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks that
   read 0 while IC time moves, and upgrades that keep modules, keys, and encryption keys.
@@ -568,7 +574,8 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   fuel before the instruction limit. Those tests print about how many instructions the run used. An
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
-- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, the minimum
+- **Ledger tests** cover overdrawing by one `charge`, an admitted run's debit that goes further
+  negative, overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
   negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow
   `i64` changes nothing. On PocketIC they check that only a controller may grant, who may charge,

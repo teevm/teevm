@@ -60,11 +60,19 @@ impl Ledger {
     }
 
     fn charge(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
+        self.charge_method(sender, account, amount, "charge")
+    }
+
+    fn charge_run(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
+        self.charge_method(sender, account, amount, "charge_run")
+    }
+
+    fn charge_method(&self, sender: Principal, account: Principal, amount: u64, method: &str) -> BalanceResult {
         let request = ChargeRequest {
             account,
             amount: Nat::from(amount),
         };
-        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "charge", (request,))
+        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, method, (request,))
             .unwrap()
             .0
     }
@@ -325,7 +333,7 @@ fn an_admitted_run_is_charged_after_an_empty_claim() {
         "the fee does not land while the run is admitted"
     );
 
-    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
+    assert_eq!(ledger.charge_run(teevm, alice, 100), Ok(Int::from(-99)));
     assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
     assert_eq!(
         ledger.balance(alice),
@@ -368,7 +376,7 @@ fn an_admitted_run_survives_an_upgrade() {
 
     assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::RunAdmitted));
     assert_eq!(ledger.balance(alice), Some(Int::from(1)));
-    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
+    assert_eq!(ledger.charge_run(teevm, alice, 100), Ok(Int::from(-99)));
 }
 
 #[test]
