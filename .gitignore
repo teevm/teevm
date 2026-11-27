@@ -1,2 +1,3 @@
 /target
+# Local icp-cli cache. Mainnet canister IDs in .icp/data/ are tracked.
 .icp/cache/

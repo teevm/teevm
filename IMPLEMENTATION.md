@@ -346,6 +346,45 @@ less often than the latest block, so replicas rarely see different ones. The led
 endpoint: a dishonest RPC provider could report payments that never happened. ETH and other tokens
 sent to a deposit address are not credited.
 
+**The RPC URL.** `rpc_url` is the endpoint the ledger calls, and it may contain an API key, as Alchemy
+URLs do in the path. A controller stores that full URL with `set_payment_config`, in stable memory,
+as before. `payment_config` returns it only to a controller. Anonymous callers and every other
+caller get `Unauthorized`, and that error does not include the URL. Outcall errors name the host
+and drop the rest of the URL, including when a replica reject message quotes it. The ledger does
+not print the URL, so logs and trap messages do not contain the key. An empty config is unchanged:
+the mainnet ledger was created with no payment config, and this upgrade does not read or write one
+and does not change the stable layout. It must not be a reinstall.
+
+`.icp/cache/` is gitignored. `.icp/data/` is not: it holds the mainnet canister IDs.
+
+The deployed canisters, both on `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, are
+recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json):
+
+| Canister | Id |
+| --- | --- |
+| teevm | `tacke-5iaaa-aaaay-aae4q-cai` |
+| ledger | `thdmq-qqaaa-aaaay-aae4a-cai` |
+
+`./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
+With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
+applies only when a canister is created. The script refuses `--mode reinstall`.
+
+Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
+
+```bash
+./scripts/deploy.sh ledger
+```
+
+That upgrades `thdmq-qqaaa-aaaay-aae4a-cai`. It does not reinstall. Do not pass `--mode reinstall`.
+`set_payment_config` then stores `rpc_url` as the provider gives it, for example
+`https://eth-mainnet.g.alchemy.com/v2/<key>`.
+
+An anonymous query is refused. A controller's query returns the stored URL:
+
+```bash
+icp canister call -e production --query ledger payment_config '()'
+```
+
 **Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
 `ecdsa_public_key`, two HTTPS outcalls, and one `eth_getTransactionReceipt` outcall per named
 transaction, so a claim names at most 20. A receipt larger than an outcall reply may be, 1,000,000
@@ -424,7 +463,9 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   callback of its debit.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken
-  at $1.00, and the Ethereum RPC endpoint is trusted. Modules, once deployed, are stored for good.
+  at $1.00, and the Ethereum RPC endpoint is trusted. `payment_config` returns its URL, which may
+  contain an API key, only to a controller; other callers are refused. Modules, once deployed, are
+  stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
@@ -459,7 +500,11 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
-  for the same key.
+  for the same key. A purchase test checks that anonymous and other non-controller
+  `payment_config` calls return `Unauthorized` and that the error does not contain the API key,
+  that a controller still receives the stored URL, and that a rejected outcall whose replica
+  message quotes the request URL, and the canister logs, come back without the key. The outcall
+  uses the stored URL.
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet

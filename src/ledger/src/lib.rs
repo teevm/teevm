@@ -20,8 +20,8 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig, PurchaseResult,
-    SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig, PaymentConfigResult,
+    PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -120,9 +120,14 @@ fn set_payment_config(config: PaymentConfig) -> SetPaymentConfigResult {
     payments::set_config(config)
 }
 
+/// Only a controller may read the payment config. `rpc_url` may contain an API key, so every
+/// other caller is refused with `Unauthorized`. The refusal does not include the URL. Reading an
+/// empty config, which is how the deployed ledger starts, is the same check and does not migrate
+/// stable memory.
 #[query]
-fn payment_config() -> PaymentConfig {
-    payments::config()
+fn payment_config() -> PaymentConfigResult {
+    require_controller("read the payment config")?;
+    Ok(payments::config())
 }
 
 #[update]
