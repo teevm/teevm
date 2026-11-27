@@ -28,11 +28,3 @@ environments:
     canisters: [teevm, ledger]
     init_args:
       teevm: '(record { vetkd_key_name = "key_1" })'
-    settings:
-      ledger:
-        environment_variables:
-          # Base URL stays in set_payment_config. This file holds only the key.
-          # icp reads it when the project loads and trims surrounding whitespace.
-          # A missing file fails the command before anything is deployed.
-          ETH_RPC_API_KEY:
-            path: ./.secrets/eth-rpc-api-key

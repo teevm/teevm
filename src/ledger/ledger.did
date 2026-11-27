@@ -35,8 +35,8 @@ type BalanceResult = variant { Ok : int; Err : Error };
 type PaymentConfig = record { ethereum : opt EthereumPayments };
 // USDC and USDT on an Ethereum chain.
 type EthereumPayments = record {
-  // JSON-RPC base URL, with no API key. The ledger appends the ETH_RPC_API_KEY canister
-  // environment variable for the HTTPS outcall. It trusts what this endpoint reports.
+  // JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
+  // an API key. Only a controller can read it back from payment_config.
   rpc_url : text;
   chain_id : nat64;
   // Threshold ECDSA key that controls the deposit addresses.
@@ -46,6 +46,8 @@ type EthereumPayments = record {
   usdt_contract : text;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
+// payment_config. Only a controller receives Ok. The URL inside may contain an API key.
+type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
 // The caller's Ethereum deposit address.
 type DepositAddressResult = variant { Ok : text; Err : Error };
 type Purchase = record {
@@ -96,8 +98,8 @@ service : {
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
-  // The base RPC URL, with no API key. The key is the ETH_RPC_API_KEY environment variable.
-  payment_config : () -> (PaymentConfig) query;
+  // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
+  payment_config : () -> (PaymentConfigResult) query;
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

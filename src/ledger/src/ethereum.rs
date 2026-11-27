@@ -13,8 +13,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    ETH_RPC_API_KEY_VAR, Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult,
-    Withdrawal,
+    Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -167,90 +166,17 @@ fn continues_token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~')
 }
 
-/// Scheme and host of `url`. Outcall errors name this and drop the path, query, and userinfo.
+/// Scheme and host of `url`. Outcall errors name this and drop the path, query, and userinfo,
+/// which is where an API key sits.
 fn rpc_host(url: &str) -> &str {
     let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or(without_scheme);
     authority.rsplit_once('@').map(|(_, host)| host).unwrap_or(authority)
 }
 
-fn is_api_key(value: &str) -> bool {
-    value.len() >= MIN_SECRET_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-}
-
-/// `ETH_RPC_API_KEY`, or `None` when it is unset or empty. `Err` when it is set but not one path
-/// segment. The error never includes the value. A missing variable is `None`, including when no
-/// payment config has been stored.
-fn read_api_key() -> Result<Option<String>, String> {
-    if !ic_cdk::api::env_var_name_exists(ETH_RPC_API_KEY_VAR) {
-        return Ok(None);
-    }
-    let value = ic_cdk::api::env_var_value(ETH_RPC_API_KEY_VAR);
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    if !is_api_key(value) {
-        return Err(format!("{ETH_RPC_API_KEY_VAR} must be a single URL path segment"));
-    }
-    Ok(Some(value.to_string()))
-}
-
-/// Refuses a `rpc_url` that already contains the API key. The error does not echo the URL or the key.
-pub(crate) fn validate_rpc_url(url: &str) -> Result<(), String> {
-    if let Some(key) = read_api_key()?
-        && url.contains(&key)
-    {
-        return Err("rpc_url must be the base endpoint and must not include the API key".to_string());
-    }
-    if userinfo(url).is_some() {
-        return Err("rpc_url must not include credentials".to_string());
-    }
-    Ok(())
-}
-
-/// `rpc_url` as any caller, including a controller, may receive it. A key that was stored anyway is
-/// removed. An empty config never calls this.
-pub(crate) fn public_rpc_url(url: &str) -> String {
-    let Ok(Some(key)) = read_api_key() else {
-        return url.to_string();
-    };
-    let without_segment = url.replace(&format!("/{key}"), "");
-    redact_token(&without_segment, &key).replace("[redacted]", "")
-}
-
-/// The URL of the HTTPS outcall. The key is appended here and is not stored.
-fn outcall_url(base: &str) -> Result<String, String> {
-    join_rpc_url(base, read_api_key()?.as_deref())
-}
-
-fn join_rpc_url(base: &str, key: Option<&str>) -> Result<String, String> {
-    let Some(key) = key.filter(|key| !key.is_empty()) else {
-        return Ok(base.to_string());
-    };
-    if !is_api_key(key) {
-        return Err(format!("{ETH_RPC_API_KEY_VAR} must be a single URL path segment"));
-    }
-    if base.contains(key) {
-        return Err("rpc_url must be the base endpoint and must not include the API key".to_string());
-    }
-    Ok(format!("{}/{}", base.trim_end_matches('/'), key))
-}
-
-fn outcall_failure(method: &str, base: &str, detail: &str) -> String {
-    let host = rpc_host(base);
-    let key = read_api_key().ok().flatten();
-    let endpoint = key.as_deref().and_then(|key| join_rpc_url(base, Some(key)).ok());
-    let mut detail = match endpoint.as_deref() {
-        Some(endpoint) => redact_endpoint(detail, endpoint),
-        None => redact_endpoint(detail, base),
-    };
-    if let Some(key) = key.as_deref() {
-        detail = redact_token(&detail, key);
-    }
+fn outcall_failure(method: &str, rpc_url: &str, detail: &str) -> String {
+    let host = rpc_host(rpc_url);
+    let detail = redact_endpoint(detail, rpc_url);
     if host.is_empty() {
         format!("{method} failed: {detail}")
     } else {
@@ -369,14 +295,10 @@ async fn rpc_with<T: DeserializeOwned>(
     params: Value,
     transform: TransformContext,
 ) -> Result<Option<T>, String> {
-    let url = match outcall_url(&config.rpc_url) {
-        Ok(url) => url,
-        Err(reason) => return Err(outcall_failure(method, &config.rpc_url, &reason)),
-    };
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    // `url` is the only place the API key is added. Errors name the host and drop the key,
-    // including when the replica's reject message quotes the request. Nothing here is logged.
-    let response = HttpRequest::new(&url)
+    // The stored URL may contain an API key. Errors name the host and drop the rest of the URL,
+    // including when the replica's reject message quotes it. Nothing here is logged.
+    let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
         .with_header("Content-Type", "application/json")
         .with_body(body.to_string().into_bytes())
@@ -732,10 +654,6 @@ mod tests {
         assert_eq!(rpc_host(&url), "eth-mainnet.g.alchemy.com");
         assert_eq!(rpc_host("https://user:secret@example.com/v2"), "example.com");
         assert_eq!(rpc_host("http://localhost:8545"), "localhost:8545");
-        let base = "https://eth-mainnet.g.alchemy.com/v2";
-        assert_eq!(join_rpc_url(base, None).unwrap(), base);
-        assert_eq!(join_rpc_url(base, Some(key)).unwrap(), url);
-        assert!(join_rpc_url(&url, Some(key)).is_err());
 
         let detail = format!("Failed to directly connect to {url}: timed out, key {key}");
         let sanitized = redact_endpoint(&detail, &url);
