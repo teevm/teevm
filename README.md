@@ -12,8 +12,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 
 1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
    creates a signing key for every supported scheme. The module's BLAKE3 hash is its **VK**.
-   Deploy returns the VK and each scheme's public key. `public_key` returns one of those keys
-   again, and fails if that module is not deployed.
+   Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
+   in the order you name. You can name several, or none. An empty list returns no keys. Each
+   scheme may appear only once. A repeat, or a scheme teeVM does not define, is rejected before
+   any key is read, and that call is not charged. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early.
@@ -69,7 +71,8 @@ something adds that fee back, and the credit is not reduced by it. A claim that 
 anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
-`prepare`, and `public_key` are charged after the request is checked and before the work. `run`
+`prepare`, and `public_keys` are charged after the request is checked and before the work. A
+`public_keys` call is one charge for the whole list. `run`
 checks your balance before the guest starts and is charged once after it, for the fuel the guest
 burned:
 
@@ -77,7 +80,7 @@ burned:
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_key` | $0.01 |
+| `public_keys` | $0.01 |
 | `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
@@ -86,7 +89,7 @@ of `prices`, because teeVM does not charge it, and teeVM still requires a balanc
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
 and to nobody else, because a run's charge reveals how much fuel your guest burned. Two paid
 calls from you may overlap. A call that starts at zero or below is refused and is not charged.
-`deploy`, `prepare`, and `public_key` ask the ledger to charge only after they read a balance above
+`deploy`, `prepare`, and `public_keys` ask the ledger to charge only after they read a balance above
 zero. A run starts only when your balance is at least $5 (500,000,000 microcents). Less than that,
 including $4.99, does not start the guest and is not charged. The ledger applies every charge it is
 asked for, even when the balance is already below zero, so a run that started at $5 or above is

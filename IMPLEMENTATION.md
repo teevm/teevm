@@ -63,8 +63,8 @@ An older canister stored a slot only when `run` first asked for that scheme, so 
 upgrade with empty slots. `post_upgrade` schedules a timer that reads one module at a time,
 derives any missing keys, records that module's VK in stable memory, and then schedules the next
 module. A stored key is left unchanged. If a fetch fails, the next attempt waits, doubling from
-one second up to 64 seconds. Until the pass finishes, `run` and `public_key` return `NotReady`
-for an empty slot.
+one second up to 64 seconds. Until the pass finishes, `run` and `public_keys` return `NotReady`
+for a requested scheme whose slot is empty.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
@@ -204,7 +204,7 @@ messages up to 1–2 billion in total.
 
 ## Billing
 
-Every call to `deploy`, `prepare`, `public_key`, and `run` is charged to the caller's principal in
+Every call to `deploy`, `prepare`, `public_keys`, and `run` is charged to the caller's principal in
 USD credits, which a separate ledger canister (`src/ledger`) holds. There are no payment proofs. A
 call is authorized by who makes it and by that principal's ledger balance. Anonymous callers are
 refused with `Unauthorized`, because everyone shares the anonymous principal.
@@ -225,7 +225,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_key` | $0.01 |
+| `public_keys` | $0.01 |
 | `run` | $0.10 plus $0.01 per million units of fuel the guest burns |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
@@ -244,7 +244,9 @@ full 300 million. That run costs $3.10, the most any run costs. The same module 
 always burns the same fuel. A compile-time assertion checks that a run that burns all its fuel costs
 at most `i64::MAX` microcents, so the ledger can take every run's charge.
 
-**When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`.
+**When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
+`public_keys` makes that one call for the whole list. Naming several schemes, or none, costs the
+same $0.01. A repeated scheme and an unknown scheme are refused before it.
 teeVM makes that call only after it has read a balance above zero. A run makes it only after a
 second read of at least $5 (`MIN_RUN_BALANCE`, 500,000,000 microcents), and only after the guest.
 The ledger applies the amount it is given, even when the balance is already below zero. A pointless
@@ -257,7 +259,7 @@ read a high enough balance is charged in full, so a later debit can drive the ba
 negative, including below $5.
 
 A paid call reads `balance_of` once before it starts. The read does not charge. `deploy`,
-`prepare`, and `public_key` continue only when that balance is above zero. A run continues only at
+`prepare`, and `public_keys` continue only when that balance is above zero. A run continues only at
 $5 or above. Zero and a balance below zero both return `BalanceBelowZero` and do no work. A positive
 balance under $5 returns `BalanceBelowRunMinimum` for a run and does no work. teeVM does not ask the
 ledger to charge those calls. A charge that does happen takes the whole price, so overlapping calls
@@ -279,7 +281,7 @@ teeVM checks what costs it little first:
 | --- | --- | --- |
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
-| `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
+| `public_keys` | anonymous caller, bad VK, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order. An empty list returns none |
 | `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
@@ -557,8 +559,10 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   an invalid module charged the deploy fee once and not stored, charged guest failures after the
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
-  result. The other tests cover deploy returning a public key per scheme, `public_key` for a stored
-  module and for a missing one, `prepare` before deploy, runs with all four schemes where public
+  result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
+  module in the requested order, for a missing module, and for an empty list, a repeated scheme
+  rejected before any key is read and not charged, an unknown scheme rejected the same way `run`
+  rejects one, `prepare` before deploy, runs with all four schemes where public
   input matches stdout and each signature verifies with the key from deploy, one run that signs
   several schemes and a run that signs none, a repeated scheme rejected before the guest starts and
   not charged, an unknown scheme rejected before the guest starts, mismatch and decryption failures,
