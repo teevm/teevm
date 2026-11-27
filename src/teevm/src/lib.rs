@@ -275,7 +275,7 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
-    let admitted = billing::admit_run(caller).await?;
+    billing::require_run_minimum(caller).await?;
     let ran = match guest::run(
         &module.wasm,
         GuestInput {
@@ -285,12 +285,9 @@ async fn run(request: RunRequest) -> RunResult {
         },
     ) {
         Ok(ran) => ran,
-        Err(error) => {
-            admitted.release().await?;
-            return Err(Error::InvalidModule(error));
-        }
+        Err(error) => return Err(Error::InvalidModule(error)),
     };
-    admitted.debit(PRICES.run(ran.fuel_used)).await?;
+    billing::charge(caller, PRICES.run(ran.fuel_used)).await?;
     let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),

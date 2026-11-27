@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 use teevm::{
     GUEST_FUEL,
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureAlgorithm,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MIN_RUN_BALANCE, PRICES, PrepareError,
+        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureAlgorithm,
     },
     envelope, module_hash, signing,
 };
@@ -1075,11 +1075,11 @@ fn callers_need_credits_from_a_controller() {
             "{sender} is not a controller of the ledger"
         );
     }
-    assert_eq!(teevm.grant(stranger, DOLLAR), Ok(Int::from(DOLLAR)));
+    assert_eq!(teevm.grant(stranger, MIN_RUN_BALANCE), Ok(Int::from(MIN_RUN_BALANCE)));
 
     let response = teevm.run_as(stranger, request).unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-    let fuel_used = i128::from(DOLLAR) - cents(10) - teevm.credits(stranger).unwrap();
+    let fuel_used = i128::from(MIN_RUN_BALANCE) - cents(10) - teevm.credits(stranger).unwrap();
     assert!(
         (1..i128::from(GUEST_FUEL)).contains(&fuel_used),
         "$0.10 plus a microcent per unit of fuel the guest burned, not per unit it had ({fuel_used})"
@@ -1168,16 +1168,22 @@ fn a_call_may_take_the_balance_below_zero_once() {
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
 
-    teevm.grant(alice, 1).unwrap();
-    assert!(matches!(
-        teevm.run_as(alice, request.clone()),
-        Err(Error::GuestFailed(_))
-    ));
-    let debt = 1 - full_run();
+    teevm.grant(alice, MIN_RUN_BALANCE).unwrap();
+    let submit = |arg: Vec<u8>| teevm.pic.submit_call(teevm.id, alice, "run", arg).unwrap();
+    let calls = [
+        submit(encode_one(request.clone()).unwrap()),
+        submit(encode_one(request.clone()).unwrap()),
+    ];
+    let [first, second]: [Vec<u8>; 2] = calls.map(|call| teevm.pic.await_call(call).unwrap());
+    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
+    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
+    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
+    let debt = i128::from(MIN_RUN_BALANCE) - 2 * full_run();
+    assert!(debt < 0);
     assert_eq!(
         teevm.credits(alice),
         Some(debt),
-        "the whole price is debited after the run, not just the balance"
+        "both runs are charged in full, even after the balance is below zero"
     );
 
     let below_zero = Error::BalanceBelowZero(Int::from(debt));
@@ -1213,7 +1219,7 @@ fn a_call_may_take_the_balance_below_zero_once() {
 }
 
 #[test]
-fn concurrent_calls_take_the_balance_below_zero_by_at_most_one_charge() {
+fn overlapping_prepares_that_read_a_positive_balance_are_all_charged() {
     let teevm = TeeVm::install();
     let alice = principal(0x63);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
@@ -1236,13 +1242,8 @@ fn concurrent_calls_take_the_balance_below_zero_by_at_most_one_charge() {
         .map(|call| decode_one(&teevm.pic.await_call(call).unwrap()).unwrap())
         .collect();
 
-    // 2¢ + 1, then 1¢ + 1, then 1, then below zero: three charges succeed and two are refused.
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3, "{results:?}");
-    assert!(results.iter().all(|result| match result {
-        Ok(_) => true,
-        Err(PrepareError { error, .. }) => matches!(error, Error::BalanceBelowZero(_)),
-    }));
-    assert_eq!(teevm.credits(alice), Some(1 - cents(1)));
+    assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
+    assert_eq!(teevm.credits(alice), Some(1 - 3 * cents(1)));
 }
 
 #[test]
@@ -1255,7 +1256,7 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
     let price = 2 * full_run() + cents(1);
     teevm.grant(alice, u64::try_from(price - 1).unwrap()).unwrap();
-    teevm.grant(bob, DOLLAR).unwrap();
+    teevm.grant(bob, MIN_RUN_BALANCE).unwrap();
 
     let submit = |sender, method: &str, arg: Vec<u8>| teevm.pic.submit_call(teevm.id, sender, method, arg).unwrap();
     let calls = [
@@ -1279,11 +1280,11 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     assert!(decode_one::<PrepareResult>(&prepare).unwrap().is_ok());
     assert_eq!(decode_one::<RunResult>(&other).unwrap(), ran_out);
     assert_eq!(teevm.credits(alice), Some(-1));
-    assert_eq!(teevm.credits(bob), Some(i128::from(DOLLAR) - full_run()));
+    assert_eq!(teevm.credits(bob), Some(i128::from(MIN_RUN_BALANCE) - full_run()));
 }
 
 #[test]
-fn overlapping_runs_from_one_microcent_are_both_charged() {
+fn overlapping_runs_from_one_microcent_do_not_start() {
     let teevm = TeeVm::install();
     let alice = principal(0x67);
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
@@ -1297,10 +1298,66 @@ fn overlapping_runs_from_one_microcent_are_both_charged() {
         submit(encode_one(request).unwrap()),
     ];
     let [first, second]: [Vec<u8>; 2] = calls.map(|call| teevm.pic.await_call(call).unwrap());
-    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
-    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
-    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
-    assert_eq!(teevm.credits(alice), Some(1 - 2 * full_run()));
+    let too_low = Err(Error::BalanceBelowRunMinimum(Int::from(1)));
+    assert_eq!(decode_one::<RunResult>(&first).unwrap(), too_low.clone());
+    assert_eq!(decode_one::<RunResult>(&second).unwrap(), too_low);
+    assert_eq!(teevm.credits(alice), Some(1));
+}
+
+#[test]
+fn a_run_needs_five_dollars_before_the_guest() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x68);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
+    let nonce = [38; 32];
+    let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
+    let below = |balance: i128| Error::BalanceBelowRunMinimum(Int::from(balance));
+
+    teevm.grant(alice, CENT).unwrap();
+    teevm.prepare_as(alice, &vk, &nonce).unwrap();
+    assert_eq!(teevm.credits(alice), Some(0));
+    assert_eq!(
+        teevm.run_as(alice, request.clone()),
+        Err(Error::BalanceBelowZero(Int::from(0)))
+    );
+    assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
+
+    teevm.grant(alice, 1).unwrap();
+    teevm.prepare_as(alice, &vk, &[39; 32]).unwrap();
+    let negative = 1 - cents(1);
+    assert_eq!(teevm.credits(alice), Some(negative));
+    assert_eq!(
+        teevm.run_as(alice, request.clone()),
+        Err(Error::BalanceBelowZero(Int::from(negative)))
+    );
+    assert_eq!(
+        teevm.credits(alice),
+        Some(negative),
+        "a negative balance is not charged"
+    );
+
+    let short = i128::from(MIN_RUN_BALANCE) - 1;
+    teevm.grant(alice, u64::try_from(short - negative).unwrap()).unwrap();
+    assert_eq!(teevm.credits(alice), Some(short));
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(below(short)));
+    assert_eq!(teevm.credits(alice), Some(short), "$4.99 does not start a run");
+
+    teevm.grant(alice, 1).unwrap();
+    assert_eq!(teevm.credits(alice), Some(i128::from(MIN_RUN_BALANCE)));
+    assert!(matches!(
+        teevm.run_as(alice, request.clone()),
+        Err(Error::GuestFailed(_))
+    ));
+    let after = i128::from(MIN_RUN_BALANCE) - full_run();
+    assert!(after > 0 && after < i128::from(MIN_RUN_BALANCE));
+    assert_eq!(teevm.credits(alice), Some(after));
+    assert_eq!(teevm.run_as(alice, request), Err(below(after)));
+    assert_eq!(
+        teevm.credits(alice),
+        Some(after),
+        "a balance under $5 after a run is not charged again"
+    );
 }
 
 #[test]

@@ -135,6 +135,11 @@ pub struct Prices {
     pub run_per_mega_fuel: u64,
 }
 
+/// Minimum balance, in microcents, before a run's guest starts. $5. A later charge may leave less.
+pub const MIN_RUN_BALANCE: u64 = 5 * DOLLAR;
+
+const _: () = assert!(MIN_RUN_BALANCE == 500_000_000);
+
 /// The prices teeVM charges. Only a new build changes them.
 pub const PRICES: Prices = Prices {
     deploy_base: 70 * CENT,
@@ -175,9 +180,12 @@ pub enum Error {
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
     /// The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-    /// was charged. Zero is included. A one-step `charge` also returns this when the balance is
-    /// already below zero. A run's debit does not.
+    /// was charged. Zero is included. The ledger still applies a charge teeVM has already asked for
+    /// when the balance is already below zero.
     BalanceBelowZero(Int),
+    /// A run needs at least [`MIN_RUN_BALANCE`] microcents ($5) before the guest starts. The balance
+    /// is included. Nothing was charged.
+    BalanceBelowRunMinimum(Int),
     /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
     /// whose debit failed returns this instead of its result.
     BillingFailed(String),

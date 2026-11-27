@@ -65,9 +65,8 @@ else or of another token, and the other results that add no credit. Until a cont
 change. A claim also needs an account that already exists. Without one it is refused, nothing is
 stored, and the chain is not read. Once you have an account, a claim that credits nothing costs
 $0.25, even when the balance is zero or negative, including an empty list. A claim that credits
-something adds that fee back, and the credit is not reduced by it. A claim
-is also refused, with no fee, while teeVM has admitted a run for you and has not charged it yet.
-A claim that credits anything is not charged, even when some of its hashes add nothing, and the
+something adds that fee back, and the credit is not reduced by it. A claim that credits
+anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
 `prepare`, and `public_key` are charged after the request is checked and before the work. `run`
@@ -87,14 +86,15 @@ of `prices`, because teeVM does not charge it, and teeVM still requires a balanc
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
 and to nobody else, because a run's charge reveals how much fuel your guest burned. Two paid
 calls from you may overlap. A call that starts at zero or below is refused and is not charged.
-`deploy`, `prepare`, and `public_key` use `charge`, which refuses a balance that is already below
-zero and otherwise takes the whole price. A run that was admitted while your balance was above zero
-is charged after the guest with `charge_run`, even if another charge already took the balance below
-zero, and that charge can take it further negative. The ledger's pointless-claim fee is the
-exception among non-run debits: it can charge a balance that is not positive. A request that fails
-its checks, such as an input that does not decrypt, is not charged. A module that does not validate
-is charged the deploy fee and is not stored. A guest that fails after it started is charged for the
-fuel it burned, all 300 million if it runs out.
+`deploy`, `prepare`, and `public_key` ask the ledger to charge only after they read a balance above
+zero. A run starts only when your balance is at least $5 (500,000,000 microcents). Less than that,
+including $4.99, does not start the guest and is not charged. The ledger applies every charge it is
+asked for, even when the balance is already below zero, so a run that started at $5 or above is
+charged in full after the guest, including below $5 and below zero. The ledger's pointless-claim
+fee can also charge a balance that is not positive. A request that fails its checks, such as an
+input that does not decrypt, is not charged. A module that does not validate is charged the deploy
+fee and is not stored. A guest that fails after it started is charged for the fuel it burned, all
+300 million if it runs out.
 
 ## What you are trusting
 

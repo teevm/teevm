@@ -7,16 +7,16 @@
 //! it, for the fuel it burned. No charge is refunded.
 //!
 //! A paid call reads the balance once before it starts and continues only when that balance is above
-//! zero. That read does not charge. `deploy`, `prepare`, and `public_key` then call `charge`, which
-//! refuses a balance already below zero and otherwise takes the whole amount. A run calls
-//! `charge_run` after the guest. That debit takes the whole price even when another charge has
-//! already left the balance below zero.
+//! zero. That read does not charge. `deploy`, `prepare`, and `public_key` then call `charge` only
+//! after that read. A run reads the balance again immediately before the guest and calls `charge`
+//! only at [`MIN_RUN_BALANCE`] or above. The ledger applies every charge it is asked for, even when
+//! the balance is already below zero.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
 use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGER_ID_VAR};
 
-use crate::api::Error;
+use crate::api::{Error, MIN_RUN_BALANCE};
 
 /// The caller of a paid method. The anonymous principal is shared by everyone, so it has no account.
 /// Otherwise this reads the ledger balance once and refuses unless it is above zero. The read does
@@ -35,53 +35,28 @@ pub async fn paying_caller() -> Result<Principal, Error> {
     Ok(caller)
 }
 
-/// Charges `amount` microcents to `account` now, in one ledger call that checks and debits together.
+/// Charges `amount` microcents to `account` now. The ledger applies the debit even when the
+/// balance is already below zero.
 pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
-    debit(account, amount).await
-}
-
-pub struct AdmittedRun(Principal);
-
-pub async fn admit_run(account: Principal) -> Result<AdmittedRun, Error> {
-    call_ledger("reserve_run", account).await?;
-    Ok(AdmittedRun(account))
-}
-
-impl AdmittedRun {
-    /// Debits `amount` microcents once, after the guest ran, even if the balance is already below
-    /// zero. The ledger clears the reservation in that charge.
-    pub async fn debit(self, amount: u128) -> Result<(), Error> {
-        let request = ChargeRequest {
-            account: self.0,
-            amount: Nat::from(amount),
-        };
-        call_ledger("charge_run", request).await.map(drop)
-    }
-
-    /// Drops the ledger reservation when the run will not be charged.
-    pub async fn release(self) -> Result<(), Error> {
-        release_run(self.0).await
-    }
-}
-
-async fn release_run(account: Principal) -> Result<(), Error> {
-    let ledger = ledger_id()?;
-    let response = Call::unbounded_wait(ledger, "release_run")
-        .with_arg(account)
-        .await
-        .map_err(|error| Error::BillingFailed(format!("the ledger call failed: {error}")))?;
-    let result: Result<(), LedgerError> = response
-        .candid()
-        .map_err(|error| Error::BillingFailed(format!("the ledger replied with an unexpected type: {error}")))?;
-    result.map_err(|error| Error::BillingFailed(format!("the ledger refused to release the run: {error:?}")))
-}
-
-async fn debit(account: Principal, amount: u128) -> Result<(), Error> {
     let request = ChargeRequest {
         account,
         amount: Nat::from(amount),
     };
     call_ledger("charge", request).await.map(drop)
+}
+
+/// Reads the balance again, immediately before the guest. A run starts only at [`MIN_RUN_BALANCE`]
+/// or above. A lower positive balance is [`Error::BalanceBelowRunMinimum`]. Zero and below are
+/// [`Error::BalanceBelowZero`]. Nothing is charged.
+pub async fn require_run_minimum(account: Principal) -> Result<(), Error> {
+    let balance = call_ledger("balance_of", account).await?;
+    if balance <= 0 {
+        return Err(Error::BalanceBelowZero(balance));
+    }
+    if balance < Int::from(MIN_RUN_BALANCE) {
+        return Err(Error::BalanceBelowRunMinimum(balance));
+    }
+    Ok(())
 }
 
 /// Calls a ledger method that answers with a balance.
@@ -98,7 +73,6 @@ async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
     match result {
         Ok(balance) => Ok(balance),
         Err(LedgerError::NoAccount) => Err(Error::NoCreditAccount),
-        Err(LedgerError::BalanceBelowZero(balance)) => Err(Error::BalanceBelowZero(balance)),
         Err(LedgerError::Unauthorized(reason)) => {
             Err(Error::BillingFailed(format!("the ledger refused teeVM: {reason}")))
         }
@@ -107,8 +81,7 @@ async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
             error @ (LedgerError::NotAccepted(_)
             | LedgerError::PaymentFailed(_)
             | LedgerError::NothingToClaim
-            | LedgerError::PurchaseTooSmall(_)
-            | LedgerError::RunAdmitted),
+            | LedgerError::PurchaseTooSmall(_)),
         ) => Err(Error::BillingFailed(format!("unexpected ledger error: {error:?}"))),
     }
 }

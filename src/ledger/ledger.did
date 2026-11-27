@@ -5,7 +5,7 @@ type GrantRequest = record {
 };
 type ChargeRequest = record {
   account : principal;
-  // Microcents, at most `i64::MAX`. The whole amount is taken, even if that leaves the balance
+  // Microcents, at most `i64::MAX`. The whole amount is taken, even when the balance is already
   // below zero.
   amount : nat;
 };
@@ -15,9 +15,6 @@ type Error = variant {
   InvalidArgument : text;
   // The ledger has no balance for this account.
   NoAccount;
-  // The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-  // the debt. `charge_run` still debits.
-  BalanceBelowZero : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
@@ -30,9 +27,6 @@ type Error = variant {
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
   // No deposit was credited or recorded, so they count toward a later claim.
   PurchaseTooSmall : nat;
-  // teeVM has admitted a run for this account and has not charged it yet. The claim did not
-  // debit and did not read the chain.
-  RunAdmitted;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
 // Where the ledger looks for payments. Left out, it takes none.
@@ -50,8 +44,6 @@ type EthereumPayments = record {
   usdt_contract : text;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
-// release_run. Only teeVM may release a run it reserved.
-type ReleaseRunResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
 type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
 // The caller's Ethereum deposit address.
@@ -91,34 +83,24 @@ type Withdrawal = record {
 };
 type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
 service : {
-  // Only the account itself, a controller, or teeVM may read a balance: a run's charge follows the
-  // fuel its guest burned, which can depend on its private input.
+  // Only the account itself, a controller, or teeVM may read a balance. A charge can depend on
+  // private work, so a public balance would leak it.
   balance_of : (principal) -> (BalanceResult) query;
-  // Checks and debits in one message, so concurrent charges for one account cannot all pass the
-  // check before any of them debits. Clears a run reservation for the account in that same message.
+  // Applies the amount in one message, even when the balance is already below zero. Only teeVM may.
   charge : (ChargeRequest) -> (BalanceResult);
-  // Debits a run admitted while the balance was above zero. Takes the whole amount even when the
-  // balance is already below zero, and clears a run reservation in that same message. Only teeVM may.
-  charge_run : (ChargeRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call
   // returns NotAccepted before any debit, for a new or existing account. An existing account pays
   // POINTLESS_CLAIM_FEE for a call that credits nothing, even when the balance is zero or negative.
   // A caller with no account is refused with NoAccount before any debit or outcall, and no account
-  // is created. A credit adds the fee back. An admitted run is refused with RunAdmitted before any
-  // debit or outcall. Anonymous callers are refused and not charged.
+  // is created. A credit adds the fee back. Anonymous callers are refused and not charged.
   claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
   payment_config : () -> (PaymentConfigResult) query;
-  // Drops a run reservation when the run will not be charged. Only teeVM may.
-  release_run : (principal) -> (ReleaseRunResult);
-  // Records that teeVM has admitted a run. The balance must be above zero. Until charge, charge_run,
-  // or release_run, a claim for this account does not debit. Only teeVM may.
-  reserve_run : (principal) -> (BalanceResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

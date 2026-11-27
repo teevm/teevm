@@ -617,7 +617,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         "a claim names at most 20 transactions"
     );
 
-    // Bought credits may be charged below zero once, like granted ones.
+    // A charge is applied in full, including again after the balance is below zero.
     let charge = |amount: u64| -> BalanceResult {
         ledger.call(
             ledger.teevm,
@@ -632,7 +632,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_before_charge)));
     let after_charge = alice_before_charge - 31 * DOLLAR as i64;
     assert_eq!(charge(31 * DOLLAR), Ok(Int::from(after_charge)));
-    assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(after_charge))));
+    assert_eq!(charge(1), Ok(Int::from(after_charge - 1)));
 }
 
 #[test]
