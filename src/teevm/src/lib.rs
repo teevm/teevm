@@ -30,7 +30,7 @@ use crate::{
     api::{
         DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
         PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
-        RunResult, SignatureAlgorithm,
+        RunResult, SignatureScheme,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
@@ -169,14 +169,11 @@ async fn deploy(request: DeployRequest) -> DeployResult {
         return Ok(response);
     }
     let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
-    for algorithm in SignatureAlgorithm::ALL {
-        if signing_keys.get(algorithm).is_some() {
+    for scheme in SignatureScheme::ALL {
+        if signing_keys.get(scheme).is_some() {
             continue;
         }
-        signing_keys.insert_if_absent(
-            algorithm,
-            derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?,
-        );
+        signing_keys.insert_if_absent(scheme, derive_sealed_signing_key(&decryption_key, &vk, scheme).await?);
     }
 
     let inserted = store::insert_module_if_absent(
@@ -188,9 +185,9 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     );
     // A module deployed before its keys existed keeps its Wasm. Fill only the empty slots.
     if !inserted {
-        for algorithm in SignatureAlgorithm::ALL {
-            if let Some(key) = signing_keys.get(algorithm).cloned() {
-                store::insert_signing_key_if_absent(&vk, algorithm, key);
+        for scheme in SignatureScheme::ALL {
+            if let Some(key) = signing_keys.get(scheme).cloned() {
+                store::insert_signing_key_if_absent(&vk, scheme, key);
             }
         }
     }
@@ -203,7 +200,7 @@ async fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
     let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let public_key = ByteBuf::from(require_signing_key(&stored, request.algorithm)?.public_key.clone());
+    let public_key = ByteBuf::from(require_signing_key(&stored, request.scheme)?.public_key.clone());
 
     billing::charge(caller, PRICES.public_key.into()).await?;
     Ok(public_key)
@@ -244,7 +241,7 @@ const CANDID_LEN_PREFIX: usize = 5;
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
-    // An algorithm this build does not define fails while the argument is decoded, before this
+    // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
     let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
@@ -255,13 +252,13 @@ async fn run(request: RunRequest) -> RunResult {
         .map(hex::decode)
         .transpose()
         .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
-    if let Some(algorithm) = repeated_algorithm(&request.algorithms) {
+    if let Some(scheme) = repeated_scheme(&request.schemes) {
         return Err(Error::InvalidArgument(format!(
-            "algorithm {} is repeated",
-            algorithm.path_segment()
+            "scheme {} is repeated",
+            scheme.path_segment()
         )));
     }
-    if !signatures_fit(&request.algorithms) {
+    if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
             "signatures do not fit in the response".to_string(),
         ));
@@ -269,7 +266,7 @@ async fn run(request: RunRequest) -> RunResult {
     let key = decryption_key().await?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let signing_keys = open_requested_keys(&key, &vk, &module.signing_keys, &request.algorithms)?;
+    let signing_keys = open_requested_keys(&key, &vk, &module.signing_keys, &request.schemes)?;
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
@@ -298,12 +295,12 @@ async fn run(request: RunRequest) -> RunResult {
         return Err(Error::PublicInputMismatch);
     }
 
-    // Sign after the debit, once per requested algorithm, in request order.
-    let signatures = signatures_in_request_order(&request.algorithms, |algorithm| {
-        let secret = signing_keys[algorithm_slot(algorithm)].as_ref().ok_or_else(|| {
-            Error::KeyDerivationFailed(format!("no {} signing key was opened", algorithm.path_segment()))
+    // Sign after the debit, once per requested scheme, in request order.
+    let signatures = signatures_in_request_order(&request.schemes, |scheme| {
+        let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
+            Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))
         })?;
-        signing::sign(algorithm, secret, &committed).map_err(Error::KeyDerivationFailed)
+        signing::sign(scheme, secret, &committed).map_err(Error::KeyDerivationFailed)
     })?;
 
     Ok(RunResponse {
@@ -312,37 +309,37 @@ async fn run(request: RunRequest) -> RunResult {
     })
 }
 
-/// One signature per requested algorithm, in request order. The caller has already rejected a repeat.
+/// One signature per requested scheme, in request order. The caller has already rejected a repeat.
 fn signatures_in_request_order(
-    algorithms: &[SignatureAlgorithm],
-    mut sign_algorithm: impl FnMut(SignatureAlgorithm) -> Result<Vec<u8>, Error>,
+    schemes: &[SignatureScheme],
+    mut sign_scheme: impl FnMut(SignatureScheme) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<ByteBuf>, Error> {
-    let mut signatures = Vec::with_capacity(algorithms.len());
-    for algorithm in algorithms.iter().copied() {
-        signatures.push(ByteBuf::from(sign_algorithm(algorithm)?));
+    let mut signatures = Vec::with_capacity(schemes.len());
+    for scheme in schemes.iter().copied() {
+        signatures.push(ByteBuf::from(sign_scheme(scheme)?));
     }
     Ok(signatures)
 }
 
-/// The first algorithm named more than once. An empty list and a list of distinct algorithms
+/// The first scheme named more than once. An empty list and a list of distinct schemes
 /// return `None`, so the guest can still run with no signatures.
-fn repeated_algorithm(algorithms: &[SignatureAlgorithm]) -> Option<SignatureAlgorithm> {
-    let mut seen = [false; SignatureAlgorithm::ALL.len()];
-    for algorithm in algorithms.iter().copied() {
-        let slot = algorithm_slot(algorithm);
+fn repeated_scheme(schemes: &[SignatureScheme]) -> Option<SignatureScheme> {
+    let mut seen = [false; SignatureScheme::ALL.len()];
+    for scheme in schemes.iter().copied() {
+        let slot = scheme_slot(scheme);
         if seen[slot] {
-            return Some(algorithm);
+            return Some(scheme);
         }
         seen[slot] = true;
     }
     None
 }
 
-/// Whether `algorithms` can be returned with a committed output of [`guest::STDOUT_LIMIT`] bytes.
-fn signatures_fit(algorithms: &[SignatureAlgorithm]) -> bool {
+/// Whether `schemes` can be returned with a committed output of [`guest::STDOUT_LIMIT`] bytes.
+fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
     let mut total = guest::STDOUT_LIMIT.saturating_add(RESPONSE_ENVELOPE);
-    for algorithm in algorithms {
-        total = total.saturating_add(signing::signature_len(*algorithm).saturating_add(CANDID_LEN_PREFIX));
+    for scheme in schemes {
+        total = total.saturating_add(signing::signature_len(*scheme).saturating_add(CANDID_LEN_PREFIX));
     }
     total = total.saturating_add(CANDID_LEN_PREFIX);
     total <= RESPONSE_LIMIT
@@ -354,24 +351,24 @@ fn open_requested_keys(
     key: &DecryptionKey,
     vk: &Vk,
     keys: &SigningKeys,
-    algorithms: &[SignatureAlgorithm],
-) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()], Error> {
-    let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()] = Default::default();
-    for algorithm in algorithms.iter().copied() {
-        let slot = algorithm_slot(algorithm);
+    schemes: &[SignatureScheme],
+) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()], Error> {
+    let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()] = Default::default();
+    for scheme in schemes.iter().copied() {
+        let slot = scheme_slot(scheme);
         if opened[slot].is_none() {
-            opened[slot] = Some(unseal_signing_key(key, vk, keys, algorithm)?);
+            opened[slot] = Some(unseal_signing_key(key, vk, keys, scheme)?);
         }
     }
     Ok(opened)
 }
 
-fn algorithm_slot(algorithm: SignatureAlgorithm) -> usize {
-    match algorithm {
-        SignatureAlgorithm::Ecdsa_Secp256k1 => 0,
-        SignatureAlgorithm::Schnorr_Secp256k1 => 1,
-        SignatureAlgorithm::Ed25519 => 2,
-        SignatureAlgorithm::Falcon_1024 => 3,
+fn scheme_slot(scheme: SignatureScheme) -> usize {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => 0,
+        SignatureScheme::Schnorr_Secp256k1 => 1,
+        SignatureScheme::Ed25519 => 2,
+        SignatureScheme::Falcon_1024 => 3,
     }
 }
 
@@ -379,32 +376,32 @@ fn unseal_signing_key(
     key: &DecryptionKey,
     vk: &Vk,
     keys: &SigningKeys,
-    algorithm: SignatureAlgorithm,
+    scheme: SignatureScheme,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let stored = require_signing_key(keys, algorithm)?;
-    let path = signing::derivation_path(vk, algorithm);
+    let stored = require_signing_key(keys, scheme)?;
+    let path = signing::derivation_path(vk, scheme);
     key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
         if signing_keys_pending() {
             Error::NotReady
         } else {
-            Error::KeyDerivationFailed(format!("stored {} key does not unseal", algorithm.path_segment()))
+            Error::KeyDerivationFailed(format!("stored {} key does not unseal", scheme.path_segment()))
         }
     })
 }
 
-fn missing_signing_key(algorithm: SignatureAlgorithm) -> Error {
-    Error::KeyDerivationFailed(format!("no {} signing key is stored", algorithm.path_segment()))
+fn missing_signing_key(scheme: SignatureScheme) -> Error {
+    Error::KeyDerivationFailed(format!("no {} signing key is stored", scheme.path_segment()))
 }
 
 fn signing_keys_pending() -> bool {
     SIGNING_KEYS_PENDING.with(Cell::get)
 }
 
-fn require_signing_key(keys: &SigningKeys, algorithm: SignatureAlgorithm) -> Result<&SealedSigningKey, Error> {
-    match keys.get(algorithm) {
+fn require_signing_key(keys: &SigningKeys, scheme: SignatureScheme) -> Result<&SealedSigningKey, Error> {
+    match keys.get(scheme) {
         Some(key) => Ok(key),
         None if signing_keys_pending() => Err(Error::NotReady),
-        None => Err(missing_signing_key(algorithm)),
+        None => Err(missing_signing_key(scheme)),
     }
 }
 
@@ -470,17 +467,17 @@ async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
 
     for vk in vks {
         if let Some(keys) = stored_signing_keys(&vk) {
-            for algorithm in SignatureAlgorithm::ALL {
-                let opens = keys.get(algorithm).is_some_and(|stored| {
+            for scheme in SignatureScheme::ALL {
+                let opens = keys.get(scheme).is_some_and(|stored| {
                     decryption_key
-                        .unseal(&signing::derivation_path(&vk, algorithm), &stored.sealed_secret)
+                        .unseal(&signing::derivation_path(&vk, scheme), &stored.sealed_secret)
                         .is_some()
                 });
                 if opens {
                     continue;
                 }
-                let sealed = derive_sealed_signing_key(&decryption_key, &vk, algorithm).await?;
-                store::insert_or_reseal_signing_key(&vk, algorithm, sealed);
+                let sealed = derive_sealed_signing_key(&decryption_key, &vk, scheme).await?;
+                store::insert_or_reseal_signing_key(&vk, scheme, sealed);
             }
         }
         store::set_backfill_cursor(Some(vk));
@@ -500,12 +497,12 @@ fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {
 
 fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
     let keys = stored_signing_keys(vk)?;
-    let public_keys = SignatureAlgorithm::ALL
+    let public_keys = SignatureScheme::ALL
         .into_iter()
-        .map(|algorithm| {
-            let stored = keys.get(algorithm)?;
+        .map(|scheme| {
+            let stored = keys.get(scheme)?;
             Some(PublicKey {
-                algorithm,
+                scheme,
                 public_key: ByteBuf::from(stored.public_key.clone()),
             })
         })
@@ -516,18 +513,18 @@ fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
     })
 }
 
-/// Derives the module's key for `algorithm` from its vetKey. The caller stores it.
+/// Derives the module's key for `scheme` from its vetKey. The caller stores it.
 async fn derive_sealed_signing_key(
     key: &DecryptionKey,
     vk: &Vk,
-    algorithm: SignatureAlgorithm,
+    scheme: SignatureScheme,
 ) -> Result<SealedSigningKey, Error> {
-    let path = signing::derivation_path(vk, algorithm);
+    let path = signing::derivation_path(vk, scheme);
     let key_name = store::config().vetkd_key_name;
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
-    let pair = signing::derive(algorithm, &signing::seed_from_vetkey(&vetkey));
+    let pair = signing::derive(scheme, &signing::seed_from_vetkey(&vetkey));
     Ok(SealedSigningKey {
         public_key: pair.public_key,
         sealed_secret: key.seal(&path, &pair.secret_key),
@@ -539,7 +536,7 @@ ic_cdk::export_candid!();
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Error, RunResponse, RunResult, SignatureAlgorithm};
+    use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
 
     #[test]
     fn module_hash_is_blake3() {
@@ -560,12 +557,12 @@ mod tests {
     }
 
     #[test]
-    fn run_takes_algorithms_and_returns_signatures() {
+    fn run_takes_schemes_and_returns_signatures() {
         let service = __export_service();
         let request = candid_type_body(&service, "RunRequest");
         let response = candid_type_body(&service, "RunResponse");
-        assert!(request.contains("algorithms : vec SignatureAlgorithm"), "{request}");
-        assert!(!request.contains("algorithm :"), "{request}");
+        assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
+        assert!(!request.contains("scheme :"), "{request}");
         assert!(response.contains("signatures : vec blob"), "{response}");
         assert!(response.contains("committed"), "{response}");
         assert!(!response.contains("public_key"), "{response}");
@@ -582,53 +579,53 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_algorithm_is_the_first_one_named_again() {
-        assert_eq!(super::repeated_algorithm(&[]), None);
-        assert_eq!(super::repeated_algorithm(&SignatureAlgorithm::ALL), None);
+    fn a_repeated_scheme_is_the_first_one_named_again() {
+        assert_eq!(super::repeated_scheme(&[]), None);
+        assert_eq!(super::repeated_scheme(&SignatureScheme::ALL), None);
         assert_eq!(
-            super::repeated_algorithm(&[
-                SignatureAlgorithm::Falcon_1024,
-                SignatureAlgorithm::Ed25519,
-                SignatureAlgorithm::Schnorr_Secp256k1,
-                SignatureAlgorithm::Ed25519,
+            super::repeated_scheme(&[
+                SignatureScheme::Falcon_1024,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Ed25519,
             ]),
-            Some(SignatureAlgorithm::Ed25519)
+            Some(SignatureScheme::Ed25519)
         );
     }
 
     #[test]
-    fn signatures_follow_the_requested_algorithms() {
+    fn signatures_follow_the_requested_schemes() {
         let seed = [0x5a; 32];
         let message = b"committed stdout";
-        let mut secrets: [Option<_>; SignatureAlgorithm::ALL.len()] = Default::default();
-        for algorithm in SignatureAlgorithm::ALL {
-            secrets[super::algorithm_slot(algorithm)] = Some(signing::derive(algorithm, &seed).secret_key);
+        let mut secrets: [Option<_>; SignatureScheme::ALL.len()] = Default::default();
+        for scheme in SignatureScheme::ALL {
+            secrets[super::scheme_slot(scheme)] = Some(signing::derive(scheme, &seed).secret_key);
         }
-        let algorithms = [
-            SignatureAlgorithm::Ed25519,
-            SignatureAlgorithm::Schnorr_Secp256k1,
-            SignatureAlgorithm::Ecdsa_Secp256k1,
-            SignatureAlgorithm::Falcon_1024,
+        let schemes = [
+            SignatureScheme::Ed25519,
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Falcon_1024,
         ];
-        let signatures = super::signatures_in_request_order(&algorithms, |algorithm| {
-            let secret = secrets[super::algorithm_slot(algorithm)].as_ref().unwrap();
-            signing::sign(algorithm, secret, message).map_err(Error::KeyDerivationFailed)
+        let signatures = super::signatures_in_request_order(&schemes, |scheme| {
+            let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
+            signing::sign(scheme, secret, message).map_err(Error::KeyDerivationFailed)
         })
         .unwrap();
-        assert_eq!(signatures.len(), algorithms.len());
-        for (algorithm, signature) in algorithms.into_iter().zip(&signatures) {
-            let secret = secrets[super::algorithm_slot(algorithm)].as_ref().unwrap();
-            let fresh = signing::sign(algorithm, secret, message).unwrap();
-            assert_eq!(signature.as_slice(), fresh.as_slice(), "{algorithm:?}");
+        assert_eq!(signatures.len(), schemes.len());
+        for (scheme, signature) in schemes.into_iter().zip(&signatures) {
+            let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
+            let fresh = signing::sign(scheme, secret, message).unwrap();
+            assert_eq!(signature.as_slice(), fresh.as_slice(), "{scheme:?}");
         }
     }
 
     #[test]
-    fn algorithm_slots_cover_every_algorithm_once() {
-        let mut seen = [false; SignatureAlgorithm::ALL.len()];
-        for algorithm in SignatureAlgorithm::ALL {
-            let slot = super::algorithm_slot(algorithm);
-            assert!(slot < seen.len() && !seen[slot], "{algorithm:?} slot {slot}");
+    fn scheme_slots_cover_every_scheme_once() {
+        let mut seen = [false; SignatureScheme::ALL.len()];
+        for scheme in SignatureScheme::ALL {
+            let slot = super::scheme_slot(scheme);
+            assert!(slot < seen.len() && !seen[slot], "{scheme:?} slot {slot}");
             seen[slot] = true;
         }
     }
@@ -638,37 +635,37 @@ mod tests {
         use candid::encode_one;
 
         assert!(super::signatures_fit(&[]));
-        assert!(super::signatures_fit(&SignatureAlgorithm::ALL));
+        assert!(super::signatures_fit(&SignatureScheme::ALL));
         assert!(super::signatures_fit(&[
-            SignatureAlgorithm::Ed25519,
-            SignatureAlgorithm::Ed25519
+            SignatureScheme::Ed25519,
+            SignatureScheme::Ed25519
         ]));
 
-        for algorithm in SignatureAlgorithm::ALL {
-            let count = largest_fitting(algorithm);
-            assert!(count >= 1, "{algorithm:?}");
-            let fitting = encode_one(sample_response(algorithm, count)).expect("encode");
+        for scheme in SignatureScheme::ALL {
+            let count = largest_fitting(scheme);
+            assert!(count >= 1, "{scheme:?}");
+            let fitting = encode_one(sample_response(scheme, count)).expect("encode");
             assert!(
                 fitting.len() <= super::RESPONSE_LIMIT,
-                "{algorithm:?} x {count} encoded to {} bytes",
+                "{scheme:?} x {count} encoded to {} bytes",
                 fitting.len()
             );
         }
-        assert!(largest_fitting(SignatureAlgorithm::Ed25519) > largest_fitting(SignatureAlgorithm::Falcon_1024));
+        assert!(largest_fitting(SignatureScheme::Ed25519) > largest_fitting(SignatureScheme::Falcon_1024));
         assert!(!super::signatures_fit(&vec![
-            SignatureAlgorithm::Falcon_1024;
+            SignatureScheme::Falcon_1024;
             largest_fitting(
-                SignatureAlgorithm::Falcon_1024
+                SignatureScheme::Falcon_1024
             ) + 1
         ]));
     }
 
-    fn largest_fitting(algorithm: SignatureAlgorithm) -> usize {
+    fn largest_fitting(scheme: SignatureScheme) -> usize {
         let mut low: usize = 0;
         let mut high: usize = 100_000;
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            if super::signatures_fit(&vec![algorithm; mid]) {
+            if super::signatures_fit(&vec![scheme; mid]) {
                 low = mid;
             } else {
                 high = mid - 1;
@@ -677,8 +674,8 @@ mod tests {
         low
     }
 
-    fn sample_response(algorithm: SignatureAlgorithm, count: usize) -> RunResult {
-        let signature = serde_bytes::ByteBuf::from(vec![0u8; signing::signature_len(algorithm)]);
+    fn sample_response(scheme: SignatureScheme, count: usize) -> RunResult {
+        let signature = serde_bytes::ByteBuf::from(vec![0u8; signing::signature_len(scheme)]);
         Ok(RunResponse {
             committed: serde_bytes::ByteBuf::from(vec![0u8; crate::guest::STDOUT_LIMIT]),
             signatures: vec![signature; count],

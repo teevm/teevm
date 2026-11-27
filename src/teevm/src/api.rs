@@ -13,7 +13,7 @@ pub struct InitArgs {
 /// The variant names are also the Candid labels.
 #[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SignatureAlgorithm {
+pub enum SignatureScheme {
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,
@@ -21,23 +21,23 @@ pub enum SignatureAlgorithm {
     Falcon_1024,
 }
 
-impl SignatureAlgorithm {
-    pub const ALL: [SignatureAlgorithm; 4] = [
-        SignatureAlgorithm::Ecdsa_Secp256k1,
-        SignatureAlgorithm::Schnorr_Secp256k1,
-        SignatureAlgorithm::Ed25519,
-        SignatureAlgorithm::Falcon_1024,
+impl SignatureScheme {
+    pub const ALL: [SignatureScheme; 4] = [
+        SignatureScheme::Ecdsa_Secp256k1,
+        SignatureScheme::Schnorr_Secp256k1,
+        SignatureScheme::Ed25519,
+        SignatureScheme::Falcon_1024,
     ];
 
-    /// The `<signing_algo>` segment of the key derivation path `v0/<wasm_hash>/<signing_algo>`:
+    /// The `<scheme>` segment of the key derivation path `v0/<wasm_hash>/<scheme>`:
     /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key and
     /// sealed secret, so changing it changes the module's keys.
     pub fn path_segment(self) -> &'static str {
         match self {
-            SignatureAlgorithm::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
-            SignatureAlgorithm::Schnorr_Secp256k1 => "schnorr-secp256k1",
-            SignatureAlgorithm::Ed25519 => "ed25519",
-            SignatureAlgorithm::Falcon_1024 => "falcon-1024",
+            SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
+            SignatureScheme::Schnorr_Secp256k1 => "schnorr-secp256k1",
+            SignatureScheme::Ed25519 => "ed25519",
+            SignatureScheme::Falcon_1024 => "falcon-1024",
         }
     }
 }
@@ -48,19 +48,19 @@ pub struct DeployRequest {
     pub wasm_module: ByteBuf,
 }
 
-/// One signature algorithm's public key for a deployed module.
+/// One signature scheme's public key for a deployed module.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKey {
-    pub algorithm: SignatureAlgorithm,
+    pub scheme: SignatureScheme,
     pub public_key: ByteBuf,
 }
 
-/// The module VK and a public key for every supported signature algorithm.
+/// The module VK and a public key for every supported signature scheme.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
     /// BLAKE3 of the Wasm bytes.
     pub vk: ByteBuf,
-    /// Public keys in [`SignatureAlgorithm::ALL`] order.
+    /// Public keys in [`SignatureScheme::ALL`] order.
     pub public_keys: Vec<PublicKey>,
 }
 
@@ -69,7 +69,7 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
-    pub algorithm: SignatureAlgorithm,
+    pub scheme: SignatureScheme,
 }
 
 pub type PublicKeyResult = Result<ByteBuf, Error>;
@@ -103,17 +103,17 @@ pub struct RunRequest {
     pub encrypted_input: ByteBuf,
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
-    /// Signature algorithms, in the order of the signatures to return. Empty runs the guest and
-    /// returns no signatures. Each algorithm may appear only once; a repeat is rejected before the
+    /// Signature schemes, in the order of the signatures to return. Empty runs the guest and
+    /// returns no signatures. Each scheme may appear only once; a repeat is rejected before the
     /// guest starts and is not charged.
-    pub algorithms: Vec<SignatureAlgorithm>,
+    pub schemes: Vec<SignatureScheme>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RunResponse {
     /// The guest's stdout.
     pub committed: ByteBuf,
-    /// One signature per requested algorithm, over `committed`, in request order.
+    /// One signature per requested scheme, over `committed`, in request order.
     pub signatures: Vec<ByteBuf>,
 }
 
@@ -197,14 +197,14 @@ mod tests {
 
     #[test]
     fn path_segment_is_the_variant_name_in_kebab_case() {
-        for algorithm in SignatureAlgorithm::ALL {
+        for scheme in SignatureScheme::ALL {
             assert_eq!(
-                algorithm.path_segment(),
-                format!("{algorithm:?}").to_lowercase().replace('_', "-")
+                scheme.path_segment(),
+                format!("{scheme:?}").to_lowercase().replace('_', "-")
             );
         }
         assert_eq!(
-            SignatureAlgorithm::ALL.map(SignatureAlgorithm::path_segment),
+            SignatureScheme::ALL.map(SignatureScheme::path_segment),
             ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
         );
     }

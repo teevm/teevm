@@ -11,8 +11,8 @@ that an output came from that module, without ever seeing the private input.
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
 1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
-   creates a signing key for every supported algorithm. The module's BLAKE3 hash is its **VK**.
-   Deploy returns the VK and each algorithm's public key. `public_key` returns one of those keys
+   creates a signing key for every supported scheme. The module's BLAKE3 hash is its **VK**.
+   Deploy returns the VK and each scheme's public key. `public_key` returns one of those keys
    again, and fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
@@ -27,9 +27,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | every clock | always 0; time never advances |
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
-   teeVM returns the committed output and one signature per algorithm you named, over that output,
-   in the same order. You can name several, or none. Each algorithm may appear only once, and an
-   empty list still runs the program and returns no signatures. A repeat, or an algorithm teeVM
+   teeVM returns the committed output and one signature per scheme you named, over that output,
+   in the same order. You can name several, or none. Each scheme may appear only once, and an
+   empty list still runs the program and returns no signatures. A repeat, or a scheme teeVM
    does not define, is rejected before the program starts, and that call is not charged. Verify
    each signature with the public key from deploy.
 
@@ -43,9 +43,9 @@ Every call is charged to your identity in USD credits. Anonymous calls are refus
 secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
 signature that proves knowledge of the preimage without revealing it.
 
-## Signature algorithms
+## Signature schemes
 
-| `SignatureAlgorithm` | Algorithm | Public key | Signature |
+| `SignatureScheme` | Scheme | Public key | Signature |
 | --- | --- | --- | --- |
 | `Ecdsa_Secp256k1` | ECDSA secp256k1 | 33 bytes | 64 bytes |
 | `Schnorr_Secp256k1` | Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |

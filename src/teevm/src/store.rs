@@ -9,7 +9,7 @@ use ic_stable_structures::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::api::SignatureAlgorithm;
+use crate::api::SignatureScheme;
 
 /// BLAKE3 hash of a deployed Wasm module.
 pub type Vk = [u8; 32];
@@ -45,28 +45,28 @@ pub struct SigningKeys {
 }
 
 impl SigningKeys {
-    pub fn get(&self, algorithm: SignatureAlgorithm) -> Option<&SealedSigningKey> {
-        match algorithm {
-            SignatureAlgorithm::Ecdsa_Secp256k1 => self.ecdsa_secp256k1.as_ref(),
-            SignatureAlgorithm::Schnorr_Secp256k1 => self.schnorr_secp256k1.as_ref(),
-            SignatureAlgorithm::Ed25519 => self.ed25519.as_ref(),
-            SignatureAlgorithm::Falcon_1024 => self.falcon_1024.as_ref(),
+    pub fn get(&self, scheme: SignatureScheme) -> Option<&SealedSigningKey> {
+        match scheme {
+            SignatureScheme::Ecdsa_Secp256k1 => self.ecdsa_secp256k1.as_ref(),
+            SignatureScheme::Schnorr_Secp256k1 => self.schnorr_secp256k1.as_ref(),
+            SignatureScheme::Ed25519 => self.ed25519.as_ref(),
+            SignatureScheme::Falcon_1024 => self.falcon_1024.as_ref(),
         }
     }
 
-    pub fn insert_if_absent(&mut self, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
-        let slot = self.slot_mut(algorithm);
+    pub fn insert_if_absent(&mut self, scheme: SignatureScheme, key: SealedSigningKey) {
+        let slot = self.slot_mut(scheme);
         if slot.is_none() {
             *slot = Some(key);
         }
     }
 
-    fn slot_mut(&mut self, algorithm: SignatureAlgorithm) -> &mut Option<SealedSigningKey> {
-        match algorithm {
-            SignatureAlgorithm::Ecdsa_Secp256k1 => &mut self.ecdsa_secp256k1,
-            SignatureAlgorithm::Schnorr_Secp256k1 => &mut self.schnorr_secp256k1,
-            SignatureAlgorithm::Ed25519 => &mut self.ed25519,
-            SignatureAlgorithm::Falcon_1024 => &mut self.falcon_1024,
+    fn slot_mut(&mut self, scheme: SignatureScheme) -> &mut Option<SealedSigningKey> {
+        match scheme {
+            SignatureScheme::Ecdsa_Secp256k1 => &mut self.ecdsa_secp256k1,
+            SignatureScheme::Schnorr_Secp256k1 => &mut self.schnorr_secp256k1,
+            SignatureScheme::Ed25519 => &mut self.ed25519,
+            SignatureScheme::Falcon_1024 => &mut self.falcon_1024,
         }
     }
 }
@@ -192,20 +192,20 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     })
 }
 
-/// Stores a signing key for `vk` unless one is already stored for `algorithm`.
-pub fn insert_signing_key_if_absent(vk: &Vk, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
-    write_signing_key(vk, algorithm, key, |_, _| false);
+/// Stores a signing key for `vk` unless one is already stored for `scheme`.
+pub fn insert_signing_key_if_absent(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
+    write_signing_key(vk, scheme, key, |_, _| false);
 }
 
 /// Stores a signing key for `vk` in an empty slot, or over a stored key with the same public key
 /// to reseal that key pair. A different key pair is never replaced.
-pub fn insert_or_reseal_signing_key(vk: &Vk, algorithm: SignatureAlgorithm, key: SealedSigningKey) {
-    write_signing_key(vk, algorithm, key, |stored, key| stored.public_key == key.public_key);
+pub fn insert_or_reseal_signing_key(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
+    write_signing_key(vk, scheme, key, |stored, key| stored.public_key == key.public_key);
 }
 
 fn write_signing_key(
     vk: &Vk,
-    algorithm: SignatureAlgorithm,
+    scheme: SignatureScheme,
     key: SealedSigningKey,
     replaces: impl FnOnce(&SealedSigningKey, &SealedSigningKey) -> bool,
 ) {
@@ -214,7 +214,7 @@ fn write_signing_key(
             return;
         };
         let slot = match &mut module {
-            DeployedModule::V0(module) => module.signing_keys.slot_mut(algorithm),
+            DeployedModule::V0(module) => module.signing_keys.slot_mut(scheme),
         };
         if slot.as_ref().is_none_or(|stored| replaces(stored, &key)) {
             *slot = Some(key);
@@ -322,8 +322,8 @@ mod tests {
             }),
         );
 
-        insert_signing_key_if_absent(&vk, SignatureAlgorithm::Ed25519, sealed(1));
-        insert_signing_key_if_absent(&vk, SignatureAlgorithm::Ed25519, sealed(2));
+        insert_signing_key_if_absent(&vk, SignatureScheme::Ed25519, sealed(1));
+        insert_signing_key_if_absent(&vk, SignatureScheme::Ed25519, sealed(2));
         insert_module_if_absent(
             vk,
             DeployedModule::V0(ModuleV0 {
@@ -356,11 +356,11 @@ mod tests {
             ..sealed(1)
         };
 
-        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, sealed(1));
+        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, sealed(1));
         assert_eq!(stored(), Some(sealed(1)));
-        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, resealed.clone());
+        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, resealed.clone());
         assert_eq!(stored(), Some(resealed.clone()));
-        insert_or_reseal_signing_key(&vk, SignatureAlgorithm::Ed25519, sealed(2));
+        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, sealed(2));
         assert_eq!(stored(), Some(resealed));
     }
 

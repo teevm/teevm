@@ -7,17 +7,17 @@ These notes record the decisions you cannot read off the code. For the overall s
 
 vetKD gives a canister a deterministic secret (a "vetKey") per `(canister, context, input)`. It
 does not produce ECDSA, BIP-340, Ed25519, or Falcon keys. teeVM uses the smallest construction
-that works for all four algorithms: take vetKey material, then derive the algorithm's key pair from
+that works for all four schemes: take vetKey material, then derive the scheme's key pair from
 it.
 
 | Key | vetKD context | vetKD input | vetKey → 32 bytes |
 | --- | --- | --- | --- |
 | Canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
-| Signing seed per module and algorithm | `teevm:signing-key` | `v0/<VK hex>/<algorithm>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
+| Signing seed per module and scheme | `teevm:signing-key` | `v0/<VK hex>/<scheme>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
 
-`<algorithm>` is the `SignatureAlgorithm` variant name in lowercase, with `-` for `_`:
+`<scheme>` is the `SignatureScheme` variant name in lowercase, with `-` for `_`:
 
-| `SignatureAlgorithm` | `<algorithm>` |
+| `SignatureScheme` | `<scheme>` |
 | --- | --- |
 | `Ecdsa_Secp256k1` | `ecdsa-secp256k1` |
 | `Schnorr_Secp256k1` | `schnorr-secp256k1` |
@@ -25,14 +25,14 @@ it.
 | `Falcon_1024` | `falcon-1024` |
 
 The path is bound into the key and into its sealed secret, so renaming a variant changes that
-algorithm's keys for every module.
+scheme's keys for every module.
 
 Each 32-byte signing seed becomes a key pair:
 
 - **ECDSA and Schnorr (BIP-340):** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
   or at least the group order (probability about 2⁻¹²⁸), it is rehashed as
   BLAKE3-KDF(`"teevm/v0/secp256k1-scalar"`, scalar) until valid. BLAKE3-KDF(context, key material)
-  is BLAKE3's `derive_key` mode. The two algorithms use different paths, so they get different
+  is BLAKE3's `derive_key` mode. The two schemes use different paths, so they get different
   scalars.
 - **Ed25519:** the seed is the RFC 8032 secret key.
 - **Falcon-1024:** fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
@@ -44,7 +44,7 @@ teeVM is confidential only if the subnet's TEEs are.**
 
 ICP's threshold signing APIs could sign ECDSA, BIP-340, and Ed25519 without the canister ever
 holding a secret. They cannot sign Falcon, though, and the spec asks for one construction across
-all four algorithms. Switching an algorithm to threshold signing later would change its public
+all four schemes. Switching a scheme to threshold signing later would change its public
 keys.
 
 ### When keys are fetched
@@ -55,11 +55,11 @@ itself. A call that arrives while a fetch is in flight gets `NotReady` and shoul
 fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
 zeroized on drop.
 
-`deploy` derives a signing key for every algorithm before it returns. Two concurrent deploys of a
+`deploy` derives a signing key for every scheme before it returns. Two concurrent deploys of a
 new module may both derive those keys. Derivation is deterministic, so they get the same keys, and
 the first write wins. `run` signs with the stored key and does not derive one.
 
-An older canister stored a slot only when `run` first asked for that algorithm, so a module can
+An older canister stored a slot only when `run` first asked for that scheme, so a module can
 upgrade with empty slots. `post_upgrade` schedules a timer that reads one module at a time,
 derives any missing keys, records that module's VK in stable memory, and then schedules the next
 module. A stored key is left unchanged. If a fetch fails, the next attempt waits, doubling from
@@ -83,7 +83,7 @@ A ciphertext therefore opens only in a run for the same VK and nonce. The wire f
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
 deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
 nonce reuse. Binding to the path stops a stored key from being moved to another module or
-algorithm. Earlier canisters derived the at-rest key with HKDF-SHA256. After an upgrade from one,
+scheme. Earlier canisters derived the at-rest key with HKDF-SHA256. After an upgrade from one,
 the upgrade timer re-derives every stored key that no longer unseals from vetKD and reseals it,
 which costs one vetKD call per stored key. The key pair stays the same, and a slot never takes a
 different public key. Until then, `run` returns `NotReady` for that key.
@@ -94,7 +94,7 @@ Every replica must return identical bytes. Signing therefore never draws fresh r
 `getrandom` backend is wired to always fail, so accidental use of OS randomness is an error and
 cannot silently diverge.
 
-| Algorithm | What is signed | Encoding |
+| Scheme | What is signed | Encoding |
 | --- | --- | --- |
 | `Ecdsa_Secp256k1` | SHA-256(stdout), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
 | `Schnorr_Secp256k1` (BIP-340) | stdout (any length), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
@@ -131,7 +131,7 @@ The linker defines all 46 functions, so any accepted module also links.
 - **stdin:** the private input.
 - **stdout:** collected as the committed output, up to 1 MiB, which leaves room under the 2 MiB
   response limit for the signatures returned with it. Larger output fails with `OutputTooLarge`.
-  A list of algorithms whose signatures cannot sit beside that full stdout is `InvalidArgument`
+  A list of schemes whose signatures cannot sit beside that full stdout is `InvalidArgument`
   and does not start the guest.
 - **stderr:** accepted and discarded.
 - **Clocks:** all four preview 1 clocks (realtime, monotonic, process CPU time, and thread CPU
@@ -280,7 +280,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
-| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, a repeated algorithm, an unknown algorithm, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested algorithm |
+| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -515,10 +515,10 @@ does.
   `icp deploy` without `--subnet` selects an application subnet on its own.
 - **vetKD key types.** vetKD emits only BLS12-381 vetKeys. The ECDSA, BIP-340, Ed25519, and
   Falcon keys are derived from them in the canister, as described above. ICP's threshold
-  ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four algorithms.
+  ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four schemes.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
 on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
-algorithm when a module is first deployed or when an upgrade fills a slot that was empty.
+scheme when a module is first deployed or when an upgrade fills a slot that was empty.
 - **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
   standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
   reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
@@ -553,16 +553,15 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   being refused, overlapping prepares that each read a positive balance and are all charged,
   overlapping paid calls from one caller that are all charged, two overlapping runs from $5 that
   are both charged below zero, a one-microcent balance that does not start a run, a run that needs
-  $5 before the guest, a
-  zero balance that does not start a call, free failures before the charge, an invalid module
-  charged the deploy fee once and not stored, charged guest failures after the run, prices that stay
-  the compiled constants across an upgrade, with no method that changes them, calls that do nothing
-  when the ledger cannot charge, and a run whose debit fails returning no result. The other tests
-  cover deploy returning a public key per algorithm, `public_key` for a stored module and for a
-  missing one, `prepare` before deploy, runs with all four algorithms where public input matches
-  stdout and each signature verifies with the key from deploy, one run that signs several algorithms
-  and a run that signs none, a repeated algorithm rejected before the guest starts and not charged,
-  an unknown algorithm rejected before the guest starts, mismatch and decryption failures,
+  $5 before the guest, a zero balance that does not start a call, free failures before the charge,
+  an invalid module charged the deploy fee once and not stored, charged guest failures after the
+  run, prices that stay the compiled constants across an upgrade, with no method that changes them,
+  calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
+  result. The other tests cover deploy returning a public key per scheme, `public_key` for a stored
+  module and for a missing one, `prepare` before deploy, runs with all four schemes where public
+  input matches stdout and each signature verifies with the key from deploy, one run that signs
+  several schemes and a run that signs none, a repeated scheme rejected before the guest starts and
+  not charged, an unknown scheme rejected before the guest starts, mismatch and decryption failures,
   per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
   keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
