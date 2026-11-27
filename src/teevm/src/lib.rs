@@ -263,15 +263,20 @@ async fn run(request: RunRequest) -> RunResult {
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
     let admitted = billing::admit_run(caller).await?;
-    let ran = guest::run(
+    let ran = match guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
         },
-    )
-    .map_err(Error::InvalidModule)?;
+    ) {
+        Ok(ran) => ran,
+        Err(error) => {
+            admitted.release().await?;
+            return Err(Error::InvalidModule(error));
+        }
+    };
     admitted.debit(PRICES.run(ran.fuel_used)).await?;
     let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,

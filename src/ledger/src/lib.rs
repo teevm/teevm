@@ -20,15 +20,17 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig, PaymentConfigResult,
-    PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
+    PaymentConfigResult, PurchaseResult, ReleaseRunResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest,
+    WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
 // Memories 1 and 2 belong to `payments`. Memory 3 held scan cursors in an earlier build, so it stays
-// unused.
+// unused. Memory 4 is run reservations; 8719e40 did not use it, so an upgrade finds it empty.
+const ADMITTED_RUNS_MEMORY: MemoryId = MemoryId::new(4);
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,9 +61,36 @@ thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
 
-    /// An account exists once it has received a grant or bought credits, and is never removed.
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
+
+    /// Accounts whose run teeVM has admitted and not yet charged. A new memory id, so an upgrade
+    /// from 8719e40, which has no reservations, starts this map empty.
+    static ADMITTED_RUNS: RefCell<StableBTreeMap<Principal, AdmittedRun, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(ADMITTED_RUNS_MEMORY)));
+}
+
+/// Marker stored for an admitted run. The key is the account.
+#[derive(Clone, Copy, Debug)]
+struct AdmittedRun;
+
+impl Storable for AdmittedRun {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(vec![0])
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn from_bytes(_bytes: Cow<[u8]>) -> Self {
+        AdmittedRun
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 1,
+        is_fixed_size: true,
+    };
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -83,7 +112,8 @@ fn grant(request: GrantRequest) -> BalanceResult {
 }
 
 /// Checks and debits in one message, so concurrent charges for one account cannot all pass the
-/// check before any of them debits.
+/// check before any of them debits. Clears a run reservation for the account in that same message,
+/// so a claim cannot debit between this charge's check and its debit.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     if Some(ic_cdk::api::msg_caller()) != charger() {
@@ -91,7 +121,48 @@ fn charge(request: ChargeRequest) -> BalanceResult {
             "only the canister named by {TEEVM_ID_VAR} can charge"
         )));
     }
-    debit(request.account, amount(request.amount)?)
+    let debited = amount(request.amount)?;
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.remove(&request.account);
+    });
+    debit(request.account, debited)
+}
+
+/// Records that teeVM has admitted a run for `account`. The balance must be above zero. Until
+/// `charge` or `release_run`, a claim for this account does not debit and does not read the chain.
+#[update]
+fn reserve_run(account: Principal) -> BalanceResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can reserve a run"
+        )));
+    }
+    let balance = stored_balance(account).ok_or(Error::NoAccount)?;
+    if balance <= 0 {
+        return Err(Error::BalanceBelowZero(balance));
+    }
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.insert(account, AdmittedRun);
+    });
+    Ok(balance)
+}
+
+/// Drops a run reservation when the run will not be charged.
+#[update]
+fn release_run(account: Principal) -> ReleaseRunResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can release a run"
+        )));
+    }
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.remove(&account);
+    });
+    Ok(())
+}
+
+pub(crate) fn run_is_admitted(account: Principal) -> bool {
+    ADMITTED_RUNS.with_borrow(|runs| runs.contains_key(&account))
 }
 
 /// Only the account itself, a controller, and teeVM may read a balance. A run's charge follows the
@@ -137,7 +208,12 @@ async fn deposit_address() -> DepositAddressResult {
 
 /// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
 /// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once.
+/// credited once. If Ethereum payments are not configured, the call returns `NotAccepted` before
+/// any debit, for a new or existing account. An existing account pays `POINTLESS_CLAIM_FEE` for a
+/// call that credits nothing, even when the balance is zero or negative. A caller with no account
+/// is refused with `NoAccount` before any debit or outcall, and no account is created. A credit
+/// adds the fee back. An admitted run is refused with `RunAdmitted` before any debit or outcall.
+/// Anonymous callers are refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -195,6 +271,42 @@ fn credit(account: Principal, amount: i64) -> BalanceResult {
     let next = credited_balance(account, amount)?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
     Ok(Int::from(next))
+}
+
+const CLAIM_FEE: i64 = {
+    assert!(POINTLESS_CLAIM_FEE <= i64::MAX as u64);
+    POINTLESS_CLAIM_FEE as i64
+};
+
+pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
+    if account == Principal::anonymous() {
+        return Err(Error::Unauthorized(
+            "buying credits needs an authenticated caller".to_string(),
+        ));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        let next = balance.checked_sub(CLAIM_FEE).ok_or_else(|| {
+            Error::InvalidArgument("the pointless-claim fee would not fit in a 64-bit balance".to_string())
+        })?;
+        balances.insert(account, Balance(next));
+        Ok(())
+    })
+}
+
+pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        let next = balance
+            .checked_add(amount)
+            .and_then(|sum| sum.checked_add(CLAIM_FEE))
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
 }
 
 /// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
@@ -299,5 +411,65 @@ mod tests {
         credit(carol, 1).unwrap();
         debit(carol, 1).unwrap();
         assert_eq!(debit(carol, i64::MAX), Ok(int(-i64::MAX)));
+    }
+
+    #[test]
+    fn a_pointless_claim_fee_does_not_open_an_account_and_can_repeat() {
+        let dave = account(4);
+        assert_eq!(POINTLESS_CLAIM_FEE, 25_000_000);
+        assert_eq!(stored_balance(dave), None);
+        assert_eq!(charge_pointless_claim(dave), Err(Error::NoAccount));
+        assert_eq!(stored_balance(dave), None);
+
+        assert_eq!(
+            charge_pointless_claim(Principal::anonymous()),
+            Err(Error::Unauthorized(
+                "buying credits needs an authenticated caller".to_string()
+            ))
+        );
+        assert_eq!(stored_balance(Principal::anonymous()), None);
+
+        assert_eq!(credit(dave, CLAIM_FEE), Ok(int(CLAIM_FEE)));
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(stored_balance(dave), Some(int(0)));
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(stored_balance(dave), Some(int(-CLAIM_FEE)), "a zero balance pays");
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(
+            stored_balance(dave),
+            Some(int(-2 * CLAIM_FEE)),
+            "a negative balance pays again"
+        );
+    }
+
+    #[test]
+    fn a_pointless_claim_fee_that_does_not_fit_changes_nothing() {
+        let eve = account(5);
+        BALANCES.with_borrow_mut(|balances| balances.insert(eve, Balance(i64::MIN)));
+        assert!(matches!(charge_pointless_claim(eve), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(eve), Some(int(i64::MIN)));
+    }
+
+    #[test]
+    fn a_credit_refunds_the_pointless_claim_fee_in_one_write() {
+        let frank = account(6);
+        credit(frank, CLAIM_FEE).unwrap();
+        charge_pointless_claim(frank).unwrap();
+        charge_pointless_claim(frank).unwrap();
+        assert_eq!(credit_and_refund_claim_fee(frank, 40), Ok(int(40)));
+        assert_eq!(stored_balance(frank), Some(int(40)));
+
+        charge_pointless_claim(frank).unwrap();
+        BALANCES.with_borrow_mut(|balances| balances.insert(frank, Balance(i64::MAX - 10)));
+        assert!(matches!(
+            credit_and_refund_claim_fee(frank, i64::MAX - 20),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            stored_balance(frank),
+            Some(int(i64::MAX - 10)),
+            "overflow leaves the fee"
+        );
+        assert_eq!(credit_and_refund_claim_fee(account(7), 1), Err(Error::NoAccount));
     }
 }

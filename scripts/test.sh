@@ -29,6 +29,28 @@ if [[ ! -f "$legacy_wasm" || "$(cat "$legacy_stamp" 2>/dev/null || true)" != "$l
     trap - EXIT
 fi
 
+# The ledger at 8719e40, so an upgrade test can install that build, write an account and an empty
+# payment config, and then upgrade to this one.
+ledger_base_rev=8719e404df1b66de72976938e0f80080abdf6e35
+ledger_base_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_8719e40.wasm"
+ledger_base_stamp="target/teevm-ledger-8719e40.rev"
+if [[ ! -f "$ledger_base_wasm" || "$(cat "$ledger_base_stamp" 2>/dev/null || true)" != "$ledger_base_rev" ]]; then
+    ledger_base_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-base.XXXXXX")
+    cleanup_ledger_base() {
+        git worktree remove --force "$ledger_base_root/src" 2>/dev/null || true
+        rm -rf "$ledger_base_root"
+    }
+    trap cleanup_ledger_base EXIT
+    git worktree add --detach "$ledger_base_root/src" "$ledger_base_rev"
+    cargo build --release --locked --manifest-path "$ledger_base_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_base_root/target"
+    mkdir -p "$(dirname "$ledger_base_wasm")"
+    cp "$ledger_base_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_base_wasm"
+    printf '%s\n' "$ledger_base_rev" > "$ledger_base_stamp"
+    cleanup_ledger_base
+    trap - EXIT
+fi
+export TEEVM_LEDGER_BASE_WASM="$PWD/$ledger_base_wasm"
+
 # An anvil Ethereum devnet for the credit purchase tests. Set ANVIL_BIN to use your own build.
 foundry_version=1.10.0
 case "$(uname -s)-$(uname -m)" in

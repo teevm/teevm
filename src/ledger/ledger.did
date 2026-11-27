@@ -13,10 +13,10 @@ type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;
   InvalidArgument : text;
-  // The account has never received credits.
+  // The ledger has no balance for this account.
   NoAccount;
-  // The balance, in microcents, is below zero. The account cannot be charged until new credits
-  // cover the debt.
+  // The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
+  // the debt.
   BalanceBelowZero : int;
   // The ledger takes no payments yet: Ethereum payments are not configured.
   NotAccepted : text;
@@ -24,11 +24,15 @@ type Error = variant {
   // could not be signed or sent.
   PaymentFailed : text;
   // None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-  // or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
+  // or USDT to the caller's deposit address that was not credited before. No deposit was
+  // recorded.
   NothingToClaim;
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
-  // Nothing was credited or recorded, so they count toward a later claim.
+  // No deposit was credited or recorded, so they count toward a later claim.
   PurchaseTooSmall : nat;
+  // teeVM has admitted a run for this account and has not charged it yet. The claim did not
+  // debit and did not read the chain.
+  RunAdmitted;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
 // Where the ledger looks for payments. Left out, it takes none.
@@ -46,6 +50,8 @@ type EthereumPayments = record {
   usdt_contract : text;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
+// release_run. Only teeVM may release a run it reserved.
+type ReleaseRunResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
 type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
 // The caller's Ethereum deposit address.
@@ -89,17 +95,27 @@ service : {
   // fuel its guest burned, which can depend on its private input.
   balance_of : (principal) -> (BalanceResult) query;
   // Checks and debits in one message, so concurrent charges for one account cannot all pass the
-  // check before any of them debits.
+  // check before any of them debits. Clears a run reservation for the account in that same message.
   charge : (ChargeRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
-  // purchase. Each transfer is credited once.
+  // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call
+  // returns NotAccepted before any debit, for a new or existing account. An existing account pays
+  // POINTLESS_CLAIM_FEE for a call that credits nothing, even when the balance is zero or negative.
+  // A caller with no account is refused with NoAccount before any debit or outcall, and no account
+  // is created. A credit adds the fee back. An admitted run is refused with RunAdmitted before any
+  // debit or outcall. Anonymous callers are refused and not charged.
   claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
   payment_config : () -> (PaymentConfigResult) query;
+  // Drops a run reservation when the run will not be charged. Only teeVM may.
+  release_run : (principal) -> (ReleaseRunResult);
+  // Records that teeVM has admitted a run. The balance must be above zero. Until charge or
+  // release_run, a claim for this account does not debit. Only teeVM may.
+  reserve_run : (principal) -> (BalanceResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

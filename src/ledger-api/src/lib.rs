@@ -11,6 +11,10 @@ pub const CENT: u64 = DOLLAR / 100;
 pub const MICRODOLLAR: u64 = DOLLAR / 1_000_000;
 /// The least one claim may credit.
 pub const MINIMUM_PURCHASE: u64 = 10 * DOLLAR;
+/// Flat fee for one `claim_deposits` that credits nothing.
+pub const POINTLESS_CLAIM_FEE: u64 = 25 * CENT;
+
+const _: () = assert!(POINTLESS_CLAIM_FEE == 25_000_000 && POINTLESS_CLAIM_FEE == DOLLAR / 4);
 
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
 /// `PUBLIC_CANISTER_ID:<name>` in every canister for every canister in `icp.yaml`.
@@ -38,10 +42,10 @@ pub enum Error {
     /// The caller may not call this method.
     Unauthorized(String),
     InvalidArgument(String),
-    /// The account has never received credits.
+    /// The ledger has no balance for this account.
     NoAccount,
-    /// The balance, in microcents, is below zero. The account cannot be charged until new credits
-    /// cover the debt.
+    /// The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
+    /// the debt.
     BalanceBelowZero(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
@@ -49,11 +53,15 @@ pub enum Error {
     /// could not be signed or sent.
     PaymentFailed(String),
     /// None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-    /// or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
+    /// or USDT to the caller's deposit address that was not credited before. No deposit was
+    /// recorded.
     NothingToClaim,
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
-    /// Nothing was credited or recorded, so they count toward a later claim.
+    /// No deposit was credited or recorded, so they count toward a later claim.
     PurchaseTooSmall(Nat),
+    /// teeVM has admitted a run for this account and has not charged it yet. The claim did not
+    /// debit and did not read the chain.
+    RunAdmitted,
 }
 
 /// The account's balance in microcents after the operation.
@@ -80,6 +88,9 @@ pub struct EthereumPayments {
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
+
+/// `release_run` returns this. Only teeVM may release a run it reserved.
+pub type ReleaseRunResult = Result<(), Error>;
 
 /// `payment_config` returns this. Only a controller receives `Ok`. The URL inside may contain an
 /// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.

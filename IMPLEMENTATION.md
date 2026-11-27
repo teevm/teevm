@@ -213,8 +213,8 @@ not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
 MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's fuel can cost a part of a
 microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
-a [purchase](#buying-credits). Only a controller of the ledger can grant, any positive amount to any
-principal except the anonymous one.
+a [purchase](#buying-credits), or once a pointless claim debits it. Only a controller of the ledger
+can grant, any positive amount to any principal except the anonymous one.
 
 **Prices.** They are compile-time constants (`api::PRICES`), not stored state, so no call can
 change them and only a new build does. Anyone can read them with the `prices` query:
@@ -225,6 +225,12 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | `prepare` | $0.01 |
 | `public_key` | $0.01 |
 | `run` | $0.10 plus $0.01 per million units of fuel the guest burns |
+
+A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
+That constant lives in the ledger API crate. It is a compile-time constant for the same reason
+`api::PRICES` is: no call can change it, and only a new build does. It is not a field of the
+`prices` query. That query is what teeVM charges, and teeVM still requires a balance above zero
+before it does work. A flat fee does not need `set_prices`, so that method stays absent.
 
 **Run fuel.** Every run gets `GUEST_FUEL`, 300 million units of fuel; callers declare no limit. A
 run costs `run_base + ceil(fuel_used × run_per_mega_fuel / 1,000,000)` microcents, where `fuel_used`
@@ -237,9 +243,11 @@ always burns the same fuel. A compile-time assertion checks that a run that burn
 at most `i64::MAX` microcents, so the ledger can take every run's charge.
 
 **When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`,
-which checks the balance and debits it in the same message. The ledger refuses the charge if the
+which checks the balance and debits it in the same message. The ledger refuses `charge` if the
 caller has no account or a balance below zero. Otherwise it subtracts the whole price, even if that
-leaves the balance below zero.
+leaves the balance below zero. A pointless claim is the exception: it may debit a balance that is
+zero or already negative, and it may open the account to do so. teeVM's paid calls do not use that
+path. They still require a balance above zero.
 
 A run's price is known only after the guest ran, so after the opening balance read it reads the
 balance once more, while the caller's other paid calls are refused, and stops if it is no longer
@@ -306,7 +314,8 @@ the same call. A run's guest has already run when teeVM debits it. If that debit
 
 Any authenticated principal can buy credits for itself with USDC or USDT on Ethereum. A controller
 of the ledger configures the chain with `set_payment_config`. Until then every purchase is refused
-with `NotAccepted`. There is no price oracle and no rate table: one base unit of either token is
+with `NotAccepted`, before any fee debit and before any outcall, and the balance is not changed.
+There is no price oracle and no rate table: one base unit of either token is
 one microdollar, so it is credited as exactly 100 microcents, with nothing rounded.
 
 The buyer sends USDC or USDT to its address from `deposit_address`, as often as it likes, then calls
@@ -317,7 +326,7 @@ microcents). A smaller sum is refused with `PurchaseTooSmall` and nothing is rec
 transactions can be named again in a later claim. A transaction that is not mined, failed, is not
 finalized yet, or sent nothing new to the address adds nothing; a claim to which no transaction adds
 anything, including one with an empty list, returns `NothingToClaim`. A malformed hash, or more than
-20 distinct ones, is refused with `InvalidArgument` before anything is read. The tokens stay at the
+20 distinct ones, is refused with `InvalidArgument` before the chain is read. The tokens stay at the
 deposit address.
 
 **Deposit addresses.** Each principal gets one Ethereum address from the ledger canister's
@@ -329,7 +338,7 @@ because a claim only credits transfers to the caller's own address.
 hash and log index, in stable memory. A claim reads the chain first. Then, in one message with no
 await, it skips recorded logs, credits the rest, and records them, so concurrent claims cannot
 credit a deposit twice, and a hash named twice counts once. If the credit fails, for example because
-the sum is below the minimum or the balance would not fit in an `i64`, nothing is recorded. A claim
+the sum is below the minimum or the balance would not fit in an `i64`, no deposit is recorded. A claim
 that started under a payment config that has since changed is refused before it credits anything.
 
 **Reading Ethereum.** The ledger reads the chain itself, with JSON-RPC over HTTPS outcalls to the
@@ -385,11 +394,82 @@ An anonymous query is refused. A controller's query returns the stored URL:
 icp canister call -e production --query ledger payment_config '()'
 ```
 
-**Claims cost the ledger cycles.** A claim is free for the caller, but the ledger pays for
-`ecdsa_public_key`, two HTTPS outcalls, and one `eth_getTransactionReceipt` outcall per named
-transaction, so a claim names at most 20. A receipt larger than an outcall reply may be, 1,000,000
-bytes, fails the claim; the caller can leave that transaction out. Anyone can make the ledger spend
-these cycles. Rate limits or a claim fee are follow-up work.
+**A pointless claim costs $0.25.** The ledger still pays for `ecdsa_public_key`, two HTTPS outcalls,
+and one `eth_getTransactionReceipt` outcall per named transaction, so a claim names at most 20. A
+worst-case claim makes about 23 HTTPS outcalls, about 129 billion cycles, about $0.18. The fee is
+$0.25. A receipt larger than an outcall reply may be, 1,000,000 bytes, fails the claim; the caller
+can leave that transaction out.
+
+A claim is pointless when it credits nothing. The fee stays for every authenticated result except
+one overflow, and it is not charged to the anonymous principal:
+
+| Result | The claim credited nothing because |
+| --- | --- |
+| `InvalidArgument` | a hash is malformed, the claim names more than 20 distinct transactions, or a quantity, credit, or the balance after a credit does not fit in 64 bits |
+| `NothingToClaim` | the list is empty, or no named transaction adds a finalized successful USDC or USDT transfer to the caller's own deposit address that was not credited before. That includes an already-claimed log, the wrong recipient, the wrong token, ETH, a failed or not-yet-finalized transaction, a removed log, and a hash the endpoint does not know |
+| `PurchaseTooSmall` | the new deposits are worth less than $10. No deposit is credited or recorded, so a later claim can name them again, and this attempt still costs the fee |
+| `PaymentFailed` | an outcall or the deposit-key derivation failed, the RPC chain id does not match, or the payment config changed during the claim |
+
+`Unauthorized` is only the anonymous principal. Nothing is debited and no account is created.
+`NotAccepted` is Ethereum payments left unset (`ethereum` null). It is returned before any debit,
+for a new principal and for an existing account. The balance is unchanged, no account is created,
+and there is no `ecdsa_public_key` call and no HTTPS outcall.
+A caller with no account is refused with `NoAccount` before any debit and before any outcall. No
+account is created. A first deposit does not open one. The fee applies only to an account that
+already exists.
+`RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
+the same way, with no debit and no outcall, so the fee cannot land between that reservation and
+the run's charge.
+`InvalidArgument` is also returned, with the balance unchanged and with no outcall, when subtracting
+the fee itself would overflow `i64`. That balance is already within one fee of `i64::MIN`.
+
+The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
+or below still pays, and goes further negative, once the account exists. teeVM's `charge` still
+refuses a balance that is already below zero. `paying_caller` still requires a balance above zero
+for teeVM's paid calls.
+
+teeVM admits a run with `reserve_run` after its local guard is set. That call refuses a balance
+that is not above zero and records the account in the same message. `charge` clears the record in
+the same message as the debit, so a claim cannot debit between the check and the debit. If the
+guest fails before the debit, teeVM calls `release_run`. The record is a `StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no
+reservations starts it empty and the older memories still decode. A reservation survives a ledger
+upgrade. After the run has been charged, a claim fee may drive the balance negative.
+
+If any named transaction is credited, the call is not pointless, including when other hashes in the
+same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
+from the balance increase. A later claim of a hash that was already credited is a new call. If that
+call credits nothing, it pays the fee.
+
+The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. The order is:
+
+1. Anonymous callers return `Unauthorized`. There is no stable write.
+2. If Ethereum payments are not configured, return `NotAccepted`. There is no debit, no account
+   insert, and no outcall. The balance is unchanged for every caller.
+3. An admitted run returns `RunAdmitted`. There is no debit and no outcall.
+4. A caller with no account returns `NoAccount`. There is no debit, no insert, and no outcall.
+5. Debit `POINTLESS_CLAIM_FEE` from the existing account, including when the list is empty or the
+   balance is zero or negative. If the debit does not fit in an `i64`, return `InvalidArgument`
+   and stop. No outcall has been made.
+6. An empty list, a malformed hash, or more than 20 distinct hashes returns that error. The fee
+   already debited stays.
+7. Derive the deposit address and make the HTTPS outcalls. Any error returns here and the fee
+   stays. A trap after step 5 has committed the debit, so an outcall cannot run and then skip the fee.
+8. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
+   or `InvalidArgument`. A refusal records no deposit. The fee stays.
+9. When something is credited, add the credit and add the fee back in the same balance write, then
+   record the deposits. `Purchase.credited` is not reduced by the fee. A trap in this step rolls
+   the credit and the refund back together and leaves the debit from step 5.
+
+The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
+snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
+balance before this call, and with no concurrent change, a successful claim changes the balance by
+exactly `Purchase.credited`.
+
+The fee is not its own stable record. It is a debit of the existing `i64` balance. Memory 0 stays
+the balance map, memory 1 the payment config, and memory 2 the credited deposits, the same layout
+as `8719e40`. An empty payment config and existing accounts decode unchanged. Upgrading
+`thdmq-qqaaa-aaaay-aae4a-cai` with `./scripts/deploy.sh ledger` is that upgrade. It is not a
+reinstall, and the subnet pin is unchanged.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
 deposit address to empty, the token, an amount in base units, the receiving Ethereum address,
@@ -495,30 +575,47 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   fuel before the instruction limit. Those tests print about how many instructions the run used. An
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
-- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, and the minimum
-  purchase as unit tests, and on PocketIC that only a controller may grant, who may charge, who may
-  read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
+- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, the minimum
+  purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
+  negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow
+  `i64` changes nothing. On PocketIC they check that only a controller may grant, who may charge,
+  who may read a balance, and that balances survive an upgrade. An upgrade test installs the
+  `8719e40` ledger, grants an account, leaves the payment config empty, upgrades to this build, and
+  reads both back. With payments still unset, a claim returns `NotAccepted` and does not debit.
+  With payments configured, a caller with no account gets `NoAccount` before any outcall, including
+  for a well-formed hash, and no account is created. An empty claim from a zero balance and from a
+  negative balance each cost the fee, while teeVM's `charge` still refuses the negative balance. A
+  one-microcent account with a reserved run keeps that balance through an empty claim, including
+  after a ledger upgrade, the following run charge succeeds, and only then does a claim fee drive
+  the balance further negative. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller
   `payment_config` calls return `Unauthorized` and that the error does not contain the API key,
   that a controller still receives the stored URL, and that a rejected outcall whose replica
   message quotes the request URL, and the canister logs, come back without the key. The outcall
-  uses the stored URL.
+  uses the stored URL. That rejected outcall still leaves the pointless-claim fee, and the balance
+  is already debited when the first HTTPS outcall is waiting.
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet
   transactions, so the ledger reads real receipts and logs, but the token contracts are mocks that
   only emit `Transfer` logs and hold no balances. The purchase test claims an empty list and a
-  malformed hash, refuses a $6 claim, then credits it together with a later USDT deposit in one
-  claim. That claim also names ETH, an unknown token, a transfer to another caller's address, an
-  unfinalized transaction, a hash that was never sent, and a repeated hash, none of which adds
-  credit. It checks that credited transfers are not credited again, that the unfinalized one is
+  malformed hash, each of which costs the fee, refuses a $6 claim and keeps another fee, then
+  credits that sum together with a later USDT deposit in one claim. That claim also names ETH, an
+  unknown token, a transfer to another caller's address, an unfinalized transaction, a hash that
+  was never sent, and a repeated hash, none of which adds credit. Because something was credited,
+  that call's fee is returned and the credit is not reduced by it. It checks that a repeated claim
+  of those transfers costs the fee, that the unfinalized one is
   credited once finalized, that the other caller can claim its own deposit, that a claim names at
   most 20 transactions, and that bought credits may be charged below zero once. A test with a
   contract that sends USDC twice in one transaction checks that both transfers are credited, and
-  neither twice. Another test configures the wrong USDC contract, claims nothing, and then claims
-  the same transaction after the controller corrects the config. The withdrawal test has a
+  neither twice. The balance is already minus the fee while the first HTTPS outcall waits, and the
+  final balance is the full credit. A later claim of the same transaction keeps the fee. A claim
+  that mixes a new deposit with a hash that adds nothing returns the fee and does not take it out
+  of the credit. Another test configures the wrong USDC contract, claims nothing and keeps the fee,
+  and then claims the same transaction after the controller corrects the config, so the balance is
+  the credit minus that earlier fee. The withdrawal test has a
   controller withdraw USDC and then USDT from a deposit address funded with ETH, and checks on anvil
   that both are mined EIP-1559 transactions from that address, with nonces 0 and 1, emitting the
   expected `Transfer`. It retries the first withdrawal with its nonce and checks that it fails and

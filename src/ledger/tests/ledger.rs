@@ -6,10 +6,15 @@
 
 mod common;
 
-use candid::{Int, Nat, Principal, encode_args};
-use common::{ledger_wasm, principal};
+use std::time::{Duration, Instant};
+
+use candid::{Int, Nat, Principal, decode_one, encode_args};
+use common::{ledger_base_wasm, ledger_wasm, principal};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid_as, update_candid_as};
-use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, ChargeRequest, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
+    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+};
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Unauthorized(_)))
@@ -24,6 +29,10 @@ struct Ledger {
 impl Ledger {
     /// Installs the ledger. `teevm` stands in for the teeVM canister: its calls may charge.
     fn install(teevm: Option<Principal>) -> Self {
+        Self::install_wasm(teevm, ledger_wasm())
+    }
+
+    fn install_wasm(teevm: Option<Principal>, wasm: Vec<u8>) -> Self {
         let pic = PocketIc::new();
         let controller = principal(0xC0);
         let settings = CanisterSettings {
@@ -36,7 +45,7 @@ impl Ledger {
             ..CanisterSettings::default()
         };
         let id = pic.create_canister_with_settings(Some(controller), Some(settings));
-        pic.install_canister(id, ledger_wasm(), encode_args(()).unwrap(), Some(controller));
+        pic.install_canister(id, wasm, encode_args(()).unwrap(), Some(controller));
         Self { pic, id, controller }
     }
 
@@ -73,6 +82,54 @@ impl Ledger {
             Err(Error::NoAccount) => None,
             Err(error) => panic!("a controller reads every balance: {error:?}"),
         }
+    }
+
+    fn claim(&self, sender: Principal, tx_hashes: Vec<String>) -> PurchaseResult {
+        update_candid_as::<_, (PurchaseResult,)>(&self.pic, self.id, sender, "claim_deposits", (tx_hashes,))
+            .unwrap()
+            .0
+    }
+
+    /// The claim's result. Fails if the call makes an HTTPS outcall.
+    fn claim_seeing_no_outcall(&self, sender: Principal, tx_hashes: Vec<String>) -> PurchaseResult {
+        let message = self
+            .pic
+            .submit_call(self.id, sender, "claim_deposits", encode_args((tx_hashes,)).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let requests = self.pic.get_canister_http();
+            assert!(requests.is_empty(), "the claim made an HTTPS outcall");
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return decode_one(&reply.expect("claim_deposits trapped")).unwrap();
+            }
+            assert!(Instant::now() < deadline, "claim_deposits did not finish");
+            self.pic.tick();
+        }
+    }
+
+    fn config(&self) -> PaymentConfig {
+        let config =
+            query_candid_as::<_, (PaymentConfigResult,)>(&self.pic, self.id, self.controller, "payment_config", ())
+                .unwrap()
+                .0;
+        config.expect("a controller reads the payment config")
+    }
+}
+
+fn fee() -> i64 {
+    i64::try_from(POINTLESS_CLAIM_FEE).unwrap()
+}
+
+fn ethereum_config() -> PaymentConfig {
+    PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://example.com".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        }),
     }
 }
 
@@ -158,6 +215,160 @@ fn balances_survive_upgrade() {
         ledger.charge(teevm, alice, 1),
         Err(Error::BalanceBelowZero(Int::from(-2 * DOLLAR as i64)))
     );
+}
+
+#[test]
+fn an_upgrade_from_8719e40_decodes_accounts_and_an_empty_payment_config() {
+    let alice = principal(3);
+    let ledger = Ledger::install_wasm(Some(principal(0x7E)), ledger_base_wasm());
+    assert_eq!(ledger.grant(ledger.controller, alice, DOLLAR), Ok(Int::from(DOLLAR)));
+    assert_eq!(ledger.config(), PaymentConfig::default());
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(ledger.config().ethereum, None, "no payment config was stored");
+    assert!(matches!(ledger.claim(alice, Vec::new()), Err(Error::NotAccepted(_))));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(DOLLAR)),
+        "payments off do not debit"
+    );
+}
+
+#[test]
+fn a_pointless_claim_charges_zero_and_negative_balances() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+
+    assert_eq!(ledger.balance(alice), None);
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NoAccount));
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, vec![hash]),
+        Err(Error::NoAccount),
+        "a caller with no account is refused before any outcall"
+    );
+    assert_eq!(ledger.balance(alice), None);
+    assert!(matches!(
+        ledger.claim(Principal::anonymous(), Vec::new()),
+        Err(Error::Unauthorized(_))
+    ));
+    assert_eq!(ledger.balance(Principal::anonymous()), None);
+
+    let bob = principal(4);
+    assert_eq!(
+        ledger.grant(ledger.controller, bob, POINTLESS_CLAIM_FEE),
+        Ok(Int::from(POINTLESS_CLAIM_FEE))
+    );
+    assert_eq!(ledger.charge(teevm, bob, POINTLESS_CLAIM_FEE), Ok(Int::from(0)));
+    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(ledger.balance(bob), Some(Int::from(-fee())), "a zero balance pays");
+    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.balance(bob),
+        Some(Int::from(-2 * fee())),
+        "a negative balance pays again"
+    );
+    assert_eq!(
+        ledger.charge(teevm, bob, 1),
+        Err(Error::BalanceBelowZero(Int::from(-2 * fee()))),
+        "teeVM still refuses a balance that is not positive"
+    );
+}
+
+#[test]
+fn an_admitted_run_is_charged_after_an_empty_claim() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    assert_eq!(ledger.grant(ledger.controller, alice, 1), Ok(Int::from(1)));
+
+    let reserved: BalanceResult =
+        update_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, teevm, "reserve_run", (alice,))
+            .unwrap()
+            .0;
+    assert_eq!(reserved, Ok(Int::from(1)));
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::RunAdmitted));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(1)),
+        "the fee does not land while the run is admitted"
+    );
+
+    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(-99 - fee())),
+        "after the run is charged, claim fees may drive the balance further negative"
+    );
+}
+
+#[test]
+fn an_admitted_run_survives_an_upgrade() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    assert_eq!(ledger.grant(ledger.controller, alice, 1), Ok(Int::from(1)));
+    let reserved: BalanceResult =
+        update_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, teevm, "reserve_run", (alice,))
+            .unwrap()
+            .0;
+    assert_eq!(reserved, Ok(Int::from(1)));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::RunAdmitted));
+    assert_eq!(ledger.balance(alice), Some(Int::from(1)));
+    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
 }
 
 #[test]
