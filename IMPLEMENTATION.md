@@ -130,7 +130,9 @@ The linker defines all 46 functions, so any accepted module also links.
 - **Environment:** always empty.
 - **stdin:** the private input.
 - **stdout:** collected as the committed output, up to 1 MiB, which leaves room under the 2 MiB
-  response limit. Larger output fails with `OutputTooLarge`.
+  response limit for the signatures returned with it. Larger output fails with `OutputTooLarge`.
+  A list of algorithms whose signatures cannot sit beside that full stdout is `InvalidArgument`
+  and does not start the guest.
 - **stderr:** accepted and discarded.
 - **Clocks:** all four preview 1 clocks (realtime, monotonic, process CPU time, and thread CPU
   time) read 0 and never advance, and `clock_res_get` reports 1 ns. The guest never sees
@@ -280,7 +282,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
-| `run` | anonymous caller, balance not above zero, bad arguments, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and the signature |
+| `run` | anonymous caller, balance not above zero, bad arguments, an unknown algorithm, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested algorithm |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -305,7 +307,7 @@ only controllers can change them. If either one is missing or wrong, paid calls 
 always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
 the same call. A run's guest has already run when teeVM debits it. If that debit fails, teeVM returns
-`BillingFailed` instead of the output and signature, so a run that was not charged returns nothing.
+`BillingFailed` instead of the output and signatures, so a run that was not charged returns nothing.
 
 ## Buying credits
 
@@ -566,10 +568,11 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   the compiled constants across an upgrade, with no method that changes them, calls that do nothing
   when the ledger cannot charge, and a run whose debit fails returning no result. The other tests
   cover deploy returning a public key per algorithm, `public_key` for a stored module and for a
-  missing one, `prepare` before
-  deploy, runs with all four algorithms where public input matches stdout and the signature verifies
-  with the key from deploy, mismatch and decryption failures, per-module keys, guest clocks that
-  read 0 while IC time moves, and upgrades that keep modules, keys, and encryption keys.
+  missing one, `prepare` before deploy, runs with all four algorithms where public input matches
+  stdout and each signature verifies with the key from deploy, one run that signs several algorithms
+  including a repeat and a run that signs none, an unknown algorithm rejected before the guest
+  starts, mismatch and decryption failures, per-module keys, guest clocks that read 0 while IC time
+  moves, and upgrades that keep modules, keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
   fuel before the instruction limit. Those tests print about how many instructions the run used. An
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored
