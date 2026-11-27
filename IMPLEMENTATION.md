@@ -282,7 +282,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
-| `run` | anonymous caller, balance not above zero, bad arguments, an unknown algorithm, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested algorithm |
+| `run` | anonymous caller, balance not above zero, bad arguments, a repeated algorithm, an unknown algorithm, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested algorithm |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -570,9 +570,10 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   cover deploy returning a public key per algorithm, `public_key` for a stored module and for a
   missing one, `prepare` before deploy, runs with all four algorithms where public input matches
   stdout and each signature verifies with the key from deploy, one run that signs several algorithms
-  including a repeat and a run that signs none, an unknown algorithm rejected before the guest
-  starts, mismatch and decryption failures, per-module keys, guest clocks that read 0 while IC time
-  moves, and upgrades that keep modules, keys, and encryption keys.
+  and a run that signs none, a repeated algorithm rejected before the guest starts and not charged,
+  an unknown algorithm rejected before the guest starts, mismatch and decryption failures,
+  per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
+  keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
   fuel before the instruction limit. Those tests print about how many instructions the run used. An
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored

@@ -28,10 +28,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
    teeVM returns the committed output and one signature per algorithm you named, over that output,
-   in the same order. You can name several, the same one twice, or none. An empty list still runs
-   the program and returns no signatures. An algorithm teeVM does not define is rejected before the
-   program starts, and that call is not charged. Verify each signature with the public key from
-   deploy.
+   in the same order. You can name several, or none. Each algorithm may appear only once, and an
+   empty list still runs the program and returns no signatures. A repeat, or an algorithm teeVM
+   does not define, is rejected before the program starts, and that call is not charged. Verify
+   each signature with the public key from deploy.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
