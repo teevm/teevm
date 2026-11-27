@@ -1095,8 +1095,8 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [34; 32];
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureAlgorithm::Ed25519);
-    let granted = u64::try_from(2 * full_run() + cents(1) - 1).unwrap();
-    teevm.grant(alice, granted).unwrap();
+    let price = 2 * full_run() + cents(1);
+    teevm.grant(alice, u64::try_from(price - 1).unwrap()).unwrap();
     teevm.grant(bob, DOLLAR).unwrap();
 
     let submit = |sender, method: &str, arg: Vec<u8>| teevm.pic.submit_call(teevm.id, sender, method, arg).unwrap();
