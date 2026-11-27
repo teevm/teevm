@@ -346,16 +346,26 @@ less often than the latest block, so replicas rarely see different ones. The led
 endpoint: a dishonest RPC provider could report payments that never happened. ETH and other tokens
 sent to a deposit address are not credited.
 
-**The RPC URL.** `rpc_url` is the endpoint the ledger calls, and it may contain an API key, as Alchemy
-URLs do in the path. A controller stores that full URL with `set_payment_config`, in stable memory,
-as before. `payment_config` returns it only to a controller. Anonymous callers and every other
-caller get `Unauthorized`, and that error does not include the URL. Outcall errors name the host
-and drop the rest of the URL, including when a replica reject message quotes it. The ledger does
-not print the URL, so logs and trap messages do not contain the key. An empty config is unchanged:
-the mainnet ledger was created with no payment config, and this upgrade does not read or write one
-and does not change the stable layout. It must not be a reinstall.
+**The RPC API key.** `rpc_url` stored by `set_payment_config` is the base URL only, for example
+`https://eth-mainnet.g.alchemy.com/v2`. The key is the canister environment variable
+`ETH_RPC_API_KEY`. The ledger appends it as one path segment inside the HTTPS outcall and nowhere
+else. `payment_config` is a public query and returns that base URL to every caller, including a
+controller and the anonymous principal. The key is not in the response. Outcall errors name the
+host and drop the rest of the URL, including when a replica reject message quotes the request. The
+ledger does not print the URL, so logs and trap messages do not contain the key. `set_payment_config`
+refuses a `rpc_url` that contains the key, and the refusal does not echo it. An unset or empty
+variable means the outcall uses `rpc_url` as stored. A value that is not a single URL path segment
+fails with a fixed error that does not include the value.
 
-`.icp/cache/` is gitignored. `.icp/data/` is not: it holds the mainnet canister IDs.
+The variable is a canister setting, not stable memory. This upgrade does not change the stable
+layout and does not read or write a payment config. The mainnet ledger was created with no payment
+config; an upgrade of that canister does not need one to be present, and it must not be a reinstall.
+
+Production reads the key from a gitignored file. In `icp.yaml`, the `production` environment sets
+the ledger's `ETH_RPC_API_KEY` from `./.secrets/eth-rpc-api-key`, relative to the repo root. `icp`
+trims surrounding whitespace and reads the file when it loads the project. A missing or unreadable
+file fails the command before anything is deployed, so a deploy cannot clear the variable. `.secrets/` is gitignored. `.icp/cache/` is gitignored. `.icp/data/` is not: it holds the
+mainnet canister IDs.
 
 The deployed canisters, both on `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, are
 recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json):
@@ -369,17 +379,31 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
-Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
+To set `ETH_RPC_API_KEY` on the already-deployed ledger `thdmq-qqaaa-aaaay-aae4a-cai` and upgrade it,
+from the repo root:
 
 ```bash
+mkdir -p .secrets
+umask 077
+printf '%s' "$ETH_RPC_API_KEY" > .secrets/eth-rpc-api-key
 ./scripts/deploy.sh ledger
 ```
 
-That upgrades `thdmq-qqaaa-aaaay-aae4a-cai`. It does not reinstall. Do not pass `--mode reinstall`.
-`set_payment_config` then stores `rpc_url` as the provider gives it, for example
-`https://eth-mainnet.g.alchemy.com/v2/<key>`.
+`./scripts/deploy.sh ledger` upgrades that canister and sets `ETH_RPC_API_KEY` from the file. It
+does not reinstall. Do not pass `--mode reinstall`. Then `set_payment_config` with `rpc_url` set to
+the base URL only, for example `https://eth-mainnet.g.alchemy.com/v2`.
 
-An anonymous query is refused. A controller's query returns the stored URL:
+The same variable can be added without a deploy, which also leaves stable memory alone:
+
+```bash
+icp canister settings update ledger -e production --add-environment-variable ETH_RPC_API_KEY="$ETH_RPC_API_KEY"
+```
+
+The next `./scripts/deploy.sh` writes environment variables from the manifest, so the file has to
+exist or the command fails before it changes the canister. With the file, the deploy sets the same
+key.
+
+An anonymous query returns the base URL and not the key:
 
 ```bash
 icp canister call -e production --query ledger payment_config '()'
@@ -463,9 +487,9 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   callback of its debit.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken
-  at $1.00, and the Ethereum RPC endpoint is trusted. `payment_config` returns its URL, which may
-  contain an API key, only to a controller; other callers are refused. Modules, once deployed, are
-  stored for good.
+  at $1.00, and the Ethereum RPC endpoint is trusted. Its API key is the `ETH_RPC_API_KEY` canister
+  environment variable. `rpc_url` is the base URL, and `payment_config` returns that to every caller.
+  Modules, once deployed, are stored for good.
 - **Fixed vetKD key name.** It cannot change after install.
 
 ## Tests
@@ -500,11 +524,11 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   read a balance, and that balances survive an upgrade. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
-  for the same key. A purchase test checks that anonymous and other non-controller
-  `payment_config` calls return `Unauthorized` and that the error does not contain the API key,
-  that a controller still receives the stored URL, and that a rejected outcall whose replica
-  message quotes the request URL, and the canister logs, come back without the key. The outcall
-  uses the stored URL.
+  for the same key. A purchase test checks that an anonymous `payment_config`, and a controller's,
+  contain the base URL and not `ETH_RPC_API_KEY`, that `set_payment_config` refuses a URL that
+  contains the key, and that a rejected outcall whose replica message quotes the request URL, and
+  the canister logs, come back without the key. The outcall URL the test harness observes does
+  carry the key.
 - **Purchase tests** run the ledger on PocketIC against a local `anvil` Ethereum devnet. Nothing
   touches mainnet or a public testnet, and no real funds exist anywhere in them. The test answers
   the ledger's HTTPS outcalls by forwarding them to anvil. USDC and USDT transfers are real devnet

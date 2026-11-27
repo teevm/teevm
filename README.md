@@ -113,10 +113,11 @@ created. A canister that already exists stays on its subnet. The script keeps th
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an
 application subnet on its own. Local `icp deploy` targets the local network.
 
-The ledger's Ethereum RPC URL may contain an API key. `payment_config` returns that URL only to a
-controller. Anonymous callers and everyone else get `Unauthorized`. Outcall errors name the host.
-The deployed ledger is upgraded with `./scripts/deploy.sh ledger`, which keeps stable memory. Do
-not reinstall. The steps are in [IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "The RPC URL".
+The ledger's Ethereum API key is `ETH_RPC_API_KEY`, read from the gitignored file
+`.secrets/eth-rpc-api-key` (see `icp.yaml`). `rpc_url` is the base URL. `payment_config` is public
+and returns that base URL, with no key, to every caller. `./scripts/deploy.sh ledger` upgrades the
+deployed ledger `thdmq-qqaaa-aaaay-aae4a-cai` and sets the variable. Do not reinstall. The steps are
+in [IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "The RPC API key".
 
 `icp deploy` tells each canister the other's ID. The interfaces are in
 [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did).

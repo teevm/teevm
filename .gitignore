@@ -1,3 +1,5 @@
 /target
 # Local icp-cli cache. Mainnet canister IDs in .icp/data/ are tracked.
 .icp/cache/
+# Ethereum RPC API key for the production ledger. icp.yaml reads it; never commit it.
+.secrets/

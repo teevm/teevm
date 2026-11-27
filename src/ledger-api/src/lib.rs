@@ -17,6 +17,9 @@ pub const MINIMUM_PURCHASE: u64 = 10 * DOLLAR;
 pub const LEDGER_ID_VAR: &str = "PUBLIC_CANISTER_ID:ledger";
 /// Canister environment variable holding the teeVM canister's ID, the only caller allowed to charge.
 pub const TEEVM_ID_VAR: &str = "PUBLIC_CANISTER_ID:teevm";
+/// Canister environment variable holding the Ethereum JSON-RPC API key. [`EthereumPayments::rpc_url`]
+/// is only the base URL. The ledger appends this key for the HTTPS outcall and never returns it.
+pub const ETH_RPC_API_KEY_VAR: &str = "ETH_RPC_API_KEY";
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GrantRequest {
@@ -68,8 +71,8 @@ pub struct PaymentConfig {
 /// USDC and USDT on an Ethereum chain.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EthereumPayments {
-    /// JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
-    /// an API key. Only a controller can read it back from `payment_config`.
+    /// JSON-RPC base URL, with no API key. The ledger appends [`ETH_RPC_API_KEY_VAR`] for the
+    /// HTTPS outcall. It trusts what this endpoint reports about the chain.
     pub rpc_url: String,
     pub chain_id: u64,
     /// Threshold ECDSA key that controls the deposit addresses.
@@ -80,10 +83,6 @@ pub struct EthereumPayments {
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
-
-/// `payment_config` returns this. Only a controller receives `Ok`. The URL inside may contain an
-/// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.
-pub type PaymentConfigResult = Result<PaymentConfig, Error>;
 
 /// The caller's Ethereum deposit address.
 pub type DepositAddressResult = Result<String, Error>;
