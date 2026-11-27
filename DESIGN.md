@@ -104,24 +104,23 @@ client encrypt its input before the module lands.
 **run(VK, nonce, encrypted input, public input?, algorithms) → output, signatures.**
 
 `algorithms` is a list. The signatures in the result follow it: one signature per entry, over the
-same stdout. An empty list is valid. The guest still runs, and the result has no signatures. Naming
-the same algorithm twice produces two signatures under that key, in the order requested.
+same stdout. An empty list is valid. The guest still runs, and the result has no signatures. Each
+algorithm may appear only once.
 
 1. An algorithm this build does not define fails while the request is decoded, before the guest
-   starts, and the caller is not charged. A list whose signatures cannot sit beside a full stdout
-   under the 2 MiB response limit is `InvalidArgument`, and it is not charged either. Otherwise load
-   the module and open each requested signing key. A missing or unreadable key returns `NotReady` or
-   `KeyDerivationFailed` and does not start the guest. Then decrypt the private input with the key
-   pair for (VK, nonce).
+   starts, and the caller is not charged. A repeated algorithm is `InvalidArgument` before the
+   guest starts, and the caller is not charged. A list whose signatures cannot sit beside a full
+   stdout under the 2 MiB response limit is `InvalidArgument`, and it is not charged either.
+   Otherwise load the module and open each requested signing key. A missing or unreadable key
+   returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
+   private input with the key pair for (VK, nonce).
 2. Check again, under the lock, that the balance is still above zero. Run `_start` with 300
    million units of fuel, the private input on stdin, and the public input (still hex) as the only
    argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
    non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
    stands. If the ledger does not take the charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Sign stdout once for each distinct algorithm, then copy that signature into every request
-   entry that named it. Return the output and the signatures in request order. A repeated entry
-   has the same bytes as signing that algorithm on its own.
+4. Sign stdout for each requested algorithm, in that order. Return the output and the signatures.
 
 ## Storage
 
