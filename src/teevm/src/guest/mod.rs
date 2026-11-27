@@ -10,7 +10,7 @@ use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, S
 /// the guest. Every run gets all of it.
 pub const GUEST_FUEL: u64 = 300_000_000;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-/// Leaves room for the signature and public key under the 2 MiB IC response limit.
+/// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
 
 /// How a guest that started ended.

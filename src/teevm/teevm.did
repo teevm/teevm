@@ -59,7 +59,9 @@ type PublicKeyResult = variant { Ok : blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
-  algorithm : SignatureAlgorithm;
+  // Signature algorithms, in the order of the signatures to return. Empty runs the guest and
+  // returns no signatures. A repeated algorithm returns that same signature again.
+  algorithms : vec SignatureAlgorithm;
   // Hex-encoded; passed to the guest as its only argument and must equal its stdout.
   public_input : opt text;
   nonce : blob;
@@ -78,7 +80,8 @@ type Prices = record {
   run_per_mega_fuel : nat64;
 };
 type RunResponse = record {
-  signature : blob;
+  // One signature per requested algorithm, over `committed`, in request order.
+  signatures : vec blob;
   // The guest's stdout.
   committed : blob;
 };

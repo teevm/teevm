@@ -103,14 +103,17 @@ pub struct RunRequest {
     pub encrypted_input: ByteBuf,
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
-    pub algorithm: SignatureAlgorithm,
+    /// Signature algorithms, in the order of the signatures to return. Empty runs the guest and
+    /// returns no signatures. A repeated algorithm returns that same signature again.
+    pub algorithms: Vec<SignatureAlgorithm>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RunResponse {
     /// The guest's stdout.
     pub committed: ByteBuf,
-    pub signature: ByteBuf,
+    /// One signature per requested algorithm, over `committed`, in request order.
+    pub signatures: Vec<ByteBuf>,
 }
 
 pub type RunResult = Result<RunResponse, Error>;

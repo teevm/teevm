@@ -91,6 +91,14 @@ fn secp256k1_scalar(seed: &[u8; 32]) -> NonZeroScalar {
     }
 }
 
+/// The length, in bytes, of a signature [`sign`] returns for `algorithm`.
+pub const fn signature_len(algorithm: SignatureAlgorithm) -> usize {
+    match algorithm {
+        SignatureAlgorithm::Ecdsa_Secp256k1 | SignatureAlgorithm::Schnorr_Secp256k1 | SignatureAlgorithm::Ed25519 => 64,
+        SignatureAlgorithm::Falcon_1024 => 1280,
+    }
+}
+
 /// Signs `message` with a secret key produced by [`derive`].
 ///
 /// ECDSA signs SHA-256(message) (RFC 6979 nonces, low-S, 64-byte `r || s`); BIP-340 and Ed25519
@@ -292,5 +300,8 @@ mod tests {
         assert_eq!(sizes(SignatureAlgorithm::Schnorr_Secp256k1), (32, 64));
         assert_eq!(sizes(SignatureAlgorithm::Ed25519), (32, 64));
         assert_eq!(sizes(SignatureAlgorithm::Falcon_1024), (1793, 1280));
+        for algorithm in SignatureAlgorithm::ALL {
+            assert_eq!(sizes(algorithm).1, signature_len(algorithm), "{algorithm:?}");
+        }
     }
 }
