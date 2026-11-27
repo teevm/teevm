@@ -13,9 +13,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
    creates a signing key for every supported scheme. The module's BLAKE3 hash is its **VK**.
    Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
-   in the order you name. You can name several, or none. An empty list returns no keys. Each
-   scheme may appear only once. A repeat, or a scheme teeVM does not define, is rejected before
-   any key is read, and that call is not charged. The call fails if that module is not deployed.
+   in the order you name. Name at least one scheme. You can name several. An empty list is
+   rejected before any key is read, and that call is not charged. Each scheme may appear only
+   once. A repeat, or a scheme teeVM does not define, is rejected the same way. The call fails
+   if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early.
@@ -30,10 +31,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 
    If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
    teeVM returns the committed output and one signature per scheme you named, over that output,
-   in the same order. You can name several, or none. Each scheme may appear only once, and an
-   empty list still runs the program and returns no signatures. A repeat, or a scheme teeVM
-   does not define, is rejected before the program starts, and that call is not charged. Verify
-   each signature with the public key from deploy.
+   in the same order. Name at least one scheme. An empty list is rejected before the program
+   starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
+   teeVM does not define, is rejected the same way. Verify each signature with the public key
+   from deploy.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create

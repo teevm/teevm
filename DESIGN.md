@@ -9,7 +9,7 @@ P, printed output O", which anyone can check against M's public key. The stateme
   the same module keeps its keys across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
-  Falcon-1024. A run names the schemes it wants and signs its stdout once for each.
+  Falcon-1024. A run names one or more schemes and signs its stdout once for each.
 
 Each call is charged to the caller's identity in USD credits, which callers buy with USDC or USDT
 on Ethereum.
@@ -98,16 +98,17 @@ once.
 
 **public_keys(VK, schemes) → public keys.**
 
-`schemes` is a list. The public keys in the result follow it: one stored public key per entry.
-An empty list is valid and returns no keys. Each scheme may appear only once.
+`schemes` is a list of at least one scheme. The public keys in the result follow it: one stored
+public key per entry. Each scheme may appear only once.
 
 A scheme this build does not define fails while the request is decoded, and the caller is not
-charged. A repeated scheme is `InvalidArgument` (`scheme <path> is repeated`, where `<path>` is
-`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`) before any signing key is
-read, and the caller is not charged. Otherwise load the module. If no module is stored under the
-VK, return an error. If an upgrade is still filling a requested slot an older canister left
-empty, return `NotReady`. Then charge $0.01 once and return the keys in request order. The price
-is the call: several schemes cost the same as one, and an empty list does too.
+charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
+key is read, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
+is repeated`, where `<path>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+`falcon-1024`) before any signing key is read, and the caller is not charged. Otherwise load the
+module. If no module is stored under the VK, return an error. If an upgrade is still filling a
+requested slot an older canister left empty, return `NotReady`. Then charge $0.01 once and return
+the keys in request order. The price is the call: several schemes cost the same as one.
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
@@ -115,14 +116,15 @@ client encrypt its input before the module lands.
 
 **run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
 
-`schemes` is a list. The signatures in the result follow it: one signature per entry, over the
-same stdout. An empty list is valid. The guest still runs, and the result has no signatures. Each
-scheme may appear only once.
+`schemes` is a list of at least one scheme. The signatures in the result follow it: one signature
+per entry, over the same stdout. Each scheme may appear only once.
 
 1. A scheme this build does not define fails while the request is decoded, before the guest
-   starts, and the caller is not charged. A repeated scheme is `InvalidArgument` before the
-   guest starts, and the caller is not charged. A list whose signatures cannot sit beside a full
-   stdout under the 2 MiB response limit is `InvalidArgument`, and it is not charged either.
+   starts, and the caller is not charged. An empty list is `InvalidArgument` (`schemes must name
+   at least one`) before the guest starts, and the caller is not charged. A repeated scheme is
+   `InvalidArgument` (`scheme <path> is repeated`) before the guest starts, and the caller is not
+   charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
+   is `InvalidArgument`, and it is not charged either.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).

@@ -201,7 +201,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     // function runs, so no signing key is read and the caller is not charged.
     let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
-    repeated_scheme_argument(&request.schemes)?;
+    schemes_argument(&request.schemes)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
 
@@ -255,7 +255,7 @@ async fn run(request: RunRequest) -> RunResult {
         .map(hex::decode)
         .transpose()
         .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
-    repeated_scheme_argument(&request.schemes)?;
+    schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
             "signatures do not fit in the response".to_string(),
@@ -307,7 +307,8 @@ async fn run(request: RunRequest) -> RunResult {
     })
 }
 
-/// One signature per requested scheme, in request order. The caller has already rejected a repeat.
+/// One signature per requested scheme, in request order. The caller has already rejected an empty
+/// list and a repeat.
 fn signatures_in_request_order(
     schemes: &[SignatureScheme],
     mut sign_scheme: impl FnMut(SignatureScheme) -> Result<Vec<u8>, Error>,
@@ -319,7 +320,8 @@ fn signatures_in_request_order(
     Ok(signatures)
 }
 
-/// One public key per requested scheme, in request order. The caller has already rejected a repeat.
+/// One public key per requested scheme, in request order. The caller has already rejected an empty
+/// list and a repeat.
 fn public_keys_in_request_order(keys: &SigningKeys, schemes: &[SignatureScheme]) -> Result<Vec<ByteBuf>, Error> {
     let mut public_keys = Vec::with_capacity(schemes.len());
     for scheme in schemes.iter().copied() {
@@ -329,11 +331,15 @@ fn public_keys_in_request_order(keys: &SigningKeys, schemes: &[SignatureScheme])
     Ok(public_keys)
 }
 
-/// `InvalidArgument` when `schemes` names one scheme twice, using that scheme's derivation-path
-/// segment, such as `ed25519`. An empty list and a list of distinct schemes are accepted.
-/// Callers check this before they read a signing key, so a repeat does no key work and is not
-/// charged.
-fn repeated_scheme_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
+/// `InvalidArgument` when `schemes` is empty or names one scheme twice.
+///
+/// An empty list is `schemes must name at least one`. A repeat uses that scheme's derivation-path
+/// segment, such as `ed25519` (`scheme ed25519 is repeated`). Callers check this before they read
+/// a signing key or start the guest, so neither failure does that work or is charged.
+fn schemes_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
+    if schemes.is_empty() {
+        return Err(Error::InvalidArgument("schemes must name at least one".to_string()));
+    }
     match repeated_scheme(schemes) {
         Some(scheme) => Err(Error::InvalidArgument(format!(
             "scheme {} is repeated",
@@ -344,7 +350,7 @@ fn repeated_scheme_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
 }
 
 /// The first scheme named more than once. An empty list and a list of distinct schemes
-/// return `None`, so a run can sign nothing and `public_keys` can return nothing.
+/// return `None`. [`schemes_argument`] rejects an empty list before it calls this.
 fn repeated_scheme(schemes: &[SignatureScheme]) -> Option<SignatureScheme> {
     let mut seen = [false; SignatureScheme::ALL.len()];
     for scheme in schemes.iter().copied() {
@@ -616,11 +622,15 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_scheme_names_its_path_segment() {
-        assert_eq!(super::repeated_scheme_argument(&[]), Ok(()));
-        assert_eq!(super::repeated_scheme_argument(&SignatureScheme::ALL), Ok(()));
+    fn an_empty_scheme_list_is_rejected_and_a_repeat_names_its_path() {
         assert_eq!(
-            super::repeated_scheme_argument(&[
+            super::schemes_argument(&[]),
+            Err(Error::InvalidArgument("schemes must name at least one".to_string()))
+        );
+        assert_eq!(super::schemes_argument(&SignatureScheme::ALL), Ok(()));
+        assert_eq!(super::schemes_argument(&[SignatureScheme::Ed25519]), Ok(()));
+        assert_eq!(
+            super::schemes_argument(&[
                 SignatureScheme::Falcon_1024,
                 SignatureScheme::Ed25519,
                 SignatureScheme::Ed25519,
@@ -656,7 +666,6 @@ mod tests {
                 "{scheme:?}"
             );
         }
-        assert!(super::public_keys_in_request_order(&stored, &[]).unwrap().is_empty());
     }
 
     #[test]
