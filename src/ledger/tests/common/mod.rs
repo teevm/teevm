@@ -20,3 +20,19 @@ pub fn ledger_wasm() -> Vec<u8> {
 pub fn principal(tag: u8) -> Principal {
     Principal::self_authenticating([tag])
 }
+
+/// The ledger wasm at 8719e40. `scripts/test.sh` builds it and sets `TEEVM_LEDGER_BASE_WASM`.
+pub fn ledger_base_wasm() -> Vec<u8> {
+    let path = std::env::var_os("TEEVM_LEDGER_BASE_WASM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/wasm32-unknown-unknown/release/teevm_ledger_8719e40.wasm")
+        });
+    std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run scripts/test.sh or set TEEVM_LEDGER_BASE_WASM",
+            path.display()
+        )
+    })
+}

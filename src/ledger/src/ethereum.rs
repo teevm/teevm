@@ -383,8 +383,12 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
 /// mined, failed, or is not finalized yet adds nothing.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
-    // Committed before the deposit-key derivation and every HTTPS outcall below. A trap in one of
-    // them keeps the fee.
+    // A missing account and an admitted run are refused here, before any stable write and before
+    // any outcall. The fee for an existing account is committed before the deposit-key derivation
+    // and every HTTPS outcall below. A trap in one of them keeps the fee.
+    if crate::run_is_admitted(buyer) {
+        return Err(Error::RunAdmitted);
+    }
     crate::charge_pointless_claim(buyer)?;
     let config = payments_config()?;
     let mut hashes: Vec<[u8; 32]> = Vec::new();

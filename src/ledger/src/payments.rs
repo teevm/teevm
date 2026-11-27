@@ -305,6 +305,8 @@ mod tests {
         let key = deposit_key(&[4; 32], 0);
         let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
+        crate::credit(account, fee).unwrap();
+        crate::charge_pointless_claim(account).unwrap();
         crate::charge_pointless_claim(account).unwrap();
 
         assert_eq!(

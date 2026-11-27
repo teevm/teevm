@@ -105,23 +105,45 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
 /// is debited or dropped, the caller's other paid calls are refused.
 pub struct AdmittedRun(InFlightGuard);
 
-/// Checks, before the guest starts, that the ledger may charge `account` for a run.
+/// Checks, before the guest starts, that the ledger may charge `account` for a run, and reserves
+/// that account on the ledger so a claim cannot debit it before the charge.
 pub async fn admit_run(account: Principal) -> Result<AdmittedRun, Error> {
     let in_flight = InFlightGuard::run(account)?;
-    let balance = call_ledger("balance_of", account).await?;
-    // The caller was above zero when the call started. It must still be above zero here, under the
-    // lock, or the guest would start from nothing.
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
-    }
+    // `reserve_run` refuses a balance that is not above zero and records the reservation in that
+    // same ledger message.
+    call_ledger("reserve_run", account).await?;
     Ok(AdmittedRun(in_flight))
 }
 
 impl AdmittedRun {
-    /// Debits `amount` microcents once, after the guest ran.
+    /// Debits `amount` microcents once, after the guest ran. The ledger clears the reservation in
+    /// that charge.
     pub async fn debit(self, amount: u128) -> Result<(), Error> {
-        debit(self.0.account, amount).await
+        let guard = self.0;
+        let result = debit(guard.account, amount).await;
+        drop(guard);
+        result
     }
+
+    /// Drops the ledger reservation when the run will not be charged.
+    pub async fn release(self) -> Result<(), Error> {
+        let guard = self.0;
+        let result = release_run(guard.account).await;
+        drop(guard);
+        result
+    }
+}
+
+async fn release_run(account: Principal) -> Result<(), Error> {
+    let ledger = ledger_id()?;
+    let response = Call::unbounded_wait(ledger, "release_run")
+        .with_arg(account)
+        .await
+        .map_err(|error| Error::BillingFailed(format!("the ledger call failed: {error}")))?;
+    let result: Result<(), LedgerError> = response
+        .candid()
+        .map_err(|error| Error::BillingFailed(format!("the ledger replied with an unexpected type: {error}")))?;
+    result.map_err(|error| Error::BillingFailed(format!("the ledger refused to release the run: {error:?}")))
 }
 
 async fn debit(account: Principal, amount: u128) -> Result<(), Error> {
@@ -155,7 +177,8 @@ async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
             error @ (LedgerError::NotAccepted(_)
             | LedgerError::PaymentFailed(_)
             | LedgerError::NothingToClaim
-            | LedgerError::PurchaseTooSmall(_)),
+            | LedgerError::PurchaseTooSmall(_)
+            | LedgerError::RunAdmitted),
         ) => Err(Error::BillingFailed(format!("unexpected ledger error: {error:?}"))),
     }
 }

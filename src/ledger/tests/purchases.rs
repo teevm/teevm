@@ -24,9 +24,9 @@ use pocket_ic::{
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, POINTLESS_CLAIM_FEE,
-    PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR,
-    WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult,
+    Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -131,6 +131,28 @@ impl Ledger {
     fn configure(&self, config: PaymentConfig) {
         let configured: SetPaymentConfigResult = self.call(self.controller, "set_payment_config", (config,));
         assert_eq!(configured, Ok(()));
+    }
+
+    /// Opens `account` at a balance of zero, so a later pointless claim has an account to debit.
+    fn open_at_zero(&self, account: Principal) {
+        let granted: BalanceResult = self.call(
+            self.controller,
+            "grant",
+            (GrantRequest {
+                account,
+                amount: Nat::from(1u64),
+            },),
+        );
+        assert_eq!(granted, Ok(Int::from(1)));
+        let charged: BalanceResult = self.call(
+            self.teevm,
+            "charge",
+            (ChargeRequest {
+                account,
+                amount: Nat::from(1u64),
+            },),
+        );
+        assert_eq!(charged, Ok(Int::from(0)));
     }
 
     /// The account's balance, read as a controller.
@@ -338,6 +360,10 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
     assert!(matches!(address, Err(Error::NotAccepted(_))));
     let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
+    assert!(matches!(claim, Err(Error::NoAccount)));
+    assert_eq!(ledger.credits(alice), None);
+    ledger.open_at_zero(alice);
+    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
     assert!(matches!(claim, Err(Error::NotAccepted(_))));
     assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
 
@@ -404,7 +430,7 @@ fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
     assert_eq!(visible, Ok(payments));
 
     let tx = format!("0x{}", "ab".repeat(32));
-    assert_eq!(ledger.credits(alice), None);
+    ledger.open_at_zero(alice);
     let message = ledger
         .pic
         .submit_call(ledger.id, alice, "claim_deposits", encode_args((vec![tx],)).unwrap())
@@ -486,6 +512,8 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     assert_eq!(ledger.deposit_address(alice), deposit);
     let bobs_deposit = ledger.deposit_address(bob);
     assert_ne!(bobs_deposit, deposit);
+    ledger.open_at_zero(alice);
+    ledger.open_at_zero(bob);
 
     assert_eq!(ledger.claim(alice, &[]), Err(Error::NothingToClaim), "an empty list");
     assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
@@ -587,6 +615,7 @@ fn a_transaction_with_two_transfers_is_credited_for_both_once() {
     let (anvil, ledger) = ledger_on_devnet();
     let alice = principal(1);
     let deposit = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
     let twice = anvil.send_tokens(TWICE_TO_USDC, &deposit, 5_000_000);
     anvil.finalize();
     let logs = anvil.rpc("eth_getTransactionReceipt", json!([twice])).unwrap()["logs"].clone();
@@ -628,6 +657,7 @@ fn a_transaction_that_added_nothing_can_be_claimed_once_the_config_is_corrected(
     }
     ledger.configure(wrong);
     let deposit = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
     let usdc = anvil.send_tokens(USDC, &deposit, 10_000_000);
     anvil.finalize();
     assert_eq!(

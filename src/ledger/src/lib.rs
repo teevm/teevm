@@ -5,7 +5,7 @@ mod ethereum;
 mod payments;
 mod transaction;
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeSet};
 
 // getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
@@ -21,7 +21,8 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
-    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    PaymentConfigResult, PurchaseResult, ReleaseRunResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest,
+    WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -61,6 +62,10 @@ thread_local! {
 
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
+
+    /// Accounts whose run teeVM has admitted and not yet charged. Heap only: a run does not survive
+    /// an upgrade, and the set is not part of the stable layout.
+    static ADMITTED_RUNS: RefCell<BTreeSet<Principal>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -82,7 +87,8 @@ fn grant(request: GrantRequest) -> BalanceResult {
 }
 
 /// Checks and debits in one message, so concurrent charges for one account cannot all pass the
-/// check before any of them debits.
+/// check before any of them debits. Clears a run reservation for the account in that same message,
+/// so a claim cannot debit between this charge's check and its debit.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     if Some(ic_cdk::api::msg_caller()) != charger() {
@@ -90,7 +96,48 @@ fn charge(request: ChargeRequest) -> BalanceResult {
             "only the canister named by {TEEVM_ID_VAR} can charge"
         )));
     }
-    debit(request.account, amount(request.amount)?)
+    let debited = amount(request.amount)?;
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.remove(&request.account);
+    });
+    debit(request.account, debited)
+}
+
+/// Records that teeVM has admitted a run for `account`. The balance must be above zero. Until
+/// `charge` or `release_run`, a claim for this account does not debit and does not read the chain.
+#[update]
+fn reserve_run(account: Principal) -> BalanceResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can reserve a run"
+        )));
+    }
+    let balance = stored_balance(account).ok_or(Error::NoAccount)?;
+    if balance <= 0 {
+        return Err(Error::BalanceBelowZero(balance));
+    }
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.insert(account);
+    });
+    Ok(balance)
+}
+
+/// Drops a run reservation when the run will not be charged.
+#[update]
+fn release_run(account: Principal) -> ReleaseRunResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can release a run"
+        )));
+    }
+    ADMITTED_RUNS.with_borrow_mut(|runs| {
+        runs.remove(&account);
+    });
+    Ok(())
+}
+
+pub(crate) fn run_is_admitted(account: Principal) -> bool {
+    ADMITTED_RUNS.with_borrow(|runs| runs.contains(&account))
 }
 
 /// Only the account itself, a controller, and teeVM may read a balance. A run's charge follows the
@@ -136,9 +183,11 @@ async fn deposit_address() -> DepositAddressResult {
 
 /// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
 /// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once. A call that credits nothing costs `POINTLESS_CLAIM_FEE`, even when the balance is
-/// zero or negative, and a caller with no account is recorded at minus that fee. A call that
-/// credits anything does not pay it. Anonymous callers are refused and not charged.
+/// credited once. A call that credits nothing costs `POINTLESS_CLAIM_FEE` when the caller already
+/// has an account, even when that balance is zero or negative. A caller with no account is refused
+/// with `NoAccount` before any stable write and before any outcall. A caller with an admitted run
+/// is refused with `RunAdmitted`, also before any debit or outcall. A call that credits anything
+/// does not pay the fee. Anonymous callers are refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -210,7 +259,7 @@ pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
         ));
     }
     BALANCES.with_borrow_mut(|balances| {
-        let balance = balances.get(&account).map(|balance| balance.0).unwrap_or(0);
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
         let next = balance.checked_sub(CLAIM_FEE).ok_or_else(|| {
             Error::InvalidArgument("the pointless-claim fee would not fit in a 64-bit balance".to_string())
         })?;
@@ -339,19 +388,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pointless_claim_fee_opens_a_missing_account_and_can_repeat() {
+    fn a_pointless_claim_fee_does_not_open_an_account_and_can_repeat() {
         let dave = account(4);
         assert_eq!(POINTLESS_CLAIM_FEE, 25_000_000);
         assert_eq!(stored_balance(dave), None);
-
-        charge_pointless_claim(dave).unwrap();
-        assert_eq!(stored_balance(dave), Some(int(-CLAIM_FEE)));
-        charge_pointless_claim(dave).unwrap();
-        assert_eq!(
-            stored_balance(dave),
-            Some(int(-2 * CLAIM_FEE)),
-            "a negative balance pays again"
-        );
+        assert_eq!(charge_pointless_claim(dave), Err(Error::NoAccount));
+        assert_eq!(stored_balance(dave), None);
 
         assert_eq!(
             charge_pointless_claim(Principal::anonymous()),
@@ -361,9 +403,17 @@ mod tests {
         );
         assert_eq!(stored_balance(Principal::anonymous()), None);
 
-        assert_eq!(credit(dave, 2 * CLAIM_FEE), Ok(int(0)));
+        assert_eq!(credit(dave, CLAIM_FEE), Ok(int(CLAIM_FEE)));
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(stored_balance(dave), Some(int(0)));
         charge_pointless_claim(dave).unwrap();
         assert_eq!(stored_balance(dave), Some(int(-CLAIM_FEE)), "a zero balance pays");
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(
+            stored_balance(dave),
+            Some(int(-2 * CLAIM_FEE)),
+            "a negative balance pays again"
+        );
     }
 
     #[test]
@@ -377,6 +427,8 @@ mod tests {
     #[test]
     fn a_credit_refunds_the_pointless_claim_fee_in_one_write() {
         let frank = account(6);
+        credit(frank, CLAIM_FEE).unwrap();
+        charge_pointless_claim(frank).unwrap();
         charge_pointless_claim(frank).unwrap();
         assert_eq!(credit_and_refund_claim_fee(frank, 40), Ok(int(40)));
         assert_eq!(stored_balance(frank), Some(int(40)));

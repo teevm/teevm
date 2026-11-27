@@ -58,8 +58,9 @@ hashes of those transactions, at most 20, once their blocks are finalized. A cla
 transfers in them that were not credited yet, if together they are worth at least $10; a smaller sum
 is refused and can be claimed later. A claim that credits nothing costs $0.25 (25,000,000
 microcents), including an empty list, a malformed or already-claimed hash, a transfer to someone
-else or of another token, and the other results that add no credit. The fee is charged when your
-balance is zero or negative, and if you have no account the ledger opens one at minus that fee.
+else or of another token, and the other results that add no credit. The fee is charged when your balance is zero or negative. If you have no account, the claim is
+refused and nothing is stored, so a new identity cannot make the ledger read the chain. A claim
+is also refused, with no fee, while teeVM has admitted a run for you and has not charged it yet.
 A claim that credits anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,

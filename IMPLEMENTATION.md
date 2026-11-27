@@ -411,15 +411,25 @@ one overflow, and it is not charged to the anonymous principal:
 | `PaymentFailed` | an outcall or the deposit-key derivation failed, the RPC chain id does not match, or the payment config changed during the claim |
 
 `Unauthorized` is only the anonymous principal. Nothing is debited and no account is created.
+`NoAccount` is a principal that has never been granted or bought credits. The claim returns it
+before any stable write and before any outcall, so a throwaway principal cannot grow the balance
+map and cannot make the ledger read the chain. That is how a new principal cannot spam.
+`RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
+the same way, with no debit and no outcall, so the fee cannot land between that reservation and
+the run's charge.
 `InvalidArgument` is also returned, with the balance unchanged and with no outcall, when subtracting
 the fee itself would overflow `i64`. That balance is already within one fee of `i64::MIN`.
 
 The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
-or below still pays, and goes further negative. A caller with no account is recorded at
-`-POINTLESS_CLAIM_FEE`. A new principal would otherwise be able to make the outcalls without a
-balance the ledger can debit, and the debt has to exist before the next purchase can pay it down.
-teeVM's `charge` still refuses that negative balance. `paying_caller` still requires a balance
-above zero for teeVM's paid calls.
+or below still pays, and goes further negative, once the account exists. teeVM's `charge` still
+refuses a balance that is already below zero. `paying_caller` still requires a balance above zero
+for teeVM's paid calls.
+
+teeVM admits a run with `reserve_run` after its local guard is set. That call refuses a balance
+that is not above zero and records the account in the same message. `charge` clears the record in
+the same message as the debit, so a claim cannot debit between the check and the debit. If the
+guest fails before the debit, teeVM calls `release_run`. The record is heap memory, not stable
+memory. After the run has been charged, a claim fee may drive the balance negative.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -429,16 +439,18 @@ call credits nothing, it pays the fee.
 The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. The order is:
 
 1. Anonymous callers return `Unauthorized`. There is no stable write.
-2. Debit `POINTLESS_CLAIM_FEE`, creating the account when it is absent. If that debit does not fit
-   in an `i64`, return `InvalidArgument` and stop. No outcall has been made.
-3. Read the config, parse the hashes, derive the deposit address, and make the HTTPS outcalls. Any
-   error returns with the fee still debited. A trap after step 2 has committed the debit, so an
+2. An admitted run returns `RunAdmitted`. A missing account returns `NoAccount`. Neither writes
+   stable memory and neither makes an outcall.
+3. Debit `POINTLESS_CLAIM_FEE` from the existing account. If that debit does not fit in an `i64`,
+   return `InvalidArgument` and stop. No outcall has been made.
+4. Read the config, parse the hashes, derive the deposit address, and make the HTTPS outcalls. Any
+   error returns with the fee still debited. A trap after step 3 has committed the debit, so an
    outcall cannot run and then skip the fee.
-4. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
+5. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
    or `InvalidArgument`. A refusal records no deposit. The fee stays.
-5. When something is credited, add the credit and add the fee back in the same balance write, then
+6. When something is credited, add the credit and add the fee back in the same balance write, then
    record the deposits, and return `Ok`. A trap in this step rolls the credit and the refund back
-   together and leaves the debit from step 2.
+   together and leaves the debit from step 3.
 
 The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
 snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
@@ -556,15 +568,17 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
 - **Ledger tests** cover overdrawing by one charge, overflow, amount limits, the minimum
-  purchase, and the pointless-claim fee as unit tests: a missing account is opened at minus the
-  fee, zero and negative balances pay again, an anonymous caller is not recorded, and a fee that
-  would overflow `i64` changes nothing. On PocketIC they check that only a controller may grant,
-  who may charge, who may read a balance, that balances survive an upgrade, and that an upgrade
-  still decodes an empty payment config and existing accounts. After that upgrade a new principal's
-  pointless claim is stored at minus the fee, a second claim goes further negative, and an
-  anonymous claim stays `Unauthorized` with no account. With payments configured, an empty claim
-  and a malformed hash each cost the fee, including from a zero balance and from a negative one,
-  while teeVM's `charge` still refuses the negative balance. Unit tests also pin deposit addresses to
+  purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
+  negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow
+  `i64` changes nothing. On PocketIC they check that only a controller may grant, who may charge,
+  who may read a balance, and that balances survive an upgrade. An upgrade test installs the
+  `8719e40` ledger, grants an account, leaves the payment config empty, upgrades to this build, and
+  reads both back. A new principal's claim, including one that names a transaction hash, returns
+  `NoAccount` without an HTTPS outcall and without creating an account. With payments configured,
+  an empty claim from a zero balance and from a negative balance each cost the fee, while teeVM's
+  `charge` still refuses the negative balance. A one-microcent account with a reserved run keeps
+  that balance through an empty claim, the following run charge succeeds, and only then does a
+  claim fee drive the balance further negative. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller
