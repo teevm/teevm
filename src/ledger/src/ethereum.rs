@@ -383,19 +383,14 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
 /// mined, failed, or is not finalized yet adds nothing.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
-    // Unset payments are refused before any debit, account insert, or outcall. The balance is
-    // unchanged for every caller. Once the hashes will be read from the chain, the fee is
-    // committed before the deposit-key derivation and every HTTPS outcall, opening a missing
-    // account at minus the fee. A trap in one of them keeps it. A later credit adds it back.
+    // Unset payments are refused before any debit or outcall. A caller with no account is refused
+    // before any debit or outcall. An existing account is debited before the deposit-key derivation
+    // and every HTTPS outcall. A trap in one of them keeps the fee. A later credit adds it back.
     let config = payments_config()?;
     if crate::run_is_admitted(buyer) {
         return Err(Error::RunAdmitted);
     }
-    let charged_fee = match crate::charge_pointless_claim(buyer) {
-        Ok(()) => true,
-        Err(Error::NoAccount) => false,
-        Err(error) => return Err(error),
-    };
+    crate::charge_pointless_claim(buyer)?;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     for text in &tx_hashes {
         let hash = parse_tx_hash(text)?;
@@ -412,9 +407,6 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     }
     if hashes.is_empty() {
         return Err(Error::NothingToClaim);
-    }
-    if !charged_fee {
-        crate::open_account_and_charge_pointless_claim(buyer)?;
     }
     let stablecoins = [
         parse_address(&config.usdc_contract)?,

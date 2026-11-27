@@ -414,13 +414,9 @@ one overflow, and it is not charged to the anonymous principal:
 `NotAccepted` is Ethereum payments left unset (`ethereum` null). It is returned before any debit,
 for a new principal and for an existing account. The balance is unchanged, no account is created,
 and there is no `ecdsa_public_key` call and no HTTPS outcall.
-A principal with no account can still claim a first deposit. An empty list, a malformed hash, or
-more than 20 hashes returns before any outcall and does not create an account. Once the hashes
-will be read from the chain, the fee is charged before `ecdsa_public_key` and the receipt
-outcalls, opening a missing account at `-POINTLESS_CLAIM_FEE`. That charge does not depend on the
-caller already having an account, so unknown hashes are not a free way to spend the ledger's
-cycles. A later credit adds the fee back, and the account ends at the credited amount. A claim
-that reads the chain and credits nothing keeps the account at the negative fee.
+A caller with no account is refused with `NoAccount` before any debit and before any outcall. No
+account is created. A first deposit does not open one. The fee applies only to an account that
+already exists.
 `RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
 the same way, with no debit and no outcall, so the fee cannot land between that reservation and
 the run's charge.
@@ -450,20 +446,19 @@ The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. Th
 2. If Ethereum payments are not configured, return `NotAccepted`. There is no debit, no account
    insert, and no outcall. The balance is unchanged for every caller.
 3. An admitted run returns `RunAdmitted`. There is no debit and no outcall.
-4. If the caller already has an account, debit `POINTLESS_CLAIM_FEE`. A missing account is not
-   inserted. If the debit does not fit in an `i64`, return `InvalidArgument` and stop. No outcall
-   has been made.
-5. An empty list, a malformed hash, or more than 20 distinct hashes returns that error before any
-   outcall. A missing account is still missing. An existing account keeps the fee already debited.
-6. If the fee was not debited in step 4, debit it now and open the account at
-   `-POINTLESS_CLAIM_FEE`. Then derive the deposit address and make the HTTPS outcalls. Any error
-   returns here and the fee stays. A trap after this debit has committed it, so an outcall cannot
-   run and then skip the fee.
-7. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
-   or `InvalidArgument`. A refusal records no deposit. The fee from step 4 or step 6 stays.
-8. When something is credited, add the credit and add the fee back in the same balance write, then
-   record the deposits. A first purchase therefore ends at the credited amount. A trap in this
-   step rolls the credit and the refund back together and leaves the debit from step 6.
+4. A caller with no account returns `NoAccount`. There is no debit, no insert, and no outcall.
+5. Debit `POINTLESS_CLAIM_FEE` from the existing account, including when the list is empty or the
+   balance is zero or negative. If the debit does not fit in an `i64`, return `InvalidArgument`
+   and stop. No outcall has been made.
+6. An empty list, a malformed hash, or more than 20 distinct hashes returns that error. The fee
+   already debited stays.
+7. Derive the deposit address and make the HTTPS outcalls. Any error returns here and the fee
+   stays. A trap after step 5 has committed the debit, so an outcall cannot run and then skip the fee.
+8. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
+   or `InvalidArgument`. A refusal records no deposit. The fee stays.
+9. When something is credited, add the credit and add the fee back in the same balance write, then
+   record the deposits. `Purchase.credited` is not reduced by the fee. A trap in this step rolls
+   the credit and the refund back together and leaves the debit from step 5.
 
 The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
 snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
@@ -587,13 +582,12 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   who may read a balance, and that balances survive an upgrade. An upgrade test installs the
   `8719e40` ledger, grants an account, leaves the payment config empty, upgrades to this build, and
   reads both back. With payments still unset, a claim returns `NotAccepted` and does not debit.
-  With payments configured, an empty list, a malformed hash, or more than 20 hashes from a
-  principal with no account returns before any outcall and creates no account. An empty claim from
-  a zero balance and from a negative balance each cost the fee, while teeVM's `charge` still
-  refuses the negative balance. A one-microcent account with a reserved run keeps that balance
-  through an empty claim, including after a ledger upgrade, the following run charge succeeds, and
-  only then does a claim fee drive the balance further negative. A purchase test with no prior
-  grant shows a first USDC transfer opening the account at the credit. Unit tests also pin deposit addresses to
+  With payments configured, a caller with no account gets `NoAccount` before any outcall, including
+  for a well-formed hash, and no account is created. An empty claim from a zero balance and from a
+  negative balance each cost the fee, while teeVM's `charge` still refuses the negative balance. A
+  one-microcent account with a reserved run keeps that balance through an empty claim, including
+  after a ledger upgrade, the following run charge succeeds, and only then does a claim fee drive
+  the balance further negative. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller

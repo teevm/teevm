@@ -261,21 +261,14 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
     assert_eq!(configured, Ok(()));
 
     assert_eq!(ledger.balance(alice), None);
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
-    assert!(matches!(
-        ledger.claim_seeing_no_outcall(alice, vec!["0x12".to_string()]),
-        Err(Error::InvalidArgument(_))
-    ));
-    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
-    assert!(matches!(
-        ledger.claim_seeing_no_outcall(alice, too_many),
-        Err(Error::InvalidArgument(_))
-    ));
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NoAccount));
+    let hash = format!("0x{}", "ab".repeat(32));
     assert_eq!(
-        ledger.balance(alice),
-        None,
-        "a pointless claim before any outcall creates no account"
+        ledger.claim_seeing_no_outcall(alice, vec![hash]),
+        Err(Error::NoAccount),
+        "a caller with no account is refused before any outcall"
     );
+    assert_eq!(ledger.balance(alice), None);
     assert!(matches!(
         ledger.claim(Principal::anonymous(), Vec::new()),
         Err(Error::Unauthorized(_))
