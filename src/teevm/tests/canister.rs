@@ -654,10 +654,21 @@ fn run_signs_each_requested_algorithm_over_the_same_stdout() {
     let signed_cost = before - teevm.credits(teevm.user).unwrap();
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), algorithms.len());
+    let fresh = teevm
+        .prove(
+            &vk,
+            &[55; 32],
+            SECRET,
+            Some(hex::encode(digest)),
+            SignatureAlgorithm::Ed25519,
+        )
+        .unwrap();
+    assert_eq!(fresh.signatures.len(), 1);
     assert_eq!(
-        response.signatures[1], response.signatures[3],
-        "a repeated algorithm is signed again with the same key"
+        response.signatures[1], fresh.signatures[0],
+        "a repeated algorithm has the same bytes as signing it alone"
     );
+    assert_eq!(response.signatures[3], fresh.signatures[0]);
     for (algorithm, signature) in algorithms.iter().zip(&response.signatures) {
         assert!(
             signing::verify(

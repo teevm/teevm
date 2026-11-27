@@ -119,8 +119,9 @@ the same algorithm twice produces two signatures under that key, in the order re
    non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
    stands. If the ledger does not take the charge, return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Sign stdout once per requested algorithm, in that order, and return the output and the
-   signatures.
+4. Sign stdout once for each distinct algorithm, then copy that signature into every request
+   entry that named it. Return the output and the signatures in request order. A repeated entry
+   has the same bytes as signing that algorithm on its own.
 
 ## Storage
 

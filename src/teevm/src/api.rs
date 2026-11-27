@@ -104,7 +104,7 @@ pub struct RunRequest {
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
     /// Signature algorithms, in the order of the signatures to return. Empty runs the guest and
-    /// returns no signatures. A repeated algorithm is signed again with that same key.
+    /// returns no signatures. A repeated algorithm returns that same signature again.
     pub algorithms: Vec<SignatureAlgorithm>,
 }
 

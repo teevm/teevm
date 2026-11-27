@@ -263,7 +263,7 @@ async fn run(request: RunRequest) -> RunResult {
     let key = decryption_key().await?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let signing_keys = open_signing_secrets(&key, &vk, &module.signing_keys, &request.algorithms)?;
+    let signing_keys = open_requested_keys(&key, &vk, &module.signing_keys, &request.algorithms)?;
     let private_input = key
         .open_input(&vk, &nonce, &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
@@ -290,17 +290,42 @@ async fn run(request: RunRequest) -> RunResult {
         return Err(Error::PublicInputMismatch);
     }
 
-    let mut signatures = Vec::with_capacity(signing_keys.len());
-    for opened in &signing_keys {
-        let signature =
-            signing::sign(opened.algorithm, &opened.secret_key, &committed).map_err(Error::KeyDerivationFailed)?;
-        signatures.push(ByteBuf::from(signature));
-    }
+    // Sign after the debit. Each distinct algorithm is signed once, and every later entry copies
+    // those bytes, so a repeated algorithm cannot hash the output again and run past the
+    // instruction limit after the caller has been charged.
+    let signatures = signatures_in_request_order(&request.algorithms, |algorithm| {
+        let secret = signing_keys[algorithm_slot(algorithm)].as_ref().ok_or_else(|| {
+            Error::KeyDerivationFailed(format!("no {} signing key was opened", algorithm.path_segment()))
+        })?;
+        signing::sign(algorithm, secret, &committed).map_err(Error::KeyDerivationFailed)
+    })?;
 
     Ok(RunResponse {
         committed: ByteBuf::from(committed),
         signatures,
     })
+}
+
+/// One signature per request entry. A repeated algorithm copies the signature already produced for
+/// that key, which matches signing it again because signing is deterministic.
+fn signatures_in_request_order(
+    algorithms: &[SignatureAlgorithm],
+    mut sign_algorithm: impl FnMut(SignatureAlgorithm) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<ByteBuf>, Error> {
+    let mut signed: [Option<Vec<u8>>; SignatureAlgorithm::ALL.len()] = Default::default();
+    let mut signatures = Vec::with_capacity(algorithms.len());
+    for algorithm in algorithms.iter().copied() {
+        let slot = algorithm_slot(algorithm);
+        let signature = if let Some(signature) = &signed[slot] {
+            signature.clone()
+        } else {
+            let signature = sign_algorithm(algorithm)?;
+            signed[slot] = Some(signature.clone());
+            signature
+        };
+        signatures.push(ByteBuf::from(signature));
+    }
+    Ok(signatures)
 }
 
 /// Whether `algorithms` can be returned with a committed output of [`guest::STDOUT_LIMIT`] bytes.
@@ -313,34 +338,22 @@ fn signatures_fit(algorithms: &[SignatureAlgorithm]) -> bool {
     total <= RESPONSE_LIMIT
 }
 
-struct OpenedSigningKey {
-    algorithm: SignatureAlgorithm,
-    secret_key: Zeroizing<Vec<u8>>,
-}
-
-/// Unseals each requested key before the guest starts. A repeated algorithm reuses the key already
-/// opened for that slot. A missing or unreadable key fails here, so the guest does not start and
-/// the caller is not charged.
-fn open_signing_secrets(
+/// Unseals each distinct requested key before the guest starts. A missing or unreadable key fails
+/// here, so the guest does not start and the caller is not charged.
+fn open_requested_keys(
     key: &DecryptionKey,
     vk: &Vk,
     keys: &SigningKeys,
     algorithms: &[SignatureAlgorithm],
-) -> Result<Vec<OpenedSigningKey>, Error> {
-    let mut cached: [Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()] = Default::default();
-    let mut secrets = Vec::with_capacity(algorithms.len());
+) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()], Error> {
+    let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureAlgorithm::ALL.len()] = Default::default();
     for algorithm in algorithms.iter().copied() {
         let slot = algorithm_slot(algorithm);
-        let secret_key = if let Some(secret) = &cached[slot] {
-            secret.clone()
-        } else {
-            let secret = unseal_signing_key(key, vk, keys, algorithm)?;
-            cached[slot] = Some(secret.clone());
-            secret
-        };
-        secrets.push(OpenedSigningKey { algorithm, secret_key });
+        if opened[slot].is_none() {
+            opened[slot] = Some(unseal_signing_key(key, vk, keys, algorithm)?);
+        }
     }
-    Ok(secrets)
+    Ok(opened)
 }
 
 fn algorithm_slot(algorithm: SignatureAlgorithm) -> usize {
@@ -516,7 +529,7 @@ ic_cdk::export_candid!();
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{RunResponse, RunResult, SignatureAlgorithm};
+    use crate::api::{Error, RunResponse, RunResult, SignatureAlgorithm};
 
     #[test]
     fn module_hash_is_blake3() {
@@ -556,6 +569,71 @@ mod tests {
         let body = &service[start..];
         let end = body.find("};").unwrap_or_else(|| panic!("end of {name}"));
         &body[..end]
+    }
+
+    #[test]
+    fn a_repeated_algorithm_is_signed_once_and_copied_in_order() {
+        let algorithms = vec![SignatureAlgorithm::Ecdsa_Secp256k1; 15_181];
+        let mut calls = 0;
+        let signatures = super::signatures_in_request_order(&algorithms, |_| -> Result<Vec<u8>, Error> {
+            calls += 1;
+            Ok(b"ecdsa-signature".to_vec())
+        })
+        .unwrap();
+        assert_eq!(calls, 1, "a repeated algorithm is signed once");
+        assert_eq!(signatures.len(), algorithms.len());
+        assert!(
+            signatures
+                .iter()
+                .all(|signature| signature.as_slice() == b"ecdsa-signature")
+        );
+
+        let mixed = [
+            SignatureAlgorithm::Falcon_1024,
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Schnorr_Secp256k1,
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Ecdsa_Secp256k1,
+        ];
+        let mut calls = [0; SignatureAlgorithm::ALL.len()];
+        let signatures = super::signatures_in_request_order(&mixed, |algorithm| -> Result<Vec<u8>, Error> {
+            calls[super::algorithm_slot(algorithm)] += 1;
+            Ok(vec![super::algorithm_slot(algorithm) as u8])
+        })
+        .unwrap();
+        assert_eq!(calls, [1, 1, 1, 1], "each distinct algorithm is signed once");
+        assert_eq!(
+            signatures.iter().map(|signature| signature[0]).collect::<Vec<_>>(),
+            mixed.map(|algorithm| super::algorithm_slot(algorithm) as u8)
+        );
+    }
+
+    #[test]
+    fn a_copied_signature_matches_signing_that_algorithm_again() {
+        let seed = [0x5a; 32];
+        let message = b"committed stdout";
+        let mut secrets: [Option<_>; SignatureAlgorithm::ALL.len()] = Default::default();
+        for algorithm in SignatureAlgorithm::ALL {
+            secrets[super::algorithm_slot(algorithm)] = Some(signing::derive(algorithm, &seed).secret_key);
+        }
+        let algorithms = [
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Schnorr_Secp256k1,
+            SignatureAlgorithm::Ed25519,
+            SignatureAlgorithm::Ecdsa_Secp256k1,
+            SignatureAlgorithm::Falcon_1024,
+            SignatureAlgorithm::Ecdsa_Secp256k1,
+        ];
+        let signatures = super::signatures_in_request_order(&algorithms, |algorithm| {
+            let secret = secrets[super::algorithm_slot(algorithm)].as_ref().unwrap();
+            signing::sign(algorithm, secret, message).map_err(Error::KeyDerivationFailed)
+        })
+        .unwrap();
+        for (algorithm, signature) in algorithms.into_iter().zip(&signatures) {
+            let secret = secrets[super::algorithm_slot(algorithm)].as_ref().unwrap();
+            let fresh = signing::sign(algorithm, secret, message).unwrap();
+            assert_eq!(signature.as_slice(), fresh.as_slice(), "{algorithm:?}");
+        }
     }
 
     #[test]
