@@ -11,6 +11,14 @@ pub const CENT: u64 = DOLLAR / 100;
 pub const MICRODOLLAR: u64 = DOLLAR / 1_000_000;
 /// The least one claim may credit.
 pub const MINIMUM_PURCHASE: u64 = 10 * DOLLAR;
+/// Flat fee for one `claim_deposits` that credits nothing. $0.25 is 25,000,000 microcents.
+///
+/// A worst-case claim makes about 23 HTTPS outcalls, about 129 billion cycles, about $0.18.
+/// This is a compile-time constant, like teeVM's `prices`. It is not a field of that query:
+/// teeVM does not charge it, and a flat fee does not need a setter.
+pub const POINTLESS_CLAIM_FEE: u64 = 25 * CENT;
+
+const _: () = assert!(POINTLESS_CLAIM_FEE == 25_000_000 && POINTLESS_CLAIM_FEE == DOLLAR / 4);
 
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
 /// `PUBLIC_CANISTER_ID:<name>` in every canister for every canister in `icp.yaml`.
@@ -38,21 +46,24 @@ pub enum Error {
     /// The caller may not call this method.
     Unauthorized(String),
     InvalidArgument(String),
-    /// The account has never received credits.
+    /// The ledger has no balance for this account.
     NoAccount,
-    /// The balance, in microcents, is below zero. The account cannot be charged until new credits
-    /// cover the debt.
+    /// The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
+    /// the debt. A pointless `claim_deposits` is not this check.
     BalanceBelowZero(Int),
-    /// The ledger takes no payments yet: Ethereum payments are not configured.
+    /// The ledger takes no payments yet: Ethereum payments are not configured. The pointless-claim
+    /// fee still stands.
     NotAccepted(String),
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
-    /// could not be signed or sent.
+    /// could not be signed or sent. A claim keeps the pointless-claim fee.
     PaymentFailed(String),
     /// None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-    /// or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
+    /// or USDT to the caller's deposit address that was not credited before. No deposit was
+    /// recorded. The pointless-claim fee stands.
     NothingToClaim,
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
-    /// Nothing was credited or recorded, so they count toward a later claim.
+    /// No deposit was credited or recorded, so they count toward a later claim. The pointless-claim
+    /// fee stands.
     PurchaseTooSmall(Nat),
 }
 

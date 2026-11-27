@@ -56,8 +56,13 @@ microcents (10⁸ is $1.00). You buy them, or a controller of the ledger grants 
 USDC or USDT on Ethereum to your address from `deposit_address`, then call `claim_deposits` with the
 hashes of those transactions, at most 20, once their blocks are finalized. A claim credits the
 transfers in them that were not credited yet, if together they are worth at least $10; a smaller sum
-is refused and can be claimed later. Each base unit of either token is a microdollar and buys
-exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
+is refused and can be claimed later. A claim that credits nothing costs $0.25 (25,000,000
+microcents), including an empty list, a malformed or already-claimed hash, a transfer to someone
+else or of another token, and the other results that add no credit. The fee is charged when your
+balance is zero or negative, and if you have no account the ledger opens one at minus that fee.
+A claim that credits anything is not charged, even when some of its hashes add nothing, and the
+credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
+either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
 `prepare`, and `public_key` are charged after the request is checked and before the work. `run`
 checks your balance before the guest starts and is charged once after it, for the fuel the guest
 burned:
@@ -70,10 +75,15 @@ burned:
 | `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
-only a new build can. `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
-and to nobody else, because a run's charge reveals how much fuel your guest burned. One call may
-take your balance below zero. A balance of zero or less does not start a call and is not charged.
-After a call goes below zero, every later call is refused until new credits cover the debt. A
+only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
+of `prices`, because teeVM does not charge it, and teeVM still requires a balance above zero.
+`balance_of` shows your balance to you, the ledger's controllers, and teeVM,
+and to nobody else, because a run's charge reveals how much fuel your guest burned. One teeVM call
+may take your balance below zero. A balance of zero or less does not start a teeVM call and is not
+charged. The ledger's pointless-claim fee is the exception: it can charge a balance that is not
+positive.
+After a teeVM call goes below zero, every later teeVM call is refused until new credits cover the
+debt. A
 request that fails its checks, such as an input that does not decrypt, is not charged. A module that
 does not validate is charged the deploy fee and is not stored. A guest that fails after it started
 is charged for the fuel it burned, all 300 million if it runs out. While a run waits on the ledger,

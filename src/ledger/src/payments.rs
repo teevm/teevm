@@ -79,6 +79,24 @@ pub fn is_credited(key: &DepositKey) -> bool {
 /// Credits `account` for `deposits`, which together buy `credited` microcents, and records each one
 /// so it is never credited again. Records nothing if the credit fails or is below the minimum.
 pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
+    settle_deposits(account, deposits, credited, false)
+}
+
+/// Credits `deposits` and adds the pointless-claim fee back in the same balance write.
+///
+/// A claim debits that fee before it reads the chain. This is the only path that gives it back,
+/// and only when something is actually credited. The returned `credited` is the deposit value,
+/// not the deposit plus the fee.
+pub fn credit_claimed_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
+    settle_deposits(account, deposits, credited, true)
+}
+
+fn settle_deposits(
+    account: Principal,
+    deposits: &[DepositKey],
+    credited: u128,
+    refund_claim_fee: bool,
+) -> PurchaseResult {
     if credited == 0 {
         return Err(Error::NothingToClaim);
     }
@@ -90,7 +108,11 @@ pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u1
             "a credit of {credited} microcents does not fit in a 64-bit balance"
         ))
     })?;
-    let balance = crate::credit(account, amount)?;
+    let balance = if refund_claim_fee {
+        crate::credit_and_refund_claim_fee(account, amount)?
+    } else {
+        crate::credit(account, amount)?
+    };
     CREDITED_DEPOSITS.with_borrow_mut(|stored| {
         for deposit in deposits {
             stored.insert(*deposit, ());
@@ -158,7 +180,8 @@ pub async fn sign_with_deposit_key(
 
 #[cfg(test)]
 mod tests {
-    use teevm_ledger_api::{DOLLAR, EthereumPayments};
+    use candid::{Int, Nat};
+    use teevm_ledger_api::{DOLLAR, EthereumPayments, POINTLESS_CLAIM_FEE};
 
     use super::*;
 
@@ -205,6 +228,19 @@ mod tests {
         let purchase = credit_deposits(carol, &keys, minimum).unwrap();
         assert_eq!(purchase.credited, minimum);
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
+    }
+
+    /// Candid bytes of `StoredConfig { ethereum: None }` at 8719e40. The fee is not stored, so an
+    /// upgrade still has to read this cell.
+    #[test]
+    fn an_empty_payment_config_decodes_from_the_bytes_stored_at_8719e40() {
+        let bytes = hex::decode(
+            "4449444c036c01f79ff98607016e026c05b6a9f6dc0271c3cefe8e067199e7a4cf0878d5d3dce20871f4e2b6e70971010000",
+        )
+        .unwrap();
+        let decoded = StoredConfig::from_bytes(std::borrow::Cow::Owned(bytes.clone()));
+        assert_eq!(decoded.0, PaymentConfig::default());
+        assert_eq!(candid::encode_one(&StoredConfig::default()).unwrap(), bytes);
     }
 
     #[test]
@@ -268,5 +304,35 @@ mod tests {
             "the balance after the credit must fit too"
         );
         assert!(!is_credited(&key));
+    }
+
+    #[test]
+    fn a_claimed_credit_returns_the_fee_and_a_short_claim_keeps_it() {
+        let account = Principal::self_authenticating([12]);
+        let key = deposit_key(&[4; 32], 0);
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
+        let minimum = u128::from(MINIMUM_PURCHASE);
+        crate::charge_pointless_claim(account).unwrap();
+
+        assert_eq!(
+            credit_claimed_deposits(account, &[key], minimum - 1),
+            Err(Error::PurchaseTooSmall((minimum - 1).into()))
+        );
+        assert!(!is_credited(&key));
+        assert_eq!(crate::stored_balance(account), Some(Int::from(-fee)));
+        assert_eq!(credit_claimed_deposits(account, &[key], 0), Err(Error::NothingToClaim));
+
+        let purchase = credit_claimed_deposits(account, &[key], minimum).unwrap();
+        assert_eq!(purchase.credited, Nat::from(MINIMUM_PURCHASE));
+        assert_eq!(purchase.balance, Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()));
+        assert!(is_credited(&key));
+        assert_eq!(
+            credit_claimed_deposits(
+                Principal::self_authenticating([13]),
+                &[deposit_key(&[3; 32], 0)],
+                minimum
+            ),
+            Err(Error::NoAccount)
+        );
     }
 }

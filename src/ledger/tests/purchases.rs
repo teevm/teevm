@@ -24,9 +24,9 @@ use pocket_ic::{
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, PaymentConfig,
-    PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR, WithdrawRequest,
-    WithdrawResult,
+    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, POINTLESS_CLAIM_FEE,
+    PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, Stablecoin, TEEVM_ID_VAR,
+    WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -63,11 +63,15 @@ const TWICE_TO_USDC: &str = "0x1000000000000000000000000000000000000004";
 /// ```
 const TWICE_TO_USDC_CODE: &str = "0x3660006000376000600036600060007310000000000000000000000000000000000000015af115604f576000600036600060007310000000000000000000000000000000000000015af115604f57005b600080fd";
 
-fn purchase(credited: u64, balance: u64) -> PurchaseResult {
+fn purchase(credited: u64, balance: i64) -> PurchaseResult {
     Ok(Purchase {
         credited: Nat::from(credited),
         balance: Int::from(balance),
     })
+}
+
+fn fee() -> i64 {
+    i64::try_from(POINTLESS_CLAIM_FEE).unwrap()
 }
 
 fn ethereum_payments(rpc_url: &str) -> PaymentConfig {
@@ -149,28 +153,49 @@ impl Ledger {
 
     fn claim(&self, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
-        self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,))
+        self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,), None)
+            .0
+    }
+
+    /// The claim's result, and the caller's balance while the first HTTPS outcall is waiting.
+    fn claim_at_outcall(&self, account: Principal, tx_hashes: &[&str]) -> (PurchaseResult, Int) {
+        let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
+        let (result, at_outcall) = self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,), Some(account));
+        (result, at_outcall.expect("the claim made an HTTPS outcall"))
     }
 
     /// Makes an update call and answers each HTTPS outcall it makes by forwarding the request to
-    /// the URL it names, which is the local anvil node.
+    /// the URL it names, which is the local anvil node. When `watch` is set, the second value is
+    /// that account's balance at the first HTTPS outcall.
     fn call_answering_outcalls<R: CandidType + for<'de> Deserialize<'de>>(
         &self,
         sender: Principal,
         method: &str,
         args: impl ArgumentEncoder,
-    ) -> R {
+        watch: Option<Principal>,
+    ) -> (R, Option<Int>) {
         let message = self
             .pic
             .submit_call(self.id, sender, method, encode_args(args).unwrap())
             .unwrap();
         let client = reqwest::blocking::Client::new();
         let deadline = Instant::now() + Duration::from_secs(120);
+        let mut at_outcall = None;
         loop {
             if let Some(reply) = self.pic.ingress_status(message.clone()) {
-                return decode_one(&reply.unwrap()).unwrap();
+                return (decode_one(&reply.unwrap()).unwrap(), at_outcall);
             }
-            for request in self.pic.get_canister_http() {
+            let requests = self.pic.get_canister_http();
+            if at_outcall.is_none()
+                && !requests.is_empty()
+                && let Some(account) = watch
+            {
+                at_outcall = Some(
+                    self.credits(account)
+                        .expect("the pointless-claim fee is stored before the outcall"),
+                );
+            }
+            for request in requests {
                 let response = client
                     .post(&request.url)
                     .header("Content-Type", "application/json")
@@ -309,10 +334,14 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
 
     let address: DepositAddressResult = ledger.call(Principal::anonymous(), "deposit_address", ());
     assert!(matches!(address, Err(Error::Unauthorized(_))));
+    let claim: PurchaseResult = ledger.call(Principal::anonymous(), "claim_deposits", (Vec::<String>::new(),));
+    assert!(matches!(claim, Err(Error::Unauthorized(_))));
+    assert_eq!(ledger.credits(Principal::anonymous()), None);
     let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
     assert!(matches!(address, Err(Error::NotAccepted(_))));
     let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
     assert!(matches!(claim, Err(Error::NotAccepted(_))));
+    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
 
     let mut bad_contract = payments.clone();
     if let Some(ethereum) = &mut bad_contract.ethereum {
@@ -377,11 +406,13 @@ fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
     assert_eq!(visible, Ok(payments));
 
     let tx = format!("0x{}", "ab".repeat(32));
+    assert_eq!(ledger.credits(alice), None);
     let message = ledger
         .pic
         .submit_call(ledger.id, alice, "claim_deposits", encode_args((vec![tx],)).unwrap())
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
+    let mut charged_before_outcall = false;
     let result = loop {
         if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
             let bytes = match reply {
@@ -394,7 +425,16 @@ fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
             };
             break decode_one::<PurchaseResult>(&bytes).unwrap();
         }
-        for request in ledger.pic.get_canister_http() {
+        let requests = ledger.pic.get_canister_http();
+        if !charged_before_outcall && !requests.is_empty() {
+            assert_eq!(
+                ledger.credits(alice),
+                Some(Int::from(-fee())),
+                "the fee is stored before the HTTPS outcall"
+            );
+            charged_before_outcall = true;
+        }
+        for request in requests {
             assert_eq!(request.url, url, "the outcall uses the stored URL");
             ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
                 subnet_id: request.subnet_id,
@@ -418,6 +458,12 @@ fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
         "the error keeps the host: {message}"
     );
     assert!(!format!("{result:?}").contains(key));
+    assert!(charged_before_outcall, "the rejected claim made an HTTPS outcall");
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(-fee())),
+        "a failed outcall keeps the fee"
+    );
 
     let logs = ledger
         .pic
@@ -444,7 +490,9 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     assert_ne!(bobs_deposit, deposit);
 
     assert_eq!(ledger.claim(alice, &[]), Err(Error::NothingToClaim), "an empty list");
+    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
     assert!(matches!(ledger.claim(alice, &["0x12"]), Err(Error::InvalidArgument(_))));
+    assert_eq!(ledger.credits(alice), Some(Int::from(-2 * fee())));
     let usdc_6 = anvil.send_tokens(USDC, &deposit, 6_000_000);
     anvil.finalize();
     assert_eq!(
@@ -452,7 +500,11 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         Err(Error::PurchaseTooSmall(Nat::from(6 * DOLLAR))),
         "$6 is below the $10 minimum"
     );
-    assert_eq!(ledger.credits(alice), None, "a refused claim credits nothing");
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(-3 * fee())),
+        "a refused claim credits nothing and keeps the pointless-claim fee"
+    );
 
     let usdt = anvil.send_tokens(USDT, &deposit, 4_500_001);
     // 0.01 ETH.
@@ -467,6 +519,10 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         Err(Error::NothingToClaim),
         "those transfers paid alice's address"
     );
+    assert_eq!(ledger.credits(bob), Some(Int::from(-fee())));
+    let alice_before = -3 * fee();
+    let mixed: u64 = 1_050_000_100;
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_before)));
     assert_eq!(
         ledger.claim(
             alice,
@@ -481,18 +537,27 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
                 &usdc_6
             ]
         ),
-        purchase(1_050_000_100, 1_050_000_100),
+        purchase(mixed, alice_before + mixed as i64),
         "the refused $6 of USDC and $4.500001 of USDT, exact to the base unit, and nothing for ETH, \
-         another token, bob's deposit, an unfinalized or unknown transaction, or a repeated hash"
+         another token, bob's deposit, an unfinalized or unknown transaction, or a repeated hash. \
+         Some hash credited, so this call's fee is not kept and is not taken out of the credit"
     );
     assert_eq!(
         ledger.claim(alice, &[&usdc_6, &usdt]),
         Err(Error::NothingToClaim),
         "each transfer is credited once"
     );
+    let alice_after_repeat = alice_before + mixed as i64 - fee();
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_repeat)));
     anvil.finalize();
-    assert_eq!(ledger.claim(alice, &[&usdc_20]), purchase(20 * DOLLAR, 3_050_000_100));
-    assert_eq!(ledger.claim(bob, &[&to_bob]), purchase(30 * DOLLAR, 30 * DOLLAR));
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_20]),
+        purchase(20 * DOLLAR, alice_after_repeat + 20 * DOLLAR as i64)
+    );
+    assert_eq!(
+        ledger.claim(bob, &[&to_bob]),
+        purchase(30 * DOLLAR, 30 * DOLLAR as i64 - fee())
+    );
 
     let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
     let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
@@ -512,8 +577,11 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
             },),
         )
     };
-    assert_eq!(charge(31 * DOLLAR), Ok(Int::from(-49_999_900)));
-    assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(-49_999_900))));
+    let alice_before_charge = alice_after_repeat + 20 * DOLLAR as i64 - fee();
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_before_charge)));
+    let after_charge = alice_before_charge - 31 * DOLLAR as i64;
+    assert_eq!(charge(31 * DOLLAR), Ok(Int::from(after_charge)));
+    assert_eq!(charge(1), Err(Error::BalanceBelowZero(Int::from(after_charge))));
 }
 
 #[test]
@@ -526,16 +594,30 @@ fn a_transaction_with_two_transfers_is_credited_for_both_once() {
     let logs = anvil.rpc("eth_getTransactionReceipt", json!([twice])).unwrap()["logs"].clone();
     assert_eq!(logs.as_array().map(Vec::len), Some(2), "{logs}");
 
+    let (credited, during) = ledger.claim_at_outcall(alice, &[&twice]);
+    assert_eq!(during, Int::from(-fee()), "the fee is debited before the outcalls");
     assert_eq!(
-        ledger.claim(alice, &[&twice]),
-        purchase(10 * DOLLAR, 10 * DOLLAR),
+        credited,
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64),
         "two $5 transfers in one transaction"
     );
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64)));
+
+    let more = anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    let bogus = format!("0x{}", "cd".repeat(32));
+    let (partial, during) = ledger.claim_at_outcall(alice, &[&more, &bogus]);
+    assert_eq!(during, Int::from(10 * DOLLAR as i64 - fee()));
     assert_eq!(
-        ledger.claim(alice, &[&twice]),
-        Err(Error::NothingToClaim),
-        "neither transfer is credited twice"
+        partial,
+        purchase(10 * DOLLAR, 20 * DOLLAR as i64),
+        "one hash credits and one does not, so the fee is returned and not taken from the credit"
     );
+
+    let (again, during) = ledger.claim_at_outcall(alice, &[&twice]);
+    assert_eq!(again, Err(Error::NothingToClaim), "neither transfer is credited twice");
+    assert_eq!(during, Int::from(20 * DOLLAR as i64 - fee()));
+    assert_eq!(ledger.credits(alice), Some(during));
 }
 
 #[test]
@@ -555,9 +637,13 @@ fn a_transaction_that_added_nothing_can_be_claimed_once_the_config_is_corrected(
         Err(Error::NothingToClaim),
         "the config names the wrong USDC contract"
     );
+    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
 
     ledger.configure(ethereum_payments(&anvil.url));
-    assert_eq!(ledger.claim(alice, &[&usdc]), purchase(10 * DOLLAR, 10 * DOLLAR));
+    assert_eq!(
+        ledger.claim(alice, &[&usdc]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64 - fee())
+    );
 }
 
 /// Calldata of `transfer(to, amount)`.
@@ -602,7 +688,7 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         nonce,
     };
     let withdraw = |sender, request: WithdrawRequest| -> WithdrawResult {
-        ledger.call_answering_outcalls(sender, "withdraw", (request,))
+        ledger.call_answering_outcalls(sender, "withdraw", (request,), None).0
     };
 
     assert!(matches!(

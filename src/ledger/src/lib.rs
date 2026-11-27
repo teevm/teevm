@@ -20,8 +20,8 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, PaymentConfig, PaymentConfigResult,
-    PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
+    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -59,7 +59,8 @@ thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
 
-    /// An account exists once it has received a grant or bought credits, and is never removed.
+    /// An account exists once it has received a grant, bought credits, or been charged a
+    /// pointless-claim fee, and is never removed.
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
 }
@@ -137,7 +138,9 @@ async fn deposit_address() -> DepositAddressResult {
 
 /// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
 /// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once.
+/// credited once. A call that credits nothing costs `POINTLESS_CLAIM_FEE`, even when the balance is
+/// zero or negative, and a caller with no account is recorded at minus that fee. A call that
+/// credits anything does not pay it. Anonymous callers are refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -195,6 +198,51 @@ fn credit(account: Principal, amount: i64) -> BalanceResult {
     let next = credited_balance(account, amount)?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
     Ok(Int::from(next))
+}
+
+const CLAIM_FEE: i64 = {
+    assert!(POINTLESS_CLAIM_FEE <= i64::MAX as u64);
+    POINTLESS_CLAIM_FEE as i64
+};
+
+/// Debits the pointless-claim fee, creating a missing account at `-POINTLESS_CLAIM_FEE`.
+///
+/// Unlike [`debit`], this runs when the balance is zero or negative, and it may do so on every
+/// call. The anonymous principal is refused and not recorded. If the next balance would not fit
+/// in an `i64`, the stored balance is left unchanged.
+pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
+    if account == Principal::anonymous() {
+        return Err(Error::Unauthorized(
+            "buying credits needs an authenticated caller".to_string(),
+        ));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).map(|balance| balance.0).unwrap_or(0);
+        let next = balance.checked_sub(CLAIM_FEE).ok_or_else(|| {
+            Error::InvalidArgument("the pointless-claim fee would not fit in a 64-bit balance".to_string())
+        })?;
+        balances.insert(account, Balance(next));
+        Ok(())
+    })
+}
+
+/// Adds a purchase and returns the pointless-claim fee in one balance write.
+///
+/// The account is the one [`charge_pointless_claim`] debited. On overflow the balance is unchanged,
+/// so the fee stays and the caller records no deposit.
+pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        let next = balance
+            .checked_add(amount)
+            .and_then(|sum| sum.checked_add(CLAIM_FEE))
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
 }
 
 /// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
@@ -299,5 +347,62 @@ mod tests {
         credit(carol, 1).unwrap();
         debit(carol, 1).unwrap();
         assert_eq!(debit(carol, i64::MAX), Ok(int(-i64::MAX)));
+    }
+
+    #[test]
+    fn a_pointless_claim_fee_opens_a_missing_account_and_can_repeat() {
+        let dave = account(4);
+        assert_eq!(POINTLESS_CLAIM_FEE, 25_000_000);
+        assert_eq!(stored_balance(dave), None);
+
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(stored_balance(dave), Some(int(-CLAIM_FEE)));
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(
+            stored_balance(dave),
+            Some(int(-2 * CLAIM_FEE)),
+            "a negative balance pays again"
+        );
+
+        assert_eq!(
+            charge_pointless_claim(Principal::anonymous()),
+            Err(Error::Unauthorized(
+                "buying credits needs an authenticated caller".to_string()
+            ))
+        );
+        assert_eq!(stored_balance(Principal::anonymous()), None);
+
+        assert_eq!(credit(dave, 2 * CLAIM_FEE), Ok(int(0)));
+        charge_pointless_claim(dave).unwrap();
+        assert_eq!(stored_balance(dave), Some(int(-CLAIM_FEE)), "a zero balance pays");
+    }
+
+    #[test]
+    fn a_pointless_claim_fee_that_does_not_fit_changes_nothing() {
+        let eve = account(5);
+        BALANCES.with_borrow_mut(|balances| balances.insert(eve, Balance(i64::MIN)));
+        assert!(matches!(charge_pointless_claim(eve), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(eve), Some(int(i64::MIN)));
+    }
+
+    #[test]
+    fn a_credit_refunds_the_pointless_claim_fee_in_one_write() {
+        let frank = account(6);
+        charge_pointless_claim(frank).unwrap();
+        assert_eq!(credit_and_refund_claim_fee(frank, 40), Ok(int(40)));
+        assert_eq!(stored_balance(frank), Some(int(40)));
+
+        charge_pointless_claim(frank).unwrap();
+        BALANCES.with_borrow_mut(|balances| balances.insert(frank, Balance(i64::MAX - 10)));
+        assert!(matches!(
+            credit_and_refund_claim_fee(frank, i64::MAX - 20),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            stored_balance(frank),
+            Some(int(i64::MAX - 10)),
+            "overflow leaves the fee"
+        );
+        assert_eq!(credit_and_refund_claim_fee(account(7), 1), Err(Error::NoAccount));
     }
 }

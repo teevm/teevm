@@ -13,21 +13,24 @@ type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;
   InvalidArgument : text;
-  // The account has never received credits.
+  // The ledger has no balance for this account.
   NoAccount;
-  // The balance, in microcents, is below zero. The account cannot be charged until new credits
-  // cover the debt.
+  // The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
+  // the debt. A pointless `claim_deposits` is not this check.
   BalanceBelowZero : int;
-  // The ledger takes no payments yet: Ethereum payments are not configured.
+  // The ledger takes no payments yet: Ethereum payments are not configured. The pointless-claim
+  // fee still stands.
   NotAccepted : text;
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
-  // could not be signed or sent.
+  // could not be signed or sent. A claim keeps the pointless-claim fee.
   PaymentFailed : text;
   // None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-  // or USDT to the caller's deposit address that was not credited before. Nothing was recorded.
+  // or USDT to the caller's deposit address that was not credited before. No deposit was
+  // recorded. The pointless-claim fee stands.
   NothingToClaim;
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
-  // Nothing was credited or recorded, so they count toward a later claim.
+  // No deposit was credited or recorded, so they count toward a later claim. The pointless-claim
+  // fee stands.
   PurchaseTooSmall : nat;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
@@ -93,7 +96,10 @@ service : {
   charge : (ChargeRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
-  // purchase. Each transfer is credited once.
+  // purchase. Each transfer is credited once. A call that credits nothing costs POINTLESS_CLAIM_FEE,
+  // even when the balance is zero or negative, and a caller with no account is recorded at minus
+  // that fee. A call that credits anything does not pay it. Anonymous callers are refused and not
+  // charged.
   claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.

@@ -33,8 +33,7 @@ pub const TRANSFORM_METHOD: &str = "transform_rpc";
 pub const SEND_TRANSFORM_METHOD: &str = "transform_send";
 /// The fields of a transaction receipt that a claim reads.
 const RECEIPT_FIELDS: [&str; 3] = ["status", "blockNumber", "logs"];
-/// The most transactions one claim may name. Each costs the ledger an HTTPS outcall, and a claim
-/// is free for the caller.
+/// The most transactions one claim may name. Each costs the ledger an HTTPS outcall.
 pub const MAX_CLAIM_TRANSACTIONS: usize = 20;
 /// Gas for one USDC or USDT transfer, with room to spare.
 const WITHDRAWAL_GAS: u64 = 100_000;
@@ -384,6 +383,9 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
 /// mined, failed, or is not finalized yet adds nothing.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
+    // Committed before the deposit-key derivation and every HTTPS outcall below. A trap in one of
+    // them keeps the fee. `credit_claimed_deposits` adds it back in the same write as a credit.
+    crate::charge_pointless_claim(buyer)?;
     let config = payments_config()?;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     for text in &tx_hashes {
@@ -456,7 +458,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             deposits.push(key);
         }
     }
-    payments::credit_deposits(buyer, &deposits, credited)
+    payments::credit_claimed_deposits(buyer, &deposits, credited)
 }
 
 async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {

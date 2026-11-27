@@ -9,7 +9,10 @@ mod common;
 use candid::{Int, Nat, Principal, encode_args};
 use common::{ledger_wasm, principal};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid_as, update_candid_as};
-use teevm_ledger_api::{BalanceResult, ChargeRequest, DOLLAR, Error, GrantRequest, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, ChargeRequest, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
+    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+};
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Unauthorized(_)))
@@ -73,6 +76,36 @@ impl Ledger {
             Err(Error::NoAccount) => None,
             Err(error) => panic!("a controller reads every balance: {error:?}"),
         }
+    }
+
+    fn claim(&self, sender: Principal, tx_hashes: Vec<String>) -> PurchaseResult {
+        update_candid_as::<_, (PurchaseResult,)>(&self.pic, self.id, sender, "claim_deposits", (tx_hashes,))
+            .unwrap()
+            .0
+    }
+
+    fn config(&self) -> PaymentConfig {
+        let config =
+            query_candid_as::<_, (PaymentConfigResult,)>(&self.pic, self.id, self.controller, "payment_config", ())
+                .unwrap()
+                .0;
+        config.expect("a controller reads the payment config")
+    }
+}
+
+fn fee() -> i64 {
+    i64::try_from(POINTLESS_CLAIM_FEE).unwrap()
+}
+
+fn ethereum_config() -> PaymentConfig {
+    PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://example.com".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        }),
     }
 }
 
@@ -157,6 +190,102 @@ fn balances_survive_upgrade() {
     assert_eq!(
         ledger.charge(teevm, alice, 1),
         Err(Error::BalanceBelowZero(Int::from(-2 * DOLLAR as i64)))
+    );
+}
+
+#[test]
+fn an_upgrade_decodes_accounts_and_an_empty_payment_config() {
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(principal(0x7E)));
+    assert_eq!(ledger.grant(ledger.controller, alice, DOLLAR), Ok(Int::from(DOLLAR)));
+    assert_eq!(ledger.config(), PaymentConfig::default());
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(ledger.config().ethereum, None, "no payment config was stored");
+    assert!(matches!(
+        ledger.claim(Principal::anonymous(), Vec::new()),
+        Err(Error::Unauthorized(_))
+    ));
+    assert_eq!(ledger.balance(Principal::anonymous()), None);
+
+    let carol = principal(6);
+    assert_eq!(ledger.balance(carol), None);
+    assert!(matches!(ledger.claim(carol, Vec::new()), Err(Error::NotAccepted(_))));
+    assert_eq!(
+        ledger.balance(carol),
+        Some(Int::from(-fee())),
+        "a new principal is recorded at the negative fee"
+    );
+    assert!(matches!(ledger.claim(carol, Vec::new()), Err(Error::NotAccepted(_))));
+    assert_eq!(ledger.balance(carol), Some(Int::from(-2 * fee())));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(ledger.balance(carol), Some(Int::from(-2 * fee())));
+    assert_eq!(ledger.config(), PaymentConfig::default());
+}
+
+#[test]
+fn a_pointless_claim_charges_zero_and_negative_balances() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+
+    assert_eq!(ledger.balance(alice), None);
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(ledger.balance(alice), Some(Int::from(-fee())));
+    assert!(matches!(
+        ledger.claim(alice, vec!["0x12".to_string()]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(-2 * fee())));
+
+    let bob = principal(4);
+    assert_eq!(
+        ledger.grant(ledger.controller, bob, POINTLESS_CLAIM_FEE),
+        Ok(Int::from(POINTLESS_CLAIM_FEE))
+    );
+    assert_eq!(ledger.charge(teevm, bob, POINTLESS_CLAIM_FEE), Ok(Int::from(0)));
+    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(ledger.balance(bob), Some(Int::from(-fee())), "a zero balance pays");
+    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.balance(bob),
+        Some(Int::from(-2 * fee())),
+        "a negative balance pays again"
+    );
+    assert_eq!(
+        ledger.charge(teevm, bob, 1),
+        Err(Error::BalanceBelowZero(Int::from(-2 * fee()))),
+        "teeVM still refuses a balance that is not positive"
     );
 }
 
