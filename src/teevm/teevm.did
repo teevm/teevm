@@ -29,15 +29,15 @@ type Error = variant {
   // The ledger has no account for the caller. The caller must buy credits or be granted them.
   NoCreditAccount;
   // The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-  // was charged. Zero is included. The charge also returns this when the balance is already below
-  // zero.
+  // was charged. Zero is included. The ledger still applies a charge teeVM has already asked for
+  // when the balance is already below zero.
   BalanceBelowZero : int;
+  // A run needs at least 500_000_000 microcents ($5) before the guest starts. The balance is
+  // included. Nothing was charged.
+  BalanceBelowRunMinimum : int;
   // teeVM could not check or charge the call through the ledger. Nothing was charged; a run
   // whose debit failed returns this instead of its result.
   BillingFailed : text;
-  // Another paid call from the caller is waiting on the ledger. A run's balance check and its
-  // debit cannot overlap any other paid call from the same caller. Retry once it finishes.
-  PaidCallInProgress;
 };
 type InitArgs = record {
   // vetKD master key name: `key_1` in production, `test_key_1` for testing.

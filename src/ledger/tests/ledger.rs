@@ -211,10 +211,7 @@ fn balances_survive_upgrade() {
         .unwrap();
 
     assert_eq!(ledger.balance(alice), Some(Int::from(-2 * DOLLAR as i64)));
-    assert_eq!(
-        ledger.charge(teevm, alice, 1),
-        Err(Error::BalanceBelowZero(Int::from(-2 * DOLLAR as i64)))
-    );
+    assert_eq!(ledger.charge(teevm, alice, 1), Ok(Int::from(-2 * DOLLAR as i64 - 1)));
 }
 
 #[test]
@@ -291,13 +288,13 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
     );
     assert_eq!(
         ledger.charge(teevm, bob, 1),
-        Err(Error::BalanceBelowZero(Int::from(-2 * fee()))),
-        "teeVM still refuses a balance that is not positive"
+        Ok(Int::from(-2 * fee() - 1)),
+        "a charge is applied when the balance is already below zero"
     );
 }
 
 #[test]
-fn an_admitted_run_is_charged_after_an_empty_claim() {
+fn a_claim_is_not_blocked_and_a_charge_can_go_further_below_zero() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
@@ -312,30 +309,14 @@ fn an_admitted_run_is_charged_after_an_empty_claim() {
     .0;
     assert_eq!(configured, Ok(()));
     assert_eq!(ledger.grant(ledger.controller, alice, 1), Ok(Int::from(1)));
-
-    let reserved: BalanceResult =
-        update_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, teevm, "reserve_run", (alice,))
-            .unwrap()
-            .0;
-    assert_eq!(reserved, Ok(Int::from(1)));
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::RunAdmitted));
-    assert_eq!(
-        ledger.balance(alice),
-        Some(Int::from(1)),
-        "the fee does not land while the run is admitted"
-    );
-
-    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
     assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
-    assert_eq!(
-        ledger.balance(alice),
-        Some(Int::from(-99 - fee())),
-        "after the run is charged, claim fees may drive the balance further negative"
-    );
+    let after_fee = 1 - fee();
+    assert_eq!(ledger.balance(alice), Some(Int::from(after_fee)));
+    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(after_fee - 100)));
 }
 
 #[test]
-fn an_admitted_run_survives_an_upgrade() {
+fn an_upgrade_keeps_the_balance_and_does_not_block_a_claim() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
@@ -350,11 +331,6 @@ fn an_admitted_run_survives_an_upgrade() {
     .0;
     assert_eq!(configured, Ok(()));
     assert_eq!(ledger.grant(ledger.controller, alice, 1), Ok(Int::from(1)));
-    let reserved: BalanceResult =
-        update_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, teevm, "reserve_run", (alice,))
-            .unwrap()
-            .0;
-    assert_eq!(reserved, Ok(Int::from(1)));
 
     ledger
         .pic
@@ -366,9 +342,9 @@ fn an_admitted_run_survives_an_upgrade() {
         )
         .unwrap();
 
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::RunAdmitted));
     assert_eq!(ledger.balance(alice), Some(Int::from(1)));
-    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(-99)));
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(ledger.balance(alice), Some(Int::from(1 - fee())));
 }
 
 #[test]

@@ -21,16 +21,13 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
-    PaymentConfigResult, PurchaseResult, ReleaseRunResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest,
-    WithdrawResult,
+    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-// Memories 1 and 2 belong to `payments`. Memory 3 held scan cursors in an earlier build, so it stays
-// unused. Memory 4 is run reservations; 8719e40 did not use it, so an upgrade finds it empty.
-const ADMITTED_RUNS_MEMORY: MemoryId = MemoryId::new(4);
+// Memories 1 and 2 belong to `payments`. Memories 3 and 4 are unused. An upgrade does not read them.
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,34 +60,6 @@ thread_local! {
 
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
-
-    /// Accounts whose run teeVM has admitted and not yet charged. A new memory id, so an upgrade
-    /// from 8719e40, which has no reservations, starts this map empty.
-    static ADMITTED_RUNS: RefCell<StableBTreeMap<Principal, AdmittedRun, Memory>> =
-        RefCell::new(StableBTreeMap::init(memory(ADMITTED_RUNS_MEMORY)));
-}
-
-/// Marker stored for an admitted run. The key is the account.
-#[derive(Clone, Copy, Debug)]
-struct AdmittedRun;
-
-impl Storable for AdmittedRun {
-    fn to_bytes(&self) -> Cow<'_, [u8]> {
-        Cow::Owned(vec![0])
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        vec![0]
-    }
-
-    fn from_bytes(_bytes: Cow<[u8]>) -> Self {
-        AdmittedRun
-    }
-
-    const BOUND: Bound = Bound::Bounded {
-        max_size: 1,
-        is_fixed_size: true,
-    };
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -111,9 +80,7 @@ fn grant(request: GrantRequest) -> BalanceResult {
     credit(request.account, amount(request.amount)?)
 }
 
-/// Checks and debits in one message, so concurrent charges for one account cannot all pass the
-/// check before any of them debits. Clears a run reservation for the account in that same message,
-/// so a claim cannot debit between this charge's check and its debit.
+/// Applies `amount` in one message, even when the balance is already below zero.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     if Some(ic_cdk::api::msg_caller()) != charger() {
@@ -121,53 +88,11 @@ fn charge(request: ChargeRequest) -> BalanceResult {
             "only the canister named by {TEEVM_ID_VAR} can charge"
         )));
     }
-    let debited = amount(request.amount)?;
-    ADMITTED_RUNS.with_borrow_mut(|runs| {
-        runs.remove(&request.account);
-    });
-    debit(request.account, debited)
+    debit(request.account, amount(request.amount)?)
 }
 
-/// Records that teeVM has admitted a run for `account`. The balance must be above zero. Until
-/// `charge` or `release_run`, a claim for this account does not debit and does not read the chain.
-#[update]
-fn reserve_run(account: Principal) -> BalanceResult {
-    if Some(ic_cdk::api::msg_caller()) != charger() {
-        return Err(Error::Unauthorized(format!(
-            "only the canister named by {TEEVM_ID_VAR} can reserve a run"
-        )));
-    }
-    let balance = stored_balance(account).ok_or(Error::NoAccount)?;
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
-    }
-    ADMITTED_RUNS.with_borrow_mut(|runs| {
-        runs.insert(account, AdmittedRun);
-    });
-    Ok(balance)
-}
-
-/// Drops a run reservation when the run will not be charged.
-#[update]
-fn release_run(account: Principal) -> ReleaseRunResult {
-    if Some(ic_cdk::api::msg_caller()) != charger() {
-        return Err(Error::Unauthorized(format!(
-            "only the canister named by {TEEVM_ID_VAR} can release a run"
-        )));
-    }
-    ADMITTED_RUNS.with_borrow_mut(|runs| {
-        runs.remove(&account);
-    });
-    Ok(())
-}
-
-pub(crate) fn run_is_admitted(account: Principal) -> bool {
-    ADMITTED_RUNS.with_borrow(|runs| runs.contains_key(&account))
-}
-
-/// Only the account itself, a controller, and teeVM may read a balance. A run's charge follows the
-/// fuel its guest burned, which can depend on the run's private input, so a public balance would
-/// leak it.
+/// Only the account itself, a controller, and teeVM may read a balance. A charge can depend on
+/// private work, so a public balance would leak it.
 #[query]
 fn balance_of(account: Principal) -> BalanceResult {
     let caller = ic_cdk::api::msg_caller();
@@ -212,8 +137,7 @@ async fn deposit_address() -> DepositAddressResult {
 /// any debit, for a new or existing account. An existing account pays `POINTLESS_CLAIM_FEE` for a
 /// call that credits nothing, even when the balance is zero or negative. A caller with no account
 /// is refused with `NoAccount` before any debit or outcall, and no account is created. A credit
-/// adds the fee back. An admitted run is refused with `RunAdmitted` before any debit or outcall.
-/// Anonymous callers are refused and not charged.
+/// adds the fee back. Anonymous callers are refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -309,16 +233,13 @@ pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> Ba
     })
 }
 
-/// Takes the whole `amount` from an account whose balance is not below zero. The balance can end
-/// below zero by at most `amount`, so an account never owes more than its last charge.
+/// Takes the whole `amount`. The balance may already be below zero. The result must fit in an `i64`.
 fn debit(account: Principal, amount: i64) -> BalanceResult {
     BALANCES.with_borrow_mut(|balances| {
         let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
-        if balance < 0 {
-            return Err(Error::BalanceBelowZero(Int::from(balance)));
-        }
-        // `balance` is at least 0 and `amount` at most `i64::MAX`, so this cannot overflow.
-        let next = balance - amount;
+        let next = balance
+            .checked_sub(amount)
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
         balances.insert(account, Balance(next));
         Ok(Int::from(next))
     })
@@ -386,23 +307,21 @@ mod tests {
     }
 
     #[test]
-    fn a_charge_may_overdraw_once_and_then_the_account_is_refused() {
+    fn a_charge_is_applied_even_when_the_balance_is_below_zero() {
         let bob = account(2);
         assert_eq!(debit(bob, 1), Err(Error::NoAccount));
 
         credit(bob, 10).unwrap();
         assert_eq!(debit(bob, 4), Ok(int(6)));
         assert_eq!(debit(bob, 100), Ok(int(-94)));
-        assert_eq!(debit(bob, 1), Err(Error::BalanceBelowZero(int(-94))));
-        assert_eq!(debit(bob, 0), Err(Error::BalanceBelowZero(int(-94))));
+        assert_eq!(debit(bob, 1), Ok(int(-95)));
+        assert_eq!(debit(bob, 0), Ok(int(-95)));
 
-        assert_eq!(credit(bob, 94), Ok(int(0)));
-        assert_eq!(
-            debit(bob, 3),
-            Ok(int(-3)),
-            "a balance of exactly zero may still be charged"
-        );
-        assert_eq!(debit(bob, 3), Err(Error::BalanceBelowZero(int(-3))));
+        assert_eq!(credit(bob, 95), Ok(int(0)));
+        assert_eq!(debit(bob, 3), Ok(int(-3)));
+        assert_eq!(debit(bob, 3), Ok(int(-6)));
+        assert!(matches!(debit(bob, i64::MAX), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(bob), Some(int(-6)));
     }
 
     #[test]

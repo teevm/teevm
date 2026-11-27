@@ -39,8 +39,9 @@ proofs.
   prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_key` are charged in one ledger call that checks the
-  balance and debits it together. `run` checks the balance before the guest starts and is debited
-  once after it, for the fuel the guest burned. Anonymous callers and callers without credits are
+  balance and debits it together. `run` checks that the balance is at least $5 before the guest
+  starts and is debited once after it, for the fuel the guest burned. That debit can leave less
+  than $5, including below zero. Anonymous callers and callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
   the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
   addresses under the ledger's threshold ECDSA key, and each base unit buys 100 microcents. A claim
@@ -81,10 +82,12 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow reads the caller's balance once and continues only when it is above zero. That read does
-not charge. It then charges the caller once:
-before the work for `deploy`, `prepare`, and `public_key`, and after the guest for `run`, whose price
-depends on the fuel the guest burned. IMPLEMENTATION.md lists what is checked before the charge.
+Each flow reads the caller's balance once and continues only when it is above zero. A run reads it
+again immediately before the guest and continues only at $5 or above. Those reads do not charge.
+The flow then charges the caller once: before the work for `deploy`, `prepare`, and `public_key`,
+and after the guest for `run`, whose price depends on the fuel the guest burned. A run's charge can
+leave the balance below $5, including below zero. IMPLEMENTATION.md lists what is checked before
+the charge.
 
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
@@ -114,11 +117,14 @@ scheme may appear only once.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
-2. Check again, under the lock, that the balance is still above zero. Run `_start` with 300
-   million units of fuel, the private input on stdin, and the public input (still hex) as the only
-   argument. Then charge the base price plus the fuel the guest burned, all of it if it ran out. A
-   non-zero exit, a trap, running out of fuel, or oversized output fails the run, and the charge
-   stands. If the ledger does not take the charge, return no output.
+2. Read the balance again. A run starts only when it is at least $5 (500,000,000 microcents). A
+   lower balance does not start the guest and is not charged. Two paid calls from the same caller
+   may overlap. Run `_start` with 300 million units of fuel, the private input on stdin, and the
+   public input (still hex) as the only argument. Then charge the base price plus the fuel the guest
+   burned, all of it if it ran out. The ledger applies that charge even if another call already took
+   the balance below zero, including below $5. A non-zero exit, a trap, running out of fuel, or
+   oversized output fails the run, and the charge stands. If the ledger does not take the charge,
+   return no output.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Sign stdout for each requested scheme, in that order. Return the output and the signatures.
 

@@ -244,29 +244,27 @@ full 300 million. That run costs $3.10, the most any run costs. The same module 
 always burns the same fuel. A compile-time assertion checks that a run that burns all its fuel costs
 at most `i64::MAX` microcents, so the ledger can take every run's charge.
 
-**When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`,
-which checks the balance and debits it in the same message. The ledger refuses `charge` if the
-caller has no account or a balance below zero. Otherwise it subtracts the whole price, even if that
-leaves the balance below zero. A pointless claim is the exception: it may debit a balance that is
-zero or already negative, and it may open the account to do so. teeVM's paid calls do not use that
-path. They still require a balance above zero.
+**When a call is charged.** `deploy`, `prepare`, and `public_key` make one ledger call, `charge`.
+teeVM makes that call only after it has read a balance above zero. A run makes it only after a
+second read of at least $5 (`MIN_RUN_BALANCE`, 500,000,000 microcents), and only after the guest.
+The ledger applies the amount it is given, even when the balance is already below zero. A pointless
+claim may also debit a balance that is zero or already negative. It does not use `charge`.
 
-A run's price is known only after the guest ran, so after the opening balance read it reads the
-balance once more, while the caller's other paid calls are refused, and stops if it is no longer
-above zero. After the guest, it calls `charge` once
-for the fuel burned. A debit that left the work done but unpaid would be free work, so nothing may
-change the balance in between: while a run waits between its check and its debit, teeVM refuses
-every other paid call from the same caller with `PaidCallInProgress`, and a run does not start
-while one of the caller's one-step charges is waiting on the ledger. One-step charges may overlap
-each other, and other callers are not held up. teeVM keeps this in heap memory; a call that traps
-in a callback releases it during cleanup.
+A run's price is known only after the guest ran. teeVM reads the balance again immediately before
+the guest and refuses when it is under $5. Nothing is charged. After the guest, teeVM calls
+`charge` once for the fuel burned. Two paid calls from the same caller may overlap. Each call that
+read a high enough balance is charged in full, so a later debit can drive the balance further
+negative, including below $5.
 
-A paid call reads `balance_of` once before it starts. The read does not charge. The call continues
-only when that balance is above zero. Zero and a balance below zero both return `BalanceBelowZero`
-and do no work. A call that does start can still be charged for more than its balance, so the
-balance drops below zero by at most one call's price. Every later call is refused until new credits
-cover the debt. The rule is the same for granted and bought credits. A purchase is at least $10,
-so an account opened by buying gets at most one call, up to $3.10, beyond what it paid.
+A paid call reads `balance_of` once before it starts. The read does not charge. `deploy`,
+`prepare`, and `public_key` continue only when that balance is above zero. A run continues only at
+$5 or above. Zero and a balance below zero both return `BalanceBelowZero` and do no work. A positive
+balance under $5 returns `BalanceBelowRunMinimum` for a run and does no work. teeVM does not ask the
+ledger to charge those calls. A charge that does happen takes the whole price, so overlapping calls
+that each passed their check can each add their price to the debt. A later call that reads a balance
+of zero or below is refused until new credits cover the debt, and a run that reads under $5 is
+refused too. The rule for starting a call is the same for granted and bought credits. A purchase is
+at least $10. Overlapping runs that each see at least $5 are each charged in full.
 
 **Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
 branches or loops on its private input burns fuel that depends on it. A public balance would let
@@ -282,10 +280,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_key` | anonymous caller, bad VK, module not deployed, key slot still filling | the public key |
-| `run` | anonymous caller, balance not above zero, bad arguments, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
-
-Any paid call is also refused for free with `PaidCallInProgress` while its caller has a run waiting
-on the ledger.
+| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -419,23 +414,16 @@ and there is no `ecdsa_public_key` call and no HTTPS outcall.
 A caller with no account is refused with `NoAccount` before any debit and before any outcall. No
 account is created. A first deposit does not open one. The fee applies only to an account that
 already exists.
-`RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
-the same way, with no debit and no outcall, so the fee cannot land between that reservation and
-the run's charge.
 `InvalidArgument` is also returned, with the balance unchanged and with no outcall, when subtracting
 the fee itself would overflow `i64`. That balance is already within one fee of `i64::MIN`.
 
 The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
-or below still pays, and goes further negative, once the account exists. teeVM's `charge` still
-refuses a balance that is already below zero. `paying_caller` still requires a balance above zero
-for teeVM's paid calls.
+or below still pays, and goes further negative, once the account exists. teeVM asks for a one-step
+`charge` only after it has read a balance above zero, and for a run only after it has read at least
+$5. The ledger applies the charge it is given even when the balance is already below zero.
 
-teeVM admits a run with `reserve_run` after its local guard is set. That call refuses a balance
-that is not above zero and records the account in the same message. `charge` clears the record in
-the same message as the debit, so a claim cannot debit between the check and the debit. If the
-guest fails before the debit, teeVM calls `release_run`. The record is a `StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no
-reservations starts it empty and the older memories still decode. A reservation survives a ledger
-upgrade. After the run has been charged, a claim fee may drive the balance negative.
+Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. After a run has
+been charged, a claim fee may drive the balance negative.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -447,20 +435,19 @@ The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. Th
 1. Anonymous callers return `Unauthorized`. There is no stable write.
 2. If Ethereum payments are not configured, return `NotAccepted`. There is no debit, no account
    insert, and no outcall. The balance is unchanged for every caller.
-3. An admitted run returns `RunAdmitted`. There is no debit and no outcall.
-4. A caller with no account returns `NoAccount`. There is no debit, no insert, and no outcall.
-5. Debit `POINTLESS_CLAIM_FEE` from the existing account, including when the list is empty or the
+3. A caller with no account returns `NoAccount`. There is no debit, no insert, and no outcall.
+4. Debit `POINTLESS_CLAIM_FEE` from the existing account, including when the list is empty or the
    balance is zero or negative. If the debit does not fit in an `i64`, return `InvalidArgument`
    and stop. No outcall has been made.
-6. An empty list, a malformed hash, or more than 20 distinct hashes returns that error. The fee
+5. An empty list, a malformed hash, or more than 20 distinct hashes returns that error. The fee
    already debited stays.
-7. Derive the deposit address and make the HTTPS outcalls. Any error returns here and the fee
-   stays. A trap after step 5 has committed the debit, so an outcall cannot run and then skip the fee.
-8. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
+6. Derive the deposit address and make the HTTPS outcalls. Any error returns here and the fee
+   stays. A trap after step 4 has committed the debit, so an outcall cannot run and then skip the fee.
+7. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
    or `InvalidArgument`. A refusal records no deposit. The fee stays.
-9. When something is credited, add the credit and add the fee back in the same balance write, then
+8. When something is credited, add the credit and add the fee back in the same balance write, then
    record the deposits. `Purchase.credited` is not reduced by the fee. A trap in this step rolls
-   the credit and the refund back together and leaves the debit from step 5.
+   the credit and the refund back together and leaves the debit from step 4.
 
 The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
 snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
@@ -556,31 +543,33 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
   Wasmi, clocks frozen at 0, the fuel a run burns, output limits, run prices rounded up to a whole
-  microcent, which paid calls a waiting run refuses, HPKE and at-rest encryption, and golden values
+  microcent, HPKE and at-rest encryption, and golden values
   for key derivation and signatures.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
   tests cover refusing anonymous callers and callers without an account, grants only by a ledger
   controller, the exact price of each method, with runs charged for the fuel they burned and for all
   300 million when the guest runs out, one charge taking the balance below zero and the next call
-  being refused, concurrent calls that overdraw by only one charge, a run refusing its caller's
-  overlapping paid calls, a zero balance that does not start a call, free failures before the charge,
-  an invalid module charged the deploy fee
-  once and not stored, charged guest failures after the run, prices that stay the compiled constants
-  across an upgrade, with no method that changes them, calls that do nothing when the ledger cannot
-  charge, and a run whose debit fails returning no result. The other tests cover deploy returning a
-  public key per scheme, `public_key` for a stored module and for a missing one, `prepare` before
-  deploy, runs with all four schemes where public input matches stdout and each signature verifies
-  with the key from deploy, one run that signs several schemes and a run that signs none, a
-  repeated scheme rejected before the guest starts and not charged, an unknown scheme
-  rejected before the guest starts, mismatch and decryption
-  failures, per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep
-  modules, keys, and encryption keys.
+  being refused, overlapping prepares that each read a positive balance and are all charged,
+  overlapping paid calls from one caller that are all charged, two overlapping runs from $5 that
+  are both charged below zero, a one-microcent balance that does not start a run, a run that needs
+  $5 before the guest, a zero balance that does not start a call, free failures before the charge,
+  an invalid module charged the deploy fee once and not stored, charged guest failures after the
+  run, prices that stay the compiled constants across an upgrade, with no method that changes them,
+  calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
+  result. The other tests cover deploy returning a public key per scheme, `public_key` for a stored
+  module and for a missing one, `prepare` before deploy, runs with all four schemes where public
+  input matches stdout and each signature verifies with the key from deploy, one run that signs
+  several schemes and a run that signs none, a repeated scheme rejected before the guest starts and
+  not charged, an unknown scheme rejected before the guest starts, mismatch and decryption failures,
+  per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
+  keys, and encryption keys.
   `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
   fuel before the instruction limit. Those tests print about how many instructions the run used. An
   upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
-- **Ledger tests** cover overdrawing by one charge, overflow, amount limits, the minimum
+- **Ledger tests** cover a charge that is applied again when the balance is already below zero,
+  overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
   negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow
   `i64` changes nothing. On PocketIC they check that only a controller may grant, who may charge,
@@ -589,10 +578,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   reads both back. With payments still unset, a claim returns `NotAccepted` and does not debit.
   With payments configured, a caller with no account gets `NoAccount` before any outcall, including
   for a well-formed hash, and no account is created. An empty claim from a zero balance and from a
-  negative balance each cost the fee, while teeVM's `charge` still refuses the negative balance. A
-  one-microcent account with a reserved run keeps that balance through an empty claim, including
-  after a ledger upgrade, the following run charge succeeds, and only then does a claim fee drive
-  the balance further negative. Unit tests also pin deposit addresses to
+  negative balance each cost the fee. A `charge` is applied again when the balance is already below
+  zero. An upgrade keeps the balance, and a claim proceeds. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller
@@ -613,7 +600,7 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   that call's fee is returned and the credit is not reduced by it. It checks that a repeated claim
   of those transfers costs the fee, that the unfinalized one is
   credited once finalized, that the other caller can claim its own deposit, that a claim names at
-  most 20 transactions, and that bought credits may be charged below zero once. A test with a
+  most 20 transactions, and that a charge is applied again after bought credits are below zero. A test with a
   contract that sends USDC twice in one transaction checks that both transfers are credited, and
   neither twice. The balance is already minus the fee while the first HTTPS outcall waits, and the
   final balance is the full credit. A later claim of the same transaction keeps the fee. A claim

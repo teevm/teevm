@@ -387,9 +387,6 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     // before any debit or outcall. An existing account is debited before the deposit-key derivation
     // and every HTTPS outcall. A trap in one of them keeps the fee. A later credit adds it back.
     let config = payments_config()?;
-    if crate::run_is_admitted(buyer) {
-        return Err(Error::RunAdmitted);
-    }
     crate::charge_pointless_claim(buyer)?;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     for text in &tx_hashes {

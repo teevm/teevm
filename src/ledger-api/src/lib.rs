@@ -32,7 +32,7 @@ pub struct GrantRequest {
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChargeRequest {
     pub account: Principal,
-    /// Microcents, at most `i64::MAX`. The whole amount is taken, even if that leaves the balance
+    /// Microcents, at most `i64::MAX`. The whole amount is taken, even when the balance is already
     /// below zero.
     pub amount: Nat,
 }
@@ -44,9 +44,6 @@ pub enum Error {
     InvalidArgument(String),
     /// The ledger has no balance for this account.
     NoAccount,
-    /// The balance, in microcents, is below zero, so `charge` refuses it until new credits cover
-    /// the debt.
-    BalanceBelowZero(Int),
     /// The ledger takes no payments yet: Ethereum payments are not configured.
     NotAccepted(String),
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
@@ -59,9 +56,6 @@ pub enum Error {
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
     /// No deposit was credited or recorded, so they count toward a later claim.
     PurchaseTooSmall(Nat),
-    /// teeVM has admitted a run for this account and has not charged it yet. The claim did not
-    /// debit and did not read the chain.
-    RunAdmitted,
 }
 
 /// The account's balance in microcents after the operation.
@@ -88,9 +82,6 @@ pub struct EthereumPayments {
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
-
-/// `release_run` returns this. Only teeVM may release a run it reserved.
-pub type ReleaseRunResult = Result<(), Error>;
 
 /// `payment_config` returns this. Only a controller receives `Ok`. The URL inside may contain an
 /// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.
