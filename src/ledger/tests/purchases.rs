@@ -173,6 +173,25 @@ impl Ledger {
         address.unwrap()
     }
 
+    /// The claim's result. Fails if the call makes an HTTPS outcall.
+    fn claim_seeing_no_outcall(&self, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+        let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
+        let message = self
+            .pic
+            .submit_call(self.id, account, "claim_deposits", encode_args((tx_hashes,)).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let requests = self.pic.get_canister_http();
+            assert!(requests.is_empty(), "the claim made an HTTPS outcall");
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return decode_one(&reply.expect("claim_deposits trapped")).unwrap();
+            }
+            assert!(Instant::now() < deadline, "claim_deposits did not finish");
+            self.pic.tick();
+        }
+    }
+
     fn claim(&self, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
         self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,), None)
@@ -359,13 +378,19 @@ fn only_controllers_configure_payments_and_unconfigured_payments_are_refused() {
     assert_eq!(ledger.credits(Principal::anonymous()), None);
     let address: DepositAddressResult = ledger.call(alice, "deposit_address", ());
     assert!(matches!(address, Err(Error::NotAccepted(_))));
-    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
-    assert!(matches!(claim, Err(Error::NoAccount)));
-    assert_eq!(ledger.credits(alice), None);
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&hash]),
+        Err(Error::NotAccepted("Ethereum payments are not configured".to_string()))
+    );
+    assert_eq!(ledger.credits(alice), None, "payments off do not create an account");
     ledger.open_at_zero(alice);
-    let claim: PurchaseResult = ledger.call(alice, "claim_deposits", (Vec::<String>::new(),));
-    assert!(matches!(claim, Err(Error::NotAccepted(_))));
-    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
+    assert_eq!(ledger.credits(alice), Some(Int::from(0)));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&hash]),
+        Err(Error::NotAccepted("Ethereum payments are not configured".to_string()))
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(0)), "payments off do not debit");
 
     let mut bad_contract = payments.clone();
     if let Some(ethereum) = &mut bad_contract.ethereum {
@@ -501,6 +526,30 @@ fn anonymous_payment_config_and_outcall_errors_hide_the_rpc_api_key() {
         let text = String::from_utf8_lossy(&record.content);
         assert!(!text.contains(key), "a log contains the API key: {text}");
     }
+}
+
+#[test]
+fn a_first_deposit_opens_the_account_and_a_pointless_claim_does_not() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let (alice, bob) = (principal(1), principal(2));
+    assert_eq!(ledger.claim(alice, &[]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(alice), None);
+    assert!(matches!(ledger.claim(bob, &["0x12"]), Err(Error::InvalidArgument(_))));
+    assert_eq!(
+        ledger.credits(bob),
+        None,
+        "a fresh principal's pointless claim creates no account"
+    );
+
+    let deposit = ledger.deposit_address(alice);
+    let usdc = anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&usdc]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64),
+        "the first transfer opens the account at the credit, with no pointless fee"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64)));
 }
 
 #[test]

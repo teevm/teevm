@@ -5,7 +5,7 @@ mod ethereum;
 mod payments;
 mod transaction;
 
-use std::{borrow::Cow, cell::RefCell, collections::BTreeSet};
+use std::{borrow::Cow, cell::RefCell};
 
 // getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
@@ -29,7 +29,8 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
 // Memories 1 and 2 belong to `payments`. Memory 3 held scan cursors in an earlier build, so it stays
-// unused.
+// unused. Memory 4 is run reservations; 8719e40 did not use it, so an upgrade finds it empty.
+const ADMITTED_RUNS_MEMORY: MemoryId = MemoryId::new(4);
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +64,33 @@ thread_local! {
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
 
-    /// Accounts whose run teeVM has admitted and not yet charged. Heap only: a run does not survive
-    /// an upgrade, and the set is not part of the stable layout.
-    static ADMITTED_RUNS: RefCell<BTreeSet<Principal>> = const { RefCell::new(BTreeSet::new()) };
+    /// Accounts whose run teeVM has admitted and not yet charged. A new memory id, so an upgrade
+    /// from 8719e40, which has no reservations, starts this map empty.
+    static ADMITTED_RUNS: RefCell<StableBTreeMap<Principal, AdmittedRun, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(ADMITTED_RUNS_MEMORY)));
+}
+
+/// Marker stored for an admitted run. The key is the account.
+#[derive(Clone, Copy, Debug)]
+struct AdmittedRun;
+
+impl Storable for AdmittedRun {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(vec![0])
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        vec![0]
+    }
+
+    fn from_bytes(_bytes: Cow<[u8]>) -> Self {
+        AdmittedRun
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 1,
+        is_fixed_size: true,
+    };
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -117,7 +142,7 @@ fn reserve_run(account: Principal) -> BalanceResult {
         return Err(Error::BalanceBelowZero(balance));
     }
     ADMITTED_RUNS.with_borrow_mut(|runs| {
-        runs.insert(account);
+        runs.insert(account, AdmittedRun);
     });
     Ok(balance)
 }
@@ -137,7 +162,7 @@ fn release_run(account: Principal) -> ReleaseRunResult {
 }
 
 pub(crate) fn run_is_admitted(account: Principal) -> bool {
-    ADMITTED_RUNS.with_borrow(|runs| runs.contains(&account))
+    ADMITTED_RUNS.with_borrow(|runs| runs.contains_key(&account))
 }
 
 /// Only the account itself, a controller, and teeVM may read a balance. A run's charge follows the
@@ -183,11 +208,13 @@ async fn deposit_address() -> DepositAddressResult {
 
 /// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
 /// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once. A call that credits nothing costs `POINTLESS_CLAIM_FEE` when the caller already
-/// has an account, even when that balance is zero or negative. A caller with no account is refused
-/// with `NoAccount` before any stable write and before any outcall. A caller with an admitted run
-/// is refused with `RunAdmitted`, also before any debit or outcall. A call that credits anything
-/// does not pay the fee. Anonymous callers are refused and not charged.
+/// credited once. If Ethereum payments are not configured, the call returns `NotAccepted` before
+/// any debit, for a new or existing account. An existing account pays `POINTLESS_CLAIM_FEE` for a
+/// call that credits nothing, even when the balance is zero or negative. A caller with no account
+/// is not inserted for an empty list, a malformed hash, or more than 20 hashes, and is not inserted
+/// before outcalls. A first credit creates the account at that credit and does not pay the fee. A
+/// claim that credits nothing leaves no account. An admitted run is refused with `RunAdmitted`
+/// before any debit or outcall. Anonymous callers are refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await

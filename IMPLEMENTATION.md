@@ -314,7 +314,8 @@ the same call. A run's guest has already run when teeVM debits it. If that debit
 
 Any authenticated principal can buy credits for itself with USDC or USDT on Ethereum. A controller
 of the ledger configures the chain with `set_payment_config`. Until then every purchase is refused
-with `NotAccepted`. There is no price oracle and no rate table: one base unit of either token is
+with `NotAccepted`, before any fee debit and before any outcall, and the balance is not changed.
+There is no price oracle and no rate table: one base unit of either token is
 one microdollar, so it is credited as exactly 100 microcents, with nothing rounded.
 
 The buyer sends USDC or USDT to its address from `deposit_address`, as often as it likes, then calls
@@ -404,16 +405,20 @@ one overflow, and it is not charged to the anonymous principal:
 
 | Result | The claim credited nothing because |
 | --- | --- |
-| `NotAccepted` | Ethereum payments are not configured |
 | `InvalidArgument` | a hash is malformed, the claim names more than 20 distinct transactions, or a quantity, credit, or the balance after a credit does not fit in 64 bits |
 | `NothingToClaim` | the list is empty, or no named transaction adds a finalized successful USDC or USDT transfer to the caller's own deposit address that was not credited before. That includes an already-claimed log, the wrong recipient, the wrong token, ETH, a failed or not-yet-finalized transaction, a removed log, and a hash the endpoint does not know |
 | `PurchaseTooSmall` | the new deposits are worth less than $10. No deposit is credited or recorded, so a later claim can name them again, and this attempt still costs the fee |
 | `PaymentFailed` | an outcall or the deposit-key derivation failed, the RPC chain id does not match, or the payment config changed during the claim |
 
 `Unauthorized` is only the anonymous principal. Nothing is debited and no account is created.
-`NoAccount` is a principal that has never been granted or bought credits. The claim returns it
-before any stable write and before any outcall, so a throwaway principal cannot grow the balance
-map and cannot make the ledger read the chain. That is how a new principal cannot spam.
+`NotAccepted` is Ethereum payments left unset (`ethereum` null). It is returned before any debit,
+for a new principal and for an existing account. The balance is unchanged, no account is created,
+and there is no `ecdsa_public_key` call and no HTTPS outcall.
+A principal with no account can still claim a first deposit. An empty list, a malformed hash, or
+more than 20 hashes returns before any outcall and does not create an account. When the hashes
+need receipts, the ledger reads the chain without inserting an account first. If something is
+credited, the account is created at that credit and the pointless fee is not charged. If nothing
+is credited, no account is left.
 `RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
 the same way, with no debit and no outcall, so the fee cannot land between that reservation and
 the run's charge.
@@ -428,8 +433,9 @@ for teeVM's paid calls.
 teeVM admits a run with `reserve_run` after its local guard is set. That call refuses a balance
 that is not above zero and records the account in the same message. `charge` clears the record in
 the same message as the debit, so a claim cannot debit between the check and the debit. If the
-guest fails before the debit, teeVM calls `release_run`. The record is heap memory, not stable
-memory. After the run has been charged, a claim fee may drive the balance negative.
+guest fails before the debit, teeVM calls `release_run`. The record is a `StableBTreeMap` in memory 4, which 8719e40 did not use, so an upgrade with no
+reservations starts it empty and the older memories still decode. A reservation survives a ledger
+upgrade. After the run has been charged, a claim fee may drive the balance negative.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -439,18 +445,25 @@ call credits nothing, it pays the fee.
 The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. The order is:
 
 1. Anonymous callers return `Unauthorized`. There is no stable write.
-2. An admitted run returns `RunAdmitted`. A missing account returns `NoAccount`. Neither writes
-   stable memory and neither makes an outcall.
-3. Debit `POINTLESS_CLAIM_FEE` from the existing account. If that debit does not fit in an `i64`,
-   return `InvalidArgument` and stop. No outcall has been made.
-4. Read the config, parse the hashes, derive the deposit address, and make the HTTPS outcalls. Any
-   error returns with the fee still debited. A trap after step 3 has committed the debit, so an
-   outcall cannot run and then skip the fee.
-5. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
-   or `InvalidArgument`. A refusal records no deposit. The fee stays.
-6. When something is credited, add the credit and add the fee back in the same balance write, then
-   record the deposits, and return `Ok`. A trap in this step rolls the credit and the refund back
-   together and leaves the debit from step 3.
+2. If Ethereum payments are not configured, return `NotAccepted`. There is no debit, no account
+   insert, and no outcall. The balance is unchanged for every caller.
+3. An admitted run returns `RunAdmitted`. There is no debit and no outcall.
+4. If the caller already has an account, debit `POINTLESS_CLAIM_FEE`. A missing account is not
+   inserted. If the debit does not fit in an `i64`, return `InvalidArgument` and stop. No outcall
+   has been made.
+5. An empty list, a malformed hash, or more than 20 distinct hashes returns that error before any
+   outcall. A missing account is still missing. An existing account keeps the fee already debited.
+6. Derive the deposit address and make the HTTPS outcalls. A missing account is still not
+   inserted. Any error returns here. If a fee was debited, it stays. A trap after step 4 has
+   committed that debit, so an outcall cannot run and then skip the fee. A caller with no account
+   has no debit to keep, and a claim that credits nothing still leaves no account.
+7. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
+   or `InvalidArgument`. A refusal records no deposit. If a fee was debited, it stays. If the
+   caller had no account, they still have none.
+8. When something is credited and the fee was debited, add the credit and add the fee back in the
+   same balance write, then record the deposits. When something is credited and there was no
+   account, create the account at that credit and do not charge the fee. A trap in this step rolls
+   the credit back and leaves a debit only when step 4 stored one.
 
 The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
 snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
@@ -573,12 +586,14 @@ algorithm when a module is first deployed or when an upgrade fills a slot that w
   `i64` changes nothing. On PocketIC they check that only a controller may grant, who may charge,
   who may read a balance, and that balances survive an upgrade. An upgrade test installs the
   `8719e40` ledger, grants an account, leaves the payment config empty, upgrades to this build, and
-  reads both back. A new principal's claim, including one that names a transaction hash, returns
-  `NoAccount` without an HTTPS outcall and without creating an account. With payments configured,
-  an empty claim from a zero balance and from a negative balance each cost the fee, while teeVM's
-  `charge` still refuses the negative balance. A one-microcent account with a reserved run keeps
-  that balance through an empty claim, the following run charge succeeds, and only then does a
-  claim fee drive the balance further negative. Unit tests also pin deposit addresses to
+  reads both back. With payments still unset, a claim returns `NotAccepted` and does not debit.
+  With payments configured, an empty list, a malformed hash, or more than 20 hashes from a
+  principal with no account returns before any outcall and creates no account. An empty claim from
+  a zero balance and from a negative balance each cost the fee, while teeVM's `charge` still
+  refuses the negative balance. A one-microcent account with a reserved run keeps that balance
+  through an empty claim, including after a ledger upgrade, the following run charge succeeds, and
+  only then does a claim fee drive the balance further negative. A purchase test with no prior
+  grant shows a first USDC transfer opening the account at the credit. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller

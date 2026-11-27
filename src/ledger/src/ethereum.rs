@@ -383,14 +383,21 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
 /// mined, failed, or is not finalized yet adds nothing.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
-    // A missing account and an admitted run are refused here, before any stable write and before
-    // any outcall. The fee for an existing account is committed before the deposit-key derivation
-    // and every HTTPS outcall below. A trap in one of them keeps the fee.
+    // Unset payments are refused before any debit, account insert, or outcall. The balance is
+    // unchanged for every caller. The fee for an existing account is committed before the
+    // deposit-key derivation and every HTTPS outcall below. A trap in one of them keeps the fee.
+    let config = payments_config()?;
     if crate::run_is_admitted(buyer) {
         return Err(Error::RunAdmitted);
     }
-    crate::charge_pointless_claim(buyer)?;
-    let config = payments_config()?;
+    // An existing account pays before the outcalls. A missing account does not: a first deposit
+    // that credits something opens the account at that credit, and a claim that credits nothing
+    // leaves no account.
+    let charged_fee = match crate::charge_pointless_claim(buyer) {
+        Ok(()) => true,
+        Err(Error::NoAccount) => false,
+        Err(error) => return Err(error),
+    };
     let mut hashes: Vec<[u8; 32]> = Vec::new();
     for text in &tx_hashes {
         let hash = parse_tx_hash(text)?;
@@ -462,7 +469,11 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             deposits.push(key);
         }
     }
-    payments::credit_claimed_deposits(buyer, &deposits, credited)
+    if charged_fee {
+        payments::credit_claimed_deposits(buyer, &deposits, credited)
+    } else {
+        payments::credit_deposits(buyer, &deposits, credited)
+    }
 }
 
 async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
