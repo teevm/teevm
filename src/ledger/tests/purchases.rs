@@ -540,14 +540,25 @@ fn a_first_deposit_opens_the_account_and_a_pointless_claim_does_not() {
         None,
         "a fresh principal's pointless claim creates no account"
     );
+    let unknown = format!("0x{}", "cd".repeat(32));
+    let (unpaid, during) = ledger.claim_at_outcall(principal(3), &[&unknown]);
+    assert_eq!(unpaid, Err(Error::NothingToClaim));
+    assert_eq!(
+        during,
+        Int::from(-fee()),
+        "reading the chain charges a missing account first"
+    );
+    assert_eq!(ledger.credits(principal(3)), Some(Int::from(-fee())));
 
     let deposit = ledger.deposit_address(alice);
     let usdc = anvil.send_tokens(USDC, &deposit, 10_000_000);
     anvil.finalize();
+    let (credited, during) = ledger.claim_at_outcall(alice, &[&usdc]);
+    assert_eq!(during, Int::from(-fee()), "the fee is debited before the first purchase's outcalls");
     assert_eq!(
-        ledger.claim(alice, &[&usdc]),
+        credited,
         purchase(10 * DOLLAR, 10 * DOLLAR as i64),
-        "the first transfer opens the account at the credit, with no pointless fee"
+        "the credit adds the fee back and does not reduce Purchase.credited"
     );
     assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64)));
 }

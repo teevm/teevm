@@ -59,10 +59,12 @@ transfers in them that were not credited yet, if together they are worth at leas
 is refused and can be claimed later. A claim that credits nothing costs $0.25 (25,000,000
 microcents), including an empty list, a malformed or already-claimed hash, a transfer to someone
 else or of another token, and the other results that add no credit. Until a controller configures Ethereum payments, a claim is refused and your balance does not
-change. Once payments are configured, an account you already have pays $0.25 for a claim that
-credits nothing, even when the balance is zero or negative. A first deposit still opens an account:
-a claim that is pointless before the ledger reads the chain does not create one, and a claim that
-credits something creates it at that credit. A claim
+change. Once payments are configured, a claim that will read the chain costs $0.25 even if you have no
+account yet: the ledger opens one at minus that fee before the outcalls. A claim that credits
+something adds the fee back, so a first deposit ends at the amount you sent. An empty list, a bad
+hash, or too many hashes does not create an account and does not read the chain. An account you
+already have pays the same fee for a claim that credits nothing, even when the balance is zero or
+negative. A claim
 is also refused, with no fee, while teeVM has admitted a run for you and has not charged it yet.
 A claim that credits anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of

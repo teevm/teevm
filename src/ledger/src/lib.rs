@@ -211,10 +211,11 @@ async fn deposit_address() -> DepositAddressResult {
 /// credited once. If Ethereum payments are not configured, the call returns `NotAccepted` before
 /// any debit, for a new or existing account. An existing account pays `POINTLESS_CLAIM_FEE` for a
 /// call that credits nothing, even when the balance is zero or negative. A caller with no account
-/// is not inserted for an empty list, a malformed hash, or more than 20 hashes, and is not inserted
-/// before outcalls. A first credit creates the account at that credit and does not pay the fee. A
-/// claim that credits nothing leaves no account. An admitted run is refused with `RunAdmitted`
-/// before any debit or outcall. Anonymous callers are refused and not charged.
+/// is not inserted for an empty list, a malformed hash, or more than 20 hashes. Once the hashes
+/// will be read from the chain, that caller is recorded at minus `POINTLESS_CLAIM_FEE` before any
+/// outcall. A credit adds the fee back, so a first purchase ends at the credited amount. An
+/// admitted run is refused with `RunAdmitted` before any debit or outcall. Anonymous callers are
+/// refused and not charged.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -278,6 +279,27 @@ const CLAIM_FEE: i64 = {
     assert!(POINTLESS_CLAIM_FEE <= i64::MAX as u64);
     POINTLESS_CLAIM_FEE as i64
 };
+
+/// Debits the pointless-claim fee, creating a missing account at `-POINTLESS_CLAIM_FEE`.
+///
+/// Used only once a claim will read the chain. A claim that fails before any outcall does not
+/// call this, so a fresh principal is not recorded for an empty list, a bad hash, or too many
+/// hashes.
+pub(crate) fn open_account_and_charge_pointless_claim(account: Principal) -> Result<(), Error> {
+    if account == Principal::anonymous() {
+        return Err(Error::Unauthorized(
+            "buying credits needs an authenticated caller".to_string(),
+        ));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).map(|balance| balance.0).unwrap_or(0);
+        let next = balance.checked_sub(CLAIM_FEE).ok_or_else(|| {
+            Error::InvalidArgument("the pointless-claim fee would not fit in a 64-bit balance".to_string())
+        })?;
+        balances.insert(account, Balance(next));
+        Ok(())
+    })
+}
 
 pub(crate) fn charge_pointless_claim(account: Principal) -> Result<(), Error> {
     if account == Principal::anonymous() {
@@ -441,6 +463,16 @@ mod tests {
             Some(int(-2 * CLAIM_FEE)),
             "a negative balance pays again"
         );
+    }
+
+    #[test]
+    fn reading_the_chain_opens_a_missing_account_at_the_fee() {
+        let gina = account(8);
+        assert_eq!(stored_balance(gina), None);
+        open_account_and_charge_pointless_claim(gina).unwrap();
+        assert_eq!(stored_balance(gina), Some(int(-CLAIM_FEE)));
+        open_account_and_charge_pointless_claim(gina).unwrap();
+        assert_eq!(stored_balance(gina), Some(int(-2 * CLAIM_FEE)));
     }
 
     #[test]

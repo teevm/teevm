@@ -415,10 +415,12 @@ one overflow, and it is not charged to the anonymous principal:
 for a new principal and for an existing account. The balance is unchanged, no account is created,
 and there is no `ecdsa_public_key` call and no HTTPS outcall.
 A principal with no account can still claim a first deposit. An empty list, a malformed hash, or
-more than 20 hashes returns before any outcall and does not create an account. When the hashes
-need receipts, the ledger reads the chain without inserting an account first. If something is
-credited, the account is created at that credit and the pointless fee is not charged. If nothing
-is credited, no account is left.
+more than 20 hashes returns before any outcall and does not create an account. Once the hashes
+will be read from the chain, the fee is charged before `ecdsa_public_key` and the receipt
+outcalls, opening a missing account at `-POINTLESS_CLAIM_FEE`. That charge does not depend on the
+caller already having an account, so unknown hashes are not a free way to spend the ledger's
+cycles. A later credit adds the fee back, and the account ends at the credited amount. A claim
+that reads the chain and credits nothing keeps the account at the negative fee.
 `RunAdmitted` is an account whose run teeVM has reserved and not yet charged. The claim returns it
 the same way, with no debit and no outcall, so the fee cannot land between that reservation and
 the run's charge.
@@ -453,17 +455,15 @@ The debit is stored before `ecdsa_public_key` and before every HTTPS outcall. Th
    has been made.
 5. An empty list, a malformed hash, or more than 20 distinct hashes returns that error before any
    outcall. A missing account is still missing. An existing account keeps the fee already debited.
-6. Derive the deposit address and make the HTTPS outcalls. A missing account is still not
-   inserted. Any error returns here. If a fee was debited, it stays. A trap after step 4 has
-   committed that debit, so an outcall cannot run and then skip the fee. A caller with no account
-   has no debit to keep, and a claim that credits nothing still leaves no account.
+6. If the fee was not debited in step 4, debit it now and open the account at
+   `-POINTLESS_CLAIM_FEE`. Then derive the deposit address and make the HTTPS outcalls. Any error
+   returns here and the fee stays. A trap after this debit has committed it, so an outcall cannot
+   run and then skip the fee.
 7. With no further await, credit the new deposits or return `NothingToClaim`, `PurchaseTooSmall`,
-   or `InvalidArgument`. A refusal records no deposit. If a fee was debited, it stays. If the
-   caller had no account, they still have none.
-8. When something is credited and the fee was debited, add the credit and add the fee back in the
-   same balance write, then record the deposits. When something is credited and there was no
-   account, create the account at that credit and do not charge the fee. A trap in this step rolls
-   the credit back and leaves a debit only when step 4 stored one.
+   or `InvalidArgument`. A refusal records no deposit. The fee from step 4 or step 6 stays.
+8. When something is credited, add the credit and add the fee back in the same balance write, then
+   record the deposits. A first purchase therefore ends at the credited amount. A trap in this
+   step rolls the credit and the refund back together and leaves the debit from step 6.
 
 The refund adds the fee to the balance as it stands after the outcalls. It does not restore a
 snapshot, so a grant or another claim that landed during the outcalls is kept. Relative to the
