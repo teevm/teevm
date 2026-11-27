@@ -12,7 +12,13 @@ type DeployResponse = record {
   // Public keys in `SignatureScheme::ALL` order.
   public_keys : vec PublicKey;
 };
-type PublicKeyRequest = record { vk : blob; scheme : SignatureScheme };
+type PublicKeyRequest = record {
+  vk : blob;
+  // Signature schemes, in the order of the public keys to return. Empty returns no keys.
+  // Each scheme may appear only once; a repeat is rejected before any key is read and is not
+  // charged.
+  schemes : vec SignatureScheme;
+};
 type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
@@ -55,7 +61,7 @@ type PrepareResponse = record {
 };
 type DeployResult = variant { Ok : DeployResponse; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
-type PublicKeyResult = variant { Ok : blob; Err : Error };
+type PublicKeyResult = variant { Ok : vec blob; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
@@ -97,6 +103,6 @@ service : (InitArgs) -> {
   deploy : (DeployRequest) -> (DeployResult);
   prepare : (PrepareRequest) -> (PrepareResult);
   prices : () -> (Prices) query;
-  public_key : (PublicKeyRequest) -> (PublicKeyResult);
+  public_keys : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
 }

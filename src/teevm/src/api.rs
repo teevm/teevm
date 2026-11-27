@@ -69,10 +69,13 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
-    pub scheme: SignatureScheme,
+    /// Signature schemes, in the order of the public keys to return. Empty returns no keys.
+    /// Each scheme may appear only once; a repeat is rejected before any key is read and is not
+    /// charged.
+    pub schemes: Vec<SignatureScheme>,
 }
 
-pub type PublicKeyResult = Result<ByteBuf, Error>;
+pub type PublicKeyResult = Result<Vec<ByteBuf>, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PrepareRequest {

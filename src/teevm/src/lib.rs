@@ -196,14 +196,17 @@ async fn deploy(request: DeployRequest) -> DeployResult {
 }
 
 #[update]
-async fn public_key(request: PublicKeyRequest) -> PublicKeyResult {
+async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
+    // A scheme this build does not define fails while the argument is decoded, before this
+    // function runs, so no signing key is read and the caller is not charged.
     let caller = billing::paying_caller().await?;
     let vk = parse_bytes32("vk", &request.vk)?;
+    repeated_scheme_argument(&request.schemes)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let public_key = ByteBuf::from(require_signing_key(&stored, request.scheme)?.public_key.clone());
+    let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
 
     billing::charge(caller, PRICES.public_key.into()).await?;
-    Ok(public_key)
+    Ok(public_keys)
 }
 
 #[update]
@@ -252,12 +255,7 @@ async fn run(request: RunRequest) -> RunResult {
         .map(hex::decode)
         .transpose()
         .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
-    if let Some(scheme) = repeated_scheme(&request.schemes) {
-        return Err(Error::InvalidArgument(format!(
-            "scheme {} is repeated",
-            scheme.path_segment()
-        )));
-    }
+    repeated_scheme_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
             "signatures do not fit in the response".to_string(),
@@ -321,8 +319,32 @@ fn signatures_in_request_order(
     Ok(signatures)
 }
 
+/// One public key per requested scheme, in request order. The caller has already rejected a repeat.
+fn public_keys_in_request_order(keys: &SigningKeys, schemes: &[SignatureScheme]) -> Result<Vec<ByteBuf>, Error> {
+    let mut public_keys = Vec::with_capacity(schemes.len());
+    for scheme in schemes.iter().copied() {
+        let stored = require_signing_key(keys, scheme)?;
+        public_keys.push(ByteBuf::from(stored.public_key.clone()));
+    }
+    Ok(public_keys)
+}
+
+/// `InvalidArgument` when `schemes` names one scheme twice, using that scheme's derivation-path
+/// segment, such as `ed25519`. An empty list and a list of distinct schemes are accepted.
+/// Callers check this before they read a signing key, so a repeat does no key work and is not
+/// charged.
+fn repeated_scheme_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
+    match repeated_scheme(schemes) {
+        Some(scheme) => Err(Error::InvalidArgument(format!(
+            "scheme {} is repeated",
+            scheme.path_segment()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The first scheme named more than once. An empty list and a list of distinct schemes
-/// return `None`, so the guest can still run with no signatures.
+/// return `None`, so a run can sign nothing and `public_keys` can return nothing.
 fn repeated_scheme(schemes: &[SignatureScheme]) -> Option<SignatureScheme> {
     let mut seen = [false; SignatureScheme::ALL.len()];
     for scheme in schemes.iter().copied() {
@@ -590,6 +612,73 @@ mod tests {
                 SignatureScheme::Ed25519,
             ]),
             Some(SignatureScheme::Ed25519)
+        );
+    }
+
+    #[test]
+    fn a_repeated_scheme_names_its_path_segment() {
+        assert_eq!(super::repeated_scheme_argument(&[]), Ok(()));
+        assert_eq!(super::repeated_scheme_argument(&SignatureScheme::ALL), Ok(()));
+        assert_eq!(
+            super::repeated_scheme_argument(&[
+                SignatureScheme::Falcon_1024,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Ed25519,
+            ]),
+            Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+        );
+    }
+
+    #[test]
+    fn public_keys_follow_the_requested_schemes() {
+        let mut stored = super::store::SigningKeys::default();
+        for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+            stored.insert_if_absent(
+                scheme,
+                super::store::SealedSigningKey {
+                    public_key: vec![index as u8; 4],
+                    sealed_secret: vec![0xff],
+                },
+            );
+        }
+        let schemes = [
+            SignatureScheme::Ed25519,
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Falcon_1024,
+        ];
+        let public_keys = super::public_keys_in_request_order(&stored, &schemes).unwrap();
+        assert_eq!(public_keys.len(), schemes.len());
+        for (scheme, key) in schemes.into_iter().zip(&public_keys) {
+            assert_eq!(
+                key.as_slice(),
+                stored.get(scheme).unwrap().public_key.as_slice(),
+                "{scheme:?}"
+            );
+        }
+        assert!(super::public_keys_in_request_order(&stored, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn public_keys_takes_schemes_and_returns_keys() {
+        let service = __export_service();
+        let request = candid_type_body(&service, "PublicKeyRequest");
+        assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
+        assert!(!request.contains("scheme :"), "{request}");
+        let method = service
+            .lines()
+            .find(|line| line.contains("public_keys : (PublicKeyRequest) ->"))
+            .unwrap_or_else(|| panic!("{service}"));
+        let result_name = method
+            .rsplit("-> (")
+            .next()
+            .and_then(|rest| rest.split(')').next())
+            .unwrap_or_else(|| panic!("{method}"));
+        let result = candid_type_body(&service, result_name);
+        assert!(result.contains("Ok : vec blob"), "{result}");
+        assert!(
+            service.lines().all(|line| !line.contains("public_key : (")),
+            "{service}"
         );
     }
 

@@ -271,19 +271,10 @@ impl TeeVm {
 
     fn wait_for_signing_keys(&self, vk: &[u8; 32]) {
         for _ in 0..400 {
-            let mut waiting = false;
-            for scheme in SignatureScheme::ALL {
-                match self.public_key(vk, scheme) {
-                    Ok(_) => {}
-                    Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {
-                        waiting = true;
-                        break;
-                    }
-                    Err(error) => panic!("public_key failed while keys were filling: {error:?}"),
-                }
-            }
-            if !waiting {
-                return;
+            match self.public_keys(vk, &SignatureScheme::ALL) {
+                Ok(_) => return,
+                Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {}
+                Err(error) => panic!("public_keys failed while keys were filling: {error:?}"),
             }
             // A failed fetch waits at least one second before the next batch.
             self.pic.advance_time(Duration::from_secs(1));
@@ -307,15 +298,29 @@ impl TeeVm {
             .0
     }
 
-    fn public_key(&self, vk: &[u8], scheme: SignatureScheme) -> PublicKeyResult {
+    fn public_keys(&self, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
+        self.public_keys_as(self.user, vk, schemes)
+    }
+
+    fn public_keys_as(&self, sender: Principal, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
+        let request = PublicKeyRequest {
+            vk: bytes(vk),
+            schemes: schemes.to_vec(),
+        };
+        update_candid_as::<_, (PublicKeyResult,)>(&self.pic, self.id, sender, "public_keys", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn public_key(&self, vk: &[u8], scheme: SignatureScheme) -> Result<ByteBuf, Error> {
         self.public_key_as(self.user, vk, scheme)
     }
 
-    fn public_key_as(&self, sender: Principal, vk: &[u8], scheme: SignatureScheme) -> PublicKeyResult {
-        let request = PublicKeyRequest { vk: bytes(vk), scheme };
-        update_candid_as::<_, (PublicKeyResult,)>(&self.pic, self.id, sender, "public_key", (request,))
-            .unwrap()
-            .0
+    fn public_key_as(&self, sender: Principal, vk: &[u8], scheme: SignatureScheme) -> Result<ByteBuf, Error> {
+        self.public_keys_as(sender, vk, &[scheme]).map(|keys| {
+            let [key] = <[ByteBuf; 1]>::try_from(keys).expect("one scheme returns one public key");
+            key
+        })
     }
 
     fn prepare(&self, vk: &[u8], nonce: &[u8]) -> PrepareResult {
@@ -631,6 +636,12 @@ struct UnknownRunRequest {
     schemes: Vec<UnknownScheme>,
 }
 
+#[derive(CandidType)]
+struct UnknownPublicKeyRequest {
+    vk: ByteBuf,
+    schemes: Vec<UnknownScheme>,
+}
+
 #[test]
 fn run_signs_each_requested_scheme_over_the_same_stdout() {
     let teevm = TeeVm::install();
@@ -696,6 +707,74 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     assert!(
         reply.is_err(),
         "an unknown scheme fails the call before the guest starts: {reply:?}"
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "an unknown scheme is not charged"
+    );
+}
+
+#[test]
+fn public_keys_follow_the_requested_schemes() {
+    let teevm = TeeVm::install();
+    let deployed = teevm.deploy(&sha256_guest()).unwrap();
+    let vk = vk_of(&deployed);
+    let schemes = [
+        SignatureScheme::Falcon_1024,
+        SignatureScheme::Ed25519,
+        SignatureScheme::Schnorr_Secp256k1,
+        SignatureScheme::Ecdsa_Secp256k1,
+    ];
+
+    let before = teevm.credits(teevm.user).unwrap();
+    let keys = teevm.public_keys(&vk, &schemes).unwrap();
+    assert_eq!(before - teevm.credits(teevm.user).unwrap(), cents(1));
+    assert_eq!(keys.len(), schemes.len());
+    for (scheme, key) in schemes.iter().zip(&keys) {
+        assert_eq!(key.as_slice(), scheme_key(&deployed, *scheme), "{scheme:?}");
+    }
+
+    let balance = teevm.credits(teevm.user).unwrap();
+    let empty = teevm.public_keys(&vk, &[]).unwrap();
+    assert!(empty.is_empty(), "an empty list returns no keys");
+    assert_eq!(
+        balance - teevm.credits(teevm.user).unwrap(),
+        cents(1),
+        "an empty list costs the same $0.01"
+    );
+
+    let balance = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519; 4_000]),
+        Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "a repeated scheme does not read a key and is not charged"
+    );
+    assert_eq!(
+        teevm.public_keys(
+            &[0xab; 32],
+            &[SignatureScheme::Falcon_1024, SignatureScheme::Falcon_1024],
+        ),
+        Err(Error::InvalidArgument("scheme falcon-1024 is repeated".to_string())),
+        "a repeated scheme is rejected before the module is loaded"
+    );
+    assert_eq!(teevm.public_keys(&[0xab; 32], &[]), Err(Error::ModuleNotFound));
+
+    let balance = teevm.credits(teevm.user).unwrap();
+    let unknown = UnknownPublicKeyRequest {
+        vk: bytes(&vk),
+        schemes: vec![UnknownScheme::NotAScheme],
+    };
+    let reply = teevm
+        .pic
+        .update_call(teevm.id, teevm.user, "public_keys", encode_one(unknown).unwrap());
+    assert!(
+        reply.is_err(),
+        "an unknown scheme fails the call before any key is read: {reply:?}"
     );
     assert_eq!(
         teevm.credits(teevm.user),
@@ -1110,6 +1189,10 @@ fn each_paid_method_charges_its_price() {
     assert_eq!(charged(), cents(1));
     teevm.public_key_as(alice, &vk, scheme).unwrap();
     assert_eq!(charged(), cents(1));
+    teevm.public_keys_as(alice, &vk, &SignatureScheme::ALL).unwrap();
+    assert_eq!(charged(), cents(1), "several schemes cost the same $0.01");
+    assert!(teevm.public_keys_as(alice, &vk, &[]).unwrap().is_empty());
+    assert_eq!(charged(), cents(1), "an empty list costs the same $0.01");
 
     let request = |private_input: &[u8]| RunRequest {
         vk: bytes(&vk),
@@ -1378,6 +1461,10 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     };
     assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
     assert_eq!(teevm.public_key_as(alice, &[9; 32], scheme), Err(Error::ModuleNotFound));
+    assert_eq!(
+        teevm.public_keys_as(alice, &cat, &[scheme, scheme]),
+        Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+    );
     assert!(matches!(
         teevm.prepare_as(alice, &[9; 31], &nonce),
         Err(PrepareError {

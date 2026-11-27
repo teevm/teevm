@@ -21,7 +21,7 @@ proofs.
 ## Parts
 
 ```
-             deploy / prepare / public_key / run (Candid)
+             deploy / prepare / public_keys / run (Candid)
   client ───────────────────────────────────▶ ┌──────────── teeVM canister ────────────┐
                                               │  API layer        lib.rs, api.rs        │
                                               │  Billing          billing.rs            │
@@ -35,10 +35,10 @@ proofs.
                                           (USD credits)            (vetKD)
 ```
 
-- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_key`, and `run`. Their
+- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
   prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
-  canister. `deploy`, `prepare`, and `public_key` are charged in one ledger call that checks the
+  canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
   balance and debits it together. `run` checks that the balance is at least $5 before the guest
   starts and is debited once after it, for the fuel the guest burned. That debit can leave less
   than $5, including below zero. Anonymous callers and callers without credits are
@@ -84,7 +84,7 @@ vetKD master key (subnet)
 
 Each flow reads the caller's balance once and continues only when it is above zero. A run reads it
 again immediately before the guest and continues only at $5 or above. Those reads do not charge.
-The flow then charges the caller once: before the work for `deploy`, `prepare`, and `public_key`,
+The flow then charges the caller once: before the work for `deploy`, `prepare`, and `public_keys`,
 and after the guest for `run`, whose price depends on the fuel the guest burned. A run's charge can
 leave the balance below $5, including below zero. IMPLEMENTATION.md lists what is checked before
 the charge.
@@ -96,9 +96,18 @@ BLAKE3 and store it under the hash. Derive a signing key for every scheme and re
 with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
 once.
 
-**public_key(VK, scheme) → public key.** Return the public key stored for that module and
-scheme. If no module is stored under the VK, return an error. If an upgrade is still filling a
-slot an older canister left empty, return `NotReady`.
+**public_keys(VK, schemes) → public keys.**
+
+`schemes` is a list. The public keys in the result follow it: one stored public key per entry.
+An empty list is valid and returns no keys. Each scheme may appear only once.
+
+A scheme this build does not define fails while the request is decoded, and the caller is not
+charged. A repeated scheme is `InvalidArgument` (`scheme <path> is repeated`, where `<path>` is
+`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`) before any signing key is
+read, and the caller is not charged. Otherwise load the module. If no module is stored under the
+VK, return an error. If an upgrade is still filling a requested slot an older canister left
+empty, return `NotReady`. Then charge $0.01 once and return the keys in request order. The price
+is the call: several schemes cost the same as one, and an empty list does too.
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
