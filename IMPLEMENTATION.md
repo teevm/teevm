@@ -167,12 +167,13 @@ Guests are limited to 64 MiB of memory, one instance, and one memory.
 rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read
 immediately after `_start` returns and before the signatures. That counter is the instructions
 since the start of the current message execution. The upfront charge is an await, so the execution
-that runs the guest starts when that reply arrives, and the counter has been reset. It does not
-include earlier awaits, and it does not include signing.
+that loads and runs the guest starts when that reply arrives, and the counter has been reset. It
+does not include earlier awaits, and it does not include signing. Loading the module is in that
+execution, so compilation is in the count.
 
 The instruction term is $0.000125 per megacycle: 12,500 microcents per 1,000,000 instructions,
 `ceil(instructions × 12,500 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
-count: it happens after the counter is read. Decryption and the balance reads are not in it either:
+count: it happens after the counter is read. Decryption and the credit probe are not in it either:
 they are earlier message executions, and counter 0 resets at each await.
 
 ## Billing
@@ -233,26 +234,28 @@ teeVM makes that call only after it has read a balance above zero. The ledger ap
 even when the result is below zero. A pointless claim may also debit a balance that is zero or
 already negative. It does not use `charge`.
 
-A run reads the balance and refuses, before it loads the module, when that balance does not cover
-the reservation. The read does not debit. It then calls `charge_covered` for the reservation, and
-starts the guest only if that call succeeds. `charge_covered` takes the amount only when the
-balance after it is zero or above. A result below zero is `InvalidArgument` (`the balance would be
-below zero`), the balance is unchanged, and teeVM returns `BillingFailed` with that reason and does
-not start the guest. After the guest returns it
+A run does not read the balance. `charge_covered` is its only gate, and teeVM calls it before
+loading the module. The guest runs only if that call succeeds, including when the balance after it
+is zero. `charge_covered` takes the amount only when the balance after it is zero or above. A
+result below zero is `InvalidArgument` (`the balance would be below zero`), the balance is
+unchanged, the module is not loaded, and teeVM returns `BillingFailed` with that reason. After the
+guest returns it
 calls `credit` for the unused part. Two paid calls from the same caller may overlap. Each run whose
 reservation fits is charged that reservation, including one that lands on exactly zero. A later run
 whose reservation would go negative is refused. `deploy`, `prepare`, and `public_keys` still use
 `charge`, so overlapping calls that each read a positive balance can drive the balance below zero.
 A guest that returns is then credited down to the instructions it actually had.
 
-A paid call reads `balance_of` once before it starts. The read does not charge. Every paid method
-continues only when that balance is above zero. Zero and a balance below zero both return
-`BalanceBelowZero` and do no work. teeVM does not ask the ledger to charge those calls. A `charge`
-that does happen takes the whole price, so overlapping `deploy`, `prepare`, and `public_keys` calls
-that each passed their check can each add their price to the debt. A run cannot: its reservation is
-`charge_covered`. A later call that reads a balance of zero or below is refused until new credits
-cover the debt. The rule for starting a call is the same for granted and bought credits. A purchase
-is at least $10. Overlapping runs are each charged the reservation when each one still fits.
+`deploy`, `prepare`, and `public_keys` read `balance_of` once before they start. The read does not
+charge. They continue only when that balance is above zero. Zero and a balance below zero both
+return `BalanceBelowZero` and do no work. teeVM does not ask the ledger to `charge` those calls. A
+`charge` that does happen takes the whole price, so overlapping calls that each passed their check
+can each add their price to the debt. A run does not read the balance and does not use `charge`.
+Its reservation is `charge_covered`, before the module is compiled. A result below zero debits
+nothing and does not load the module. A later `deploy`, `prepare`, or `public_keys` that reads a
+balance of zero or below is refused until new credits cover the debt. The rule for those three is
+the same for granted and bought credits. A purchase is at least $10. Overlapping runs are each
+charged the reservation when each one still fits.
 
 **Who can read a balance.** A run's charge follows the instructions the call had executed when the
 guest returned, and a guest that branches or loops on its private input uses a count that depends
@@ -269,7 +272,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, balance not above zero, a balance that does not cover the reservation (the module is not loaded), bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A `charge_covered` that would leave the balance below zero is refused and not debited. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved with `charge_covered` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account, and a `charge_covered` that would leave the balance below zero, are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.

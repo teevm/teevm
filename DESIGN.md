@@ -85,12 +85,15 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow reads the caller's balance once and continues only when it is above zero. That read does
-not charge. The flow then charges the caller once: before the work for `deploy`, `prepare`, and
-`public_keys`, and before the guest for `run`. A run's price is the base plus the instructions the
-call has executed when the guest returns, and the charge taken first is the most that count can be.
-The difference is credited back. A run's charge is refused when it would leave the balance below
-zero. `deploy`, `prepare`, `public_keys`, and a pointless claim can still leave it below zero.
+`deploy`, `prepare`, and `public_keys` read the caller's balance once and continue only when it is
+above zero. That read does not charge. A run does not read the balance. `charge_covered` is its
+only gate, and it is called before the module is compiled. The flow then charges once: before the
+work for `deploy`, `prepare`, and `public_keys`, and before the compile for `run`. A run's price is
+the base plus the instructions the call has executed when the guest returns, and the charge taken
+first is the most that count can be. The difference is credited back. A run's charge is refused
+when it would leave the balance below zero, and then the module is not loaded. A charge that leaves
+zero still runs the guest. `deploy`, `prepare`, `public_keys`, and a pointless claim can still
+leave the balance below zero.
 IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
@@ -132,15 +135,16 @@ per entry, over the same stdout. Each scheme may appear only once.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
-2. Two paid calls from the same caller may overlap. Read the balance before loading the module. A
-   balance under the maximum run price does not load it and is not charged. There is no separate $5
-   minimum: the price is $5.10, the $0.10 base plus the instruction term for 40 billion
-   instructions, which is the most `performance_counter(0)` can show after the guest. Charge that
-   price only after `credit` answers; a ledger that cannot give the unused part back is not
-   debited. The charge is `charge_covered`: the ledger
-   accepts it when the balance after it is zero or above, and refuses it when the result would be
-   negative. A refusal debits nothing and does not start the guest. The charge is an await, so that
-   counter then counts only the execution that runs the guest. If that price does not fit in a
+2. Two paid calls from the same caller may overlap. Do not read the balance. Charge the maximum
+   run price before compiling the module, and only after `credit` answers; a ledger that cannot
+   give the unused part back is not debited. The price is $5.10, the $0.10 base plus the
+   instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
+   show after the guest. There is no separate balance check and no separate $5 minimum. The charge
+   is `charge_covered`: the ledger
+   accepts it when the balance after it is zero or above, including a balance of zero, and refuses
+   it when the result would be negative. A refusal writes nothing and does not compile the module.
+   The charge is an await, so that counter then counts the execution that loads and runs the guest.
+   If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. Do not start the
    guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the

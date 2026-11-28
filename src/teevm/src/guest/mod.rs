@@ -30,7 +30,7 @@ pub struct Ran {
 }
 
 /// A module that loaded and passed the WASI command checks. It has not been instantiated.
-pub struct Compiled {
+struct Compiled {
     engine: Engine,
     module: Module,
 }
@@ -51,7 +51,7 @@ pub fn validate(wasm: &[u8]) -> Result<(), String> {
 }
 
 /// Loads `wasm` and checks that it is a WASI command. Does not instantiate it or call `_start`.
-pub fn load(wasm: &[u8]) -> Result<Compiled, String> {
+fn load(wasm: &[u8]) -> Result<Compiled, String> {
     let engine = engine();
     let module = Module::new(&engine, wasm).map_err(|e| format!("invalid Wasm: {e}"))?;
     check_wasi_command(&module)?;
@@ -88,7 +88,7 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
 /// `Err` means the module never started: it did not link, or it has no `_start` to call. An exit
 /// or a trap from the Wasm start function or from `_start` is [`Ran`], because that code ran.
 /// `proc_exit(0)` is success.
-pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
+fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(GUEST_MEMORY_LIMIT)
         .instances(1)
@@ -129,7 +129,6 @@ fn guest_returned(error: &wasmi::Error) -> bool {
 
 /// Loads `wasm` and runs its `_start`. Fails, before the guest starts, only if the module does not
 /// compile, is not a WASI command, or cannot be instantiated.
-#[cfg(test)]
 pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
     execute(&load(wasm)?, input)
 }

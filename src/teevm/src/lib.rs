@@ -240,7 +240,8 @@ const CANDID_LEN_PREFIX: usize = 5;
 async fn run(request: RunRequest) -> RunResult {
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
-    let caller = billing::paying_caller().await?;
+    // `charge_covered` is the only balance gate. This does not read one.
+    let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
     let expected_output = request
@@ -269,19 +270,16 @@ async fn run(request: RunRequest) -> RunResult {
             "the run price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    // Compiling is free, so load only after this balance covers the reservation. The read does not
-    // debit. An older ledger still takes `charge` and has no `credit`; do not load or debit unless
-    // it can give the unused part back.
-    billing::require_covered(caller, cap).await?;
+    // An older ledger still takes `charge` and has no `credit`. Do not debit unless it can give
+    // the unused part back. `charge_covered` is the only gate, and it comes before any compile.
+    // A result below zero writes nothing and the run stops.
     billing::require_credit(caller).await?;
-    ic_cdk::println!("run loading");
-    let compiled = guest::load(&module.wasm).map_err(Error::InvalidModule)?;
-    // `charge_covered` is the debit that starts the run. A result below zero writes nothing.
     billing::charge_covered(caller, cap).await?;
+    ic_cdk::println!("run loading");
     // A failure here is before `_start` returns, so the counter is not read and the reservation
     // stands. There is no credit.
-    let ran = guest::execute(
-        &compiled,
+    let ran = guest::run(
+        &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
@@ -290,7 +288,7 @@ async fn run(request: RunRequest) -> RunResult {
     )
     .map_err(Error::InvalidModule)?;
     // Counter 0: instructions since this message execution started, which is the charge reply.
-    // It resets at that await, so this is the guest's execution and not the earlier ones.
+    // It resets at that await, so this is the load and the guest, not the earlier executions.
     // Read before signing and before the credit below.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
     ic_cdk::println!("run instructions {instructions}");

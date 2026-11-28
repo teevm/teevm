@@ -1232,7 +1232,7 @@ fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
     );
 
     let below_zero = Error::BalanceBelowZero(Int::from(debt));
-    assert_eq!(teevm.run_as(alice, request.clone()), Err(below_zero.clone()));
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
     assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(below_zero.clone()));
     assert_eq!(
         teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519),
@@ -1251,7 +1251,7 @@ fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
     teevm.grant(alice, u64::try_from(-debt).unwrap()).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
     let at_zero = Error::BalanceBelowZero(Int::from(0));
-    assert_eq!(teevm.run_as(alice, request), Err(at_zero.clone()));
+    assert_eq!(teevm.run_as(alice, request), Err(uncovered()));
     assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(at_zero.clone()));
     assert_eq!(
         teevm.prepare_as(alice, &vk, &nonce),
@@ -1385,20 +1385,14 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
     teevm.grant(alice, CENT).unwrap();
     teevm.prepare_as(alice, &vk, &nonce).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
-    assert_eq!(
-        teevm.run_as(alice, request.clone()),
-        Err(Error::BalanceBelowZero(Int::from(0)))
-    );
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
     assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
 
     teevm.grant(alice, 1).unwrap();
     teevm.prepare_as(alice, &vk, &[39; 32]).unwrap();
     let negative = 1 - cents(1);
     assert_eq!(teevm.credits(alice), Some(negative));
-    assert_eq!(
-        teevm.run_as(alice, request.clone()),
-        Err(Error::BalanceBelowZero(Int::from(negative)))
-    );
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
     assert_eq!(
         teevm.credits(alice),
         Some(negative),
@@ -1423,7 +1417,7 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
         Some(0),
         "the reservation lands on zero, and the instruction limit keeps it"
     );
-    assert_eq!(teevm.run_as(alice, request), Err(Error::BalanceBelowZero(Int::from(0))));
+    assert_eq!(teevm.run_as(alice, request), Err(uncovered()));
     assert_eq!(teevm.credits(alice), Some(0), "zero after a run is not charged again");
 }
 
@@ -1614,7 +1608,7 @@ fn a_run_the_ledger_cannot_debit_returns_no_result() {
     teevm.pic.stop_canister(teevm.ledger, Some(teevm.controller)).unwrap();
     assert!(
         matches!(teevm.run(request.clone()), Err(Error::BillingFailed(_))),
-        "the balance check fails, so the guest never starts"
+        "the ledger does not answer, so the guest does not start"
     );
     teevm.pic.start_canister(teevm.ledger, Some(teevm.controller)).unwrap();
 
