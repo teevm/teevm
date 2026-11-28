@@ -272,28 +272,26 @@ async fn run(request: RunRequest) -> RunResult {
             "the run price does not fit in a 64-bit balance".to_string(),
         ));
     };
+    // An older ledger still takes `charge` and has no `credit`. Do not debit unless it can give
+    // the unused part back.
+    billing::require_credit(caller).await?;
     billing::charge(caller, cap).await?;
-    let ran = match guest::execute(
+    // A failure here is before `_start` returns, so the counter is not read and the reservation
+    // stands. There is no credit.
+    let ran = guest::execute(
         &compiled,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
         },
-    ) {
-        Ok(ran) => ran,
-        // The guest did not start. Give the reservation back; if that credit fails, it stands.
-        Err(error) => {
-            if let Err(credit_error) = billing::credit(caller, cap).await {
-                ic_cdk::println!("teevm: crediting the account failed: {credit_error:?}");
-            }
-            return Err(Error::InvalidModule(error));
-        }
-    };
+    )
+    .map_err(Error::InvalidModule)?;
     // Counter 0: instructions since this message execution started, which is the charge reply.
     // It resets at that await, so this is the guest's execution and not the earlier ones.
     // Read before signing and before the credit below.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
+    ic_cdk::println!("run instructions {instructions}");
     let refund = cap.saturating_sub(PRICES.run(instructions));
     if refund > 0
         && let Err(error) = billing::credit(caller, refund).await

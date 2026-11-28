@@ -134,7 +134,8 @@ per entry, over the same stdout. Each scheme may appear only once.
 2. Read the balance again. A run starts only when it is at least $5 (500,000,000 microcents). A
    lower balance does not start the guest and is not charged. Two paid calls from the same caller
    may overlap. Charge the maximum run price, the base plus the instruction term at 40 billion,
-   which is the most `performance_counter(0)` can show after the guest. The charge is an await, so
+   which is the most `performance_counter(0)` can show after the guest. Do that only after `credit`
+   answers; a ledger that cannot give the unused part back is not debited. The charge is an await, so
    that counter then counts only the execution that runs the guest. If that price does not fit in a 64-bit
    balance, refuse the run with no charge and do not start the guest. The ledger applies the charge
    even if another call already took the balance below zero, including below $5. Do not start the

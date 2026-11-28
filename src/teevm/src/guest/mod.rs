@@ -83,8 +83,11 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
     }
 }
 
-/// Instantiates `compiled` and calls `_start`. Fails, before the guest starts, only if it cannot
-/// be instantiated.
+/// Instantiates `compiled` and calls `_start`.
+///
+/// Returns `Err` when the module cannot be instantiated or has no `_start` to call. The guest has
+/// not returned, so the caller does not read the instruction counter. A trap from `_start` is
+/// [`Ran`]: execution came back.
 pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(GUEST_MEMORY_LIMIT)
@@ -96,10 +99,13 @@ pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     store.limiter(|ctx| &mut ctx.limits);
 
     let linker = wasi::linker(&compiled.engine).expect("WASI functions are defined once");
-    let result = linker
+    let instance = linker
         .instantiate_and_start(&mut store, &compiled.module)
-        .and_then(|instance| instance.get_typed_func::<(), ()>(&store, "_start"))
-        .and_then(|start| start.call(&mut store, ()));
+        .map_err(|error| error.to_string())?;
+    let start = instance
+        .get_typed_func::<(), ()>(&store, "_start")
+        .map_err(|error| error.to_string())?;
+    let result = start.call(&mut store, ());
 
     let ctx = store.into_data();
     let stdout = match result {
@@ -364,6 +370,20 @@ mod tests {
         let ran = run(&countdown, input(b"", None)).unwrap();
         assert_eq!(ran.stdout, Ok(vec![]));
         assert_eq!(run(&countdown, input(b"", None)).unwrap().stdout, ran.stdout);
+    }
+
+    #[test]
+    fn a_start_section_that_traps_never_reaches_start() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func $trap unreachable)
+                (start $trap)
+                (func (export "_start")))"#,
+        )
+        .unwrap();
+        assert!(validate(&wasm).is_ok(), "loading does not run the start section");
+        assert!(run(&wasm, input(b"", None)).is_err());
     }
 
     #[test]

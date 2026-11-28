@@ -281,7 +281,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme |
+| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -378,7 +378,11 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 | ledger | `thdmq-qqaaa-aaaay-aae4a-cai` |
 
 `./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
-With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
+With those IDs recorded, that upgrades the existing canisters and keeps stable memory. Upgrade the
+ledger before teeVM: `./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`. teeVM debits a
+run's reservation only after `credit` answers. An older ledger still accepts `balance_of` and
+`charge` and has no `credit`, so upgrading teeVM alone would keep every finished run at the
+reservation; teeVM refuses that debit instead. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
 Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:

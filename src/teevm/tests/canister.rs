@@ -122,6 +122,14 @@ fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
 
+/// The ledger at `8719e40`, which has `charge` and no `credit`.
+fn ledger_base_wasm() -> Vec<u8> {
+    artifact(
+        "TEEVM_LEDGER_BASE_WASM",
+        "wasm32-unknown-unknown/release/teevm_ledger_8719e40.wasm",
+    )
+}
+
 /// Reads a preimage on stdin and prints its SHA-256.
 fn sha256_guest() -> Vec<u8> {
     artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm")
@@ -177,6 +185,10 @@ impl TeeVm {
     /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
     /// grants [`TeeVm::user`] $1,000.
     fn install_wasm(wasm: Vec<u8>) -> Self {
+        Self::install_with(wasm, ledger_wasm())
+    }
+
+    fn install_with(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
@@ -196,7 +208,7 @@ impl TeeVm {
         teevm.set_env_var(ledger, TEEVM_ID_VAR, Some(id));
         teevm
             .pic
-            .install_canister(ledger, ledger_wasm(), encode_args(()).unwrap(), Some(controller));
+            .install_canister(ledger, ledger_module, encode_args(()).unwrap(), Some(controller));
         teevm
             .pic
             .install_canister(id, wasm, encode_one(init_args()).unwrap(), Some(controller));
@@ -1592,4 +1604,77 @@ fn a_run_the_ledger_cannot_debit_returns_no_result() {
     assert_eq!(teevm.credits(teevm.user), before);
 
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
+}
+
+/// The instruction count `run` priced, from its log line.
+fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
+    let logs = teevm
+        .pic
+        .fetch_canister_logs(teevm.id, teevm.controller)
+        .expect("canister logs");
+    for record in logs.iter().rev() {
+        let text = String::from_utf8_lossy(&record.content);
+        if let Some(count) = text.strip_prefix("run instructions ") {
+            return count.trim().parse().expect(count);
+        }
+    }
+    panic!("run did not record an instruction count: {logs:?}");
+}
+
+#[test]
+fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    // prepare and the balance check await before the guest. The priced count is
+    // performance_counter(0) for the execution after the charge await, which includes every
+    // instruction of that execution before the credit await.
+    let request = teevm.sealed_request(&vk, &[44; 32], SECRET, None, SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
+
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    let price = i128::try_from(PRICES.run(count)).unwrap();
+    assert_eq!(paid, price, "count {count}");
+    assert!(count > u64::from(PRICES.run_instruction_denominator), "{count}");
+    assert_ne!(
+        paid,
+        cents(10) + i128::try_from(count).unwrap(),
+        "the count is divided by 11, not charged per instruction"
+    );
+    assert!(price < run_cap());
+}
+
+#[test]
+fn a_ledger_without_credit_does_not_take_the_reservation() {
+    let teevm = TeeVm::install_with(canister_wasm(), ledger_base_wasm());
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let request = teevm.sealed_request(&vk, &[45; 32], SECRET, None, SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+
+    assert!(matches!(teevm.run(request), Err(Error::BillingFailed(_))));
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before),
+        "charge still exists on this ledger, and it is not used"
+    );
+}
+
+#[test]
+fn a_module_that_traps_before_start_keeps_the_reservation() {
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (func $trap unreachable)
+            (start $trap)
+            (func (export "_start")))"#,
+    )
+    .unwrap();
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wasm);
+    let request = teevm.sealed_request(&vk, &[46; 32], b"", None, SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+
+    assert!(matches!(teevm.run(request), Err(Error::InvalidModule(_))));
+    assert_eq!(teevm.credits(teevm.user), Some(before - run_cap()));
 }
