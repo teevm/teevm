@@ -1661,13 +1661,21 @@ fn a_ledger_without_credit_does_not_take_the_reservation() {
 }
 
 #[test]
-fn a_module_that_traps_before_start_keeps_the_reservation() {
+fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
+    // `_start` is the Wasm start function. `proc_exit(0)` used to be swallowed as a setup error.
     let wasm = wat::parse_str(
         r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
             (memory (export "memory") 1)
-            (func $trap unreachable)
-            (start $trap)
-            (func (export "_start")))"#,
+            (func $_start
+                (i32.store8 (i32.const 64) (i32.const 65))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 1))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $exit (i32.const 0)))
+            (export "_start" (func $_start))
+            (start $_start))"#,
     )
     .unwrap();
     let teevm = TeeVm::install();
@@ -1675,6 +1683,9 @@ fn a_module_that_traps_before_start_keeps_the_reservation() {
     let request = teevm.sealed_request(&vk, &[46; 32], b"", None, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
 
-    assert!(matches!(teevm.run(request), Err(Error::InvalidModule(_))));
-    assert_eq!(teevm.credits(teevm.user), Some(before - run_cap()));
+    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), b"A");
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    assert_eq!(paid, i128::try_from(PRICES.run(count)).unwrap(), "count {count}");
+    assert!(paid < run_cap(), "proc_exit(0) is refunded down from the reservation");
 }

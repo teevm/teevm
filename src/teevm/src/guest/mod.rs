@@ -85,9 +85,9 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
 
 /// Instantiates `compiled` and calls `_start`.
 ///
-/// Returns `Err` when the module cannot be instantiated or has no `_start` to call. The guest has
-/// not returned, so the caller does not read the instruction counter. A trap from `_start` is
-/// [`Ran`]: execution came back.
+/// `Err` means the module never started: it did not link, or it has no `_start` to call. An exit
+/// or a trap from the Wasm start function or from `_start` is [`Ran`], because that code ran.
+/// `proc_exit(0)` is success.
 pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(GUEST_MEMORY_LIMIT)
@@ -99,13 +99,15 @@ pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     store.limiter(|ctx| &mut ctx.limits);
 
     let linker = wasi::linker(&compiled.engine).expect("WASI functions are defined once");
-    let instance = linker
-        .instantiate_and_start(&mut store, &compiled.module)
-        .map_err(|error| error.to_string())?;
-    let start = instance
-        .get_typed_func::<(), ()>(&store, "_start")
-        .map_err(|error| error.to_string())?;
-    let result = start.call(&mut store, ());
+    let result = match linker.instantiate_and_start(&mut store, &compiled.module) {
+        // `proc_exit` and traps from the Wasm start function are the guest returning.
+        Err(error) if guest_returned(&error) || store.data().stdout_overflow => Err(error),
+        Err(error) => return Err(error.to_string()),
+        Ok(instance) => match instance.get_typed_func::<(), ()>(&store, "_start") {
+            Err(error) => return Err(error.to_string()),
+            Ok(start) => start.call(&mut store, ()),
+        },
+    };
 
     let ctx = store.into_data();
     let stdout = match result {
@@ -118,6 +120,11 @@ pub fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
         },
     };
     Ok(Ran { stdout })
+}
+
+/// An exit status or a trap means guest code ran and came back. A link failure does not.
+fn guest_returned(error: &wasmi::Error) -> bool {
+    error.i32_exit_status().is_some() || error.as_trap_code().is_some()
 }
 
 /// Loads `wasm` and runs its `_start`. Fails, before the guest starts, only if the module does not
@@ -372,8 +379,39 @@ mod tests {
         assert_eq!(run(&countdown, input(b"", None)).unwrap().stdout, ran.stdout);
     }
 
+    /// `_start` is the Wasm start function and exits with `proc_exit(0)` after writing one byte.
+    fn exit_from_start(status: i32) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func $_start
+                    (i32.store8 (i32.const 64) (i32.const 65))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 1))
+                    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                    (call $exit (i32.const {status})))
+                (export "_start" (func $_start))
+                (start $_start))"#
+        ))
+        .unwrap()
+    }
+
     #[test]
-    fn a_start_section_that_traps_never_reaches_start() {
+    fn proc_exit_zero_from_start_is_success() {
+        let ran = run(&exit_from_start(0), input(b"", None)).unwrap();
+        assert_eq!(ran.stdout, Ok(b"A".to_vec()));
+    }
+
+    #[test]
+    fn proc_exit_nonzero_from_start_is_a_guest_exit() {
+        let ran = run(&exit_from_start(4), input(b"", None)).unwrap();
+        assert_eq!(ran.stdout, Err(GuestError::Exit(4)));
+    }
+
+    #[test]
+    fn a_start_section_trap_is_a_guest_failure() {
         let wasm = wat::parse_str(
             r#"(module
                 (memory (export "memory") 1)
@@ -383,7 +421,8 @@ mod tests {
         )
         .unwrap();
         assert!(validate(&wasm).is_ok(), "loading does not run the start section");
-        assert!(run(&wasm, input(b"", None)).is_err());
+        let ran = run(&wasm, input(b"", None)).unwrap();
+        assert!(matches!(ran.stdout, Err(GuestError::Trap(_))));
     }
 
     #[test]
