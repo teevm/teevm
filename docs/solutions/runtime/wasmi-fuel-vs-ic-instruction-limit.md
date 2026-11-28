@@ -5,8 +5,9 @@ category: runtime
 tags: [wasmi, icp, fuel, instruction-limit, wasi]
 ---
 
-Runs are no longer metered in Wasmi fuel. The instruction limit is the bound, and the price is the
-call-context instruction counter. IMPLEMENTATION.md has the ratio that replaced the fuel term.
+Runs are no longer metered in Wasmi fuel. The instruction limit is the bound, and the price is
+`performance_counter(0)` for the message execution that ran the guest. IMPLEMENTATION.md has the
+ratio that replaced the fuel term.
 What follows is how the old fuel budget was chosen.
 
 ## Symptom

@@ -133,13 +133,14 @@ per entry, over the same stdout. Each scheme may appear only once.
    private input with the key pair for (VK, nonce).
 2. Read the balance again. A run starts only when it is at least $5 (500,000,000 microcents). A
    lower balance does not start the guest and is not charged. Two paid calls from the same caller
-   may overlap. Charge the maximum run price, the base plus the instruction term at the most the
-   call-context instruction counter can show after the guest. If that price does not fit in a 64-bit
+   may overlap. Charge the maximum run price, the base plus the instruction term at 40 billion,
+   which is the most `performance_counter(0)` can show after the guest. The charge is an await, so
+   that counter then counts only the execution that runs the guest. If that price does not fit in a 64-bit
    balance, refuse the run with no charge and do not start the guest. The ledger applies the charge
    even if another call already took the balance below zero, including below $5. Do not start the
    guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
-   guest returns, read the call-context instruction counter and credit back the reservation above
+   guest returns, read `performance_counter(0)` and credit back the reservation above
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
    read never happens, so there is no credit. A non-zero exit, a Wasm trap, or oversized output

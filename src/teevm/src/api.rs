@@ -122,21 +122,14 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
-/// Instructions one update message may execute on an application subnet.
+/// Instructions one update-message execution may run on an application subnet.
+///
+/// `performance_counter(0)` counts from the start of the current message execution and a new
+/// execution starts after each await, so the read after the guest is only that one execution.
 pub const MESSAGE_INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 
-/// Message executions in `run` that have already contributed, or can still contribute, to the
-/// call-context instruction counter when it is read after the guest.
-///
-/// A cold decryption key awaits `raw_rand`, `vetkd_public_key`, and `vetkd_derive_key`. With the
-/// opening balance read, the $5 balance read, and the upfront charge, that is six awaits, so seven
-/// executions including the one that runs the guest. Each execution can reach
-/// [`MESSAGE_INSTRUCTION_LIMIT`]. A warm key skips the three vetKD awaits and observes less.
-pub const RUN_MEASUREMENT_EXECUTIONS: u64 = 7;
-
-/// The most instructions [`ic_cdk::api::performance_counter`] (call context) can show immediately
-/// after the guest returns.
-pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT * RUN_MEASUREMENT_EXECUTIONS;
+/// The most that read can return: one message execution, not the sum across earlier awaits.
+pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 
 /// What each paid method costs, in microcents ($10⁻⁸).
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +248,7 @@ mod tests {
                 run_instruction_denominator: 11,
             }
         );
-        assert_eq!(MAX_RUN_INSTRUCTIONS, 280_000_000_000);
+        assert_eq!(MAX_RUN_INSTRUCTIONS, 40_000_000_000);
     }
 
     #[test]
@@ -277,7 +270,7 @@ mod tests {
         );
         assert_eq!(prices.run_instruction_numerator, 1);
         assert_eq!(prices.run_instruction_denominator, 11);
-        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(25_464_545_455));
+        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(3_646_363_637));
     }
 
     #[test]

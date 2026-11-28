@@ -290,9 +290,10 @@ async fn run(request: RunRequest) -> RunResult {
             return Err(Error::InvalidModule(error));
         }
     };
-    // Call-context counter: everything this call has executed, before signing or the credit below.
-    let instructions =
-        ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::CallContextInstructionCounter);
+    // Counter 0: instructions since this message execution started, which is the charge reply.
+    // It resets at that await, so this is the guest's execution and not the earlier ones.
+    // Read before signing and before the credit below.
+    let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
     let refund = cap.saturating_sub(PRICES.run(instructions));
     if refund > 0
         && let Err(error) = billing::credit(caller, refund).await
