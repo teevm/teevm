@@ -82,7 +82,7 @@ returns credits back what that price did not use:
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions / 11)` microcents. The count is `performance_counter(0)` when the guest returns. The charge taken first is the price of 40 billion instructions, $36.46363637, and the rest is credited back |
+| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents ($0.000125 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $5.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part

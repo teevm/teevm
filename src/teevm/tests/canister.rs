@@ -1636,11 +1636,11 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let paid = before - teevm.credits(teevm.user).unwrap();
     let price = i128::try_from(PRICES.run(count)).unwrap();
     assert_eq!(paid, price, "count {count}");
-    assert!(count > u64::from(PRICES.run_instruction_denominator), "{count}");
+    assert!(count > 0, "{count}");
     assert_ne!(
         paid,
         cents(10) + i128::try_from(count).unwrap(),
-        "the count is divided by 11, not charged per instruction"
+        "instructions are priced at 12,500 microcents per million, not one each"
     );
     assert!(price < run_cap());
 }

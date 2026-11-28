@@ -140,11 +140,10 @@ pub struct Prices {
     pub prepare: u64,
     pub public_key: u64,
     pub run_base: u64,
-    /// Numerator of the instruction price. With the denominator, one instruction costs this many
-    /// microcents, rounded up. 1/11 keeps a tight loop's million units of Wasmi fuel near $0.01.
+    /// Numerator of the instruction price, in microcents. 12,500 per million instructions is
+    /// $0.000125 per megacycle. The term is `ceil(instructions * numerator / denominator)`.
     pub run_instruction_numerator: u64,
-    /// Denominator of the instruction price. The instruction term is
-    /// `ceil(instructions * numerator / denominator)`.
+    /// Denominator of the instruction price. 1,000,000 instructions is one megacycle.
     pub run_instruction_denominator: u64,
 }
 
@@ -160,12 +159,13 @@ pub const PRICES: Prices = Prices {
     prepare: CENT,
     public_key: CENT,
     run_base: 10 * CENT,
-    run_instruction_numerator: 1,
-    run_instruction_denominator: 11,
+    run_instruction_numerator: 12_500,
+    run_instruction_denominator: 1_000_000,
 };
 
 const _: () = assert!(PRICES.run_instruction_denominator > 0);
-const _: () = assert!(PRICES.reservation(MAX_RUN_INSTRUCTIONS).is_some());
+/// $0.10 plus exactly $5.00 for 40 billion instructions.
+const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == 510_000_000);
 
 impl Prices {
     pub const fn deploy(&self, wasm_len: usize) -> u128 {
@@ -244,8 +244,8 @@ mod tests {
                 prepare: 1_000_000,
                 public_key: 1_000_000,
                 run_base: 10_000_000,
-                run_instruction_numerator: 1,
-                run_instruction_denominator: 11,
+                run_instruction_numerator: 12_500,
+                run_instruction_denominator: 1_000_000,
             }
         );
         assert_eq!(MAX_RUN_INSTRUCTIONS, 40_000_000_000);
@@ -262,15 +262,16 @@ mod tests {
         assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
         assert_eq!(u128::from(prices.prepare), cents(1));
         assert_eq!(u128::from(prices.public_key), cents(1));
-        assert_eq!(prices.run(0), cents(10));
+        assert_eq!(prices.run(0), cents(10), "the base stands with no instructions");
         assert_eq!(prices.run(1), cents(10) + 1, "a fraction of a microcent rounds up");
+        assert_eq!(prices.run(80), cents(10) + 1, "80 instructions are one microcent");
+        assert_eq!(prices.run(81), cents(10) + 2);
         assert_eq!(
-            prices.run(prices.run_instruction_denominator),
-            cents(10) + u128::from(prices.run_instruction_numerator)
+            prices.run(1_000_000),
+            cents(10) + 12_500,
+            "$0.000125 per million instructions"
         );
-        assert_eq!(prices.run_instruction_numerator, 1);
-        assert_eq!(prices.run_instruction_denominator, 11);
-        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(3_646_363_637));
+        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(510_000_000));
     }
 
     #[test]

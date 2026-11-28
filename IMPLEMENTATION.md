@@ -170,28 +170,10 @@ since the start of the current message execution. The upfront charge is an await
 that runs the guest starts when that reply arrives, and the counter has been reset. It does not
 include earlier awaits, and it does not include signing.
 
-What a unit of Wasmi fuel costs in those instructions depends on the guest. Fuel is not charged
-anymore; it was measured only to choose the coefficient, with Wasmi 2.0.2's default fuel (fuel
-metering on) against the same modules run on PocketIC 16.1.0 with fuel metering off. The
-instruction counts below are that guest execution. One integer price,
-`ceil(instructions / 11)`, makes a tight loop's million units of fuel cost $0.00988. The other
-workloads are the spread.
-
-| Workload | Wasmi fuel | Guest instructions | Instructions per fuel | $ per million fuel at /11 |
-| --- | --- | --- | --- | --- |
-| countdown of 2,000,000 | 12,000,165 | 130,411,321 | 10.87 | 0.00988 |
-| 50,000 `call_indirect` | 450,207 | 27,024,642 | 60.03 | 0.0546 |
-| 50,000 1-byte `memory.copy` | 500,228 | 25,115,662 | 50.21 | 0.0456 |
-| 10,000 `random_get` of 64 bytes | 90,214 | 65,851,976 | 730 | 0.664 |
-| copy 64 KiB through stdin and stdout | 2,209 | 1,810,403 | 820 | 0.745 |
-
-An empty `_start` was 15 fuel and 402,811 guest instructions, almost all of it loading the module,
-so it is not in the table. Host calls are the wide end of the spread: Wasmi charges a call about
-one unit of fuel, and the host function then runs as canister Wasm. Arithmetic lands at about $0.01.
-`11` is the smallest integer at least the tight loop's ratio, so every measured workload is at
-least about that, and the loop itself is the closest. Signing is not in the count: it happens
-after the counter is read. Decryption and the balance reads are not in it either: they are earlier
-message executions, and counter 0 resets at each await.
+The instruction term is $0.000125 per megacycle: 12,500 microcents per 1,000,000 instructions,
+`ceil(instructions × 12,500 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
+count: it happens after the counter is read. Decryption and the balance reads are not in it either:
+they are earlier message executions, and counter 0 resets at each await.
 
 ## Billing
 
@@ -217,7 +199,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions / 11)` microcents, from `performance_counter(0)` after the guest |
+| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
@@ -227,15 +209,18 @@ before it does work. A flat fee does not need `set_prices`, so that method stays
 
 **Run instructions.** Callers declare no limit. A run costs
 `run_base + ceil(instructions × run_instruction_numerator / run_instruction_denominator)`
-microcents. The shipped ratio is 1/11, so that is `run_base + ceil(instructions / 11)`. The
-numerator and denominator are fields of `prices`. The instruction term rounds up, so a fraction of
-a microcent is not free.
+microcents. The shipped ratio is 12,500/1,000,000, so that is
+`run_base + ceil(instructions × 12,500 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
+microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
+so a fraction of a microcent is not free. One million instructions costs 12,500 microcents,
+$0.000125.
 
 The instructions are `performance_counter(0)` at the moment above. A new message execution starts
 after the charge await, and the counter counts only that execution. The subnet stops an execution
 at 40 billion instructions, so the read cannot be higher than that: exceeding the limit rejects
 the message before the read. `MAX_RUN_INSTRUCTIONS` is 40 billion, not the sum of the earlier
-awaits. The reservation is the price of 40 billion, 3,646,363,637 microcents ($36.46363637), and
+awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $5.00, 510,000,000
+microcents ($5.10), and
 it is what teeVM debits before the guest. A compile-time assertion checks that
 this fits in an `i64`. If a build's reservation would not, `run` returns `BillingFailed` and does
 not charge or start the guest. If the counted price is above the reservation, nothing is credited
