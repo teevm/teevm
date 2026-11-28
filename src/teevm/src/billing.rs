@@ -69,42 +69,6 @@ pub async fn credit(account: Principal, amount: u128) -> Result<(), Error> {
     call_ledger("credit", request).await.map(drop)
 }
 
-/// The ledger can give credits back. An older ledger still answers `balance_of` and `charge`.
-///
-/// A non-positive amount is refused and does not change a balance, which is how a ledger that has
-/// `credit` is told from one that does not. The call is rejected when the method is missing.
-/// Nothing is debited.
-pub async fn require_credit(account: Principal) -> Result<(), Error> {
-    let ledger = ledger_id()?;
-    let request = CreditRequest {
-        account,
-        amount: Nat::from(0u64),
-    };
-    let response = Call::unbounded_wait(ledger, "credit")
-        .with_arg(request)
-        .await
-        .map_err(|_| Error::BillingFailed("the ledger cannot credit an account".to_string()))?;
-    let result: BalanceResult = response
-        .candid()
-        .map_err(|error| Error::BillingFailed(format!("the ledger replied with an unexpected type: {error}")))?;
-    match result {
-        Err(LedgerError::InvalidArgument(_)) => Ok(()),
-        Ok(balance) => Err(Error::BillingFailed(format!(
-            "a zero credit changed the balance to {balance}"
-        ))),
-        Err(LedgerError::NoAccount) => Err(Error::NoCreditAccount),
-        Err(LedgerError::Unauthorized(reason)) => {
-            Err(Error::BillingFailed(format!("the ledger refused teeVM: {reason}")))
-        }
-        Err(
-            error @ (LedgerError::NotAccepted(_)
-            | LedgerError::PaymentFailed(_)
-            | LedgerError::NothingToClaim
-            | LedgerError::PurchaseTooSmall(_)),
-        ) => Err(Error::BillingFailed(format!("unexpected ledger error: {error:?}"))),
-    }
-}
-
 /// Calls a ledger method that answers with a balance.
 async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
     let ledger = ledger_id()?;

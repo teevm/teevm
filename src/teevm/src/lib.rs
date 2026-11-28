@@ -270,10 +270,9 @@ async fn run(request: RunRequest) -> RunResult {
             "the run price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    // An older ledger still takes `charge` and has no `credit`. Do not debit unless it can give
-    // the unused part back. `charge_covered` is the only gate, and it comes before any compile.
+    // The ledger is upgraded before teeVM, so this does not probe for `credit`.
+    // `charge_covered` is the only gate, and it comes before any compile.
     // A result below zero writes nothing and the run stops.
-    billing::require_credit(caller).await?;
     billing::charge_covered(caller, cap).await?;
     ic_cdk::println!("run loading");
     // A failure here is before `_start` returns, so the counter is not read and the reservation

@@ -173,8 +173,8 @@ execution, so compilation is in the count.
 
 The instruction term is $0.000125 per megacycle: 12,500 microcents per 1,000,000 instructions,
 `ceil(instructions × 12,500 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
-count: it happens after the counter is read. Decryption and the credit probe are not in it either:
-they are earlier message executions, and counter 0 resets at each await.
+count: it happens after the counter is read. Decryption is not in it either: it is an earlier
+message execution, and counter 0 resets at each await.
 
 ## Billing
 
@@ -272,7 +272,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved with `charge_covered` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account, and a `charge_covered` that would leave the balance below zero, are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge_covered` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account, a ledger without `charge_covered`, and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -286,8 +286,8 @@ that call replies, so a later trap in teeVM cannot undo it. A vetKD failure whil
 keys also stays charged. It is the one failure after that charge that the caller does not cause.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
-every message it receives. A caller without credits can make teeVM pay for those, and for a run's
-balance check, but for no key derivation and no guest.
+every message it receives. A caller without credits can make teeVM pay for those, but for no key
+derivation and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
@@ -371,9 +371,9 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 `./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
 With those IDs recorded, that upgrades the existing canisters and keeps stable memory. Upgrade the
 ledger before teeVM: `./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`. teeVM debits a
-run's reservation with `charge_covered` only after `credit` answers. An older ledger still accepts
-`balance_of` and `charge` and has neither method, so upgrading teeVM alone refuses the run and
-debits nothing. `--subnet`
+run's reservation with `charge_covered` and does not probe for `credit`. An older ledger still
+accepts `balance_of` and `charge` and has no `charge_covered`, so upgrading teeVM alone refuses
+the run and debits nothing. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
 Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
@@ -561,7 +561,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   instruction limit, a zero balance that does not start a call, free failures before the charge,
   an invalid module charged the deploy fee once and not stored, charged guest failures after the
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
-  calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
+  calls that do nothing when the ledger cannot charge, an older ledger without `charge_covered`
+  that does not debit, and a run whose debit fails returning no
   result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
   module in the requested order, for a missing module, an empty list rejected before any key is
   read and not charged, a repeated scheme rejected before any key is read and not charged, an

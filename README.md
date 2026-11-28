@@ -133,8 +133,8 @@ The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-q
 [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
 `./scripts/deploy.sh` upgrades them and keeps stable memory. Upgrade the ledger before teeVM
 (`./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`). A run debits its reservation
-with `charge_covered` only when that ledger has `credit`. An older ledger has `charge` and neither
-method, so upgrading teeVM alone refuses the run and debits nothing. `--subnet` applies when a canister is
+with `charge_covered` and does not check that `credit` exists first. An older ledger has `charge`
+and no `charge_covered`, so upgrading teeVM alone refuses the run and debits nothing. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an

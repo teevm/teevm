@@ -6,8 +6,8 @@
 # where it is. Reinstall is refused: it would wipe stable memory.
 #
 # Upgrade the ledger before teeVM. A run debits its reservation with `charge_covered`
-# only when the ledger has `credit`. `./scripts/deploy.sh teevm` alone leaves an older
-# ledger with `charge` and neither method; teeVM then refuses the run and debits nothing.
+# and does not probe for `credit`. `./scripts/deploy.sh teevm` alone leaves an older
+# ledger with `charge` and no `charge_covered`; teeVM then refuses the run and debits nothing.
 #   ./scripts/deploy.sh ledger && ./scripts/deploy.sh teevm
 set -euo pipefail
 cd "$(dirname "$0")/.."

@@ -122,7 +122,7 @@ fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
 
-/// The ledger at `8719e40`, which has `charge` and no `credit`.
+/// The ledger at `8719e40`, which has `charge` and no `charge_covered`.
 fn ledger_base_wasm() -> Vec<u8> {
     artifact(
         "TEEVM_LEDGER_BASE_WASM",
@@ -1674,9 +1674,8 @@ fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
 fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    // prepare and the balance check await before the guest. The priced count is
-    // performance_counter(0) for the execution after the charge await, which includes every
-    // instruction of that execution before the credit await.
+    // The priced count is performance_counter(0) for the execution after the charge await,
+    // which loads and runs the guest, up to the credit await.
     let request = teevm.sealed_request(&vk, &[44; 32], SECRET, None, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
@@ -1695,7 +1694,7 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
 }
 
 #[test]
-fn a_ledger_without_credit_does_not_take_the_reservation() {
+fn an_older_ledger_without_charge_covered_does_not_debit() {
     let teevm = TeeVm::install_with(canister_wasm(), ledger_base_wasm());
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let request = teevm.sealed_request(&vk, &[45; 32], SECRET, None, SignatureScheme::Ed25519);
@@ -1705,8 +1704,9 @@ fn a_ledger_without_credit_does_not_take_the_reservation() {
     assert_eq!(
         teevm.credits(teevm.user),
         Some(before),
-        "charge still exists on this ledger, and it is not used"
+        "charge still exists on this ledger, and teeVM does not call it"
     );
+    assert_logged(&teevm, "run loading", false);
 }
 
 #[test]
