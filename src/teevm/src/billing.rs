@@ -3,10 +3,11 @@
 //! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
 //! before it validates the module, so an invalid module stays charged. `prepare` and `public_keys`
 //! charge once, just before their work. Each of those is one ledger `charge`, which applies even
-//! when the result is below zero. `run` debits the maximum run price with `charge_covered` only if
-//! the ledger has `credit` and the balance after that debit would be zero or above. A negative
-//! result is refused, nothing is debited, and the guest does not start. After the guest returns,
-//! `run` credits back the part of that debit the call did not use.
+//! when the result is below zero. `run` reads the balance before it loads the module and continues
+//! only when that balance covers the reservation. It then debits the maximum run price with
+//! `charge_covered`, only if the ledger has `credit` and the balance after that debit would be zero
+//! or above. A negative result is refused, nothing is debited, and the guest does not start. After
+//! the guest returns, `run` credits back the part of that debit the call did not use.
 //!
 //! A paid call reads the balance once before it starts and continues only when that balance is above
 //! zero. That read does not charge. `deploy`, `prepare`, and `public_keys` then call `charge` only
@@ -43,6 +44,18 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
         amount: Nat::from(amount),
     };
     call_ledger("charge", request).await.map(drop)
+}
+
+/// The balance covers `amount`. Nothing is debited. A short or negative balance is the same
+/// refusal as [`charge_covered`]: [`Error::BillingFailed`] and the caller is not charged.
+pub async fn require_covered(account: Principal, amount: u128) -> Result<(), Error> {
+    let needed = i64::try_from(amount)
+        .map_err(|_| Error::BillingFailed("the run price does not fit in a 64-bit balance".to_string()))?;
+    let balance = call_ledger("balance_of", account).await?;
+    if balance < Int::from(needed) {
+        return Err(Error::BillingFailed("the balance would be below zero".to_string()));
+    }
+    Ok(())
 }
 
 /// Charges `amount` microcents only when the balance after it is zero or above. A negative result

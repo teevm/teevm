@@ -264,17 +264,19 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
-    // Compiling is free. A module that no longer loads does not start and is not charged.
-    let compiled = guest::load(&module.wasm).map_err(Error::InvalidModule)?;
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
             "the run price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    // An older ledger still takes `charge` and has no `credit`. Do not debit unless it can give
-    // the unused part back. `charge_covered` then refuses a reservation that would leave the
-    // balance below zero, and that refusal debits nothing.
+    // Compiling is free, so load only after this balance covers the reservation. The read does not
+    // debit. An older ledger still takes `charge` and has no `credit`; do not load or debit unless
+    // it can give the unused part back.
+    billing::require_covered(caller, cap).await?;
     billing::require_credit(caller).await?;
+    ic_cdk::println!("run loading");
+    let compiled = guest::load(&module.wasm).map_err(Error::InvalidModule)?;
+    // `charge_covered` is the debit that starts the run. A result below zero writes nothing.
     billing::charge_covered(caller, cap).await?;
     // A failure here is before `_start` returns, so the counter is not read and the reservation
     // stands. There is no credit.

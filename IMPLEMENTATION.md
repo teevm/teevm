@@ -233,10 +233,12 @@ teeVM makes that call only after it has read a balance above zero. The ledger ap
 even when the result is below zero. A pointless claim may also debit a balance that is zero or
 already negative. It does not use `charge`.
 
-A run calls `charge_covered` for the reservation, and starts the guest only if that call succeeds.
-`charge_covered` takes the amount only when the balance after it is zero or above. A result below
-zero is `InvalidArgument` (`the balance would be below zero`), the balance is unchanged, and teeVM
-returns `BillingFailed` with that reason and does not start the guest. After the guest returns it
+A run reads the balance and refuses, before it loads the module, when that balance does not cover
+the reservation. The read does not debit. It then calls `charge_covered` for the reservation, and
+starts the guest only if that call succeeds. `charge_covered` takes the amount only when the
+balance after it is zero or above. A result below zero is `InvalidArgument` (`the balance would be
+below zero`), the balance is unchanged, and teeVM returns `BillingFailed` with that reason and does
+not start the guest. After the guest returns it
 calls `credit` for the unused part. Two paid calls from the same caller may overlap. Each run whose
 reservation fits is charged that reservation, including one that lands on exactly zero. A later run
 whose reservation would go negative is refused. `deploy`, `prepare`, and `public_keys` still use
@@ -267,7 +269,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, balance not above zero, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A reservation that would leave the balance below zero is refused and not debited. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, balance not above zero, a balance that does not cover the reservation (the module is not loaded), bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A `charge_covered` that would leave the balance below zero is refused and not debited. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -550,7 +552,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   the balance below zero and the next call
   being refused, overlapping prepares that each read a positive balance and are all charged,
   overlapping paid calls from one caller that are all charged when each reservation fits,
-  a one-microcent balance whose run reservation is refused, a reservation one microcent short that
+  a one-microcent balance whose run reservation is refused, a balance under the reservation that
+  does not load the module, a reservation one microcent short that
   does not start the guest, a reservation that lands on zero and is kept when the guest hits the
   instruction limit, a zero balance that does not start a call, free failures before the charge,
   an invalid module charged the deploy fee once and not stored, charged guest failures after the

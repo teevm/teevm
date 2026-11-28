@@ -1630,6 +1630,37 @@ fn a_run_the_ledger_cannot_debit_returns_no_result() {
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
 }
 
+fn assert_logged(teevm: &TeeVm, line: &str, present: bool) {
+    let logs = teevm
+        .pic
+        .fetch_canister_logs(teevm.id, teevm.controller)
+        .expect("canister logs");
+    let found = logs
+        .iter()
+        .any(|record| String::from_utf8_lossy(&record.content).trim() == line);
+    assert_eq!(found, present, "{line:?} in {logs:?}");
+}
+
+#[test]
+fn a_balance_under_the_reservation_does_not_load_the_module() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x6a);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let request = teevm.sealed_request(&vk, &[47; 32], SECRET, None, SignatureScheme::Ed25519);
+    let short = reservation() - 1;
+    teevm.grant(alice, short).unwrap();
+
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
+    assert_eq!(teevm.credits(alice), Some(i128::from(short)));
+    assert_logged(&teevm, "run loading", false);
+
+    teevm.grant(alice, 1).unwrap();
+    assert_eq!(teevm.credits(alice), Some(run_cap()));
+    assert_eq!(teevm.run_as(alice, request).unwrap().committed.as_slice(), SECRET);
+    assert_logged(&teevm, "run loading", true);
+    assert!(teevm.credits(alice).unwrap() > 0);
+}
+
 /// The instruction count `run` priced, from its log line.
 fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
     let logs = teevm

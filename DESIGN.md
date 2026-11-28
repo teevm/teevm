@@ -132,10 +132,12 @@ per entry, over the same stdout. Each scheme may appear only once.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
-2. Two paid calls from the same caller may overlap. Charge the maximum run price, $5.10: the $0.10
-   base plus the instruction term for 40 billion instructions, which is the most
-   `performance_counter(0)` can show after the guest. Do that only after `credit` answers; a ledger
-   that cannot give the unused part back is not debited. The charge is `charge_covered`: the ledger
+2. Two paid calls from the same caller may overlap. Read the balance before loading the module. A
+   balance under the maximum run price does not load it and is not charged. There is no separate $5
+   minimum: the price is $5.10, the $0.10 base plus the instruction term for 40 billion
+   instructions, which is the most `performance_counter(0)` can show after the guest. Charge that
+   price only after `credit` answers; a ledger that cannot give the unused part back is not
+   debited. The charge is `charge_covered`: the ledger
    accepts it when the balance after it is zero or above, and refuses it when the result would be
    negative. A refusal debits nothing and does not start the guest. The charge is an await, so that
    counter then counts only the execution that runs the guest. If that price does not fit in a

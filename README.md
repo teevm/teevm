@@ -93,8 +93,10 @@ calls from you may overlap. A call that starts at zero or below is refused and i
 `deploy`, `prepare`, and `public_keys` ask the ledger to charge only after they read a balance above
 zero. That charge still applies when it would leave the balance below zero, and so does a
 pointless-claim fee, including from zero or below. A run charges its $5.10 reservation through
-`charge_covered`. The ledger accepts that debit when the balance after it is zero or above, and
-refuses it when the result would be negative: nothing is debited and the guest does not start.
+`charge_covered`. Before loading the module, teeVM reads the balance and refuses when it does not
+cover that reservation; the read does not debit and the module is not loaded. The ledger accepts
+the debit when the balance after it is zero or above, and refuses it when the result would be
+negative: nothing is debited and the guest does not start.
 If the guest returns, the unused part is credited back. If the call hits the instruction limit or
 traps during the guest, there is no credit. A request that fails its checks, such as an
 input that does not decrypt, is not charged. A module that does not validate is charged the deploy
