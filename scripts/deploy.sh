@@ -5,9 +5,10 @@
 # subnet. --subnet applies only at creation, so a canister that already exists stays
 # where it is. Reinstall is refused: it would wipe stable memory.
 #
-# Upgrade the ledger before teeVM. A run debits its reservation with `charge_covered`
-# and does not probe for `credit`. `./scripts/deploy.sh teevm` alone leaves an older
-# ledger with `charge` and no `charge_covered`; teeVM then refuses the run and debits nothing.
+# Upgrade the ledger before teeVM. A run debits its reservation with `charge` and does
+# not probe for `credit`. `./scripts/deploy.sh teevm` alone leaves an older ledger whose
+# `charge` still applies below zero and which cannot credit the unused part back, so the
+# whole reservation stays.
 #   ./scripts/deploy.sh ledger && ./scripts/deploy.sh teevm
 set -euo pipefail
 cd "$(dirname "$0")/.."

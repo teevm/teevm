@@ -81,7 +81,8 @@ fn grant(request: GrantRequest) -> BalanceResult {
     credit_account(request.account, amount(request.amount)?)
 }
 
-/// Applies `amount` in one message, even when the balance is already below zero.
+/// Takes `amount` only when the balance after it is zero or above. A negative result is refused
+/// and the balance is left as it was. Only teeVM may.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     if Some(ic_cdk::api::msg_caller()) != charger() {
@@ -90,18 +91,6 @@ fn charge(request: ChargeRequest) -> BalanceResult {
         )));
     }
     debit(request.account, amount(request.amount)?)
-}
-
-/// Takes `amount` only when the balance after it is zero or above. A negative result is refused
-/// and the balance is left as it was. Only teeVM may.
-#[update]
-fn charge_covered(request: ChargeRequest) -> BalanceResult {
-    if Some(ic_cdk::api::msg_caller()) != charger() {
-        return Err(Error::Unauthorized(format!(
-            "only the canister named by {TEEVM_ID_VAR} can charge"
-        )));
-    }
-    debit_covered(request.account, amount(request.amount)?)
 }
 
 /// Adds `amount` to an existing account. Only teeVM may. The amount must be positive, and the
@@ -273,24 +262,9 @@ pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> Ba
     })
 }
 
-/// Takes the whole `amount`. The balance may already be below zero. The result must fit in an `i64`.
+/// Takes `amount` only when the balance after it is zero or above. A negative result, or one that
+/// does not fit in an `i64`, changes nothing.
 fn debit(account: Principal, amount: i64) -> BalanceResult {
-    BALANCES.with_borrow_mut(|balances| {
-        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
-        let next = balance
-            .checked_sub(amount)
-            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
-        balances.insert(account, Balance(next));
-        Ok(Int::from(next))
-    })
-}
-
-/// Takes `amount` only when the balance after it is zero or above. A negative result, a
-/// non-positive amount, or a result that does not fit in an `i64` changes nothing.
-fn debit_covered(account: Principal, amount: i64) -> BalanceResult {
-    if amount <= 0 {
-        return Err(Error::InvalidArgument("amount must be positive".to_string()));
-    }
     BALANCES.with_borrow_mut(|balances| {
         let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
         let next = balance
@@ -386,50 +360,35 @@ mod tests {
     }
 
     #[test]
-    fn a_charge_is_applied_even_when_the_balance_is_below_zero() {
+    fn a_debit_stops_at_zero() {
         let bob = account(2);
         assert_eq!(debit(bob, 1), Err(Error::NoAccount));
 
         credit_account(bob, 10).unwrap();
         assert_eq!(debit(bob, 4), Ok(int(6)));
-        assert_eq!(debit(bob, 100), Ok(int(-94)));
-        assert_eq!(debit(bob, 1), Ok(int(-95)));
-        assert_eq!(debit(bob, 0), Ok(int(-95)));
-
-        assert_eq!(credit_account(bob, 95), Ok(int(0)));
-        assert_eq!(debit(bob, 3), Ok(int(-3)));
-        assert_eq!(debit(bob, 3), Ok(int(-6)));
-        assert!(matches!(debit(bob, i64::MAX), Err(Error::InvalidArgument(_))));
-        assert_eq!(stored_balance(bob), Some(int(-6)));
-    }
-
-    #[test]
-    fn a_covered_charge_stops_at_zero() {
-        let bob = account(7);
-        assert_eq!(debit_covered(bob, 1), Err(Error::NoAccount));
-        assert!(matches!(debit_covered(bob, 0), Err(Error::InvalidArgument(_))));
-        assert!(matches!(debit_covered(bob, -1), Err(Error::InvalidArgument(_))));
-
-        credit_account(bob, 10).unwrap();
-        assert_eq!(debit_covered(bob, 4), Ok(int(6)));
-        assert_eq!(debit_covered(bob, 6), Ok(int(0)));
+        assert_eq!(debit(bob, 6), Ok(int(0)));
         assert_eq!(
-            debit_covered(bob, 1),
+            debit(bob, 1),
             Err(Error::InvalidArgument("the balance would be below zero".to_string()))
         );
-        assert_eq!(stored_balance(bob), Some(int(0)), "a refused charge writes nothing");
+        assert_eq!(stored_balance(bob), Some(int(0)), "a refused debit writes nothing");
 
-        assert_eq!(debit(bob, 3), Ok(int(-3)));
-        assert!(matches!(debit_covered(bob, 1), Err(Error::InvalidArgument(_))));
+        BALANCES.with_borrow_mut(|balances| balances.insert(bob, Balance(-3)));
+        assert!(matches!(debit(bob, 1), Err(Error::InvalidArgument(_))));
         assert_eq!(stored_balance(bob), Some(int(-3)));
     }
 
     #[test]
-    fn the_largest_charge_from_zero_does_not_overflow() {
+    fn a_debit_that_does_not_fit_writes_nothing() {
         let carol = account(3);
         credit_account(carol, 1).unwrap();
-        debit(carol, 1).unwrap();
-        assert_eq!(debit(carol, i64::MAX), Ok(int(-i64::MAX)));
+        assert_eq!(debit(carol, 1), Ok(int(0)));
+        assert!(matches!(debit(carol, i64::MAX), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(carol), Some(int(0)));
+
+        BALANCES.with_borrow_mut(|balances| balances.insert(carol, Balance(i64::MIN)));
+        assert!(matches!(debit(carol, 1), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(carol), Some(int(i64::MIN)));
     }
 
     #[test]

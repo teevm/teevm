@@ -122,7 +122,7 @@ fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
 
-/// The ledger at `8719e40`, which has `charge` and no `charge_covered`.
+/// The ledger at `8719e40`. Its `charge` still applies below zero, and it has no `credit`.
 fn ledger_base_wasm() -> Vec<u8> {
     artifact(
         "TEEVM_LEDGER_BASE_WASM",
@@ -163,7 +163,7 @@ fn reservation() -> u64 {
     u64::try_from(run_cap()).expect("the reservation fits in a u64")
 }
 
-/// `charge_covered` refused because the reservation would leave a negative balance.
+/// `charge` refused because the debit would leave a negative balance.
 fn uncovered() -> Error {
     Error::BillingFailed("the balance would be below zero".to_string())
 }
@@ -1214,7 +1214,7 @@ fn each_paid_method_charges_its_price() {
 }
 
 #[test]
-fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
+fn a_prepare_that_would_go_negative_writes_nothing() {
     let teevm = TeeVm::install();
     let alice = principal(0x62);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
@@ -1222,33 +1222,27 @@ fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
     let request = teevm.sealed_request(&vk, &nonce, SECRET, None, SignatureScheme::Ed25519);
 
     teevm.grant(alice, 1).unwrap();
-    teevm.prepare_as(alice, &vk, &nonce).unwrap();
-    let debt = 1 - cents(1);
-    assert!(debt < 0);
-    assert_eq!(
-        teevm.credits(alice),
-        Some(debt),
-        "prepare still applies when the price is more than the balance"
-    );
-
-    let below_zero = Error::BalanceBelowZero(Int::from(debt));
-    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
-    assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(below_zero.clone()));
-    assert_eq!(
-        teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519),
-        Err(below_zero.clone())
-    );
-    assert_eq!(
+    assert!(matches!(
         teevm.prepare_as(alice, &vk, &nonce),
         Err(PrepareError {
-            error: below_zero,
-            encryption_key: None
+            error: Error::BillingFailed(_),
+            ..
         })
-    );
-    assert_eq!(teevm.credits(alice), Some(debt), "refused calls are not charged");
+    ));
+    assert_eq!(teevm.credits(alice), Some(1));
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
+    assert!(matches!(
+        teevm.deploy_as(alice, &sha256_guest()),
+        Err(Error::BillingFailed(_))
+    ));
+    assert!(matches!(
+        teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519),
+        Err(Error::BillingFailed(_))
+    ));
+    assert_eq!(teevm.credits(alice), Some(1), "a short balance is not charged");
 
-    // Repaying exactly the debt leaves zero. Zero does not start a call and is not charged.
-    teevm.grant(alice, u64::try_from(-debt).unwrap()).unwrap();
+    teevm.grant(alice, CENT - 1).unwrap();
+    teevm.prepare_as(alice, &vk, &nonce).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
     let at_zero = Error::BalanceBelowZero(Int::from(0));
     assert_eq!(teevm.run_as(alice, request), Err(uncovered()));
@@ -1264,7 +1258,7 @@ fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
 }
 
 #[test]
-fn overlapping_prepares_that_read_a_positive_balance_are_all_charged() {
+fn overlapping_prepares_stop_when_another_charge_would_go_negative() {
     let teevm = TeeVm::install();
     let alice = principal(0x63);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
@@ -1287,8 +1281,21 @@ fn overlapping_prepares_that_read_a_positive_balance_are_all_charged() {
         .map(|call| decode_one(&teevm.pic.await_call(call).unwrap()).unwrap())
         .collect();
 
-    assert!(results.iter().all(|result| result.is_ok()), "{results:?}");
-    assert_eq!(teevm.credits(alice), Some(1 - 3 * cents(1)));
+    let charged = results.iter().filter(|result| result.is_ok()).count();
+    let refused = results
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                Err(PrepareError {
+                    error: Error::BillingFailed(_),
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!((charged, refused), (2, 3), "{results:?}");
+    assert_eq!(teevm.credits(alice), Some(1));
 }
 
 #[test]
@@ -1389,18 +1396,17 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
     assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
 
     teevm.grant(alice, 1).unwrap();
-    teevm.prepare_as(alice, &vk, &[39; 32]).unwrap();
-    let negative = 1 - cents(1);
-    assert_eq!(teevm.credits(alice), Some(negative));
-    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
-    assert_eq!(
-        teevm.credits(alice),
-        Some(negative),
-        "a negative balance is not charged"
-    );
+    assert!(matches!(
+        teevm.prepare_as(alice, &vk, &[39; 32]),
+        Err(PrepareError {
+            error: Error::BillingFailed(_),
+            ..
+        })
+    ));
+    assert_eq!(teevm.credits(alice), Some(1), "one microcent does not pay for prepare");
 
     let short = run_cap() - 1;
-    teevm.grant(alice, u64::try_from(short - negative).unwrap()).unwrap();
+    teevm.grant(alice, u64::try_from(short - 1).unwrap()).unwrap();
     assert_eq!(teevm.credits(alice), Some(short));
     assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
     assert_eq!(
@@ -1694,19 +1700,19 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
 }
 
 #[test]
-fn an_older_ledger_without_charge_covered_does_not_debit() {
+fn an_older_ledger_keeps_the_reservation() {
     let teevm = TeeVm::install_with(canister_wasm(), ledger_base_wasm());
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let request = teevm.sealed_request(&vk, &[45; 32], SECRET, None, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
 
-    assert!(matches!(teevm.run(request), Err(Error::BillingFailed(_))));
+    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
     assert_eq!(
         teevm.credits(teevm.user),
-        Some(before),
-        "charge still exists on this ledger, and teeVM does not call it"
+        Some(before - run_cap()),
+        "this ledger charges and cannot credit the unused part back"
     );
-    assert_logged(&teevm, "run loading", false);
+    assert_logged(&teevm, "run loading", true);
 }
 
 #[test]

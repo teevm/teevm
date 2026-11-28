@@ -198,8 +198,8 @@ pub enum Error {
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
     /// The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-    /// was charged. Zero is included. A `deploy`, `prepare`, or `public_keys` charge teeVM has
-    /// already asked for, and a pointless-claim fee, can still leave the balance below zero.
+    /// was charged. Zero is included. A pointless-claim fee can still leave the balance below zero.
+    /// A `charge` that would do so is refused and writes nothing.
     BalanceBelowZero(Int),
     /// teeVM could not check or charge the call through the ledger, the run's reservation does not
     /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was

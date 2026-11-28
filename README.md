@@ -91,10 +91,10 @@ of `prices`, because teeVM does not charge it, and teeVM still requires a balanc
 and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid
 calls from you may overlap. `deploy`, `prepare`, and `public_keys` refuse a balance of zero or
 below and are not charged. They ask the ledger to charge only after they read a balance above
-zero. That charge still applies when it would leave the balance below zero, and so does a
-pointless-claim fee, including from zero or below. A run does not read the balance. It charges its
-$5.10 reservation through `charge_covered` before it compiles the module. The ledger accepts the
-debit when the balance after it is zero or above, and then the guest runs, including when that
+zero. The ledger refuses that charge when it would leave the balance below zero, and writes
+nothing. A pointless-claim fee still applies from zero or below. A run does not read the balance.
+It charges its $5.10 reservation through `charge` before it compiles the module. The ledger accepts
+the debit when the balance after it is zero or above, and then the guest runs, including when that
 balance is zero. It refuses the debit when the result would be negative: nothing is written, the
 module is not loaded, and the run stops.
 If the guest returns, the unused part is credited back. If the call hits the instruction limit or
@@ -133,8 +133,9 @@ The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-q
 [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
 `./scripts/deploy.sh` upgrades them and keeps stable memory. Upgrade the ledger before teeVM
 (`./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`). A run debits its reservation
-with `charge_covered` and does not check that `credit` exists first. An older ledger has `charge`
-and no `charge_covered`, so upgrading teeVM alone refuses the run and debits nothing. `--subnet` applies when a canister is
+with `charge` and does not check that `credit` exists first. An older ledger's `charge` still
+applies below zero and cannot credit the unused part back, so upgrading teeVM alone keeps the
+whole reservation. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an

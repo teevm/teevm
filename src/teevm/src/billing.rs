@@ -1,15 +1,13 @@
 //! Charges callers through the credit ledger canister.
 //!
-//! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
-//! before it validates the module, so an invalid module stays charged. `prepare` and `public_keys`
-//! charge once, just before their work. Each of those is one ledger `charge`, which applies even
-//! when the result is below zero. `run` does not read the balance. `charge_covered` is its only
-//! gate, and it is called before the module is compiled. The ledger takes that debit only when the
-//! balance after it is zero or above. A negative result is refused, nothing is debited, and the run
-//! stops. After the guest returns, `run` credits back the part of that debit the call did not use.
+//! A paid method first checks the request, which is free if it fails. `deploy` charges before it
+//! validates the module, so an invalid module stays charged. `run` does not read the balance, and
+//! it charges before the module is compiled. `charge` is refused when the balance after it would
+//! be below zero, and nothing is written. After the guest returns, `run` credits back the unused
+//! part.
 //!
-//! `deploy`, `prepare`, and `public_keys` read the balance once before they start and continue only
-//! when it is above zero. That read does not charge. They then call `charge`. A run does not.
+//! `deploy`, `prepare`, and `public_keys` read the balance once and continue only when it is above
+//! zero. That read does not charge.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
@@ -40,24 +38,15 @@ pub async fn paying_caller() -> Result<Principal, Error> {
     Ok(caller)
 }
 
-/// Charges `amount` microcents to `account` now. The ledger applies the debit even when the
-/// balance is already below zero.
+/// Charges `amount` microcents to `account` now. The ledger takes the debit only when the balance
+/// after it is zero or above. A negative result is [`Error::BillingFailed`], and the balance is
+/// unchanged.
 pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
     let request = ChargeRequest {
         account,
         amount: Nat::from(amount),
     };
     call_ledger("charge", request).await.map(drop)
-}
-
-/// Charges `amount` microcents only when the balance after it is zero or above. A negative result
-/// is [`Error::BillingFailed`], and the ledger leaves the balance unchanged.
-pub async fn charge_covered(account: Principal, amount: u128) -> Result<(), Error> {
-    let request = ChargeRequest {
-        account,
-        amount: Nat::from(amount),
-    };
-    call_ledger("charge_covered", request).await.map(drop)
 }
 
 /// Adds `amount` microcents to `account`. The ledger does not learn why.

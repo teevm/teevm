@@ -240,7 +240,6 @@ const CANDID_LEN_PREFIX: usize = 5;
 async fn run(request: RunRequest) -> RunResult {
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
-    // `charge_covered` is the only balance gate. This does not read one.
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
@@ -270,10 +269,7 @@ async fn run(request: RunRequest) -> RunResult {
             "the run price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    // The ledger is upgraded before teeVM, so this does not probe for `credit`.
-    // `charge_covered` is the only gate, and it comes before any compile.
-    // A result below zero writes nothing and the run stops.
-    billing::charge_covered(caller, cap).await?;
+    billing::charge(caller, cap).await?;
     ic_cdk::println!("run loading");
     // A failure here is before `_start` returns, so the counter is not read and the reservation
     // stands. There is no credit.
@@ -306,7 +302,6 @@ async fn run(request: RunRequest) -> RunResult {
         return Err(Error::PublicInputMismatch);
     }
 
-    // Sign after the credit, once per requested scheme, in request order.
     let signatures = signatures_in_request_order(&request.schemes, |scheme| {
         let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
             Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))

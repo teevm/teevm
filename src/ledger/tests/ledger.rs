@@ -69,16 +69,6 @@ impl Ledger {
             .0
     }
 
-    fn charge_covered(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
-        let request = ChargeRequest {
-            account,
-            amount: Nat::from(amount),
-        };
-        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "charge_covered", (request,))
-            .unwrap()
-            .0
-    }
-
     fn credit(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
         let request = teevm_ledger_api::CreditRequest {
             account,
@@ -239,8 +229,19 @@ fn balances_survive_upgrade() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
-    ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
-    ledger.charge(teevm, alice, 3 * DOLLAR).unwrap();
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    ledger.grant(ledger.controller, alice, 1).unwrap();
+    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    let debt = Int::from(1 - fee());
 
     ledger
         .pic
@@ -252,8 +253,9 @@ fn balances_survive_upgrade() {
         )
         .unwrap();
 
-    assert_eq!(ledger.balance(alice), Some(Int::from(-2 * DOLLAR as i64)));
-    assert_eq!(ledger.charge(teevm, alice, 1), Ok(Int::from(-2 * DOLLAR as i64 - 1)));
+    assert_eq!(ledger.balance(alice), Some(debt.clone()));
+    assert!(matches!(ledger.charge(teevm, alice, 1), Err(Error::InvalidArgument(_))));
+    assert_eq!(ledger.balance(alice), Some(debt));
 }
 
 #[test]
@@ -328,45 +330,31 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
         Some(Int::from(-2 * fee())),
         "a negative balance pays again"
     );
-    assert_eq!(
-        ledger.charge(teevm, bob, 1),
-        Ok(Int::from(-2 * fee() - 1)),
-        "a charge is applied when the balance is already below zero"
-    );
-    assert!(matches!(
-        ledger.charge_covered(teevm, bob, 1),
-        Err(Error::InvalidArgument(_))
-    ));
+    assert!(matches!(ledger.charge(teevm, bob, 1), Err(Error::InvalidArgument(_))));
     assert_eq!(
         ledger.balance(bob),
-        Some(Int::from(-2 * fee() - 1)),
-        "a covered charge does not dig a negative balance further"
+        Some(Int::from(-2 * fee())),
+        "a charge does not dig a negative balance further"
     );
 }
 
 #[test]
-fn a_covered_charge_lands_on_zero_and_refuses_to_go_below() {
+fn a_charge_lands_on_zero_and_refuses_to_go_below() {
     let teevm = principal(0x7E);
     let alice = principal(5);
     let ledger = Ledger::install(Some(teevm));
     assert_eq!(ledger.grant(ledger.controller, alice, 10), Ok(Int::from(10)));
-    assert_eq!(ledger.charge_covered(teevm, alice, 10), Ok(Int::from(0)));
+    assert_eq!(ledger.charge(teevm, alice, 10), Ok(Int::from(0)));
     assert_eq!(
-        ledger.charge_covered(teevm, alice, 1),
+        ledger.charge(teevm, alice, 1),
         Err(Error::InvalidArgument("the balance would be below zero".to_string()))
     );
     assert_eq!(ledger.balance(alice), Some(Int::from(0)));
-    assert_eq!(
-        ledger.charge(teevm, alice, 4),
-        Ok(Int::from(-4)),
-        "charge still goes below zero"
-    );
-    assert_eq!(ledger.balance(alice), Some(Int::from(-4)));
-    assert!(unauthorized(ledger.charge_covered(alice, alice, 1)));
+    assert!(unauthorized(ledger.charge(alice, alice, 1)));
 }
 
 #[test]
-fn a_claim_is_not_blocked_and_a_charge_can_go_further_below_zero() {
+fn a_claim_is_not_blocked_and_a_charge_does_not_follow_it_below_zero() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
@@ -384,7 +372,11 @@ fn a_claim_is_not_blocked_and_a_charge_can_go_further_below_zero() {
     assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
     let after_fee = 1 - fee();
     assert_eq!(ledger.balance(alice), Some(Int::from(after_fee)));
-    assert_eq!(ledger.charge(teevm, alice, 100), Ok(Int::from(after_fee - 100)));
+    assert!(matches!(
+        ledger.charge(teevm, alice, 100),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(after_fee)));
 }
 
 #[test]
@@ -439,6 +431,7 @@ fn amounts_beyond_64_bits_are_refused() {
     );
 
     assert!(invalid(ledger.charge(teevm, alice, too_large)));
-    assert_eq!(ledger.charge(teevm, alice, i64::MAX as u64), Ok(Int::from(-1)));
-    assert_eq!(ledger.balance(alice), Some(Int::from(-1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(i64::MAX - 1)));
+    assert!(invalid(ledger.charge(teevm, alice, i64::MAX as u64)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(i64::MAX - 1)));
 }

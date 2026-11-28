@@ -5,8 +5,8 @@ type GrantRequest = record {
 };
 type ChargeRequest = record {
   account : principal;
-  // Microcents, at most `i64::MAX`. `charge` takes the whole amount, even when the balance is
-  // already below zero. `charge_covered` takes it only when the balance after it is zero or above.
+  // Microcents, at most `i64::MAX`. Taken only when the balance after it is zero or above. A
+  // negative result is refused and the balance is unchanged.
   amount : nat;
 };
 type CreditRequest = record {
@@ -91,11 +91,9 @@ service : {
   // Only the account itself, a controller, or teeVM may read a balance. A charge can depend on
   // private work, so a public balance would leak it.
   balance_of : (principal) -> (BalanceResult) query;
-  // Applies the amount in one message, even when the balance is already below zero. Only teeVM may.
-  charge : (ChargeRequest) -> (BalanceResult);
   // Takes the amount only when the balance after it is zero or above. A negative result is
   // InvalidArgument and the balance is unchanged. Only teeVM may.
-  charge_covered : (ChargeRequest) -> (BalanceResult);
+  charge : (ChargeRequest) -> (BalanceResult);
   // Adds the amount to an existing account. The amount must be positive, and the balance after it
   // must fit in an `i64`. Only teeVM may.
   credit : (CreditRequest) -> (BalanceResult);

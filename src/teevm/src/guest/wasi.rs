@@ -322,7 +322,6 @@ fn stdio_seek(ctx: &WasiCtx, fd: i32) -> i32 {
     }
 }
 
-/// Defines a host function.
 macro_rules! host {
     ($linker:ident, $name:literal, |$caller:ident $(, $arg:tt: $ty:ty)*| -> $ret:ty $body:block) => {
         $linker.func_wrap(

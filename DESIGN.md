@@ -40,10 +40,10 @@ purchase.
   prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
-  balance and debits it together. That debit can leave the balance below zero. `run` debits the
-  maximum run price only when the balance after it would be zero or above, and after the guest
-  returns credits back whatever that price did not use. A reservation that would go negative is
-  refused, nothing is debited, and the guest does not start. Anonymous callers and
+  balance and debits it together. `run` debits the maximum run price before compiling the module,
+  and after the guest returns credits back whatever that price did not use. That debit is refused
+  when it would leave the balance below zero: nothing is written and the guest does not start.
+  Anonymous callers and
   callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
   the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
@@ -86,14 +86,13 @@ vetKD master key (subnet)
 ## Flows
 
 `deploy`, `prepare`, and `public_keys` read the caller's balance once and continue only when it is
-above zero. That read does not charge. A run does not read the balance. `charge_covered` is its
-only gate, and it is called before the module is compiled. The flow then charges once: before the
-work for `deploy`, `prepare`, and `public_keys`, and before the compile for `run`. A run's price is
+above zero. That read does not charge. A run does not read the balance. `charge` is its only
+gate, and it is called before the module is compiled. The flow then charges once: before the
+work for `deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
+is refused when it would leave the balance below zero, and then nothing is written. A charge that
+leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
 the base plus the instructions the call has executed when the guest returns, and the charge taken
-first is the most that count can be. The difference is credited back. A run's charge is refused
-when it would leave the balance below zero, and then the module is not loaded. A charge that leaves
-zero still runs the guest. `deploy`, `prepare`, `public_keys`, and a pointless claim can still
-leave the balance below zero.
+first is the most that count can be. The difference is credited back.
 IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
@@ -140,7 +139,7 @@ per entry, over the same stdout. Each scheme may appear only once.
    compiling the module. The price is $5.10, the $0.10 base plus the
    instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
    show after the guest. There is no separate balance check and no separate $5 minimum. The charge
-   is `charge_covered`: the ledger
+   is `charge`: the ledger
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not compile the module.
    The charge is an await, so that counter then counts the execution that loads and runs the guest.
