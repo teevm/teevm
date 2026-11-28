@@ -3,18 +3,19 @@
 //! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
 //! before it validates the module, so an invalid module stays charged. `prepare` and `public_keys`
 //! charge once, just before their work. Each of those is one ledger call that checks and debits
-//! together. `run` asks the ledger for the balance before the guest starts and debits once after
-//! it, for the fuel it burned. No charge is refunded.
+//! together. `run` reads the balance again immediately before the guest and, once that balance is
+//! at least [`MIN_RUN_BALANCE`], debits the maximum run price. After the guest returns it credits
+//! back the part of that debit the call did not use. The ledger applies every charge it is asked
+//! for, even when the balance is already below zero.
 //!
 //! A paid call reads the balance once before it starts and continues only when that balance is above
 //! zero. That read does not charge. `deploy`, `prepare`, and `public_keys` then call `charge` only
-//! after that read. A run reads the balance again immediately before the guest and calls `charge`
-//! only at [`MIN_RUN_BALANCE`] or above. The ledger applies every charge it is asked for, even when
-//! the balance is already below zero.
+//! after that read. A run calls `charge` only at [`MIN_RUN_BALANCE`] or above, and only before the
+//! guest starts.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
-use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGER_ID_VAR};
+use teevm_ledger_api::{BalanceResult, ChargeRequest, CreditRequest, Error as LedgerError, LEDGER_ID_VAR};
 
 use crate::api::{Error, MIN_RUN_BALANCE};
 
@@ -43,6 +44,15 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
         amount: Nat::from(amount),
     };
     call_ledger("charge", request).await.map(drop)
+}
+
+/// Adds `amount` microcents to `account`. The ledger does not learn why.
+pub async fn credit(account: Principal, amount: u128) -> Result<(), Error> {
+    let request = CreditRequest {
+        account,
+        amount: Nat::from(amount),
+    };
+    call_ledger("credit", request).await.map(drop)
 }
 
 /// Reads the balance again, immediately before the guest. A run starts only at [`MIN_RUN_BALANCE`]

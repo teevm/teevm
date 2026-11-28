@@ -9,6 +9,11 @@ type ChargeRequest = record {
   // below zero.
   amount : nat;
 };
+type CreditRequest = record {
+  account : principal;
+  // Microcents; must be positive, and the balance after it must fit in an `i64`.
+  amount : nat;
+};
 type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;
@@ -88,6 +93,9 @@ service : {
   balance_of : (principal) -> (BalanceResult) query;
   // Applies the amount in one message, even when the balance is already below zero. Only teeVM may.
   charge : (ChargeRequest) -> (BalanceResult);
+  // Adds the amount to an existing account. The amount must be positive, and the balance after it
+  // must fit in an `i64`. Only teeVM may.
+  credit : (CreditRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call

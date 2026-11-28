@@ -38,6 +38,13 @@ pub struct ChargeRequest {
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CreditRequest {
+    pub account: Principal,
+    /// Microcents; must be positive, and the balance after it must fit in an `i64`.
+    pub amount: Nat,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The caller may not call this method.
     Unauthorized(String),

@@ -7,18 +7,17 @@ use std::{path::PathBuf, time::Duration};
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use pocket_ic::{
-    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
-    update_candid, update_candid_as,
+    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
+    query_candid_as, update_candid, update_candid_as,
 };
 use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
-    GUEST_FUEL,
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MIN_RUN_BALANCE, PRICES, PrepareError,
-        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest,
-        RunResponse, RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, MIN_RUN_BALANCE, PRICES,
+        PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult,
+        RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     envelope, module_hash, signing,
 };
@@ -26,9 +25,6 @@ use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantR
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
-/// What an update call pays per instruction on PocketIC's application subnet. Each call also pays
-/// about 7 million cycles of fixed fees, which the instruction estimates include.
-const CYCLES_PER_INSTRUCTION: u128 = 1;
 
 /// A WASI command that copies stdin to stdout.
 const CAT: &str = r#"(module
@@ -92,8 +88,7 @@ const CLOCKS: &str = r#"(module
 /// A WASI command that never exits.
 const SPIN: &str = r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#;
 
-/// A WASI command that counts down from two million and prints nothing. It burns between 2 and 50
-/// million fuel.
+/// A WASI command that counts down from two million and prints nothing.
 const COUNTDOWN: &str = r#"(module
     (memory (export "memory") 1)
     (func (export "_start") (local $n i32)
@@ -150,9 +145,18 @@ fn cents(n: i128) -> i128 {
     n * i128::from(CENT)
 }
 
-/// What a run that burns all its fuel costs: $0.10 plus a microcent per unit.
-fn full_run() -> i128 {
-    cents(10) + i128::from(GUEST_FUEL)
+/// The reservation taken before a guest starts: the base plus the instruction term at
+/// [`MAX_RUN_INSTRUCTIONS`].
+fn run_cap() -> i128 {
+    i128::try_from(PRICES.run(MAX_RUN_INSTRUCTIONS)).expect("the reservation fits in an i64")
+}
+
+fn assert_instruction_limit(reject: &RejectResponse) {
+    assert_eq!(
+        reject.error_code,
+        ErrorCode::CanisterInstructionLimitExceeded,
+        "{reject:?}"
+    );
 }
 
 struct TeeVm {
@@ -342,21 +346,11 @@ impl TeeVm {
     }
 
     fn run_as(&self, sender: Principal, request: RunRequest) -> RunResult {
-        update_candid_as::<_, (RunResult,)>(&self.pic, self.id, sender, "run", (request,))
-            .unwrap()
-            .0
+        self.run_raw(sender, request).expect("run was rejected")
     }
 
-    /// Runs `request` and also returns about how many IC instructions the call used, from the cycles
-    /// it burned. Panics if the call is rejected, for example at the instruction limit.
-    fn run_metered(&self, request: RunRequest) -> (RunResult, u128) {
-        let before = self.pic.cycle_balance(self.id);
-        let reply = update_candid_as::<_, (RunResult,)>(&self.pic, self.id, self.user, "run", (request,));
-        let instructions = (before - self.pic.cycle_balance(self.id)) / CYCLES_PER_INSTRUCTION;
-        match reply {
-            Ok((result,)) => (result, instructions),
-            Err(reject) => panic!("run was rejected after about {instructions} instructions: {reject:?}"),
-        }
+    fn run_raw(&self, sender: Principal, request: RunRequest) -> Result<RunResult, RejectResponse> {
+        update_candid_as::<_, (RunResult,)>(&self.pic, self.id, sender, "run", (request,)).map(|(result,)| result)
     }
 
     /// The client flow: get the encryption key, seal the private input to it, run.
@@ -926,83 +920,20 @@ fn guest_clocks_read_zero_whatever_the_ic_time() {
 }
 
 #[test]
-fn runaway_guest_fails_cleanly() {
+fn a_guest_that_never_returns_is_rejected_and_keeps_the_reservation() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let before = teevm.credits(teevm.user).unwrap();
+    let request = teevm.sealed_request(&vk, &[8; 32], b"", None, SignatureScheme::Ed25519);
 
-    assert_eq!(
-        teevm.prove(&vk, &[8; 32], b"", None, SignatureScheme::Ed25519),
-        Err(Error::GuestFailed("ran out of fuel".to_string()))
-    );
-    assert_eq!(
-        teevm.credits(teevm.user),
-        Some(before - cents(1) - full_run()),
-        "the prepare, and a run charged for all {GUEST_FUEL} fuel"
-    );
-}
-
-/// Deploys a guest that never exits, runs it, and prints about how many instructions the run used.
-/// The run is charged for all its fuel.
-fn assert_runs_out_of_fuel(name: &str, guest: &str) {
-    let teevm = TeeVm::install();
-    let vk = deployed_vk(&teevm, &wat::parse_str(guest).unwrap());
-    let request = teevm.sealed_request(&vk, &[15; 32], b"", None, SignatureScheme::Ed25519);
-    let before = teevm.credits(teevm.user).unwrap();
-
-    let (result, instructions) = teevm.run_metered(request);
-    println!("{name}: about {instructions} IC instructions");
-    assert_eq!(result, Err(Error::GuestFailed("ran out of fuel".to_string())));
-    assert_eq!(teevm.credits(teevm.user), Some(before - full_run()));
-}
-
-#[test]
-fn call_indirect_loop_runs_out_of_fuel_before_the_instruction_limit() {
-    assert_runs_out_of_fuel(
-        "call_indirect loop",
-        r#"(module
-            (type $nothing (func))
-            (memory (export "memory") 1)
-            (table 1 funcref)
-            (elem (i32.const 0) $nop)
-            (func $nop)
-            (func (export "_start") (loop $l (call_indirect (type $nothing) (i32.const 0)) (br $l))))"#,
-    );
-}
-
-#[test]
-fn one_byte_memory_copy_loop_runs_out_of_fuel_before_the_instruction_limit() {
-    assert_runs_out_of_fuel(
-        "1-byte memory.copy loop",
-        r#"(module
-            (memory (export "memory") 1)
-            (func (export "_start") (loop $l (memory.copy (i32.const 0) (i32.const 1) (i32.const 1)) (br $l))))"#,
-    );
-}
-
-#[test]
-fn repeated_argument_copies_run_out_of_fuel() {
-    let teevm = TeeVm::install();
-    let copy_args = wat::parse_str(
-        r#"(module
-            (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
-            (memory (export "memory") 32)
-            (func (export "_start") (loop $l (drop (call $args_get (i32.const 0) (i32.const 64))) (br $l))))"#,
-    )
-    .unwrap();
-    let vk = deployed_vk(&teevm, &copy_args);
-    let large_argument = "00".repeat(500_000);
-    let request = teevm.sealed_request(&vk, &[10; 32], b"", Some(large_argument), SignatureScheme::Ed25519);
-    let before = teevm.credits(teevm.user).unwrap();
-
-    assert_eq!(
-        teevm.run(request),
-        Err(Error::GuestFailed("ran out of fuel".to_string()))
-    );
+    // prepare inside sealed_request already charged $0.01.
+    let prepared = teevm.credits(teevm.user).unwrap();
+    assert_eq!(prepared, before - cents(1));
+    assert_instruction_limit(&teevm.run_raw(teevm.user, request).unwrap_err());
     assert_eq!(
         teevm.credits(teevm.user),
-        Some(before - full_run()),
-        "fuel a host call could not pay for counts as burned"
+        Some(prepared - run_cap()),
+        "the instruction limit never reaches a credit, so the reservation stands"
     );
 }
 
@@ -1169,10 +1100,10 @@ fn callers_need_credits_from_a_controller() {
 
     let response = teevm.run_as(stranger, request).unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-    let fuel_used = i128::from(MIN_RUN_BALANCE) - cents(10) - teevm.credits(stranger).unwrap();
+    let paid = i128::from(MIN_RUN_BALANCE) - teevm.credits(stranger).unwrap();
     assert!(
-        (1..i128::from(GUEST_FUEL)).contains(&fuel_used),
-        "$0.10 plus a microcent per unit of fuel the guest burned, not per unit it had ({fuel_used})"
+        paid > cents(10) && paid < run_cap(),
+        "the base plus the instructions this call had used, not the reservation ({paid})"
     );
 }
 
@@ -1230,29 +1161,34 @@ fn each_paid_method_charges_its_price() {
         teevm.run_as(alice, request(SECRET)).unwrap().committed.as_slice(),
         SECRET
     );
-    let fuel_used = charged() - cents(10);
+    let variable = charged() - cents(10);
     assert!(
-        (1..1_000_000).contains(&fuel_used),
-        "$0.10 plus a microcent per unit of fuel ({fuel_used})"
+        variable > 0 && cents(10) + variable < run_cap(),
+        "the base plus this call's instructions, under the reservation ({variable})"
     );
     teevm.run_as(alice, request(SECRET)).unwrap();
-    assert_eq!(charged(), cents(10) + fuel_used, "the same run burns the same fuel");
+    let again = charged();
+    assert!(
+        (again - (cents(10) + variable)).abs() < 100_000,
+        "the same inputs cost the same, aside from canister bookkeeping ({again} vs {})",
+        cents(10) + variable
+    );
     let longer = SECRET.repeat(100);
     assert_eq!(
         teevm.run_as(alice, request(&longer)).unwrap().committed.as_slice(),
         longer
     );
-    assert!(charged() > cents(10) + fuel_used, "copying more input burns more fuel");
+    assert!(charged() > cents(10) + variable, "copying more input costs more");
 
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     charged();
     let request = teevm.sealed_request(&spin, &nonce, b"", None, scheme);
     charged();
-    assert!(matches!(teevm.run_as(alice, request), Err(Error::GuestFailed(_))));
+    assert_instruction_limit(&teevm.run_raw(alice, request).unwrap_err());
     assert_eq!(
         charged(),
-        full_run(),
-        "$3.10 when the guest burns all {GUEST_FUEL} fuel"
+        run_cap(),
+        "a guest that hits the instruction limit keeps the reservation"
     );
 }
 
@@ -1271,11 +1207,10 @@ fn a_call_may_take_the_balance_below_zero_once() {
         submit(encode_one(request.clone()).unwrap()),
         submit(encode_one(request.clone()).unwrap()),
     ];
-    let [first, second]: [Vec<u8>; 2] = calls.map(|call| teevm.pic.await_call(call).unwrap());
-    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
-    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
-    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
-    let debt = i128::from(MIN_RUN_BALANCE) - 2 * full_run();
+    let [first, second] = calls.map(|call| teevm.pic.await_call(call));
+    assert_instruction_limit(first.as_ref().unwrap_err());
+    assert_instruction_limit(second.as_ref().unwrap_err());
+    let debt = i128::from(MIN_RUN_BALANCE) - 2 * run_cap();
     assert!(debt < 0);
     assert_eq!(
         teevm.credits(alice),
@@ -1351,7 +1286,7 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [34; 32];
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureScheme::Ed25519);
-    let price = 2 * full_run() + cents(1);
+    let price = 2 * run_cap() + cents(1);
     teevm.grant(alice, u64::try_from(price - 1).unwrap()).unwrap();
     teevm.grant(bob, MIN_RUN_BALANCE).unwrap();
 
@@ -1370,14 +1305,13 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
         ),
         submit(bob, "run", encode_one(request).unwrap()),
     ];
-    let [first, second, prepare, other]: [Vec<u8>; 4] = calls.map(|call| teevm.pic.await_call(call).unwrap());
-    let ran_out = Err(Error::GuestFailed("ran out of fuel".to_string()));
-    assert_eq!(decode_one::<RunResult>(&first).unwrap(), ran_out.clone());
-    assert_eq!(decode_one::<RunResult>(&second).unwrap(), ran_out);
-    assert!(decode_one::<PrepareResult>(&prepare).unwrap().is_ok());
-    assert_eq!(decode_one::<RunResult>(&other).unwrap(), ran_out);
+    let [first, second, prepare, other] = calls.map(|call| teevm.pic.await_call(call));
+    assert_instruction_limit(first.as_ref().unwrap_err());
+    assert_instruction_limit(second.as_ref().unwrap_err());
+    assert!(decode_one::<PrepareResult>(prepare.as_ref().unwrap()).unwrap().is_ok());
+    assert_instruction_limit(other.as_ref().unwrap_err());
     assert_eq!(teevm.credits(alice), Some(-1));
-    assert_eq!(teevm.credits(bob), Some(i128::from(MIN_RUN_BALANCE) - full_run()));
+    assert_eq!(teevm.credits(bob), Some(i128::from(MIN_RUN_BALANCE) - run_cap()));
 }
 
 #[test]
@@ -1442,14 +1376,14 @@ fn a_run_needs_five_dollars_before_the_guest() {
 
     teevm.grant(alice, 1).unwrap();
     assert_eq!(teevm.credits(alice), Some(i128::from(MIN_RUN_BALANCE)));
-    assert!(matches!(
-        teevm.run_as(alice, request.clone()),
-        Err(Error::GuestFailed(_))
-    ));
-    let after = i128::from(MIN_RUN_BALANCE) - full_run();
-    assert!(after > 0 && after < i128::from(MIN_RUN_BALANCE));
+    assert_instruction_limit(&teevm.run_raw(alice, request.clone()).unwrap_err());
+    let after = i128::from(MIN_RUN_BALANCE) - run_cap();
+    assert!(after < 0, "the reservation is more than the $5 the run started with");
     assert_eq!(teevm.credits(alice), Some(after));
-    assert_eq!(teevm.run_as(alice, request), Err(below(after)));
+    assert_eq!(
+        teevm.run_as(alice, request),
+        Err(Error::BalanceBelowZero(Int::from(after)))
+    );
     assert_eq!(
         teevm.credits(alice),
         Some(after),
@@ -1542,24 +1476,28 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         let now = teevm.credits(alice).unwrap();
         std::mem::replace(&mut balance, now) - now
     };
-    assert_eq!(
-        teevm.run_as(alice, request(&spin)),
-        Err(Error::GuestFailed("ran out of fuel".to_string()))
-    );
-    assert_eq!(charged(), full_run());
     let mismatch = RunRequest {
         public_input: Some(hex::encode(b"not the secret")),
         ..request(&cat)
     };
     assert_eq!(teevm.run_as(alice, mismatch), Err(Error::PublicInputMismatch));
-    let cat_fuel = charged() - cents(10);
-    assert!((1..1_000_000).contains(&cat_fuel), "{cat_fuel}");
+    let cat_variable = charged() - cents(10);
+    assert!(
+        cat_variable > 0 && cents(10) + cat_variable < run_cap(),
+        "{cat_variable}"
+    );
     assert_eq!(
         teevm.run_as(alice, request(&countdown)).unwrap().committed.as_slice(),
         b""
     );
-    let countdown_fuel = charged() - cents(10);
-    assert!((2_000_000..50_000_000).contains(&countdown_fuel), "{countdown_fuel}");
+    let countdown_variable = charged() - cents(10);
+    assert!(
+        countdown_variable > cat_variable && cents(10) + countdown_variable < run_cap(),
+        "{countdown_variable}"
+    );
+    // The spin spends the reservation and leaves the balance below zero, so it goes last.
+    assert_instruction_limit(&teevm.run_raw(alice, request(&spin)).unwrap_err());
+    assert_eq!(charged(), run_cap());
 }
 
 #[test]
@@ -1648,7 +1586,7 @@ fn a_run_the_ledger_cannot_debit_returns_no_result() {
     teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, None);
     assert!(
         matches!(teevm.run(request.clone()), Err(Error::BillingFailed(_))),
-        "the guest ran, but its debit was refused, so its output is withheld"
+        "the upfront charge is refused, so the guest does not start"
     );
     teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, Some(teevm.id));
     assert_eq!(teevm.credits(teevm.user), before);

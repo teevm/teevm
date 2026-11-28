@@ -20,8 +20,9 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
-    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, CreditRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest,
+    WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -77,7 +78,7 @@ fn require_controller(action: &str) -> Result<(), Error> {
 #[update]
 fn grant(request: GrantRequest) -> BalanceResult {
     require_controller("grant credits")?;
-    credit(request.account, amount(request.amount)?)
+    credit_account(request.account, amount(request.amount)?)
 }
 
 /// Applies `amount` in one message, even when the balance is already below zero.
@@ -89,6 +90,18 @@ fn charge(request: ChargeRequest) -> BalanceResult {
         )));
     }
     debit(request.account, amount(request.amount)?)
+}
+
+/// Adds `amount` to an existing account. Only teeVM may. The amount must be positive, and the
+/// balance after it must fit in an `i64`.
+#[update]
+fn credit(request: CreditRequest) -> BalanceResult {
+    if Some(ic_cdk::api::msg_caller()) != charger() {
+        return Err(Error::Unauthorized(format!(
+            "only the canister named by {TEEVM_ID_VAR} can credit"
+        )));
+    }
+    credit_existing(request.account, amount(request.amount)?)
 }
 
 /// Only the account itself, a controller, and teeVM may read a balance. A charge can depend on
@@ -191,10 +204,25 @@ fn credited_balance(account: Principal, amount: i64) -> Result<i64, Error> {
         .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))
 }
 
-fn credit(account: Principal, amount: i64) -> BalanceResult {
+fn credit_account(account: Principal, amount: i64) -> BalanceResult {
     let next = credited_balance(account, amount)?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
     Ok(Int::from(next))
+}
+
+/// Adds `amount` to an account that already exists.
+pub(crate) fn credit_existing(account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    BALANCES.with_borrow_mut(|balances| {
+        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+        let next = balance
+            .checked_add(amount)
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
+        balances.insert(account, Balance(next));
+        Ok(Int::from(next))
+    })
 }
 
 const CLAIM_FEE: i64 = {
@@ -290,20 +318,40 @@ mod tests {
     fn grants_create_accounts_and_add_up() {
         let alice = account(1);
         assert_eq!(stored_balance(alice), None);
-        assert_eq!(credit(alice, 5), Ok(int(5)));
-        assert_eq!(credit(alice, 7), Ok(int(12)));
+        assert_eq!(credit_account(alice, 5), Ok(int(5)));
+        assert_eq!(credit_account(alice, 7), Ok(int(12)));
         assert_eq!(stored_balance(alice), Some(int(12)));
 
-        assert!(matches!(credit(alice, 0), Err(Error::InvalidArgument(_))));
+        assert!(matches!(credit_account(alice, 0), Err(Error::InvalidArgument(_))));
         assert!(matches!(
-            credit(Principal::anonymous(), 1),
+            credit_account(Principal::anonymous(), 1),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(matches!(credit(alice, i64::MAX), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            credit_account(alice, i64::MAX),
+            Err(Error::InvalidArgument(_))
+        ));
         assert_eq!(stored_balance(alice), Some(int(12)));
-        assert_eq!(credit(alice, i64::MAX - 12), Ok(int(i64::MAX)));
-        assert!(matches!(credit(alice, 1), Err(Error::InvalidArgument(_))));
+        assert_eq!(credit_account(alice, i64::MAX - 12), Ok(int(i64::MAX)));
+        assert!(matches!(credit_account(alice, 1), Err(Error::InvalidArgument(_))));
         assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
+    }
+
+    #[test]
+    fn an_existing_account_can_be_credited_and_a_missing_one_cannot() {
+        let alice = account(8);
+        assert_eq!(credit_existing(alice, 1), Err(Error::NoAccount));
+        assert_eq!(stored_balance(alice), None);
+        credit_account(alice, 4).unwrap();
+        assert_eq!(credit_existing(alice, 6), Ok(int(10)));
+        assert!(matches!(credit_existing(alice, 0), Err(Error::InvalidArgument(_))));
+        assert!(matches!(credit_existing(alice, -1), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(alice), Some(int(10)));
+        assert!(matches!(
+            credit_existing(alice, i64::MAX),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(10)));
     }
 
     #[test]
@@ -311,13 +359,13 @@ mod tests {
         let bob = account(2);
         assert_eq!(debit(bob, 1), Err(Error::NoAccount));
 
-        credit(bob, 10).unwrap();
+        credit_account(bob, 10).unwrap();
         assert_eq!(debit(bob, 4), Ok(int(6)));
         assert_eq!(debit(bob, 100), Ok(int(-94)));
         assert_eq!(debit(bob, 1), Ok(int(-95)));
         assert_eq!(debit(bob, 0), Ok(int(-95)));
 
-        assert_eq!(credit(bob, 95), Ok(int(0)));
+        assert_eq!(credit_account(bob, 95), Ok(int(0)));
         assert_eq!(debit(bob, 3), Ok(int(-3)));
         assert_eq!(debit(bob, 3), Ok(int(-6)));
         assert!(matches!(debit(bob, i64::MAX), Err(Error::InvalidArgument(_))));
@@ -327,7 +375,7 @@ mod tests {
     #[test]
     fn the_largest_charge_from_zero_does_not_overflow() {
         let carol = account(3);
-        credit(carol, 1).unwrap();
+        credit_account(carol, 1).unwrap();
         debit(carol, 1).unwrap();
         assert_eq!(debit(carol, i64::MAX), Ok(int(-i64::MAX)));
     }
@@ -348,7 +396,7 @@ mod tests {
         );
         assert_eq!(stored_balance(Principal::anonymous()), None);
 
-        assert_eq!(credit(dave, CLAIM_FEE), Ok(int(CLAIM_FEE)));
+        assert_eq!(credit_account(dave, CLAIM_FEE), Ok(int(CLAIM_FEE)));
         charge_pointless_claim(dave).unwrap();
         assert_eq!(stored_balance(dave), Some(int(0)));
         charge_pointless_claim(dave).unwrap();
@@ -372,7 +420,7 @@ mod tests {
     #[test]
     fn a_credit_refunds_the_pointless_claim_fee_in_one_write() {
         let frank = account(6);
-        credit(frank, CLAIM_FEE).unwrap();
+        credit_account(frank, CLAIM_FEE).unwrap();
         charge_pointless_claim(frank).unwrap();
         charge_pointless_claim(frank).unwrap();
         assert_eq!(credit_and_refund_claim_fee(frank, 40), Ok(int(40)));

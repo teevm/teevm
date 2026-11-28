@@ -10,8 +10,6 @@ pub mod signing;
 mod store;
 mod vetkd;
 
-pub use guest::GUEST_FUEL;
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -28,9 +26,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
-        RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError,
+        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult,
+        RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
@@ -145,10 +143,6 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .try_into()
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
-
-// A run is debited after its guest burned its fuel, so every possible run charge must be one the
-// ledger takes.
-const _: () = assert!(PRICES.run(GUEST_FUEL) <= i64::MAX as u128);
 
 #[query]
 fn prices() -> Prices {
@@ -271,8 +265,16 @@ async fn run(request: RunRequest) -> RunResult {
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
     billing::require_run_minimum(caller).await?;
-    let ran = match guest::run(
-        &module.wasm,
+    // Compiling is free. A module that no longer loads does not start and is not charged.
+    let compiled = guest::load(&module.wasm).map_err(Error::InvalidModule)?;
+    let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
+        return Err(Error::BillingFailed(
+            "the run price does not fit in a 64-bit balance".to_string(),
+        ));
+    };
+    billing::charge(caller, cap).await?;
+    let ran = match guest::execute(
+        &compiled,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
@@ -280,20 +282,33 @@ async fn run(request: RunRequest) -> RunResult {
         },
     ) {
         Ok(ran) => ran,
-        Err(error) => return Err(Error::InvalidModule(error)),
+        // The guest did not start. Give the reservation back; if that credit fails, it stands.
+        Err(error) => {
+            if let Err(credit_error) = billing::credit(caller, cap).await {
+                ic_cdk::println!("teevm: crediting the account failed: {credit_error:?}");
+            }
+            return Err(Error::InvalidModule(error));
+        }
     };
-    billing::charge(caller, PRICES.run(ran.fuel_used)).await?;
+    // Call-context counter: everything this call has executed, before signing or the credit below.
+    let instructions =
+        ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::CallContextInstructionCounter);
+    let refund = cap.saturating_sub(PRICES.run(instructions));
+    if refund > 0
+        && let Err(error) = billing::credit(caller, refund).await
+    {
+        ic_cdk::println!("teevm: crediting the account failed: {error:?}");
+    }
     let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
-        GuestError::OutOfFuel => Error::GuestFailed("ran out of fuel".to_string()),
         GuestError::Trap(reason) => Error::GuestFailed(reason),
     })?;
     if expected_output.is_some_and(|expected| expected != committed) {
         return Err(Error::PublicInputMismatch);
     }
 
-    // Sign after the debit, once per requested scheme, in request order.
+    // Sign after the credit, once per requested scheme, in request order.
     let signatures = signatures_in_request_order(&request.schemes, |scheme| {
         let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
             Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))

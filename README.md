@@ -74,31 +74,33 @@ credit is not reduced by the fee. An anonymous caller is refused and not charged
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
 `prepare`, and `public_keys` are charged after the request is checked and before the work. A
 `public_keys` call is one charge for the whole list. `run`
-checks your balance before the guest starts and is charged once after it, for the fuel the guest
-burned:
+checks your balance before the guest starts, charges the maximum run price, and after the guest
+returns credits back what that price did not use:
 
 | Method | Price |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
+| `run` | $0.10 plus `ceil(instructions / 11)` microcents. The count is the call's instructions when the guest returns. The charge taken first is the price of 280 billion instructions, $254.64545455, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
 of `prices`, because teeVM does not charge it, and teeVM still requires a balance above zero.
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
-and to nobody else, because a run's charge reveals how much fuel your guest burned. Two paid
+and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid
 calls from you may overlap. A call that starts at zero or below is refused and is not charged.
 `deploy`, `prepare`, and `public_keys` ask the ledger to charge only after they read a balance above
 zero. A run starts only when your balance is at least $5 (500,000,000 microcents). Less than that,
 including $4.99, does not start the guest and is not charged. The ledger applies every charge it is
 asked for, even when the balance is already below zero, so a run that started at $5 or above is
-charged in full after the guest, including below $5 and below zero. The ledger's pointless-claim
+charged its reservation before the guest, including below $5 and below zero. If the guest returns,
+the unused part is credited back. If the call hits the instruction limit or traps during the guest,
+there is no credit. The ledger's pointless-claim
 fee can also charge a balance that is not positive. A request that fails its checks, such as an
 input that does not decrypt, is not charged. A module that does not validate is charged the deploy
-fee and is not stored. A guest that fails after it started is charged for the fuel it burned, all
-300 million if it runs out.
+fee and is not stored. A guest that returns and then fails, for example a non-zero exit, is charged
+for the instructions the call had used.
 
 ## What you are trusting
 
