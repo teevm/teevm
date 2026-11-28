@@ -2,22 +2,21 @@
 //!
 //! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
 //! before it validates the module, so an invalid module stays charged. `prepare` and `public_keys`
-//! charge once, just before their work. Each of those is one ledger call that checks and debits
-//! together. `run` reads the balance again immediately before the guest and, once that balance is
-//! at least [`MIN_RUN_BALANCE`], debits the maximum run price only if the ledger has `credit`.
-//! After the guest returns it credits back the part of that debit the call did not use. The ledger
-//! applies every charge it is asked for, even when the balance is already below zero.
+//! charge once, just before their work. Each of those is one ledger `charge`, which applies even
+//! when the result is below zero. `run` debits the maximum run price with `charge_covered` only if
+//! the ledger has `credit` and the balance after that debit would be zero or above. A negative
+//! result is refused, nothing is debited, and the guest does not start. After the guest returns,
+//! `run` credits back the part of that debit the call did not use.
 //!
 //! A paid call reads the balance once before it starts and continues only when that balance is above
 //! zero. That read does not charge. `deploy`, `prepare`, and `public_keys` then call `charge` only
-//! after that read. A run calls `charge` only at [`MIN_RUN_BALANCE`] or above, and only before the
-//! guest starts.
+//! after that read. A run calls `charge_covered` for the reservation only before the guest starts.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
 use teevm_ledger_api::{BalanceResult, ChargeRequest, CreditRequest, Error as LedgerError, LEDGER_ID_VAR};
 
-use crate::api::{Error, MIN_RUN_BALANCE};
+use crate::api::Error;
 
 /// The caller of a paid method. The anonymous principal is shared by everyone, so it has no account.
 /// Otherwise this reads the ledger balance once and refuses unless it is above zero. The read does
@@ -44,6 +43,16 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
         amount: Nat::from(amount),
     };
     call_ledger("charge", request).await.map(drop)
+}
+
+/// Charges `amount` microcents only when the balance after it is zero or above. A negative result
+/// is [`Error::BillingFailed`], and the ledger leaves the balance unchanged.
+pub async fn charge_covered(account: Principal, amount: u128) -> Result<(), Error> {
+    let request = ChargeRequest {
+        account,
+        amount: Nat::from(amount),
+    };
+    call_ledger("charge_covered", request).await.map(drop)
 }
 
 /// Adds `amount` microcents to `account`. The ledger does not learn why.
@@ -89,20 +98,6 @@ pub async fn require_credit(account: Principal) -> Result<(), Error> {
             | LedgerError::PurchaseTooSmall(_)),
         ) => Err(Error::BillingFailed(format!("unexpected ledger error: {error:?}"))),
     }
-}
-
-/// Reads the balance again, immediately before the guest. A run starts only at [`MIN_RUN_BALANCE`]
-/// or above. A lower positive balance is [`Error::BalanceBelowRunMinimum`]. Zero and below are
-/// [`Error::BalanceBelowZero`]. Nothing is charged.
-pub async fn require_run_minimum(account: Principal) -> Result<(), Error> {
-    let balance = call_ledger("balance_of", account).await?;
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
-    }
-    if balance < Int::from(MIN_RUN_BALANCE) {
-        return Err(Error::BalanceBelowRunMinimum(balance));
-    }
-    Ok(())
 }
 
 /// Calls a ledger method that answers with a balance.

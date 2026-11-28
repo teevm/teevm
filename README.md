@@ -74,7 +74,7 @@ credit is not reduced by the fee. An anonymous caller is refused and not charged
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
 `prepare`, and `public_keys` are charged after the request is checked and before the work. A
 `public_keys` call is one charge for the whole list. `run`
-checks your balance before the guest starts, charges the maximum run price, and after the guest
+charges the maximum run price before the guest starts, and after the guest
 returns credits back what that price did not use:
 
 | Method | Price |
@@ -91,13 +91,12 @@ of `prices`, because teeVM does not charge it, and teeVM still requires a balanc
 and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid
 calls from you may overlap. A call that starts at zero or below is refused and is not charged.
 `deploy`, `prepare`, and `public_keys` ask the ledger to charge only after they read a balance above
-zero. A run starts only when your balance is at least $5 (500,000,000 microcents). Less than that,
-including $4.99, does not start the guest and is not charged. The ledger applies every charge it is
-asked for, even when the balance is already below zero, so a run that started at $5 or above is
-charged its reservation before the guest, including below $5 and below zero. If the guest returns,
-the unused part is credited back. If the call hits the instruction limit or traps during the guest,
-there is no credit. The ledger's pointless-claim
-fee can also charge a balance that is not positive. A request that fails its checks, such as an
+zero. That charge still applies when it would leave the balance below zero, and so does a
+pointless-claim fee, including from zero or below. A run charges its $5.10 reservation through
+`charge_covered`. The ledger accepts that debit when the balance after it is zero or above, and
+refuses it when the result would be negative: nothing is debited and the guest does not start.
+If the guest returns, the unused part is credited back. If the call hits the instruction limit or
+traps during the guest, there is no credit. A request that fails its checks, such as an
 input that does not decrypt, is not charged. A module that does not validate is charged the deploy
 fee and is not stored. A guest that returns and then fails, for example a non-zero exit, is charged
 for the instructions the call had used.
@@ -132,8 +131,8 @@ The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-q
 [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
 `./scripts/deploy.sh` upgrades them and keeps stable memory. Upgrade the ledger before teeVM
 (`./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`). A run debits its reservation
-only when that ledger has `credit`; upgrading teeVM alone leaves the old ledger able to charge
-and unable to give the unused part back, and teeVM refuses the run. `--subnet` applies when a canister is
+with `charge_covered` only when that ledger has `credit`. An older ledger has `charge` and neither
+method, so upgrading teeVM alone refuses the run and debits nothing. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an

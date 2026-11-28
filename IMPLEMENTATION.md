@@ -229,27 +229,28 @@ back; the caller keeps the reservation rather than being charged again.
 **When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
 `public_keys` makes that one call for the whole list. Naming several schemes costs the same
 $0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
-teeVM makes that call only after it has read a balance above zero. A run makes it only after a
-second read of at least $5 (`MIN_RUN_BALANCE`, 500,000,000 microcents), and before the guest.
-The ledger applies the amount it is given, even when the balance is already below zero. A pointless
-claim may also debit a balance that is zero or already negative. It does not use `charge`.
+teeVM makes that call only after it has read a balance above zero. The ledger applies that amount
+even when the result is below zero. A pointless claim may also debit a balance that is zero or
+already negative. It does not use `charge`.
 
-teeVM reads the balance again immediately before the guest and refuses when it is under $5.
-Nothing is charged. It then calls `charge` for the reservation, and starts the guest only if that
-call succeeds. After the guest returns it calls `credit` for the unused part. Two paid calls from
-the same caller may overlap. Each call that read a high enough balance is charged its reservation,
-so a later debit can drive the balance further negative, including below $5. A guest that returns
-is then credited down to the instructions it actually had.
+A run calls `charge_covered` for the reservation, and starts the guest only if that call succeeds.
+`charge_covered` takes the amount only when the balance after it is zero or above. A result below
+zero is `InvalidArgument` (`the balance would be below zero`), the balance is unchanged, and teeVM
+returns `BillingFailed` with that reason and does not start the guest. After the guest returns it
+calls `credit` for the unused part. Two paid calls from the same caller may overlap. Each run whose
+reservation fits is charged that reservation, including one that lands on exactly zero. A later run
+whose reservation would go negative is refused. `deploy`, `prepare`, and `public_keys` still use
+`charge`, so overlapping calls that each read a positive balance can drive the balance below zero.
+A guest that returns is then credited down to the instructions it actually had.
 
-A paid call reads `balance_of` once before it starts. The read does not charge. `deploy`,
-`prepare`, and `public_keys` continue only when that balance is above zero. A run continues only at
-$5 or above. Zero and a balance below zero both return `BalanceBelowZero` and do no work. A positive
-balance under $5 returns `BalanceBelowRunMinimum` for a run and does no work. teeVM does not ask the
-ledger to charge those calls. A charge that does happen takes the whole price, so overlapping calls
-that each passed their check can each add their price to the debt. A later call that reads a balance
-of zero or below is refused until new credits cover the debt, and a run that reads under $5 is
-refused too. The rule for starting a call is the same for granted and bought credits. A purchase is
-at least $10. Overlapping runs that each see at least $5 are each charged in full.
+A paid call reads `balance_of` once before it starts. The read does not charge. Every paid method
+continues only when that balance is above zero. Zero and a balance below zero both return
+`BalanceBelowZero` and do no work. teeVM does not ask the ledger to charge those calls. A `charge`
+that does happen takes the whole price, so overlapping `deploy`, `prepare`, and `public_keys` calls
+that each passed their check can each add their price to the debt. A run cannot: its reservation is
+`charge_covered`. A later call that reads a balance of zero or below is refused until new credits
+cover the debt. The rule for starting a call is the same for granted and bought credits. A purchase
+is at least $10. Overlapping runs are each charged the reservation when each one still fits.
 
 **Who can read a balance.** A run's charge follows the instructions the call had executed when the
 guest returned, and a guest that branches or loops on its private input uses a count that depends
@@ -266,7 +267,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, balance not above zero, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles, a reservation that does not fit in a 64-bit balance, a ledger that has no `credit` | the guest run, reserved before it and credited down after it returns, and one signature per requested scheme. A reservation that would leave the balance below zero is refused and not debited. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -365,9 +366,9 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 `./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
 With those IDs recorded, that upgrades the existing canisters and keeps stable memory. Upgrade the
 ledger before teeVM: `./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`. teeVM debits a
-run's reservation only after `credit` answers. An older ledger still accepts `balance_of` and
-`charge` and has no `credit`, so upgrading teeVM alone would keep every finished run at the
-reservation; teeVM refuses that debit instead. `--subnet`
+run's reservation with `charge_covered` only after `credit` answers. An older ledger still accepts
+`balance_of` and `charge` and has neither method, so upgrading teeVM alone refuses the run and
+debits nothing. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
 Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
@@ -414,11 +415,12 @@ the fee itself would overflow `i64`. That balance is already within one fee of `
 
 The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
 or below still pays, and goes further negative, once the account exists. teeVM asks for a one-step
-`charge` only after it has read a balance above zero, and for a run only after it has read at least
-$5. The ledger applies the charge it is given even when the balance is already below zero.
+`charge` only after it has read a balance above zero. The ledger applies that `charge` even when
+the balance is already below zero. A run asks for `charge_covered` instead, which refuses a
+negative result.
 
-Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. After a run has
-been charged, a claim fee may drive the balance negative.
+Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. A claim fee may
+drive the balance negative after a `charge`, or after a run that landed on zero.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -547,9 +549,10 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   had used and a guest that hits the instruction limit keeping the reservation, one charge taking
   the balance below zero and the next call
   being refused, overlapping prepares that each read a positive balance and are all charged,
-  overlapping paid calls from one caller that are all charged, two overlapping runs from $5 that
-  are both charged below zero, a one-microcent balance that does not start a run, a run that needs
-  $5 before the guest, a zero balance that does not start a call, free failures before the charge,
+  overlapping paid calls from one caller that are all charged when each reservation fits,
+  a one-microcent balance whose run reservation is refused, a reservation one microcent short that
+  does not start the guest, a reservation that lands on zero and is kept when the guest hits the
+  instruction limit, a zero balance that does not start a call, free failures before the charge,
   an invalid module charged the deploy fee once and not stored, charged guest failures after the
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
@@ -567,6 +570,7 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   charged. An upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
 - **Ledger tests** cover a charge that is applied again when the balance is already below zero,
+  a covered charge that lands on zero and refuses to go below,
   overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
   negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow

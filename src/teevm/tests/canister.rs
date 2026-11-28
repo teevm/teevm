@@ -15,9 +15,9 @@ use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, MIN_RUN_BALANCE, PRICES,
-        PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult,
-        RunRequest, RunResponse, RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError,
+        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureScheme,
     },
     envelope, module_hash, signing,
 };
@@ -157,6 +157,15 @@ fn cents(n: i128) -> i128 {
 /// [`MAX_RUN_INSTRUCTIONS`].
 fn run_cap() -> i128 {
     i128::try_from(PRICES.run(MAX_RUN_INSTRUCTIONS)).expect("the reservation fits in an i64")
+}
+
+fn reservation() -> u64 {
+    u64::try_from(run_cap()).expect("the reservation fits in a u64")
+}
+
+/// `charge_covered` refused because the reservation would leave a negative balance.
+fn uncovered() -> Error {
+    Error::BillingFailed("the balance would be below zero".to_string())
 }
 
 fn assert_instruction_limit(reject: &RejectResponse) {
@@ -1108,11 +1117,11 @@ fn callers_need_credits_from_a_controller() {
             "{sender} is not a controller of the ledger"
         );
     }
-    assert_eq!(teevm.grant(stranger, MIN_RUN_BALANCE), Ok(Int::from(MIN_RUN_BALANCE)));
+    assert_eq!(teevm.grant(stranger, reservation()), Ok(Int::from(reservation())));
 
     let response = teevm.run_as(stranger, request).unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-    let paid = i128::from(MIN_RUN_BALANCE) - teevm.credits(stranger).unwrap();
+    let paid = i128::from(reservation()) - teevm.credits(stranger).unwrap();
     assert!(
         paid > cents(10) && paid < run_cap(),
         "the base plus the instructions this call had used, not the reservation ({paid})"
@@ -1205,29 +1214,21 @@ fn each_paid_method_charges_its_price() {
 }
 
 #[test]
-fn a_call_may_take_the_balance_below_zero_once() {
+fn a_prepare_may_take_the_balance_below_zero_and_the_next_call_does_not() {
     let teevm = TeeVm::install();
     let alice = principal(0x62);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [33; 32];
-    let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
-    let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &nonce, SECRET, None, SignatureScheme::Ed25519);
 
-    teevm.grant(alice, MIN_RUN_BALANCE).unwrap();
-    let submit = |arg: Vec<u8>| teevm.pic.submit_call(teevm.id, alice, "run", arg).unwrap();
-    let calls = [
-        submit(encode_one(request.clone()).unwrap()),
-        submit(encode_one(request.clone()).unwrap()),
-    ];
-    let [first, second] = calls.map(|call| teevm.pic.await_call(call));
-    assert_instruction_limit(first.as_ref().unwrap_err());
-    assert_instruction_limit(second.as_ref().unwrap_err());
-    let debt = i128::from(MIN_RUN_BALANCE) - 2 * run_cap();
+    teevm.grant(alice, 1).unwrap();
+    teevm.prepare_as(alice, &vk, &nonce).unwrap();
+    let debt = 1 - cents(1);
     assert!(debt < 0);
     assert_eq!(
         teevm.credits(alice),
         Some(debt),
-        "both runs are charged in full, even after the balance is below zero"
+        "prepare still applies when the price is more than the balance"
     );
 
     let below_zero = Error::BalanceBelowZero(Int::from(debt));
@@ -1299,8 +1300,8 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let nonce = [34; 32];
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureScheme::Ed25519);
     let price = 2 * run_cap() + cents(1);
-    teevm.grant(alice, u64::try_from(price - 1).unwrap()).unwrap();
-    teevm.grant(bob, MIN_RUN_BALANCE).unwrap();
+    teevm.grant(alice, u64::try_from(price).unwrap()).unwrap();
+    teevm.grant(bob, reservation() - 1).unwrap();
 
     let submit = |sender, method: &str, arg: Vec<u8>| teevm.pic.submit_call(teevm.id, sender, method, arg).unwrap();
     let calls = [
@@ -1321,9 +1322,12 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     assert_instruction_limit(first.as_ref().unwrap_err());
     assert_instruction_limit(second.as_ref().unwrap_err());
     assert!(decode_one::<PrepareResult>(prepare.as_ref().unwrap()).unwrap().is_ok());
-    assert_instruction_limit(other.as_ref().unwrap_err());
-    assert_eq!(teevm.credits(alice), Some(-1));
-    assert_eq!(teevm.credits(bob), Some(i128::from(MIN_RUN_BALANCE) - run_cap()));
+    assert_eq!(
+        decode_one::<RunResult>(other.as_ref().unwrap()).unwrap(),
+        Err(uncovered())
+    );
+    assert_eq!(teevm.credits(alice), Some(0));
+    assert_eq!(teevm.credits(bob), Some(run_cap() - 1), "bob's reservation did not fit");
 }
 
 #[test]
@@ -1341,21 +1345,42 @@ fn overlapping_runs_from_one_microcent_do_not_start() {
         submit(encode_one(request).unwrap()),
     ];
     let [first, second]: [Vec<u8>; 2] = calls.map(|call| teevm.pic.await_call(call).unwrap());
-    let too_low = Err(Error::BalanceBelowRunMinimum(Int::from(1)));
+    let too_low = Err(uncovered());
     assert_eq!(decode_one::<RunResult>(&first).unwrap(), too_low.clone());
     assert_eq!(decode_one::<RunResult>(&second).unwrap(), too_low);
     assert_eq!(teevm.credits(alice), Some(1));
 }
 
 #[test]
-fn a_run_needs_five_dollars_before_the_guest() {
+fn a_run_reservation_that_does_not_fit_does_not_start() {
     let teevm = TeeVm::install();
     let alice = principal(0x68);
+    let bob = principal(0x69);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let nonce = [38; 32];
     let request = teevm.sealed_request(&spin, &nonce, b"", None, SignatureScheme::Ed25519);
-    let below = |balance: i128| Error::BalanceBelowRunMinimum(Int::from(balance));
+
+    teevm.grant(bob, reservation()).unwrap();
+    let before = teevm.credits(bob).unwrap();
+    assert_eq!(
+        teevm
+            .run_as(
+                bob,
+                teevm.sealed_request(&vk, &nonce, SECRET, None, SignatureScheme::Ed25519)
+            )
+            .unwrap()
+            .committed
+            .as_slice(),
+        SECRET
+    );
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(bob).unwrap();
+    assert_eq!(paid, i128::try_from(PRICES.run(count)).unwrap(), "count {count}");
+    assert!(
+        teevm.credits(bob).unwrap() > 0,
+        "a reservation that lands on zero still refunds after the guest returns"
+    );
 
     teevm.grant(alice, CENT).unwrap();
     teevm.prepare_as(alice, &vk, &nonce).unwrap();
@@ -1380,27 +1405,26 @@ fn a_run_needs_five_dollars_before_the_guest() {
         "a negative balance is not charged"
     );
 
-    let short = i128::from(MIN_RUN_BALANCE) - 1;
+    let short = run_cap() - 1;
     teevm.grant(alice, u64::try_from(short - negative).unwrap()).unwrap();
     assert_eq!(teevm.credits(alice), Some(short));
-    assert_eq!(teevm.run_as(alice, request.clone()), Err(below(short)));
-    assert_eq!(teevm.credits(alice), Some(short), "$4.99 does not start a run");
-
-    teevm.grant(alice, 1).unwrap();
-    assert_eq!(teevm.credits(alice), Some(i128::from(MIN_RUN_BALANCE)));
-    assert_instruction_limit(&teevm.run_raw(alice, request.clone()).unwrap_err());
-    let after = i128::from(MIN_RUN_BALANCE) - run_cap();
-    assert!(after < 0, "the reservation is more than the $5 the run started with");
-    assert_eq!(teevm.credits(alice), Some(after));
-    assert_eq!(
-        teevm.run_as(alice, request),
-        Err(Error::BalanceBelowZero(Int::from(after)))
-    );
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
     assert_eq!(
         teevm.credits(alice),
-        Some(after),
-        "a balance under $5 after a run is not charged again"
+        Some(short),
+        "one microcent short of the reservation does not start a run"
     );
+
+    teevm.grant(alice, 1).unwrap();
+    assert_eq!(teevm.credits(alice), Some(run_cap()));
+    assert_instruction_limit(&teevm.run_raw(alice, request.clone()).unwrap_err());
+    assert_eq!(
+        teevm.credits(alice),
+        Some(0),
+        "the reservation lands on zero, and the instruction limit keeps it"
+    );
+    assert_eq!(teevm.run_as(alice, request), Err(Error::BalanceBelowZero(Int::from(0))));
+    assert_eq!(teevm.credits(alice), Some(0), "zero after a run is not charged again");
 }
 
 #[test]
@@ -1507,7 +1531,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         countdown_variable > cat_variable && cents(10) + countdown_variable < run_cap(),
         "{countdown_variable}"
     );
-    // The spin spends the reservation and leaves the balance below zero, so it goes last.
+    // The spin spends the reservation, so it goes last.
     assert_instruction_limit(&teevm.run_raw(alice, request(&spin)).unwrap_err());
     assert_eq!(charged(), run_cap());
 }

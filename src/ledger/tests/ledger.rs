@@ -69,6 +69,16 @@ impl Ledger {
             .0
     }
 
+    fn charge_covered(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
+        let request = ChargeRequest {
+            account,
+            amount: Nat::from(amount),
+        };
+        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "charge_covered", (request,))
+            .unwrap()
+            .0
+    }
+
     fn credit(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
         let request = teevm_ledger_api::CreditRequest {
             account,
@@ -323,6 +333,36 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
         Ok(Int::from(-2 * fee() - 1)),
         "a charge is applied when the balance is already below zero"
     );
+    assert!(matches!(
+        ledger.charge_covered(teevm, bob, 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        ledger.balance(bob),
+        Some(Int::from(-2 * fee() - 1)),
+        "a covered charge does not dig a negative balance further"
+    );
+}
+
+#[test]
+fn a_covered_charge_lands_on_zero_and_refuses_to_go_below() {
+    let teevm = principal(0x7E);
+    let alice = principal(5);
+    let ledger = Ledger::install(Some(teevm));
+    assert_eq!(ledger.grant(ledger.controller, alice, 10), Ok(Int::from(10)));
+    assert_eq!(ledger.charge_covered(teevm, alice, 10), Ok(Int::from(0)));
+    assert_eq!(
+        ledger.charge_covered(teevm, alice, 1),
+        Err(Error::InvalidArgument("the balance would be below zero".to_string()))
+    );
+    assert_eq!(ledger.balance(alice), Some(Int::from(0)));
+    assert_eq!(
+        ledger.charge(teevm, alice, 4),
+        Ok(Int::from(-4)),
+        "charge still goes below zero"
+    );
+    assert_eq!(ledger.balance(alice), Some(Int::from(-4)));
+    assert!(unauthorized(ledger.charge_covered(alice, alice, 1)));
 }
 
 #[test]

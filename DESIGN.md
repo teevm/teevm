@@ -40,9 +40,10 @@ purchase.
   prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
-  balance and debits it together. `run` checks that the balance is at least $5 before the guest
-  starts, debits the maximum run price, and after the guest returns credits back whatever that
-  price did not use. The debit can leave less than $5, including below zero. Anonymous callers and
+  balance and debits it together. That debit can leave the balance below zero. `run` debits the
+  maximum run price only when the balance after it would be zero or above, and after the guest
+  returns credits back whatever that price did not use. A reservation that would go negative is
+  refused, nothing is debited, and the guest does not start. Anonymous callers and
   callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
   the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
@@ -84,12 +85,12 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow reads the caller's balance once and continues only when it is above zero. A run reads it
-again immediately before the guest and continues only at $5 or above. Those reads do not charge.
-The flow then charges the caller once: before the work for `deploy`, `prepare`, and `public_keys`,
-and before the guest for `run`. A run's price is the base plus the instructions the call has
-executed when the guest returns, and the charge taken first is the most that count can be. The
-difference is credited back. A run's charge can leave the balance below $5, including below zero.
+Each flow reads the caller's balance once and continues only when it is above zero. That read does
+not charge. The flow then charges the caller once: before the work for `deploy`, `prepare`, and
+`public_keys`, and before the guest for `run`. A run's price is the base plus the instructions the
+call has executed when the guest returns, and the charge taken first is the most that count can be.
+The difference is credited back. A run's charge is refused when it would leave the balance below
+zero. `deploy`, `prepare`, `public_keys`, and a pointless claim can still leave it below zero.
 IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
@@ -131,14 +132,14 @@ per entry, over the same stdout. Each scheme may appear only once.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
-2. Read the balance again. A run starts only when it is at least $5 (500,000,000 microcents). A
-   lower balance does not start the guest and is not charged. Two paid calls from the same caller
-   may overlap. Charge the maximum run price, $5.10: the $0.10 base plus the instruction term for
-   40 billion instructions, which is the most `performance_counter(0)` can show after the guest. Do that only after `credit`
-   answers; a ledger that cannot give the unused part back is not debited. The charge is an await, so
-   that counter then counts only the execution that runs the guest. If that price does not fit in a 64-bit
-   balance, refuse the run with no charge and do not start the guest. The ledger applies the charge
-   even if another call already took the balance below zero, including below $5. Do not start the
+2. Two paid calls from the same caller may overlap. Charge the maximum run price, $5.10: the $0.10
+   base plus the instruction term for 40 billion instructions, which is the most
+   `performance_counter(0)` can show after the guest. Do that only after `credit` answers; a ledger
+   that cannot give the unused part back is not debited. The charge is `charge_covered`: the ledger
+   accepts it when the balance after it is zero or above, and refuses it when the result would be
+   negative. A refusal debits nothing and does not start the guest. The charge is an await, so that
+   counter then counts only the execution that runs the guest. If that price does not fit in a
+   64-bit balance, refuse the run with no charge and do not start the guest. Do not start the
    guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
    guest returns, read `performance_counter(0)` and credit back the reservation above

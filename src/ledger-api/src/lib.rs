@@ -32,8 +32,8 @@ pub struct GrantRequest {
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ChargeRequest {
     pub account: Principal,
-    /// Microcents, at most `i64::MAX`. The whole amount is taken, even when the balance is already
-    /// below zero.
+    /// Microcents, at most `i64::MAX`. `charge` takes the whole amount, even when the balance is
+    /// already below zero. `charge_covered` takes it only when the balance after it is zero or above.
     pub amount: Nat,
 }
 

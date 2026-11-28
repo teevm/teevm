@@ -264,7 +264,6 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
-    billing::require_run_minimum(caller).await?;
     // Compiling is free. A module that no longer loads does not start and is not charged.
     let compiled = guest::load(&module.wasm).map_err(Error::InvalidModule)?;
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
@@ -273,9 +272,10 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     // An older ledger still takes `charge` and has no `credit`. Do not debit unless it can give
-    // the unused part back.
+    // the unused part back. `charge_covered` then refuses a reservation that would leave the
+    // balance below zero, and that refusal debits nothing.
     billing::require_credit(caller).await?;
-    billing::charge(caller, cap).await?;
+    billing::charge_covered(caller, cap).await?;
     // A failure here is before `_start` returns, so the counter is not read and the reservation
     // stands. There is no credit.
     let ran = guest::execute(
