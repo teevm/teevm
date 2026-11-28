@@ -131,11 +131,15 @@ That creates teeVM and the ledger on the public confidential subnet when they ar
 The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-qqaaa-aaaay-aae4a-cai`
 (ledger), both on that subnet, in
 [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
-`./scripts/deploy.sh` upgrades them and keeps stable memory. Upgrade the ledger before teeVM
-(`./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`). A run debits its reservation
-with `charge` and does not check that `credit` exists first. An older ledger's `charge` still
-applies below zero and cannot credit the unused part back, so upgrading teeVM alone keeps the
-whole reservation. `--subnet` applies when a canister is
+`./scripts/deploy.sh` upgrades them and keeps stable memory. Stop teeVM and wait until it is
+stopped, so no run is in flight, then upgrade the ledger, then teeVM
+(`icp canister stop -e production teevm`, then `./scripts/deploy.sh ledger`, then
+`./scripts/deploy.sh teevm`). The teeVM on mainnet charges after the guest. This ledger's `charge`
+rejects a negative balance, so a live old teeVM can finish a run and then have the debit refused:
+the caller gets `BillingFailed` instead of the result, and teeVM is unpaid. A live teeVM must not
+call that debit until the upgrade that charges before the guest. A run does not check that
+`credit` exists first. Upgrading teeVM alone leaves the older ledger, whose `charge` still applies
+below zero and cannot credit the unused part back, so the whole reservation stays. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an

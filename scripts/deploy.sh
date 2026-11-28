@@ -5,11 +5,15 @@
 # subnet. --subnet applies only at creation, so a canister that already exists stays
 # where it is. Reinstall is refused: it would wipe stable memory.
 #
-# Upgrade the ledger before teeVM. A run debits its reservation with `charge` and does
-# not probe for `credit`. `./scripts/deploy.sh teevm` alone leaves an older ledger whose
-# `charge` still applies below zero and which cannot credit the unused part back, so the
-# whole reservation stays.
+# Stop teeVM and wait until it is stopped, so no run is in flight. Then upgrade the
+# ledger, then teeVM. The deployed teeVM charges after the guest. This ledger's charge
+# rejects a negative balance, so an in-flight run can finish and then lose its debit:
+# the caller gets BillingFailed instead of the result, and teeVM is unpaid. A live
+# teeVM must not call this debit until the upgrade that charges before the guest.
+#   icp canister stop -e production teevm
 #   ./scripts/deploy.sh ledger && ./scripts/deploy.sh teevm
+# Upgrading teeVM alone leaves the older ledger, whose charge still applies below zero
+# and which cannot credit the unused part back, so the whole reservation stays.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

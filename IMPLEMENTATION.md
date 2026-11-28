@@ -365,14 +365,28 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 | ledger | `thdmq-qqaaa-aaaay-aae4a-cai` |
 
 `./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
-With those IDs recorded, that upgrades the existing canisters and keeps stable memory. Upgrade the
-ledger before teeVM: `./scripts/deploy.sh ledger`, then `./scripts/deploy.sh teevm`. teeVM debits a
-run's reservation with `charge` and does not probe for `credit`. An older ledger's `charge` still
-applies below zero and has no `credit`, so upgrading teeVM alone keeps the whole reservation.
-`--subnet`
+With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
-Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
+Stop teeVM and wait until it is stopped before upgrading the ledger. The teeVM already on mainnet
+charges after the guest returns. This ledger's `charge` rejects a debit that would leave the
+balance below zero and writes nothing. An in-flight run can finish its guest and then have that
+debit refused: the caller receives `BillingFailed` instead of the result, and teeVM is not paid.
+While the canister is `stopping`, those runs still finish and still charge the old ledger. `stopped`
+means no run is in flight. Only then upgrade the ledger, then teeVM. A live teeVM must not call
+the new debit until the build that charges before the guest is the one running.
+
+```bash
+icp canister stop -e production teevm
+./scripts/deploy.sh ledger
+./scripts/deploy.sh teevm
+```
+
+teeVM debits a run's reservation with `charge` and does not probe for `credit`. Upgrading teeVM
+alone leaves the older ledger, whose `charge` still applies below zero and which has no `credit`,
+so the whole reservation stays. Start teeVM after its upgrade if that upgrade left it stopped.
+
+After teeVM is stopped and no run is in flight, upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
 
 ```bash
 ./scripts/deploy.sh ledger
@@ -454,7 +468,8 @@ exactly `Purchase.credited`.
 The fee is not its own stable record. It is a debit of the existing `i64` balance. Memory 0 stays
 the balance map, memory 1 the payment config, and memory 2 the credited deposits, the same layout
 as `8719e40`. An empty payment config and existing accounts decode unchanged. Upgrading
-`thdmq-qqaaa-aaaay-aae4a-cai` with `./scripts/deploy.sh ledger` is that upgrade. It is not a
+`thdmq-qqaaa-aaaay-aae4a-cai` with `./scripts/deploy.sh ledger` is that upgrade, and only after
+teeVM is stopped and no run is in flight. It is not a
 reinstall, and the subnet pin is unchanged.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
