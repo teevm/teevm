@@ -156,7 +156,7 @@ fn cents(n: i128) -> i128 {
 /// The reservation taken before a guest starts: the base plus the instruction term at
 /// [`MAX_RUN_INSTRUCTIONS`].
 fn run_cap() -> i128 {
-    i128::try_from(PRICES.run(MAX_RUN_INSTRUCTIONS)).expect("the reservation fits in an i64")
+    i128::from(PRICES.run(MAX_RUN_INSTRUCTIONS))
 }
 
 fn reservation() -> u64 {
@@ -1385,7 +1385,7 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
     );
     let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(bob).unwrap();
-    assert_eq!(paid, i128::try_from(PRICES.run(count)).unwrap(), "count {count}");
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
     assert!(
         teevm.credits(bob).unwrap() > 0,
         "a reservation that lands on zero still refunds after the guest returns"
@@ -1690,7 +1690,7 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
 
     let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(teevm.user).unwrap();
-    let price = i128::try_from(PRICES.run(count)).unwrap();
+    let price = i128::from(PRICES.run(count));
     assert_eq!(paid, price, "count {count}");
     assert!(count > 0, "{count}");
     assert_ne!(
@@ -1743,6 +1743,6 @@ fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), b"A");
     let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(teevm.user).unwrap();
-    assert_eq!(paid, i128::try_from(PRICES.run(count)).unwrap(), "count {count}");
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
     assert!(paid < run_cap(), "proc_exit(0) is refunded down from the reservation");
 }

@@ -163,22 +163,29 @@ const _: () = assert!(PRICES.run_instruction_denominator > 0);
 const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == 510_000_000);
 
 impl Prices {
-    pub const fn deploy(&self, wasm_len: usize) -> u128 {
-        self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128
+    pub const fn deploy(&self, wasm_len: usize) -> u64 {
+        let total = self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128;
+        fit_u64(total)
     }
 
     /// The base plus the instruction term, rounded up so a fraction of a microcent is not free.
-    pub const fn run(&self, instructions: u64) -> u128 {
+    /// `numerator * instructions` is computed in 128 bits, then the price is returned as `u64`.
+    pub const fn run(&self, instructions: u64) -> u64 {
         let term = (self.run_instruction_numerator as u128 * instructions as u128)
             .div_ceil(self.run_instruction_denominator as u128);
-        self.run_base as u128 + term
+        fit_u64(self.run_base as u128 + term)
     }
 
     /// `run(instructions)` when that price fits in the ledger's `i64` balance, otherwise `None`.
-    pub const fn reservation(&self, instructions: u64) -> Option<u128> {
+    pub const fn reservation(&self, instructions: u64) -> Option<u64> {
         let cap = self.run(instructions);
-        if cap > i64::MAX as u128 { None } else { Some(cap) }
+        if cap > i64::MAX as u64 { None } else { Some(cap) }
     }
+}
+
+const fn fit_u64(total: u128) -> u64 {
+    assert!(total <= u64::MAX as u128, "price fits in u64");
+    total as u64
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -243,14 +250,14 @@ mod tests {
     #[test]
     fn prices_charge_per_byte_and_round_instructions_up() {
         let prices = PRICES;
-        let cents = |n: u128| n * u128::from(CENT);
+        let cents = |n: u64| n * CENT;
 
         assert_eq!(prices.deploy(0), cents(70));
         assert_eq!(prices.deploy(1), cents(70) + 100);
         assert_eq!(prices.deploy(1_000_000), cents(170));
         assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
-        assert_eq!(u128::from(prices.prepare), cents(1));
-        assert_eq!(u128::from(prices.public_key), cents(1));
+        assert_eq!(prices.prepare, cents(1));
+        assert_eq!(prices.public_key, cents(1));
         assert_eq!(prices.run(0), cents(10), "the base stands with no instructions");
         assert_eq!(prices.run(1), cents(10) + 1, "a fraction of a microcent rounds up");
         assert_eq!(prices.run(80), cents(10) + 1, "80 instructions are one microcent");
@@ -292,18 +299,16 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_prices_do_not_overflow_u128() {
+    fn the_instruction_product_is_widened_before_it_is_divided() {
+        // `(1 << 32) * (1 << 32)` does not fit in `u64`. Dividing that product by `1 << 32`
+        // does, and a wrapping multiply would return 0.
         let prices = Prices {
-            deploy_base: u64::MAX,
-            deploy_per_byte: u64::MAX,
-            prepare: u64::MAX,
-            public_key: u64::MAX,
-            run_base: u64::MAX,
-            run_instruction_numerator: u64::MAX,
-            run_instruction_denominator: 1,
+            run_base: 0,
+            run_instruction_numerator: 1 << 32,
+            run_instruction_denominator: 1 << 32,
+            ..PRICES
         };
-        let max = u128::from(u64::MAX);
-        assert_eq!(prices.deploy(usize::MAX), max + max * usize::MAX as u128);
-        assert_eq!(prices.run(u64::MAX), max + max * max);
+        assert_eq!(prices.run(1 << 32), 1 << 32);
+        assert_eq!(prices.reservation(1 << 32), Some(1 << 32));
     }
 }

@@ -143,8 +143,10 @@ per entry, over the same stdout. Each scheme may appear only once.
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not compile the module.
    The charge is an await, so that counter then counts the execution that loads and runs the guest.
-   If that price does not fit in a
-   64-bit balance, refuse the run with no charge and do not start the guest. Do not start the
+   `deploy` and `run` return that price as a `u64`. The product of the numerator and the instruction
+   count is computed in 128 bits first. If that price does not fit in a
+   64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
+   again where it converts the amount from `Nat` to `i64`. Do not start the
    guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
    guest returns, read `performance_counter(0)` and credit back the reservation above

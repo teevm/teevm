@@ -199,7 +199,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
 
-    billing::charge(caller, PRICES.public_key.into()).await?;
+    billing::charge(caller, PRICES.public_key).await?;
     Ok(public_keys)
 }
 
@@ -214,9 +214,7 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = decryption_key().await.map_err(without_key)?;
 
-    billing::charge(caller, PRICES.prepare.into())
-        .await
-        .map_err(without_key)?;
+    billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
         Ok(PrepareResponse { encryption_key })

@@ -214,7 +214,9 @@ microcents. The shipped ratio is 12,500/1,000,000, so that is
 `run_base + ceil(instructions × 12,500 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
 microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
 so a fraction of a microcent is not free. One million instructions costs 12,500 microcents,
-$0.000125.
+$0.000125. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
+price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
+amount does not fit in a 64-bit balance.
 
 The instructions are `performance_counter(0)` at the moment above. A new message execution starts
 after the charge await, and the counter counts only that execution. The subnet stops an execution

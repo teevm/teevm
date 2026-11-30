@@ -85,7 +85,9 @@ returns credits back what that price did not use:
 | `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents ($0.000125 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $5.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
-only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
+only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
+numerator and the instruction count is computed in 128 bits, then divided, before that `u64` is
+returned. The ledger still refuses an amount that does not fit in an `i64` when it converts `Nat`. The $0.25 pointless-claim fee is a constant in the same way. It is not part
 of `prices`, because teeVM does not charge it. teeVM does not read the balance before a charge.
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
 and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid

@@ -28,7 +28,7 @@ pub fn caller() -> Result<Principal, Error> {
 /// Charges `amount` microcents to `account` now. The ledger takes the debit only when the balance
 /// after it is zero or above. A negative result is [`Error::BillingFailed`], and the balance is
 /// unchanged.
-pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
+pub async fn charge(account: Principal, amount: u64) -> Result<(), Error> {
     let request = ChargeRequest {
         account,
         amount: Nat::from(amount),
@@ -37,7 +37,7 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
 }
 
 /// Returns `amount` microcents of an unused run reservation to `account`. The ledger does not learn why.
-pub async fn credit_unused(account: Principal, amount: u128) -> Result<(), Error> {
+pub async fn credit_unused(account: Principal, amount: u64) -> Result<(), Error> {
     let request = CreditRequest {
         account,
         amount: Nat::from(amount),
