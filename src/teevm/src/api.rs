@@ -1,6 +1,6 @@
 //! Candid types of the canister interface.
 
-use candid::{CandidType, Deserialize, Int};
+use candid::{CandidType, Deserialize};
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
 
@@ -197,10 +197,6 @@ pub enum Error {
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
-    /// The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-    /// was charged. Zero is included. A pointless-claim fee can still leave the balance below zero.
-    /// A `charge` that would do so is refused and writes nothing.
-    BalanceBelowZero(Int),
     /// teeVM could not check or charge the call through the ledger, the run's reservation does not
     /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
     /// charged. A credit that fails after the guest still returns the guest's result; this variant

@@ -1244,16 +1244,18 @@ fn a_prepare_that_would_go_negative_writes_nothing() {
     teevm.grant(alice, CENT - 1).unwrap();
     teevm.prepare_as(alice, &vk, &nonce).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
-    let at_zero = Error::BalanceBelowZero(Int::from(0));
     assert_eq!(teevm.run_as(alice, request), Err(uncovered()));
-    assert_eq!(teevm.deploy_as(alice, &sha256_guest()), Err(at_zero.clone()));
-    assert_eq!(
+    assert!(matches!(
+        teevm.deploy_as(alice, &sha256_guest()),
+        Err(Error::BillingFailed(_))
+    ));
+    assert!(matches!(
         teevm.prepare_as(alice, &vk, &nonce),
         Err(PrepareError {
-            error: at_zero,
-            encryption_key: None
+            error: Error::BillingFailed(_),
+            ..
         })
-    );
+    ));
     assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
 }
 

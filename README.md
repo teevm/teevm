@@ -86,14 +86,13 @@ returns credits back what that price did not use:
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
-of `prices`, because teeVM does not charge it, and teeVM still requires a balance above zero.
+of `prices`, because teeVM does not charge it. teeVM does not read the balance before a charge.
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
 and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid
-calls from you may overlap. `deploy`, `prepare`, and `public_keys` refuse a balance of zero or
-below and are not charged. They ask the ledger to charge only after they read a balance above
-zero. The ledger refuses that charge when it would leave the balance below zero, and writes
-nothing. A pointless-claim fee still applies from zero or below. A run does not read the balance.
-It charges its $5.10 reservation through `charge` before it compiles the module. The ledger accepts
+calls from you may overlap. `deploy`, `prepare`, `public_keys`, and `run` ask the ledger to
+`charge` without reading the balance first. The ledger refuses that charge when it would leave the
+balance below zero, and writes nothing. A pointless-claim fee still applies from zero or below.
+A run charges its $5.10 reservation through `charge` before it compiles the module. The ledger accepts
 the debit when the balance after it is zero or above, and then the guest runs, including when that
 balance is zero. It refuses the debit when the result would be negative: nothing is written, the
 module is not loaded, and the run stops.

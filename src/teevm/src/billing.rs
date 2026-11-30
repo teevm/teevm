@@ -2,12 +2,10 @@
 //!
 //! A paid method first checks the request, which is free if it fails. `deploy` charges before it
 //! validates the module, so an invalid module stays charged. `run` does not read the balance, and
-//! it charges before the module is compiled. `charge` is refused when the balance after it would
-//! be below zero, and nothing is written. After the guest returns, `run` credits back the unused
-//! part.
-//!
-//! `deploy`, `prepare`, and `public_keys` read the balance once and continue only when it is above
-//! zero. That read does not charge.
+//! it charges before the module is compiled. `deploy`, `prepare`, and `public_keys` use the same
+//! `charge`. It is refused when the balance after it would be below zero, and nothing is written.
+//! After the guest returns, `run` credits back the unused part. No paid method reads the balance
+//! before that debit.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
@@ -23,17 +21,6 @@ pub fn caller() -> Result<Principal, Error> {
         return Err(Error::Unauthorized(
             "paid methods need an authenticated caller".to_string(),
         ));
-    }
-    Ok(caller)
-}
-
-/// [`caller`], then one balance read. The call continues only when that balance is above zero.
-/// The read does not charge.
-pub async fn paying_caller() -> Result<Principal, Error> {
-    let caller = caller()?;
-    let balance = call_ledger("balance_of", caller).await?;
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
     }
     Ok(caller)
 }

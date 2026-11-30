@@ -85,10 +85,8 @@ vetKD master key (subnet)
 
 ## Flows
 
-`deploy`, `prepare`, and `public_keys` read the caller's balance once and continue only when it is
-above zero. That read does not charge. A run does not read the balance. `charge` is its only
-gate, and it is called before the module is compiled. The flow then charges once: before the
-work for `deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
+No paid method reads the caller's balance. `charge` is the only gate: before the work for
+`deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
 is refused when it would leave the balance below zero, and then nothing is written. A charge that
 leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
 the base plus the instructions the call has executed when the guest returns, and the charge taken

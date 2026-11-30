@@ -205,8 +205,8 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
 `api::PRICES` is: no call can change it, and only a new build does. It is not a field of the
-`prices` query. That query is what teeVM charges, and teeVM still requires a balance above zero
-before it does work. A flat fee does not need `set_prices`, so that method stays absent.
+`prices` query. That query is what teeVM charges. teeVM does not read the balance before a charge.
+A flat fee does not need `set_prices`, so that method stays absent.
 
 **Run instructions.** Callers declare no limit. A run costs
 `run_base + ceil(instructions × run_instruction_numerator / run_instruction_denominator)`
@@ -230,12 +230,12 @@ back; the caller keeps the reservation rather than being charged again.
 **When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
 `public_keys` makes that one call for the whole list. Naming several schemes costs the same
 $0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
-teeVM makes that call only after it has read a balance above zero. The ledger takes that amount
+teeVM does not read the balance before that call. The ledger takes that amount
 only when the balance after it is zero or above. A result below zero is `InvalidArgument` (`the
 balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
 balance that is zero or already negative. It does not use `charge`.
 
-A run does not read the balance. `charge` is its only gate, and teeVM calls it before loading the
+A run does not read the balance. `charge` is the only gate, and teeVM calls it before loading the
 module. The guest runs only if that call succeeds, including when the balance after it is zero. A
 result below zero leaves the balance unchanged, the module is not loaded, and teeVM returns
 `BillingFailed` with the ledger's reason. After the guest returns it calls `credit_unused` for the unused
@@ -243,15 +243,12 @@ part. Two paid calls from the same caller may overlap. Each call whose price sti
 including one that lands on exactly zero. A later call whose price would go negative is refused.
 A guest that returns is then credited down to the instructions it actually had.
 
-`deploy`, `prepare`, and `public_keys` read `balance_of` once before they start. The read does not
-charge. They continue only when that balance is above zero. Zero and a balance below zero both
-return `BalanceBelowZero` and do no work. teeVM does not ask the ledger to `charge` those calls. A
-`charge` that does happen is refused when it would leave the balance below zero, so overlapping
-calls that each passed the balance read cannot drive it negative. A run does not read the balance.
-Its reservation is the same `charge`, before the module is compiled. A later `deploy`, `prepare`,
-or `public_keys` that reads a balance of zero or below is refused until new credits cover the debt.
-The rule for those three is the same for granted and bought credits. A purchase is at least $10.
-Overlapping runs are each charged the reservation when each one still fits.
+None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
+balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
+does not fit is refused and writes nothing. A balance of zero or below is that refusal, not a
+separate check. A later call is refused the same way until new credits cover its price. The rule
+is the same for granted and bought credits. A purchase is at least $10. Overlapping runs are each
+charged the reservation when each one still fits.
 
 **Who can read a balance.** A run's charge follows the instructions the call had executed when the
 guest returned, and a guest that branches or loops on its private input uses a count that depends
@@ -265,7 +262,7 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
+| `deploy` | anonymous caller, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
 | `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
@@ -430,7 +427,7 @@ the fee itself would overflow `i64`. That balance is already within one fee of `
 
 The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
 or below still pays the fee, and goes further negative, once the account exists. teeVM asks for a
-one-step `charge` only after it has read a balance above zero. That `charge` is refused when the
+one-step `charge` without reading the balance first. That `charge` is refused when the
 balance after it would be below zero, and the balance is unchanged. A run uses the same `charge`.
 
 Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. A claim fee may
