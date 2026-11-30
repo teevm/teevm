@@ -2,25 +2,16 @@
 //!
 //! Stdin is the private input, stdout is collected as the committed data, stderr is discarded.
 //! There is no filesystem, network, or environment. Every clock reads 0 and never advances, and
-//! randomness is seeded, so every replica computes the same result.
+//! randomness is seeded, so every replica computes the same result. How long a guest may spend in
+//! these functions is bounded by the IC instruction limit of the message that runs it.
 
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
 };
-use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, TrapCode, ValType};
+use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, ValType};
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
-
-// Host calls pay fuel at roughly the IC-instruction rate of guest code (25-40 instructions per
-// unit), so the fuel limit also bounds time spent in the host. Measured on the IC: a call costs
-// 0.5k-1.6k instructions, `random_get` about 80 per byte, and copying about 1.4 per byte.
-const HOST_CALL_FUEL: u64 = 64;
-const RANDOM_FUEL_PER_BYTE: u64 = 4;
-const IOVEC_FUEL: u64 = 8;
-/// For copies a guest can repeat (`args_get`). Copies from stdin and into stdout are bounded by
-/// those streams' total size instead.
-const COPY_FUEL_PER_BYTE: u64 = 1;
 
 /// `argv[0]`; the public input, when present, is `argv[1]`.
 const PROGRAM_NAME: &[u8] = b"guest";
@@ -331,20 +322,14 @@ fn stdio_seek(ctx: &WasiCtx, fd: i32) -> i32 {
     }
 }
 
-fn charge(caller: &mut Caller<'_, WasiCtx>, fuel: u64) -> Result<(), Error> {
-    let left = caller.get_fuel()?.checked_sub(fuel);
-    caller.set_fuel(left.unwrap_or(0))?;
-    left.map(drop).ok_or_else(|| Error::from(TrapCode::OutOfFuel))
-}
-
-/// Defines a host function that pays [`HOST_CALL_FUEL`] before running `$body`.
 macro_rules! host {
     ($linker:ident, $name:literal, |$caller:ident $(, $arg:tt: $ty:ty)*| -> $ret:ty $body:block) => {
         $linker.func_wrap(
             MODULE,
             $name,
+            #[allow(unused_mut)]
             |mut $caller: Caller<'_, WasiCtx>, $($arg: $ty),*| -> Result<$ret, Error> {
-                charge(&mut $caller, HOST_CALL_FUEL)?;
+                let _ = &$caller;
                 $body
             },
         )?;
@@ -366,8 +351,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         })))
     });
     host!(linker, "args_get", |caller, argv: i32, argv_buf: i32| -> i32 {
-        let size = caller.data().args_size() as u64;
-        charge(&mut caller, COPY_FUEL_PER_BYTE * size)?;
         Ok(errno(with_memory(&mut caller, |memory, ctx| {
             args_get(memory, ctx, argv, argv_buf)
         })))
@@ -402,7 +385,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
                               iovs_len: i32,
                               nread: i32|
      -> i32 {
-        charge(&mut caller, IOVEC_FUEL * u64::from(iovs_len as u32))?;
         Ok(errno(with_memory(&mut caller, |memory, ctx| {
             fd_read(memory, ctx, fd, iovs, iovs_len, nread)
         })))
@@ -413,7 +395,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
                                iovs_len: i32,
                                nwritten: i32|
      -> i32 {
-        charge(&mut caller, IOVEC_FUEL * u64::from(iovs_len as u32))?;
         let result = with_memory(&mut caller, |memory, ctx| {
             fd_write(memory, ctx, fd, iovs, iovs_len, nwritten)
         });
@@ -444,7 +425,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
         Ok(stdio_seek(caller.data(), fd))
     });
     host!(linker, "random_get", |caller, buf: i32, buf_len: i32| -> i32 {
-        charge(&mut caller, RANDOM_FUEL_PER_BYTE * u64::from(buf_len as u32))?;
         Ok(errno(with_memory(&mut caller, |memory, ctx| {
             ctx.rng.fill_bytes(bytes_mut(memory, buf, buf_len as u32)?);
             Ok(())

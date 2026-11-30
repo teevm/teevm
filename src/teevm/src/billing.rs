@@ -1,43 +1,34 @@
 //! Charges callers through the credit ledger canister.
 //!
-//! A paid method first checks the request, which is free if it fails. `deploy` then charges once,
-//! before it validates the module, so an invalid module stays charged. `prepare` and `public_keys`
-//! charge once, just before their work. Each of those is one ledger call that checks and debits
-//! together. `run` asks the ledger for the balance before the guest starts and debits once after
-//! it, for the fuel it burned. No charge is refunded.
-//!
-//! A paid call reads the balance once before it starts and continues only when that balance is above
-//! zero. That read does not charge. `deploy`, `prepare`, and `public_keys` then call `charge` only
-//! after that read. A run reads the balance again immediately before the guest and calls `charge`
-//! only at [`MIN_RUN_BALANCE`] or above. The ledger applies every charge it is asked for, even when
-//! the balance is already below zero.
+//! A paid method first checks the request, which is free if it fails. `deploy` charges before it
+//! validates the module, so an invalid module stays charged. `run` does not read the balance, and
+//! it charges before the module is compiled. `deploy`, `prepare`, and `public_keys` use the same
+//! `charge`. It is refused when the balance after it would be below zero, and nothing is written.
+//! After the guest returns, `run` credits back the unused part. No paid method reads the balance
+//! before that debit.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
-use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGER_ID_VAR};
+use teevm_ledger_api::{BalanceResult, ChargeRequest, CreditRequest, Error as LedgerError, LEDGER_ID_VAR};
 
-use crate::api::{Error, MIN_RUN_BALANCE};
+use crate::api::Error;
 
 /// The caller of a paid method. The anonymous principal is shared by everyone, so it has no account.
-/// Otherwise this reads the ledger balance once and refuses unless it is above zero. The read does
-/// not charge.
-pub async fn paying_caller() -> Result<Principal, Error> {
+/// This does not read a balance.
+pub fn caller() -> Result<Principal, Error> {
     let caller = ic_cdk::api::msg_caller();
     if caller == Principal::anonymous() {
         return Err(Error::Unauthorized(
             "paid methods need an authenticated caller".to_string(),
         ));
     }
-    let balance = call_ledger("balance_of", caller).await?;
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
-    }
     Ok(caller)
 }
 
-/// Charges `amount` microcents to `account` now. The ledger applies the debit even when the
-/// balance is already below zero.
-pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
+/// Charges `amount` microcents to `account` now. The ledger takes the debit only when the balance
+/// after it is zero or above. A negative result is [`Error::BillingFailed`], and the balance is
+/// unchanged.
+pub async fn charge(account: Principal, amount: u64) -> Result<(), Error> {
     let request = ChargeRequest {
         account,
         amount: Nat::from(amount),
@@ -45,18 +36,13 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
     call_ledger("charge", request).await.map(drop)
 }
 
-/// Reads the balance again, immediately before the guest. A run starts only at [`MIN_RUN_BALANCE`]
-/// or above. A lower positive balance is [`Error::BalanceBelowRunMinimum`]. Zero and below are
-/// [`Error::BalanceBelowZero`]. Nothing is charged.
-pub async fn require_run_minimum(account: Principal) -> Result<(), Error> {
-    let balance = call_ledger("balance_of", account).await?;
-    if balance <= 0 {
-        return Err(Error::BalanceBelowZero(balance));
-    }
-    if balance < Int::from(MIN_RUN_BALANCE) {
-        return Err(Error::BalanceBelowRunMinimum(balance));
-    }
-    Ok(())
+/// Returns `amount` microcents of an unused run reservation to `account`. The ledger does not learn why.
+pub async fn credit_unused(account: Principal, amount: u64) -> Result<(), Error> {
+    let request = CreditRequest {
+        account,
+        amount: Nat::from(amount),
+    };
+    call_ledger("credit_unused", request).await.map(drop)
 }
 
 /// Calls a ledger method that answers with a balance.

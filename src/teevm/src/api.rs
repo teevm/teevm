@@ -1,6 +1,6 @@
 //! Candid types of the canister interface.
 
-use candid::{CandidType, Deserialize, Int};
+use candid::{CandidType, Deserialize};
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
 
@@ -122,8 +122,14 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
-/// The unit run fuel is priced in: a million units of Wasmi fuel.
-pub const MEGA_FUEL: u64 = 1_000_000;
+/// Instructions one update-message execution may run on an application subnet.
+///
+/// `performance_counter(0)` counts from the start of the current message execution and a new
+/// execution starts after each await, so the read after the guest is only that one execution.
+pub const MESSAGE_INSTRUCTION_LIMIT: u64 = 40_000_000_000;
+
+/// The most that read can return: one message execution, not the sum across earlier awaits.
+pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 
 /// What each paid method costs, in microcents ($10⁻⁸).
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,14 +140,12 @@ pub struct Prices {
     pub prepare: u64,
     pub public_key: u64,
     pub run_base: u64,
-    /// Per million units of fuel the guest burns. 1,000,000 is one microcent per unit of fuel.
-    pub run_per_mega_fuel: u64,
+    /// Numerator of the instruction price, in microcents. 12,500 per million instructions is
+    /// $0.000125 per megacycle. The term is `ceil(instructions * numerator / denominator)`.
+    pub run_instruction_numerator: u64,
+    /// Denominator of the instruction price. 1,000,000 instructions is one megacycle.
+    pub run_instruction_denominator: u64,
 }
-
-/// Minimum balance, in microcents, before a run's guest starts. $5. A later charge may leave less.
-pub const MIN_RUN_BALANCE: u64 = 5 * DOLLAR;
-
-const _: () = assert!(MIN_RUN_BALANCE == 500_000_000);
 
 /// The prices teeVM charges. Only a new build changes them.
 pub const PRICES: Prices = Prices {
@@ -150,20 +154,38 @@ pub const PRICES: Prices = Prices {
     prepare: CENT,
     public_key: CENT,
     run_base: 10 * CENT,
-    run_per_mega_fuel: CENT,
+    run_instruction_numerator: 12_500,
+    run_instruction_denominator: 1_000_000,
 };
 
+const _: () = assert!(PRICES.run_instruction_denominator > 0);
+/// $0.10 plus exactly $5.00 for 40 billion instructions.
+const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == 510_000_000);
+
 impl Prices {
-    pub const fn deploy(&self, wasm_len: usize) -> u128 {
-        self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128
+    pub const fn deploy(&self, wasm_len: usize) -> u64 {
+        let total = self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128;
+        fit_u64(total)
     }
 
-    /// The base plus the fuel term, which is rounded up to a whole microcent so that a part of a
-    /// microcent is not free.
-    pub const fn run(&self, fuel_used: u64) -> u128 {
-        let fuel = (self.run_per_mega_fuel as u128 * fuel_used as u128).div_ceil(MEGA_FUEL as u128);
-        self.run_base as u128 + fuel
+    /// The base plus the instruction term, rounded up so a fraction of a microcent is not free.
+    /// `numerator * instructions` is computed in 128 bits, then the price is returned as `u64`.
+    pub const fn run(&self, instructions: u64) -> u64 {
+        let term = (self.run_instruction_numerator as u128 * instructions as u128)
+            .div_ceil(self.run_instruction_denominator as u128);
+        fit_u64(self.run_base as u128 + term)
     }
+
+    /// `run(instructions)` when that price fits in the ledger's `i64` balance, otherwise `None`.
+    pub const fn reservation(&self, instructions: u64) -> Option<u64> {
+        let cap = self.run(instructions);
+        if cap > i64::MAX as u64 { None } else { Some(cap) }
+    }
+}
+
+const fn fit_u64(total: u128) -> u64 {
+    assert!(total <= u64::MAX as u128, "price fits in u64");
+    total as u64
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -182,15 +204,10 @@ pub enum Error {
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
-    /// The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-    /// was charged. Zero is included. The ledger still applies a charge teeVM has already asked for
-    /// when the balance is already below zero.
-    BalanceBelowZero(Int),
-    /// A run needs at least [`MIN_RUN_BALANCE`] microcents ($5) before the guest starts. The balance
-    /// is included. Nothing was charged.
-    BalanceBelowRunMinimum(Int),
-    /// teeVM could not check or charge the call through the ledger. Nothing was charged; a run
-    /// whose debit failed returns this instead of its result.
+    /// teeVM could not check or charge the call through the ledger, the run's reservation does not
+    /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
+    /// charged. A credit that fails after the guest still returns the guest's result; this variant
+    /// is not used for that.
     BillingFailed(String),
 }
 
@@ -223,55 +240,75 @@ mod tests {
                 prepare: 1_000_000,
                 public_key: 1_000_000,
                 run_base: 10_000_000,
-                run_per_mega_fuel: 1_000_000,
+                run_instruction_numerator: 12_500,
+                run_instruction_denominator: 1_000_000,
             }
         );
+        assert_eq!(MAX_RUN_INSTRUCTIONS, 40_000_000_000);
     }
 
     #[test]
-    fn prices_charge_exactly_per_byte_and_per_unit_of_fuel() {
+    fn prices_charge_per_byte_and_round_instructions_up() {
         let prices = PRICES;
-        let cents = |n: u128| n * u128::from(CENT);
+        let cents = |n: u64| n * CENT;
 
         assert_eq!(prices.deploy(0), cents(70));
         assert_eq!(prices.deploy(1), cents(70) + 100);
         assert_eq!(prices.deploy(1_000_000), cents(170));
         assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
-        assert_eq!(u128::from(prices.prepare), cents(1));
-        assert_eq!(u128::from(prices.public_key), cents(1));
-        assert_eq!(prices.run(0), cents(10));
-        assert_eq!(prices.run(1), cents(10) + 1, "one microcent per unit of fuel");
-        assert_eq!(prices.run(1_234_567), cents(10) + 1_234_567);
-        assert_eq!(prices.run(300_000_000), cents(310));
+        assert_eq!(prices.prepare, cents(1));
+        assert_eq!(prices.public_key, cents(1));
+        assert_eq!(prices.run(0), cents(10), "the base stands with no instructions");
+        assert_eq!(prices.run(1), cents(10) + 1, "a fraction of a microcent rounds up");
+        assert_eq!(prices.run(80), cents(10) + 1, "80 instructions are one microcent");
+        assert_eq!(prices.run(81), cents(10) + 2);
+        assert_eq!(
+            prices.run(1_000_000),
+            cents(10) + 12_500,
+            "$0.000125 per million instructions"
+        );
+        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(510_000_000));
     }
 
     #[test]
-    fn a_part_of_a_microcent_of_fuel_is_rounded_up() {
+    fn a_part_of_a_microcent_of_instructions_is_rounded_up() {
         let prices = Prices {
             run_base: 7,
-            run_per_mega_fuel: 3,
+            run_instruction_numerator: 3,
+            run_instruction_denominator: 10,
             ..PRICES
         };
         assert_eq!(prices.run(0), 7);
         assert_eq!(prices.run(1), 8);
-        assert_eq!(prices.run(333_333), 8);
-        assert_eq!(prices.run(333_334), 9);
-        assert_eq!(prices.run(1_000_000), 10);
-        assert_eq!(prices.run(300_000_000), 907);
+        assert_eq!(prices.run(3), 8);
+        assert_eq!(prices.run(4), 9);
+        assert_eq!(prices.run(10), 10);
+        assert_eq!(prices.run(11), 11);
     }
 
     #[test]
-    fn the_largest_prices_do_not_overflow() {
+    fn a_reservation_above_i64_max_is_refused() {
         let prices = Prices {
-            deploy_base: u64::MAX,
-            deploy_per_byte: u64::MAX,
-            prepare: u64::MAX,
-            public_key: u64::MAX,
-            run_base: u64::MAX,
-            run_per_mega_fuel: u64::MAX,
+            run_base: 0,
+            run_instruction_numerator: u64::MAX,
+            run_instruction_denominator: 1,
+            ..PRICES
         };
-        let max = u128::from(u64::MAX);
-        assert_eq!(prices.deploy(usize::MAX), max + max * usize::MAX as u128);
-        assert_eq!(prices.run(u64::MAX), max + (max * max).div_ceil(u128::from(MEGA_FUEL)));
+        assert_eq!(prices.reservation(0), Some(0));
+        assert_eq!(prices.reservation(1), None, "u64::MAX does not fit in an i64 balance");
+    }
+
+    #[test]
+    fn the_instruction_product_is_widened_before_it_is_divided() {
+        // `(1 << 32) * (1 << 32)` does not fit in `u64`. Dividing that product by `1 << 32`
+        // does, and a wrapping multiply would return 0.
+        let prices = Prices {
+            run_base: 0,
+            run_instruction_numerator: 1 << 32,
+            run_instruction_denominator: 1 << 32,
+            ..PRICES
+        };
+        assert_eq!(prices.run(1 << 32), 1 << 32);
+        assert_eq!(prices.reservation(1 << 32), Some(1 << 32));
     }
 }

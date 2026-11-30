@@ -34,15 +34,10 @@ type Error = variant {
   Unauthorized : text;
   // The ledger has no account for the caller. The caller must buy credits or be granted them.
   NoCreditAccount;
-  // The caller's balance, in microcents, is not above zero, so the call did not start and nothing
-  // was charged. Zero is included. The ledger still applies a charge teeVM has already asked for
-  // when the balance is already below zero.
-  BalanceBelowZero : int;
-  // A run needs at least 500_000_000 microcents ($5) before the guest starts. The balance is
-  // included. Nothing was charged.
-  BalanceBelowRunMinimum : int;
-  // teeVM could not check or charge the call through the ledger. Nothing was charged; a run
-  // whose debit failed returns this instead of its result.
+  // teeVM could not check or charge the call through the ledger, the run's reservation does not
+  // fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
+  // charged. A credit that fails after the guest still returns the guest's result; this variant
+  // is not used for that.
   BillingFailed : text;
 };
 type InitArgs = record {
@@ -83,8 +78,11 @@ type Prices = record {
   prepare : nat64;
   public_key : nat64;
   run_base : nat64;
-  // Per million units of fuel the guest burns. 1,000,000 is one microcent per unit of fuel.
-  run_per_mega_fuel : nat64;
+  // 12,500 microcents per million instructions ($0.000125 per megacycle). The term is
+  // ceil(instructions * numerator / denominator), added to run_base.
+  run_instruction_numerator : nat64;
+  // 1,000,000 instructions, one megacycle.
+  run_instruction_denominator : nat64;
 };
 type RunResponse = record {
   // One signature per requested scheme, over `committed`, in request order.

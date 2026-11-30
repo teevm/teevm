@@ -5,8 +5,13 @@ type GrantRequest = record {
 };
 type ChargeRequest = record {
   account : principal;
-  // Microcents, at most `i64::MAX`. The whole amount is taken, even when the balance is already
-  // below zero.
+  // Microcents, at most `i64::MAX`. Taken only when the balance after it is zero or above. A
+  // negative result is refused and the balance is unchanged.
+  amount : nat;
+};
+type CreditRequest = record {
+  account : principal;
+  // Microcents; must be positive, and the balance after it must fit in an `i64`.
   amount : nat;
 };
 type Error = variant {
@@ -86,8 +91,12 @@ service : {
   // Only the account itself, a controller, or teeVM may read a balance. A charge can depend on
   // private work, so a public balance would leak it.
   balance_of : (principal) -> (BalanceResult) query;
-  // Applies the amount in one message, even when the balance is already below zero. Only teeVM may.
+  // Takes the amount only when the balance after it is zero or above. A negative result is
+  // InvalidArgument and the balance is unchanged. Only teeVM may.
   charge : (ChargeRequest) -> (BalanceResult);
+  // Adds the amount to an existing account. The amount must be positive, and the balance after it
+  // must fit in an `i64`. Only teeVM may.
+  credit_unused : (CreditRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call

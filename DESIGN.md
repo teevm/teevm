@@ -16,7 +16,8 @@ on Ethereum.
 
 Non-goals for this iteration: other payment assets, a price oracle, refunds and automatic sweeps of
 purchased tokens, removing modules, filesystem or network access for guests, and zero-knowledge
-proofs.
+proofs. A run does credit back the unused part of its reservation; that is not a refund of a
+purchase.
 
 ## Parts
 
@@ -39,9 +40,11 @@ proofs.
   prices are constants in the build, and the `prices` query returns them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
-  balance and debits it together. `run` checks that the balance is at least $5 before the guest
-  starts and is debited once after it, for the fuel the guest burned. That debit can leave less
-  than $5, including below zero. Anonymous callers and callers without credits are
+  balance and debits it together. `run` debits the maximum run price before compiling the module,
+  and after the guest returns credits back whatever that price did not use. That debit is refused
+  when it would leave the balance below zero: nothing is written and the guest does not start.
+  Anonymous callers and
+  callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
   the ledger reads through Ethereum JSON-RPC over HTTPS outcalls. Payments go to per-caller deposit
   addresses under the ledger's threshold ECDSA key, and each base unit buys 100 microcents. A claim
@@ -82,12 +85,13 @@ vetKD master key (subnet)
 
 ## Flows
 
-Each flow reads the caller's balance once and continues only when it is above zero. A run reads it
-again immediately before the guest and continues only at $5 or above. Those reads do not charge.
-The flow then charges the caller once: before the work for `deploy`, `prepare`, and `public_keys`,
-and after the guest for `run`, whose price depends on the fuel the guest burned. A run's charge can
-leave the balance below $5, including below zero. IMPLEMENTATION.md lists what is checked before
-the charge.
+No paid method reads the caller's balance. `charge` is the only gate: before the work for
+`deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
+is refused when it would leave the balance below zero, and then nothing is written. A charge that
+leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
+the base plus the instructions the call has executed when the guest returns, and the charge taken
+first is the most that count can be. The difference is credited back.
+IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
@@ -128,14 +132,28 @@ per entry, over the same stdout. Each scheme may appear only once.
    Otherwise load the module and open each requested signing key. A missing or unreadable key
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
-2. Read the balance again. A run starts only when it is at least $5 (500,000,000 microcents). A
-   lower balance does not start the guest and is not charged. Two paid calls from the same caller
-   may overlap. Run `_start` with 300 million units of fuel, the private input on stdin, and the
-   public input (still hex) as the only argument. Then charge the base price plus the fuel the guest
-   burned, all of it if it ran out. The ledger applies that charge even if another call already took
-   the balance below zero, including below $5. A non-zero exit, a trap, running out of fuel, or
-   oversized output fails the run, and the charge stands. If the ledger does not take the charge,
-   return no output.
+2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
+   for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
+   upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
+   it is still live. Charge the maximum run price before
+   compiling the module. The price is $5.10, the $0.10 base plus the
+   instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
+   show after the guest. There is no separate balance check and no separate $5 minimum. The charge
+   is `charge`: the ledger
+   accepts it when the balance after it is zero or above, including a balance of zero, and refuses
+   it when the result would be negative. A refusal writes nothing and does not compile the module.
+   The charge is an await, so that counter then counts the execution that loads and runs the guest.
+   `deploy` and `run` return that price as a `u64`. The product of the numerator and the instruction
+   count is computed in 128 bits first. If that price does not fit in a
+   64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
+   again where it converts the amount from `Nat` to `i64`. Do not start the
+   guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
+   input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
+   guest returns, read `performance_counter(0)` and credit back the reservation above
+   the price of that count. A credit that fails leaves the reservation charged, and the run still
+   returns its result. If the guest hits the instruction limit or the message traps or panics, that
+   read never happens, so there is no credit. A non-zero exit, a Wasm trap, or oversized output
+   fails the run after the count is read, and the caller pays for the instructions used.
 3. If a public input was given, check that stdout equals its decoded bytes exactly.
 4. Sign stdout for each requested scheme, in that order. Return the output and the signatures.
 
@@ -167,8 +185,9 @@ Mainnet creation places teeVM and the ledger on the public confidential subnet
 That choice applies when a canister is created. A canister that already exists stays on its subnet.
 
 The ledger's controllers can create credits, which buy work but no access to inputs or keys. Whoever
-pays for a run learns how much fuel its guest burned, so a guest whose fuel use depends on its
-private input reveals that much to the payer. Only the account, the ledger's controllers, and teeVM
+pays for a run learns how many instructions the call had executed when the guest returned, so a
+guest whose running time depends on its private input reveals that much to the payer. Only the
+account, the ledger's controllers, and teeVM
 can read a balance. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to
 charge only for calls it serves. When it sells credits, the ledger also trusts the Ethereum RPC
 endpoint it is configured with, and takes USDC and USDT at $1.00. The ledger's controllers can
@@ -181,5 +200,6 @@ let anyone sign anything, though, so the signatures' integrity also rests on the
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
 module and input size. A single message is limited to 40 billion instructions, which bounds guest
-work. vetKD calls cost cycles. FN-DSA is not yet a final standard. IMPLEMENTATION.md has the
+work and is what a run's price is measured in. vetKD calls cost cycles. FN-DSA is not yet a final
+standard. IMPLEMENTATION.md has the
 details.

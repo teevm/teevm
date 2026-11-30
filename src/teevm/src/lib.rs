@@ -10,8 +10,6 @@ pub mod signing;
 mod store;
 mod vetkd;
 
-pub use guest::GUEST_FUEL;
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -28,9 +26,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
-        RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError,
+        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult,
+        RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     guest::{GuestError, GuestInput},
     secrets::DecryptionKey,
@@ -146,10 +144,6 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::InvalidArgument(format!("{field} must be 32 bytes, got {}", bytes.len())))
 }
 
-// A run is debited after its guest burned its fuel, so every possible run charge must be one the
-// ledger takes.
-const _: () = assert!(PRICES.run(GUEST_FUEL) <= i64::MAX as u128);
-
 #[query]
 fn prices() -> Prices {
     PRICES
@@ -157,7 +151,7 @@ fn prices() -> Prices {
 
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
-    let caller = billing::paying_caller().await?;
+    let caller = billing::caller()?;
     let wasm = request.wasm_module.into_vec();
     // The decryption key is fetched for free. Validation is the work the price pays for, so an
     // invalid module stays charged, and a module that validates is charged this once.
@@ -199,13 +193,13 @@ async fn deploy(request: DeployRequest) -> DeployResult {
 async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so no signing key is read and the caller is not charged.
-    let caller = billing::paying_caller().await?;
+    let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     schemes_argument(&request.schemes)?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
 
-    billing::charge(caller, PRICES.public_key.into()).await?;
+    billing::charge(caller, PRICES.public_key).await?;
     Ok(public_keys)
 }
 
@@ -215,14 +209,12 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
         error,
         encryption_key: None,
     };
-    let caller = billing::paying_caller().await.map_err(without_key)?;
+    let caller = billing::caller().map_err(without_key)?;
     let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = decryption_key().await.map_err(without_key)?;
 
-    billing::charge(caller, PRICES.prepare.into())
-        .await
-        .map_err(without_key)?;
+    billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
         Ok(PrepareResponse { encryption_key })
@@ -246,7 +238,7 @@ const CANDID_LEN_PREFIX: usize = 5;
 async fn run(request: RunRequest) -> RunResult {
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
-    let caller = billing::paying_caller().await?;
+    let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
     let expected_output = request
@@ -270,30 +262,44 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, request.public_input.as_deref());
 
-    billing::require_run_minimum(caller).await?;
-    let ran = match guest::run(
+    let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
+        return Err(Error::BillingFailed(
+            "the run price does not fit in a 64-bit balance".to_string(),
+        ));
+    };
+    billing::charge(caller, cap).await?;
+    ic_cdk::println!("run loading");
+    // A failure here is before `_start` returns, so the counter is not read and the reservation
+    // stands. There is no credit.
+    let ran = guest::run(
         &module.wasm,
         GuestInput {
             stdin: private_input.to_vec(),
             argument: request.public_input,
             random_seed,
         },
-    ) {
-        Ok(ran) => ran,
-        Err(error) => return Err(Error::InvalidModule(error)),
-    };
-    billing::charge(caller, PRICES.run(ran.fuel_used)).await?;
+    )
+    .map_err(Error::InvalidModule)?;
+    // Counter 0: instructions since this message execution started, which is the charge reply.
+    // It resets at that await, so this is the load and the guest, not the earlier executions.
+    // Read before signing and before the credit below.
+    let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
+    ic_cdk::println!("run instructions {instructions}");
+    let refund = cap.saturating_sub(PRICES.run(instructions));
+    if refund > 0
+        && let Err(error) = billing::credit_unused(caller, refund).await
+    {
+        ic_cdk::println!("teevm: crediting the account failed: {error:?}");
+    }
     let committed = ran.stdout.map_err(|error| match error {
         GuestError::OutputTooLarge => Error::OutputTooLarge,
         GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
-        GuestError::OutOfFuel => Error::GuestFailed("ran out of fuel".to_string()),
         GuestError::Trap(reason) => Error::GuestFailed(reason),
     })?;
     if expected_output.is_some_and(|expected| expected != committed) {
         return Err(Error::PublicInputMismatch);
     }
 
-    // Sign after the debit, once per requested scheme, in request order.
     let signatures = signatures_in_request_order(&request.schemes, |scheme| {
         let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
             Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))

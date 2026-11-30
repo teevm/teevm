@@ -158,49 +158,23 @@ The linker defines all 46 functions, so any accepted module also links.
   Wasmi 1.0 used. Execution is a loop that matches on opcodes.
 - `prefer-btree-collections` keeps Wasmi on btree maps.
 - `deterministic` canonicalizes NaNs, so guest floats behave the same everywhere.
-- Lazy translation compiles only the functions that actually run. Wasmi charges fuel for it.
+- Lazy translation compiles only the functions that actually run. That work is IC instructions,
+  counted with the rest of the call.
 
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
-**Fuel.** One run gets 300 million units of fuel. Wasmi charges a flat amount per instruction,
-plus a per-byte amount for copies, and Wasmi 2 has no API for pricing individual opcodes. What a
-unit of fuel costs in IC instructions therefore depends on what the guest does. Measured on PocketIC
-16.1.0 with `ic0.performance_counter`:
+**Instruction limit.** Wasmi does not meter fuel. A guest runs until it returns or the subnet
+rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read
+immediately after `_start` returns and before the signatures. That counter is the instructions
+since the start of the current message execution. The upfront charge is an await, so the execution
+that loads and runs the guest starts when that reply arrives, and the counter has been reset. It
+does not include earlier awaits, and it does not include signing. Loading the module is in that
+execution, so compilation is in the count.
 
-| Workload | IC instructions per unit of fuel |
-| --- | --- |
-| tight branch loop | 26.5 |
-| SHA-256 guest | 18.5 |
-| k256 signature verification | 17.5 |
-| Ed25519 signature verification | 14.7 |
-| loop of `call_indirect` with no arguments | 110.6 |
-| loop of 1-byte `memory.copy` | 88.5 |
-| loop of `call_indirect` with one argument | 88 |
-| loop calling a function with 32 locals | 87 |
-| loop of `call` with no arguments | 72.5 |
-| loop of 1-byte `memory.fill` | 65 |
-
-The budget comes from the worst case: 110.6 × 300 million is 33.2 billion instructions. Decrypting
-the input and signing add about 40 million instructions with no input and about 220 million with a
-1.5 MB input, which leaves about 15% of the 40 billion instructions a message may use. Ordinary
-guests, at 15–27 instructions per unit, get 4.5–8 billion instructions of work.
-
-A plain host call costs 0.5k–1.6k IC instructions, `random_get` about 80 per byte, and copying the
-arguments about 1.4 per byte. Host functions therefore pay fuel too:
-
-- 64 per call,
-- 8 per iovec,
-- 4 per random byte, and
-- 1 per byte that `args_get` copies.
-
-That keeps host work at or under 24 instructions per unit of fuel. Copies from stdin and into
-stdout pay nothing extra, because those streams' total size bounds them. A guest that runs out fails
-cleanly with `GuestFailed("ran out of fuel")`. If the platform limit is ever hit first, the call is
-rejected and no state changes, but the canister still pays for the 40 billion instructions.
-
-Every run gets the whole budget and pays for the fuel its guest burns (see [Billing](#billing)). A
-larger budget needs resumable execution: about 300 million units per message, resumed across
-messages up to 1–2 billion in total.
+The instruction term is $0.000125 per megacycle: 12,500 microcents per 1,000,000 instructions,
+`ceil(instructions × 12,500 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
+count: it happens after the counter is read. Decryption is not in it either: it is an earlier
+message execution, and counter 0 resets at each await.
 
 ## Billing
 
@@ -213,8 +187,8 @@ refused with `Unauthorized`, because everyone shares the anonymous principal.
 holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
 not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
-MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's fuel can cost a part of a
-microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
+MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's instructions can cost a part
+of a microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
 a [purchase](#buying-credits), or once a pointless claim debits it. Only a controller of the ledger
 can grant, any positive amount to any principal except the anonymous one.
 
@@ -226,88 +200,104 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus $0.01 per million units of fuel the guest burns |
+| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
 `api::PRICES` is: no call can change it, and only a new build does. It is not a field of the
-`prices` query. That query is what teeVM charges, and teeVM still requires a balance above zero
-before it does work. A flat fee does not need `set_prices`, so that method stays absent.
+`prices` query. That query is what teeVM charges. teeVM does not read the balance before a charge.
+A flat fee does not need `set_prices`, so that method stays absent.
 
-**Run fuel.** Every run gets `GUEST_FUEL`, 300 million units of fuel; callers declare no limit. A
-run costs `run_base + ceil(fuel_used × run_per_mega_fuel / 1,000,000)` microcents, where `fuel_used`
-is the fuel the guest burned. At $0.01 per million, one unit of fuel is exactly one microcent, so
-nothing is rounded. Under a price that does not divide evenly, the fuel term is rounded up, so a
-part of a microcent is not free. A guest that runs out of fuel burned all of it: Wasmi stops before
-an instruction it cannot pay for, which can leave a few units unspent, so running out counts as the
-full 300 million. That run costs $3.10, the most any run costs. The same module on the same inputs
-always burns the same fuel. A compile-time assertion checks that a run that burns all its fuel costs
-at most `i64::MAX` microcents, so the ledger can take every run's charge.
+**Run instructions.** Callers declare no limit. A run costs
+`run_base + ceil(instructions × run_instruction_numerator / run_instruction_denominator)`
+microcents. The shipped ratio is 12,500/1,000,000, so that is
+`run_base + ceil(instructions × 12,500 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
+microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
+so a fraction of a microcent is not free. One million instructions costs 12,500 microcents,
+$0.000125. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
+price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
+amount does not fit in a 64-bit balance.
+
+The instructions are `performance_counter(0)` at the moment above. A new message execution starts
+after the charge await, and the counter counts only that execution. The subnet stops an execution
+at 40 billion instructions, so the read cannot be higher than that: exceeding the limit rejects
+the message before the read. `MAX_RUN_INSTRUCTIONS` is 40 billion, not the sum of the earlier
+awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $5.00, 510,000,000
+microcents ($5.10), and
+it is what teeVM debits before the guest. A compile-time assertion checks that
+this fits in an `i64`. If a build's reservation would not, `run` returns `BillingFailed` and does
+not charge or start the guest. If the counted price is above the reservation, nothing is credited
+back; the caller keeps the reservation rather than being charged again.
 
 **When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
 `public_keys` makes that one call for the whole list. Naming several schemes costs the same
 $0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
-teeVM makes that call only after it has read a balance above zero. A run makes it only after a
-second read of at least $5 (`MIN_RUN_BALANCE`, 500,000,000 microcents), and only after the guest.
-The ledger applies the amount it is given, even when the balance is already below zero. A pointless
-claim may also debit a balance that is zero or already negative. It does not use `charge`.
+teeVM does not read the balance before that call. The ledger takes that amount
+only when the balance after it is zero or above. A result below zero is `InvalidArgument` (`the
+balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
+balance that is zero or already negative. It does not use `charge`.
 
-A run's price is known only after the guest ran. teeVM reads the balance again immediately before
-the guest and refuses when it is under $5. Nothing is charged. After the guest, teeVM calls
-`charge` once for the fuel burned. Two paid calls from the same caller may overlap. Each call that
-read a high enough balance is charged in full, so a later debit can drive the balance further
-negative, including below $5.
+A run does not read the balance. `charge` is the only gate, and teeVM calls it before loading the
+module. The guest runs only if that call succeeds, including when the balance after it is zero. A
+result below zero leaves the balance unchanged, the module is not loaded, and teeVM returns
+`BillingFailed` with the ledger's reason. After the guest returns it calls `credit_unused` for the unused
+part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
+including one that lands on exactly zero. A later call whose price would go negative is refused.
+A guest that returns is then credited down to the instructions it actually had.
 
-A paid call reads `balance_of` once before it starts. The read does not charge. `deploy`,
-`prepare`, and `public_keys` continue only when that balance is above zero. A run continues only at
-$5 or above. Zero and a balance below zero both return `BalanceBelowZero` and do no work. A positive
-balance under $5 returns `BalanceBelowRunMinimum` for a run and does no work. teeVM does not ask the
-ledger to charge those calls. A charge that does happen takes the whole price, so overlapping calls
-that each passed their check can each add their price to the debt. A later call that reads a balance
-of zero or below is refused until new credits cover the debt, and a run that reads under $5 is
-refused too. The rule for starting a call is the same for granted and bought credits. A purchase is
-at least $10. Overlapping runs that each see at least $5 are each charged in full.
+None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
+balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
+does not fit is refused and writes nothing. A balance of zero or below is that refusal, not a
+separate check. A later call is refused the same way until new credits cover its price. The rule
+is the same for granted and bought credits. A purchase is at least $10. Overlapping runs are each
+charged the reservation when each one still fits.
 
-**Who can read a balance.** A run's charge follows the fuel its guest burned, and a guest that
-branches or loops on its private input burns fuel that depends on it. A public balance would let
-anyone who watched an account learn that. So `balance_of` answers only the account itself, a
-controller of the ledger, and teeVM; anyone else gets `Unauthorized`, even for an account that does
-not exist. The caller who pays for a run still sees its charge, so a guest that must hide
-input-dependent work from that caller has to burn the same fuel whatever the input.
+**Who can read a balance.** A run's charge follows the instructions the call had executed when the
+guest returned, and a guest that branches or loops on its private input uses a count that depends
+on it. A public balance would let anyone who watched an account learn that. So `balance_of` answers
+only the account itself, a controller of the ledger, and teeVM; anyone else gets `Unauthorized`,
+even for an account that does not exist. The caller who pays for a run still sees its charge, so a
+guest that must hide input-dependent work from that caller has to execute the same instructions
+whatever the input.
 
 teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, no account, balance not above zero, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored |
+| `deploy` | anonymous caller, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, balance not above zero, balance under $5, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, no account, a module that no longer compiles | the guest run, debited after it, and one signature per requested scheme |
+| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
 
-A charge is never refunded. A guest that traps, exits non-zero, runs out of fuel, prints too much,
-or does not match the public input is charged for the fuel it burned. A vetKD failure while
-`deploy` derives keys also stays charged. It is the one failure after the charge that the caller
-does not cause.
+The reservation is credited down only when the guest returns and the counter can be read. A Wasm
+trap, a non-zero exit, output that does not fit, or a public input that does not match is charged
+for the instructions used. If the message hits the instruction limit, traps, or panics during the
+guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
+also stands, and the run still returns its result. A debit is committed on the ledger as soon as
+that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `deploy` derives
+keys also stays charged. It is the one failure after that charge that the caller does not cause.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
-every message it receives. A caller without credits can make teeVM pay for those, and for a run's
-balance check, but for no key derivation and no guest.
+every message it receives. A caller without credits can make teeVM pay for those, but for no key
+derivation and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
-`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge`, and `balance_of` for any account, only
-from the canister in `PUBLIC_CANISTER_ID:teevm`. Environment variables are canister settings, so
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` and `credit_unused`, and `balance_of` for any
+account, only from the canister in `PUBLIC_CANISTER_ID:teevm`. `credit_unused` adds to an account that
+already exists. Environment variables are canister settings, so
 only controllers can change them. If either one is missing or wrong, paid calls fail with
 `BillingFailed` and are not charged.
 
 **When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
 always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
-the same call. A run's guest has already run when teeVM debits it. If that debit fails, teeVM returns
-`BillingFailed` instead of the output and signatures, so a run that was not charged returns nothing.
+the same call. A run debits the reservation before the guest. If that debit fails, the guest does
+not start and teeVM returns `BillingFailed`. A credit that fails after the guest leaves the
+reservation charged and still returns the result.
 
 ## Buying credits
 
@@ -377,7 +367,25 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
 applies only when a canister is created. The script refuses `--mode reinstall`.
 
-Upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
+Stop teeVM and wait until it is stopped before upgrading the ledger. The teeVM already on mainnet
+charges after the guest returns. This ledger's `charge` rejects a debit that would leave the
+balance below zero and writes nothing. An in-flight run can finish its guest and then have that
+debit refused: the caller receives `BillingFailed` instead of the result, and teeVM is not paid.
+While the canister is `stopping`, those runs still finish and still charge the old ledger. `stopped`
+means no run is in flight. Only then upgrade the ledger, then teeVM. A live teeVM must not call
+the new debit until the build that charges before the guest is the one running.
+
+```bash
+icp canister stop -e production teevm
+./scripts/deploy.sh ledger
+./scripts/deploy.sh teevm
+```
+
+teeVM debits a run's reservation with `charge` and does not probe for `credit_unused`. Upgrading teeVM
+alone leaves the older ledger, whose `charge` still applies below zero and which has no `credit_unused`,
+so the whole reservation stays. Start teeVM after its upgrade if that upgrade left it stopped.
+
+After teeVM is stopped and no run is in flight, upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
 
 ```bash
 ./scripts/deploy.sh ledger
@@ -420,12 +428,12 @@ already exists.
 the fee itself would overflow `i64`. That balance is already within one fee of `i64::MIN`.
 
 The fee is a flat `POINTLESS_CLAIM_FEE` per call. There is no one-charge limit. A balance of zero
-or below still pays, and goes further negative, once the account exists. teeVM asks for a one-step
-`charge` only after it has read a balance above zero, and for a run only after it has read at least
-$5. The ledger applies the charge it is given even when the balance is already below zero.
+or below still pays the fee, and goes further negative, once the account exists. teeVM asks for a
+one-step `charge` without reading the balance first. That `charge` is refused when the
+balance after it would be below zero, and the balance is unchanged. A run uses the same `charge`.
 
-Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. After a run has
-been charged, a claim fee may drive the balance negative.
+Memory 4 is unused. An upgrade does not read it. 8719e40 did not use it either. A claim fee may
+drive the balance negative. A later `charge` does not.
 
 If any named transaction is credited, the call is not pointless, including when other hashes in the
 same call add nothing. The fee is not kept, and it is not subtracted from `Purchase.credited` or
@@ -459,7 +467,8 @@ exactly `Purchase.credited`.
 The fee is not its own stable record. It is a debit of the existing `i64` balance. Memory 0 stays
 the balance map, memory 1 the payment config, and memory 2 the credited deposits, the same layout
 as `8719e40`. An empty payment config and existing accounts decode unchanged. Upgrading
-`thdmq-qqaaa-aaaay-aae4a-cai` with `./scripts/deploy.sh ledger` is that upgrade. It is not a
+`thdmq-qqaaa-aaaay-aae4a-cai` with `./scripts/deploy.sh ledger` is that upgrade, and only after
+teeVM is stopped and no run is in flight. It is not a
 reinstall, and the subnet pin is unchanged.
 
 **Withdrawing.** Only a controller of the ledger can call `withdraw`. It names a principal whose
@@ -529,9 +538,9 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
-  40 billion instruction limit bounds guest work, which is why fuel exists. `run` runs the guest in
-  the response callback of its balance check, which has its own 40 billion limit, and signs in the
-  callback of its debit.
+  40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
+  `run` charges the reservation and runs the guest in that call's callback, then signs after
+  crediting back the unused part. Each of those message executions has its own 40 billion limit.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken
   at $1.00, and the Ethereum RPC endpoint is trusted. `payment_config` returns its URL, which may
@@ -544,21 +553,25 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
 `./scripts/test.sh` builds both canisters and the example guest, then runs all tests.
 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
-  Wasmi, clocks frozen at 0, the fuel a run burns, output limits, run prices rounded up to a whole
+  Wasmi, clocks frozen at 0, output limits, run prices rounded up to a whole
   microcent, HPKE and at-rest encryption, and golden values
   for key derivation and signatures.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
   tests cover refusing anonymous callers and callers without an account, grants only by a ledger
-  controller, the exact price of each method, with runs charged for the fuel they burned and for all
-  300 million when the guest runs out, one charge taking the balance below zero and the next call
-  being refused, overlapping prepares that each read a positive balance and are all charged,
-  overlapping paid calls from one caller that are all charged, two overlapping runs from $5 that
-  are both charged below zero, a one-microcent balance that does not start a run, a run that needs
-  $5 before the guest, a zero balance that does not start a call, free failures before the charge,
+  controller, the exact price of each method, with a finished run charged for the instructions it
+  had used and a guest that hits the instruction limit keeping the reservation, a prepare that
+  would go negative and is not charged, overlapping prepares that stop once another charge would
+  go negative,
+  overlapping paid calls from one caller that are all charged when each reservation fits,
+  a one-microcent balance whose run reservation is refused, a balance under the reservation that
+  does not load the module, a reservation one microcent short that
+  does not start the guest, a reservation that lands on zero and is kept when the guest hits the
+  instruction limit, a zero balance that does not start a call, free failures before the charge,
   an invalid module charged the deploy fee once and not stored, charged guest failures after the
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
-  calls that do nothing when the ledger cannot charge, and a run whose debit fails returning no
+  calls that do nothing when the ledger cannot charge, an older ledger that keeps the whole
+  reservation because it cannot credit it back, and a run whose debit fails returning no
   result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
   module in the requested order, for a missing module, an empty list rejected before any key is
   read and not charged, a repeated scheme rejected before any key is read and not charged, an
@@ -569,11 +582,10 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   scheme rejected before the guest starts, mismatch and decryption failures,
   per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
   keys, and encryption keys.
-  `call_indirect` and 1-byte `memory.copy` loops, the costliest per unit of fuel, must run out of
-  fuel before the instruction limit. Those tests print about how many instructions the run used. An
-  upgrade from the previous canister fills a module that stored no signing keys, and one that stored
+  A guest that never returns is rejected at the instruction limit, and the reservation stays
+  charged. An upgrade from the previous canister fills a module that stored no signing keys, and one that stored
   only some, without replacing the keys it already had.
-- **Ledger tests** cover a charge that is applied again when the balance is already below zero,
+- **Ledger tests** cover a charge that stops at zero and refuses to go below,
   overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and
   negative balances pay again, an anonymous caller is not recorded, and a fee that would overflow
@@ -583,8 +595,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   reads both back. With payments still unset, a claim returns `NotAccepted` and does not debit.
   With payments configured, a caller with no account gets `NoAccount` before any outcall, including
   for a well-formed hash, and no account is created. An empty claim from a zero balance and from a
-  negative balance each cost the fee. A `charge` is applied again when the balance is already below
-  zero. An upgrade keeps the balance, and a claim proceeds. Unit tests also pin deposit addresses to
+  negative balance each cost the fee. A `charge` on that negative balance is refused and writes
+  nothing. An upgrade keeps the balance, and a claim proceeds. Unit tests also pin deposit addresses to
   EIP-55 vectors, the 100-microcent stablecoin unit, the outcall transforms, RLP to the
   specification's examples, and a signed EIP-1559 withdrawal transaction to the bytes anvil produces
   for the same key. A purchase test checks that anonymous and other non-controller
@@ -605,7 +617,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   that call's fee is returned and the credit is not reduced by it. It checks that a repeated claim
   of those transfers costs the fee, that the unfinalized one is
   credited once finalized, that the other caller can claim its own deposit, that a claim names at
-  most 20 transactions, and that a charge is applied again after bought credits are below zero. A test with a
+  most 20 transactions, and that a charge of the remaining balance lands on zero while one more
+  microcent is refused. A test with a
   contract that sends USDC twice in one transaction checks that both transfers are credited, and
   neither twice. The balance is already minus the fee while the first HTTPS outcall waits, and the
   final balance is the full credit. A later claim of the same transaction keeps the fee. A claim

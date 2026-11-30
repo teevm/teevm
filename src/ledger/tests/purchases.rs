@@ -617,7 +617,6 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         "a claim names at most 20 transactions"
     );
 
-    // A charge is applied in full, including again after the balance is below zero.
     let charge = |amount: u64| -> BalanceResult {
         ledger.call(
             ledger.teevm,
@@ -629,10 +628,11 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         )
     };
     let alice_before_charge = alice_after_repeat + 20 * DOLLAR as i64 - fee();
+    assert!(alice_before_charge > 0);
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_before_charge)));
-    let after_charge = alice_before_charge - 31 * DOLLAR as i64;
-    assert_eq!(charge(31 * DOLLAR), Ok(Int::from(after_charge)));
-    assert_eq!(charge(1), Ok(Int::from(after_charge - 1)));
+    assert_eq!(charge(alice_before_charge as u64), Ok(Int::from(0)));
+    assert!(matches!(charge(1), Err(Error::InvalidArgument(_))));
+    assert_eq!(ledger.credits(alice), Some(Int::from(0)));
 }
 
 #[test]

@@ -2,13 +2,8 @@
 
 mod wasi;
 
-use wasmi::{CompilationMode, Config, Engine, Error, ExternType, Module, Store, StoreLimitsBuilder, TrapCode};
+use wasmi::{CompilationMode, Config, Engine, ExternType, Module, Store, StoreLimitsBuilder};
 
-/// The most Wasmi fuel one run may have. Ordinary guest code costs 15-27 IC instructions per unit of
-/// fuel, but a `call_indirect` loop costs about 111. At that worst case this is 33 billion
-/// instructions, which leaves about 15% of the 40 billion instruction limit of the message that runs
-/// the guest. Every run gets all of it.
-pub const GUEST_FUEL: u64 = 300_000_000;
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
@@ -18,7 +13,6 @@ pub const STDOUT_LIMIT: usize = 1024 * 1024;
 pub enum GuestError {
     Exit(i32),
     Trap(String),
-    OutOfFuel,
     OutputTooLarge,
 }
 
@@ -29,18 +23,22 @@ pub struct GuestInput {
     pub random_seed: [u8; 32],
 }
 
-/// A guest that started: its stdout or how it failed, and the fuel it burned.
+/// A guest that started: its stdout, or how it failed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Ran {
     pub stdout: Result<Vec<u8>, GuestError>,
-    /// At most [`GUEST_FUEL`], and all of it when the guest ran out.
-    pub fuel_used: u64,
+}
+
+/// A module that loaded and passed the WASI command checks. It has not been instantiated.
+struct Compiled {
+    engine: Engine,
+    module: Module,
 }
 
 fn engine() -> Engine {
     let mut config = Config::default();
     config
-        .consume_fuel(true)
+        .consume_fuel(false)
         .compilation_mode(CompilationMode::LazyTranslation)
         .wasm_multi_memory(false)
         .wasm_custom_page_sizes(false);
@@ -49,8 +47,15 @@ fn engine() -> Engine {
 
 /// Accepts only valid WASI preview 1 command modules that the runtime can link.
 pub fn validate(wasm: &[u8]) -> Result<(), String> {
-    let module = Module::new(&engine(), wasm).map_err(|e| format!("invalid Wasm: {e}"))?;
-    check_wasi_command(&module)
+    load(wasm).map(drop)
+}
+
+/// Loads `wasm` and checks that it is a WASI command. Does not instantiate it or call `_start`.
+fn load(wasm: &[u8]) -> Result<Compiled, String> {
+    let engine = engine();
+    let module = Module::new(&engine, wasm).map_err(|e| format!("invalid Wasm: {e}"))?;
+    check_wasi_command(&module)?;
+    Ok(Compiled { engine, module })
 }
 
 fn check_wasi_command(module: &Module) -> Result<(), String> {
@@ -78,30 +83,32 @@ fn check_wasi_command(module: &Module) -> Result<(), String> {
     }
 }
 
-/// Runs the module's `_start` with [`GUEST_FUEL`]. Fails, before the guest starts, only if the
-/// module does not compile or is not a WASI command.
-pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
-    let engine = engine();
-    let module = Module::new(&engine, wasm).map_err(|e| e.to_string())?;
-    check_wasi_command(&module)?;
-
+/// Instantiates `compiled` and calls `_start`.
+///
+/// `Err` means the module never started: it did not link, or it has no `_start` to call. An exit
+/// or a trap from the Wasm start function or from `_start` is [`Ran`], because that code ran.
+/// `proc_exit(0)` is success.
+fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(GUEST_MEMORY_LIMIT)
         .instances(1)
         .memories(1)
         .build();
     let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
-    let mut store = Store::new(&engine, ctx);
+    let mut store = Store::new(&compiled.engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
-    store.set_fuel(GUEST_FUEL).expect("fuel metering is enabled");
 
-    let linker = wasi::linker(&engine).expect("WASI functions are defined once");
-    let result = linker
-        .instantiate_and_start(&mut store, &module)
-        .and_then(|instance| instance.get_typed_func::<(), ()>(&store, "_start"))
-        .and_then(|start| start.call(&mut store, ()));
+    let linker = wasi::linker(&compiled.engine).expect("WASI functions are defined once");
+    let result = match linker.instantiate_and_start(&mut store, &compiled.module) {
+        // `proc_exit` and traps from the Wasm start function are the guest returning.
+        Err(error) if guest_returned(&error) || store.data().stdout_overflow => Err(error),
+        Err(error) => return Err(error.to_string()),
+        Ok(instance) => match instance.get_typed_func::<(), ()>(&store, "_start") {
+            Err(error) => return Err(error.to_string()),
+            Ok(start) => start.call(&mut store, ()),
+        },
+    };
 
-    let fuel_left = store.get_fuel().expect("fuel metering is enabled");
     let ctx = store.into_data();
     let stdout = match result {
         Ok(()) => Ok(ctx.stdout),
@@ -109,23 +116,21 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
         Err(error) => match error.i32_exit_status() {
             Some(0) => Ok(ctx.stdout),
             Some(code) => Err(GuestError::Exit(code)),
-            None => Err(trap(error)),
+            None => Err(GuestError::Trap(error.to_string())),
         },
     };
-    // Wasmi stops before an instruction it cannot pay for, which can leave a little fuel unspent.
-    let fuel_used = if stdout == Err(GuestError::OutOfFuel) {
-        GUEST_FUEL
-    } else {
-        GUEST_FUEL - fuel_left
-    };
-    Ok(Ran { stdout, fuel_used })
+    Ok(Ran { stdout })
 }
 
-fn trap(error: Error) -> GuestError {
-    match error.as_trap_code() {
-        Some(TrapCode::OutOfFuel) => GuestError::OutOfFuel,
-        _ => GuestError::Trap(error.to_string()),
-    }
+/// An exit status or a trap means guest code ran and came back. A link failure does not.
+fn guest_returned(error: &wasmi::Error) -> bool {
+    error.i32_exit_status().is_some() || error.as_trap_code().is_some()
+}
+
+/// Loads `wasm` and runs its `_start`. Fails, before the guest starts, only if the module does not
+/// compile, is not a WASI command, or cannot be instantiated.
+pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
+    execute(&load(wasm)?, input)
 }
 
 #[cfg(test)]
@@ -360,22 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn runaway_guest_runs_out_of_fuel_and_burns_all_of_it() {
-        let wasm =
-            wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#)
-                .unwrap();
-        assert_eq!(
-            run(&wasm, input(b"", None)),
-            Ok(Ran {
-                stdout: Err(GuestError::OutOfFuel),
-                fuel_used: GUEST_FUEL
-            })
-        );
-    }
-
-    #[test]
-    fn a_run_reports_the_fuel_it_burned() {
-        // Counts down from two million: at least one unit of fuel per iteration, and well under 25.
+    fn the_same_inputs_finish_the_same_way() {
         let countdown = wat::parse_str(
             r#"(module (memory (export "memory") 1)
                 (func (export "_start") (local $n i32)
@@ -385,16 +375,53 @@ mod tests {
         .unwrap();
         let ran = run(&countdown, input(b"", None)).unwrap();
         assert_eq!(ran.stdout, Ok(vec![]));
-        assert!((2_000_000..50_000_000).contains(&ran.fuel_used), "{}", ran.fuel_used);
-        assert_eq!(
-            run(&countdown, input(b"", None)).unwrap(),
-            ran,
-            "the same run burns the same fuel"
-        );
+        assert_eq!(run(&countdown, input(b"", None)).unwrap().stdout, ran.stdout);
+    }
 
-        let failed = run(&cat(3), input(b"x", None)).unwrap();
-        assert_eq!(failed.stdout, Err(GuestError::Exit(3)));
-        assert!((1..1_000_000).contains(&failed.fuel_used), "{}", failed.fuel_used);
+    /// `_start` is the Wasm start function and exits with `proc_exit(0)` after writing one byte.
+    fn exit_from_start(status: i32) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func $_start
+                    (i32.store8 (i32.const 64) (i32.const 65))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 1))
+                    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                    (call $exit (i32.const {status})))
+                (export "_start" (func $_start))
+                (start $_start))"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn proc_exit_zero_from_start_is_success() {
+        let ran = run(&exit_from_start(0), input(b"", None)).unwrap();
+        assert_eq!(ran.stdout, Ok(b"A".to_vec()));
+    }
+
+    #[test]
+    fn proc_exit_nonzero_from_start_is_a_guest_exit() {
+        let ran = run(&exit_from_start(4), input(b"", None)).unwrap();
+        assert_eq!(ran.stdout, Err(GuestError::Exit(4)));
+    }
+
+    #[test]
+    fn a_start_section_trap_is_a_guest_failure() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func $trap unreachable)
+                (start $trap)
+                (func (export "_start")))"#,
+        )
+        .unwrap();
+        assert!(validate(&wasm).is_ok(), "loading does not run the start section");
+        let ran = run(&wasm, input(b"", None)).unwrap();
+        assert!(matches!(ran.stdout, Err(GuestError::Trap(_))));
     }
 
     #[test]
@@ -402,34 +429,6 @@ mod tests {
         assert!(run(b"not wasm", input(b"", None)).is_err());
         let no_start = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
         assert!(run(&no_start, input(b"", None)).unwrap_err().contains("_start"));
-    }
-
-    #[test]
-    fn host_calls_pay_fuel() {
-        let wasm = wat::parse_str(
-            r#"(module
-                (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
-                (memory (export "memory") 2)
-                (func (export "_start") (loop $l (drop (call $random (i32.const 0) (i32.const 65536))) (br $l))))"#,
-        )
-        .unwrap();
-        assert_eq!(stdout(&wasm, input(b"", None)), Err(GuestError::OutOfFuel));
-    }
-
-    #[test]
-    fn argument_copies_pay_fuel() {
-        let wasm = wat::parse_str(
-            r#"(module
-                (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
-                (memory (export "memory") 32)
-                (func (export "_start") (loop $l (drop (call $args_get (i32.const 0) (i32.const 64))) (br $l))))"#,
-        )
-        .unwrap();
-        let large_argument = "00".repeat(500_000);
-        assert_eq!(
-            stdout(&wasm, input(b"", Some(&large_argument))),
-            Err(GuestError::OutOfFuel)
-        );
     }
 
     #[test]

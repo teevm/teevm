@@ -74,31 +74,35 @@ credit is not reduced by the fee. An anonymous caller is refused and not charged
 either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
 `prepare`, and `public_keys` are charged after the request is checked and before the work. A
 `public_keys` call is one charge for the whole list. `run`
-checks your balance before the guest starts and is charged once after it, for the fuel the guest
-burned:
+charges the maximum run price before the guest starts, and after the guest
+returns credits back what that price did not use:
 
 | Method | Price |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus $0.01 per million units of Wasmi fuel the guest burns, at most 300 million |
+| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents ($0.000125 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $5.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
-only a new build can. The $0.25 pointless-claim fee is a constant in the same way. It is not part
-of `prices`, because teeVM does not charge it, and teeVM still requires a balance above zero.
+only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
+numerator and the instruction count is computed in 128 bits, then divided, before that `u64` is
+returned. The ledger still refuses an amount that does not fit in an `i64` when it converts `Nat`. The $0.25 pointless-claim fee is a constant in the same way. It is not part
+of `prices`, because teeVM does not charge it. teeVM does not read the balance before a charge.
 `balance_of` shows your balance to you, the ledger's controllers, and teeVM,
-and to nobody else, because a run's charge reveals how much fuel your guest burned. Two paid
-calls from you may overlap. A call that starts at zero or below is refused and is not charged.
-`deploy`, `prepare`, and `public_keys` ask the ledger to charge only after they read a balance above
-zero. A run starts only when your balance is at least $5 (500,000,000 microcents). Less than that,
-including $4.99, does not start the guest and is not charged. The ledger applies every charge it is
-asked for, even when the balance is already below zero, so a run that started at $5 or above is
-charged in full after the guest, including below $5 and below zero. The ledger's pointless-claim
-fee can also charge a balance that is not positive. A request that fails its checks, such as an
+and to nobody else, because a run's charge reveals how many instructions your call had used. Two paid
+calls from you may overlap. `deploy`, `prepare`, `public_keys`, and `run` ask the ledger to
+`charge` without reading the balance first. The ledger refuses that charge when it would leave the
+balance below zero, and writes nothing. A pointless-claim fee still applies from zero or below.
+A run charges its $5.10 reservation through `charge` before it compiles the module. The ledger accepts
+the debit when the balance after it is zero or above, and then the guest runs, including when that
+balance is zero. It refuses the debit when the result would be negative: nothing is written, the
+module is not loaded, and the run stops.
+If the guest returns, the unused part is credited back. If the call hits the instruction limit or
+traps during the guest, there is no credit. A request that fails its checks, such as an
 input that does not decrypt, is not charged. A module that does not validate is charged the deploy
-fee and is not stored. A guest that fails after it started is charged for the fuel it burned, all
-300 million if it runs out.
+fee and is not stored. A guest that returns and then fails, for example a non-zero exit, is charged
+for the instructions the call had used.
 
 ## What you are trusting
 
@@ -128,7 +132,15 @@ That creates teeVM and the ledger on the public confidential subnet when they ar
 The ones already deployed are `tacke-5iaaa-aaaay-aae4q-cai` (teeVM) and `thdmq-qqaaa-aaaay-aae4a-cai`
 (ledger), both on that subnet, in
 [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/production.ids.json). With those IDs,
-`./scripts/deploy.sh` upgrades them and keeps stable memory. `--subnet` applies when a canister is
+`./scripts/deploy.sh` upgrades them and keeps stable memory. Stop teeVM and wait until it is
+stopped, so no run is in flight, then upgrade the ledger, then teeVM
+(`icp canister stop -e production teevm`, then `./scripts/deploy.sh ledger`, then
+`./scripts/deploy.sh teevm`). The teeVM on mainnet charges after the guest. This ledger's `charge`
+rejects a negative balance, so a live old teeVM can finish a run and then have the debit refused:
+the caller gets `BillingFailed` instead of the result, and teeVM is unpaid. A live teeVM must not
+call that debit until the upgrade that charges before the guest. A run does not check that
+`credit_unused` exists first. Upgrading teeVM alone leaves the older ledger, whose `charge` still applies
+below zero and cannot credit the unused part back, so the whole reservation stays. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an
