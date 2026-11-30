@@ -49,13 +49,13 @@ pub async fn charge(account: Principal, amount: u128) -> Result<(), Error> {
     call_ledger("charge", request).await.map(drop)
 }
 
-/// Adds `amount` microcents to `account`. The ledger does not learn why.
-pub async fn credit(account: Principal, amount: u128) -> Result<(), Error> {
+/// Returns `amount` microcents of an unused run reservation to `account`. The ledger does not learn why.
+pub async fn credit_unused(account: Principal, amount: u128) -> Result<(), Error> {
     let request = CreditRequest {
         account,
         amount: Nat::from(amount),
     };
-    call_ledger("credit", request).await.map(drop)
+    call_ledger("credit_unused", request).await.map(drop)
 }
 
 /// Calls a ledger method that answers with a balance.

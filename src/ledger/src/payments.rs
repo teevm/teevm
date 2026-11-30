@@ -106,7 +106,7 @@ fn settle_deposits(
     let balance = if refund_claim_fee {
         crate::credit_and_refund_claim_fee(account, amount)?
     } else {
-        crate::credit_account(account, amount)?
+        crate::credit(account, amount)?
     };
     CREDITED_DEPOSITS.with_borrow_mut(|stored| {
         for deposit in deposits {
@@ -305,7 +305,7 @@ mod tests {
         let key = deposit_key(&[4; 32], 0);
         let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
-        crate::credit_account(account, fee).unwrap();
+        crate::credit(account, fee).unwrap();
         crate::charge_pointless_claim(account).unwrap();
         crate::charge_pointless_claim(account).unwrap();
 

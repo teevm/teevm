@@ -69,12 +69,12 @@ impl Ledger {
             .0
     }
 
-    fn credit(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
+    fn credit_unused(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
         let request = teevm_ledger_api::CreditRequest {
             account,
             amount: Nat::from(amount),
         };
-        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "credit", (request,))
+        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "credit_unused", (request,))
             .unwrap()
             .0
     }
@@ -184,24 +184,27 @@ fn only_the_teevm_canister_can_charge() {
 }
 
 #[test]
-fn only_the_teevm_canister_can_credit_an_existing_account() {
+fn only_the_teevm_canister_can_credit_unused() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
 
-    assert!(unauthorized(ledger.credit(alice, alice, 1)));
-    assert!(unauthorized(ledger.credit(ledger.controller, alice, 1)));
-    assert_eq!(ledger.credit(teevm, alice, 1), Err(Error::NoAccount));
+    assert!(unauthorized(ledger.credit_unused(alice, alice, 1)));
+    assert!(unauthorized(ledger.credit_unused(ledger.controller, alice, 1)));
+    assert_eq!(ledger.credit_unused(teevm, alice, 1), Err(Error::NoAccount));
     assert_eq!(ledger.balance(alice), None, "crediting does not open an account");
 
     ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
-    assert_eq!(ledger.credit(teevm, alice, 5), Ok(Int::from(DOLLAR + 5)));
-    assert!(matches!(ledger.credit(teevm, alice, 0), Err(Error::InvalidArgument(_))));
+    assert_eq!(ledger.credit_unused(teevm, alice, 5), Ok(Int::from(DOLLAR + 5)));
+    assert!(matches!(
+        ledger.credit_unused(teevm, alice, 0),
+        Err(Error::InvalidArgument(_))
+    ));
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR + 5)));
 
     let unwired = Ledger::install(None);
     unwired.grant(unwired.controller, alice, DOLLAR).unwrap();
-    assert!(unauthorized(unwired.credit(teevm, alice, 1)));
+    assert!(unauthorized(unwired.credit_unused(teevm, alice, 1)));
     assert_eq!(unwired.balance(alice), Some(Int::from(DOLLAR)));
 }
 

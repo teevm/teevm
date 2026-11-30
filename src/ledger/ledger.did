@@ -96,7 +96,7 @@ service : {
   charge : (ChargeRequest) -> (BalanceResult);
   // Adds the amount to an existing account. The amount must be positive, and the balance after it
   // must fit in an `i64`. Only teeVM may.
-  credit : (CreditRequest) -> (BalanceResult);
+  credit_unused : (CreditRequest) -> (BalanceResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call

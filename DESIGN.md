@@ -135,7 +135,7 @@ per entry, over the same stdout. Each scheme may appear only once.
    returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
    private input with the key pair for (VK, nonce).
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
-   for `credit`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
+   for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
    it is still live. Charge the maximum run price before
    compiling the module. The price is $5.10, the $0.10 base plus the

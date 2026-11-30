@@ -238,7 +238,7 @@ balance that is zero or already negative. It does not use `charge`.
 A run does not read the balance. `charge` is its only gate, and teeVM calls it before loading the
 module. The guest runs only if that call succeeds, including when the balance after it is zero. A
 result below zero leaves the balance unchanged, the module is not loaded, and teeVM returns
-`BillingFailed` with the ledger's reason. After the guest returns it calls `credit` for the unused
+`BillingFailed` with the ledger's reason. After the guest returns it calls `credit_unused` for the unused
 part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
 A guest that returns is then credited down to the instructions it actually had.
@@ -276,7 +276,7 @@ validates is charged that once, not again.
 The reservation is credited down only when the guest returns and the counter can be read. A Wasm
 trap, a non-zero exit, output that does not fit, or a public input that does not match is charged
 for the instructions used. If the message hits the instruction limit, traps, or panics during the
-guest, the credit never runs and the reservation stands. If `credit` itself fails, the reservation
+guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
 also stands, and the run still returns its result. A debit is committed on the ledger as soon as
 that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `deploy` derives
 keys also stays charged. It is the one failure after that charge that the caller does not cause.
@@ -287,8 +287,8 @@ derivation and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
-`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` and `credit`, and `balance_of` for any
-account, only from the canister in `PUBLIC_CANISTER_ID:teevm`. `credit` adds to an account that
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` and `credit_unused`, and `balance_of` for any
+account, only from the canister in `PUBLIC_CANISTER_ID:teevm`. `credit_unused` adds to an account that
 already exists. Environment variables are canister settings, so
 only controllers can change them. If either one is missing or wrong, paid calls fail with
 `BillingFailed` and are not charged.
@@ -382,8 +382,8 @@ icp canister stop -e production teevm
 ./scripts/deploy.sh teevm
 ```
 
-teeVM debits a run's reservation with `charge` and does not probe for `credit`. Upgrading teeVM
-alone leaves the older ledger, whose `charge` still applies below zero and which has no `credit`,
+teeVM debits a run's reservation with `charge` and does not probe for `credit_unused`. Upgrading teeVM
+alone leaves the older ledger, whose `charge` still applies below zero and which has no `credit_unused`,
 so the whole reservation stays. Start teeVM after its upgrade if that upgrade left it stopped.
 
 After teeVM is stopped and no run is in flight, upgrade the already-deployed ledger, then have a controller store the provider URL, key included:

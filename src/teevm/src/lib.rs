@@ -289,7 +289,7 @@ async fn run(request: RunRequest) -> RunResult {
     ic_cdk::println!("run instructions {instructions}");
     let refund = cap.saturating_sub(PRICES.run(instructions));
     if refund > 0
-        && let Err(error) = billing::credit(caller, refund).await
+        && let Err(error) = billing::credit_unused(caller, refund).await
     {
         ic_cdk::println!("teevm: crediting the account failed: {error:?}");
     }
