@@ -123,7 +123,7 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 ```bash
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
 icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
-icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_000_000_000 })"  # $10
+icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_100_000_000 })"  # $11
 ./scripts/deploy.sh               # mainnet: both canisters, production vetKD key, public confidential subnet
 ```
 
