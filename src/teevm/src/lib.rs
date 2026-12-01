@@ -272,14 +272,8 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let public_input = request.public_input;
     let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
-    // `open_input` has already dropped the HPKE private key. Drop the plaintext copy once stdin
-    // has its own bytes; the guest holds those until it returns.
-    let stdin = {
-        let secret = private_input;
-        let stdin = secret.to_vec();
-        drop(secret);
-        stdin
-    };
+    // Keep the plaintext in `Zeroizing` until the charge succeeds. A refused debit then drops
+    // it without leaving a plain copy on the heap. The guest needs its own bytes only after that.
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -287,6 +281,12 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
+    let stdin = {
+        let secret = private_input;
+        let stdin = secret.to_vec();
+        drop(secret);
+        stdin
+    };
     ic_cdk::println!("run loading");
     // A failure here is before `_start` returns, so the counter is not read and the reservation
     // stands. There is no credit, and signing keys stay sealed.
