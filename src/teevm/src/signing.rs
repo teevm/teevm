@@ -105,7 +105,7 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
             let secret = secp256k1_scalar(seed);
             let key = ecdsa::SigningKey::from(secret);
             SigningKeyPair {
-                public_key: key.verifying_key().to_encoded_point(true).as_bytes().to_vec(),
+                public_key: key.verifying_key().to_sec1_point(true).as_bytes().to_vec(),
                 secret_key: Zeroizing::new(secret.to_bytes().to_vec()),
             }
         }
@@ -172,10 +172,10 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
         SignatureScheme::Ecdsa_Secp256k1 => {
             let key = ecdsa::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
             let signature: ecdsa::Signature = key.sign(message);
-            Ok(signature.normalize_s().unwrap_or(signature).to_bytes().to_vec())
+            Ok(signature.normalize_s().to_bytes().to_vec())
         }
         SignatureScheme::Schnorr_Secp256k1 => {
-            let key = schnorr::SigningKey::from_bytes(secret_key).map_err(|_| invalid())?;
+            let key = schnorr::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
             let signature = key.sign_raw(message, &BIP340_AUX_RAND).map_err(|e| e.to_string())?;
             Ok(signature.to_bytes().to_vec())
         }
@@ -224,7 +224,7 @@ pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signat
         }
         SignatureScheme::Schnorr_Secp256k1 => {
             let (Ok(key), Ok(signature)) = (
-                schnorr::VerifyingKey::from_bytes(public_key),
+                schnorr::VerifyingKey::from_slice(public_key),
                 schnorr::Signature::try_from(signature),
             ) else {
                 return false;

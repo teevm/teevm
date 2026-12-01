@@ -8,7 +8,7 @@ use candid::{Nat, Principal};
 use ic_cdk_management_canister::{
     HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, TransformContext, transform_context_from_query,
 };
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::sec1::ToSec1Point;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
@@ -116,7 +116,7 @@ fn parse_quantity(text: &str) -> Result<u128, Error> {
 pub fn address_from_public_key(public_key: &[u8]) -> Result<[u8; 20], Error> {
     let key = k256::PublicKey::from_sec1_bytes(public_key)
         .map_err(|_| Error::PaymentFailed("the deposit key is not a secp256k1 point".to_string()))?;
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     let hash = Keccak256::digest(&point.as_bytes()[1..]);
     Ok(hash[12..].try_into().expect("the last 20 bytes of a 32-byte hash"))
 }

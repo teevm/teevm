@@ -43,7 +43,7 @@ impl Eip1559Transaction {
     pub fn signed(&self, signature: &[u8], public_key: &[u8]) -> Result<Vec<u8>, String> {
         let signature = Signature::from_slice(signature).map_err(|error| format!("bad signature: {error}"))?;
         // Ethereum accepts only the low-s form, whose parity is the other one.
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|error| format!("bad public key: {error}"))?;
         let hash = self.signing_hash();
         let parity = (0..=1)
@@ -145,7 +145,7 @@ mod tests {
             &hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80").unwrap(),
         )
         .unwrap();
-        let public_key = key.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+        let public_key = key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
         let mut to = [0; 20];
         to[18..].copy_from_slice(&[0xde, 0xad]);
         let token = crate::ethereum::parse_address("0x1000000000000000000000000000000000000001").unwrap();
@@ -177,7 +177,7 @@ mod tests {
         let other_key = SigningKey::from_slice(&[7; 32])
             .unwrap()
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .to_vec();
         assert!(transaction.signed(&signature.to_bytes(), &other_key).is_err());

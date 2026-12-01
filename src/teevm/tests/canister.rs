@@ -11,7 +11,7 @@ use pocket_ic::{
     CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
     query_candid_as, update_candid, update_candid_as,
 };
-use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
@@ -470,7 +470,7 @@ fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], caller: &Princip
 fn seal_legacy(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(encryption_key).unwrap();
     let info = [b"teevm/v0/private-input".as_slice(), vk, nonce].concat();
-    let (encapped, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
+    let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
         &OpModeS::Base,
         &public_key,
         &info,

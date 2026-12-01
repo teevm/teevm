@@ -58,8 +58,8 @@ impl DecryptionKey {
 
     /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
     ///
-    /// The HPKE private key is derived, used, and dropped here. With `x25519-dalek`'s `zeroize`
-    /// feature enabled, that drop zeroes the static secret.
+    /// The HPKE private key is derived, used, and dropped here. `hpke` enables `x25519-dalek`'s
+    /// `zeroize` feature, so that drop zeroes the static secret.
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (private_key, _) = self.input_keypair(vk, nonce);
         let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
@@ -120,13 +120,13 @@ impl DecryptionKey {
 
 fn path_nonce(path: &str) -> Nonce {
     let digest = Sha256::digest(path.as_bytes());
-    *Nonce::from_slice(&digest[..12])
+    Nonce::try_from(&digest[..12]).expect("SHA-256 is longer than an AES-GCM-SIV nonce")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+    use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     fn key(byte: u8) -> DecryptionKey {
         DecryptionKey::from_bytes([byte; 32])
