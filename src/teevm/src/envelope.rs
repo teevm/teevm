@@ -5,11 +5,8 @@
 //! VK and the nonce, so a ciphertext only opens in a `run` for the same pair.
 
 use hpke::{
-    Deserializable, OpModeR, OpModeS, Serializable,
-    aead::ChaCha20Poly1305,
-    kdf::HkdfSha256,
-    kem::X25519HkdfSha256,
-    rand_core::{CryptoRng, RngCore},
+    Deserializable, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256,
+    rand_core::CryptoRng,
 };
 use zeroize::Zeroizing;
 
@@ -33,7 +30,7 @@ pub fn encode_public_key(key: &PublicKey) -> Vec<u8> {
 
 /// Client side: seals `plaintext` to the `encryption_key` that `prepare` returned for
 /// (`vk`, `nonce`).
-pub fn seal<R: CryptoRng + RngCore>(
+pub fn seal<R: CryptoRng>(
     encryption_key: &[u8],
     vk: &Vk,
     nonce: &[u8; 32],
@@ -41,7 +38,7 @@ pub fn seal<R: CryptoRng + RngCore>(
     rng: &mut R,
 ) -> Result<Vec<u8>, hpke::HpkeError> {
     let public_key = PublicKey::from_bytes(encryption_key)?;
-    let (encapped, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem, R>(
+    let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, Kem>(
         &OpModeS::Base,
         &public_key,
         &info(vk, nonce),
