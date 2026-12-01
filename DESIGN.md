@@ -136,7 +136,7 @@ per entry, over the same stdout. Each scheme may appear only once.
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
    it is still live. Charge the maximum run price before
-   compiling the module. The price is $5.10, the $0.10 base plus the
+   compiling the module. The price is $10.10, the $0.10 base plus the
    instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
    show after the guest. There is no separate balance check and no separate $5 minimum. The charge
    is `charge`: the ledger

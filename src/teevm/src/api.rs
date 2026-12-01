@@ -140,8 +140,8 @@ pub struct Prices {
     pub prepare: u64,
     pub public_key: u64,
     pub run_base: u64,
-    /// Numerator of the instruction price, in microcents. 12,500 per million instructions is
-    /// $0.000125 per megacycle. The term is `ceil(instructions * numerator / denominator)`.
+    /// Numerator of the instruction price, in microcents. The term is
+    /// `ceil(instructions * numerator / denominator)`.
     pub run_instruction_numerator: u64,
     /// Denominator of the instruction price. 1,000,000 instructions is one megacycle.
     pub run_instruction_denominator: u64,
@@ -154,13 +154,12 @@ pub const PRICES: Prices = Prices {
     prepare: CENT,
     public_key: CENT,
     run_base: 10 * CENT,
-    run_instruction_numerator: 12_500,
+    run_instruction_numerator: 25_000,
     run_instruction_denominator: 1_000_000,
 };
 
 const _: () = assert!(PRICES.run_instruction_denominator > 0);
-/// $0.10 plus exactly $5.00 for 40 billion instructions.
-const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == 510_000_000);
+const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == PRICES.run_base + 10 * DOLLAR);
 
 impl Prices {
     pub const fn deploy(&self, wasm_len: usize) -> u64 {
@@ -240,7 +239,7 @@ mod tests {
                 prepare: 1_000_000,
                 public_key: 1_000_000,
                 run_base: 10_000_000,
-                run_instruction_numerator: 12_500,
+                run_instruction_numerator: 25_000,
                 run_instruction_denominator: 1_000_000,
             }
         );
@@ -260,14 +259,14 @@ mod tests {
         assert_eq!(prices.public_key, cents(1));
         assert_eq!(prices.run(0), cents(10), "the base stands with no instructions");
         assert_eq!(prices.run(1), cents(10) + 1, "a fraction of a microcent rounds up");
-        assert_eq!(prices.run(80), cents(10) + 1, "80 instructions are one microcent");
-        assert_eq!(prices.run(81), cents(10) + 2);
+        assert_eq!(prices.run(40), cents(10) + 1, "40 instructions are one microcent");
+        assert_eq!(prices.run(41), cents(10) + 2);
         assert_eq!(
             prices.run(1_000_000),
-            cents(10) + 12_500,
-            "$0.000125 per million instructions"
+            cents(10) + 25_000,
+            "$0.000250 per million instructions"
         );
-        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(510_000_000));
+        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(1_010_000_000));
     }
 
     #[test]

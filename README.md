@@ -82,7 +82,7 @@ returns credits back what that price did not use:
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents ($0.000125 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $5.10, and the rest is credited back |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
@@ -94,7 +94,7 @@ and to nobody else, because a run's charge reveals how many instructions your ca
 calls from you may overlap. `deploy`, `prepare`, `public_keys`, and `run` ask the ledger to
 `charge` without reading the balance first. The ledger refuses that charge when it would leave the
 balance below zero, and writes nothing. A pointless-claim fee still applies from zero or below.
-A run charges its $5.10 reservation through `charge` before it compiles the module. The ledger accepts
+A run charges its $10.10 reservation through `charge` before it compiles the module. The ledger accepts
 the debit when the balance after it is zero or above, and then the guest runs, including when that
 balance is zero. It refuses the debit when the result would be negative: nothing is written, the
 module is not loaded, and the run stops.
@@ -123,7 +123,7 @@ You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) an
 ```bash
 ./scripts/test.sh                 # unit tests and end-to-end tests on PocketIC with real vetKD
 icp network start -d && icp deploy  # local deployment of teeVM and its ledger, with the test vetKD key
-icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_000_000_000 })"  # $10
+icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_100_000_000 })"  # $11
 ./scripts/deploy.sh               # mainnet: both canisters, production vetKD key, public confidential subnet
 ```
 

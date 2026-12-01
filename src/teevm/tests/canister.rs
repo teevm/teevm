@@ -1433,7 +1433,11 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
 fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     let teevm = TeeVm::install();
     let alice = principal(0x64);
-    teevm.grant(alice, 10 * DOLLAR).unwrap();
+    let junk = b"not wasm";
+    let junk_fee = 70 * CENT + junk.len() as u64 * 100;
+    teevm
+        .grant(alice, u64::try_from(3 * run_cap()).unwrap() + 2 * junk_fee)
+        .unwrap();
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let countdown = deployed_vk(&teevm, &wat::parse_str(COUNTDOWN).unwrap());
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
@@ -1489,8 +1493,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         "requests refused before the charge are free"
     );
 
-    let junk = b"not wasm";
-    let junk_price = cents(70) + junk.len() as i128 * 100;
+    let junk_price = i128::from(junk_fee);
     assert!(matches!(teevm.deploy_as(alice, junk), Err(Error::InvalidModule(_))));
     assert_eq!(
         teevm.credits(alice),
@@ -1696,7 +1699,7 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     assert_ne!(
         paid,
         cents(10) + i128::try_from(count).unwrap(),
-        "instructions are priced at 12,500 microcents per million, not one each"
+        "instructions are priced at 25,000 microcents per million, not one each"
     );
     assert!(price < run_cap());
 }

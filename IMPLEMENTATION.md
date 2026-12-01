@@ -171,8 +171,8 @@ that loads and runs the guest starts when that reply arrives, and the counter ha
 does not include earlier awaits, and it does not include signing. Loading the module is in that
 execution, so compilation is in the count.
 
-The instruction term is $0.000125 per megacycle: 12,500 microcents per 1,000,000 instructions,
-`ceil(instructions × 12,500 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
+The instruction term is $0.000250 per megacycle: 25,000 microcents per 1,000,000 instructions,
+`ceil(instructions × 25,000 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
 count: it happens after the counter is read. Decryption is not in it either: it is an earlier
 message execution, and counter 0 resets at each await.
 
@@ -200,7 +200,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 12,500 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
@@ -210,11 +210,11 @@ A flat fee does not need `set_prices`, so that method stays absent.
 
 **Run instructions.** Callers declare no limit. A run costs
 `run_base + ceil(instructions × run_instruction_numerator / run_instruction_denominator)`
-microcents. The shipped ratio is 12,500/1,000,000, so that is
-`run_base + ceil(instructions × 12,500 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
+microcents. The shipped ratio is 25,000/1,000,000, so that is
+`run_base + ceil(instructions × 25,000 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
 microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
-so a fraction of a microcent is not free. One million instructions costs 12,500 microcents,
-$0.000125. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
+so a fraction of a microcent is not free. One million instructions costs 25,000 microcents,
+$0.000250. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
 price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
 amount does not fit in a 64-bit balance.
 
@@ -222,8 +222,8 @@ The instructions are `performance_counter(0)` at the moment above. A new message
 after the charge await, and the counter counts only that execution. The subnet stops an execution
 at 40 billion instructions, so the read cannot be higher than that: exceeding the limit rejects
 the message before the read. `MAX_RUN_INSTRUCTIONS` is 40 billion, not the sum of the earlier
-awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $5.00, 510,000,000
-microcents ($5.10), and
+awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $10.00, 1,010,000,000
+microcents ($10.10), and
 it is what teeVM debits before the guest. A compile-time assertion checks that
 this fits in an `i64`. If a build's reservation would not, `run` returns `BillingFailed` and does
 not charge or start the guest. If the counted price is above the reservation, nothing is credited
