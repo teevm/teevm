@@ -10,7 +10,7 @@ use pocket_ic::{
     CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
     query_candid_as, update_candid, update_candid_as,
 };
-use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{

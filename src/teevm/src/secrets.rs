@@ -110,13 +110,13 @@ impl DecryptionKey {
 
 fn path_nonce(path: &str) -> Nonce {
     let digest = Sha256::digest(path.as_bytes());
-    *Nonce::from_slice(&digest[..12])
+    Nonce::try_from(&digest[..12]).expect("SHA-256 is longer than an AES-GCM-SIV nonce")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand_chacha_09::{ChaCha20Rng, rand_core::SeedableRng};
+    use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     fn key(byte: u8) -> DecryptionKey {
         DecryptionKey::from_bytes([byte; 32])

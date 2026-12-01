@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 candid = "0.10.41"
 ic-cdk = "0.20.3"
 ic-cdk-management-canister = "0.3.0"
-ic-cdk-timers = "1.0.0"
+ic-cdk-timers = "1.0.1"
 ic-stable-structures = "0.7.2"
 ic-vetkeys = "0.9.0"
 teevm-ledger-api = { path = "../ledger-api" }
@@ -21,25 +21,27 @@ teevm-ledger-api = { path = "../ledger-api" }
 # Guest execution. `portable-dispatch` and `indirect-dispatch` together are Wasmi's
 # switch-loop, the dispatcher Wasmi 1.0 used. `prefer-btree-collections` keeps Wasmi
 # on btree maps.
-wasmi = { version = "2.0.2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
+wasmi = { version = "2.0.4", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
 
 # Encoding
-blake3 = { version = "1.8.7", default-features = false }
+blake3 = { version = "1.8.9", default-features = false }
 ciborium = "0.2.2"
 hex = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 
-# Cryptography. Pinned to the RustCrypto generation ic-vetkeys uses (digest 0.10, rand_core 0.6)
-# so the canister carries a single copy of each primitive.
-aes-gcm-siv = "0.11.1"
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["zeroize"] }
-# Exact: before 1.0, fn-dsa releases may change keys and signatures for the same seed.
+# Cryptography. fn-dsa stays on 0.4.0: before 1.0 its releases may change keys and signatures
+# for the same seed. rand_chacha stays on 0.3 because fn-dsa 0.4.0 takes rand_core 0.6.
+# Nonces are derived. The `getrandom` default does not build for wasm32-unknown-unknown.
+aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fn-dsa = "=0.4.0"
-hpke = { version = "0.13.0", default-features = false, features = ["alloc", "x25519"] }
-k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "schnorr", "std"] }
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+# `std` enables getrandom 0.4, which does not build for wasm32-unknown-unknown.
+# Signing uses RFC 6979 and an explicit RNG.
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
 rand_chacha = "0.3.1"
-sha2 = "0.10.9"
+sha2 = "0.11.3"
 zeroize = "1.9.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -47,7 +49,7 @@ ic-dummy-getrandom-for-wasm = "0.1.0"
 
 [dev-dependencies]
 candid_parser = "0.4.2"
-hpke = { version = "0.13.0", default-features = false, features = ["alloc", "x25519"] }
+hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
 pocket-ic = "16.1.0"
-rand_chacha_09 = { package = "rand_chacha", version = "0.9.0" }
+rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
 wat = "1.263.0"
