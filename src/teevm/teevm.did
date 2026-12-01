@@ -78,8 +78,7 @@ type Prices = record {
   prepare : nat64;
   public_key : nat64;
   run_base : nat64;
-  // 12,500 microcents per million instructions ($0.000125 per megacycle). The term is
-  // ceil(instructions * numerator / denominator), added to run_base.
+  // The term is ceil(instructions * numerator / denominator), added to run_base.
   run_instruction_numerator : nat64;
   // 1,000,000 instructions, one megacycle.
   run_instruction_denominator : nat64;
