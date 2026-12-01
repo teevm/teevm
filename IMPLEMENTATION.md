@@ -74,10 +74,13 @@ It rejects a different name, which would make every stored signing key impossibl
 
 **Private input.** HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and
 ChaCha20-Poly1305. The input key pair is `DeriveKeyPair(BLAKE3-KDF("teevm/v0/prepare", decryption
-key ‖ VK ‖ nonce))`, and the HPKE `info` is `"teevm/v0/private-input" ‖ VK ‖ nonce`.
-A ciphertext therefore opens only in a run for the same VK and nonce. The wire format is the
-32-byte encapsulated key followed by the ciphertext. Rust clients can call
-`teevm::envelope::seal`.
+key ‖ VK ‖ nonce))`. It does not depend on the caller. The HPKE `info` is
+`"teevm/v1/private-input" ‖ VK ‖ nonce ‖ u32be(len(principal)) ‖ principal`, where `principal` is
+`Principal::as_slice()`. The associated data is empty. A ciphertext opens only in a `run` whose
+caller is that principal, for the same VK and nonce. The wire format is the 32-byte encapsulated
+key followed by the ciphertext. Rust clients call `teevm::envelope::seal` with the same principal.
+teeVM does not store nonces. The same caller can submit the ciphertext again; another caller
+cannot open it. The per-run HPKE private key is dropped, and zeroized, before the guest starts.
 
 **Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
@@ -96,17 +99,20 @@ cannot silently diverge.
 
 | Scheme | What is signed | Encoding |
 | --- | --- | --- |
-| `Ecdsa_Secp256k1` | SHA-256(stdout), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
-| `Schnorr_Secp256k1` (BIP-340) | stdout (any length), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
-| `Ed25519` | stdout (RFC 8032, pure) | 32-byte key; 64-byte signature |
-| `Falcon_1024` | stdout, raw, empty FN-DSA context | 1793-byte key; 1280-byte signature |
+| `Ecdsa_Secp256k1` | SHA-256(`m`), RFC 6979 nonce, low-S | public key SEC1 compressed; signature `r ‖ s` |
+| `Schnorr_Secp256k1` (BIP-340) | `m` (32 bytes), auxiliary randomness = 32 zero bytes | x-only key; 64-byte signature |
+| `Ed25519` | `m` (RFC 8032, pure) | 32-byte key; 64-byte signature |
+| `Falcon_1024` | `m`, raw, FN-DSA context `teevm/v1/sig` | 1793-byte key; 1280-byte signature |
 
-BIP-340 permits fixed auxiliary randomness, and the nonce still depends on the key and the message.
-stdout is the BIP-340 message, unhashed. Verifiers that only accept 32-byte messages work when
-stdout is 32 bytes, as with the SHA-256 example.
+`m` is the statement in [DESIGN.md](DESIGN.md). It binds the domain `teevm/v1/sig`, the scheme id,
+the VK, and the hashes of the public input and stdout. The nonce is not in `m`: it is not a guest
+input, a replay presents the same nonce, and a verifier would otherwise need a value the response
+does not carry. BIP-340 permits fixed auxiliary randomness, and its nonce still depends on the key
+and the message. `m` is the BIP-340 message, so every verifier that wants 32 bytes can check it.
 Falcon signing consumes randomness. teeVM seeds it with
-BLAKE3-KDF(`"teevm/v0/falcon-1024/signing-rng"`, secret key ‖ message), so it differs per message
-and matches on every replica.
+BLAKE3-KDF(`"teevm/v1/falcon-1024/signing-rng"`, secret key ‖ `teevm/v1/sig` ‖ message), so it
+differs per message and matches on every replica. Signing keys are unsealed only after the guest
+has committed stdout, and the parsed key is dropped as soon as the signature bytes are copied out.
 
 Falcon signing also uses floating point. fn-dsa uses hardware `f64` on x86_64 and aarch64 and
 integer emulation on wasm32. Keys and signatures for the same seed were checked to be

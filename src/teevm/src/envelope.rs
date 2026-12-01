@@ -2,7 +2,8 @@
 //! DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305.
 //!
 //! Wire format: `encapsulated key (32 bytes) || ciphertext`. The HPKE `info` binds the module
-//! VK and the nonce, so a ciphertext only opens in a `run` for the same pair.
+//! VK, the nonce, and the caller's principal. A ciphertext opens only in a `run` from that
+//! principal for the same pair. The associated data is empty; the binding is entirely in `info`.
 
 use hpke::{
     Deserializable, OpModeR, OpModeS, Serializable,
@@ -21,10 +22,21 @@ pub type PublicKey = <Kem as hpke::Kem>::PublicKey;
 type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
 
 const ENCAPPED_KEY_LEN: usize = 32;
-const INFO_PREFIX: &[u8] = b"teevm/v0/private-input";
+const INFO_PREFIX: &[u8] = b"teevm/v1/private-input";
 
-fn info(vk: &Vk, nonce: &[u8; 32]) -> Vec<u8> {
-    [INFO_PREFIX, vk, nonce].concat()
+/// `b"teevm/v1/private-input" || vk || nonce || u32be(caller.len()) || caller`.
+///
+/// `vk` and `nonce` are 32 bytes. `caller` is the IC principal's canonical bytes
+/// (`Principal::as_slice()`), not its text form, and is the only length-prefixed field.
+fn info(vk: &Vk, nonce: &[u8; 32], caller: &[u8]) -> Vec<u8> {
+    let caller_len = u32::try_from(caller.len()).expect("a principal fits in a u32");
+    let mut out = Vec::with_capacity(INFO_PREFIX.len() + vk.len() + nonce.len() + 4 + caller.len());
+    out.extend_from_slice(INFO_PREFIX);
+    out.extend_from_slice(vk);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&caller_len.to_be_bytes());
+    out.extend_from_slice(caller);
+    out
 }
 
 pub fn encode_public_key(key: &PublicKey) -> Vec<u8> {
@@ -32,11 +44,12 @@ pub fn encode_public_key(key: &PublicKey) -> Vec<u8> {
 }
 
 /// Client side: seals `plaintext` to the `encryption_key` that `prepare` returned for
-/// (`vk`, `nonce`).
+/// (`vk`, `nonce`). `caller` must be the principal that will call `run`.
 pub fn seal<R: CryptoRng + RngCore>(
     encryption_key: &[u8],
     vk: &Vk,
     nonce: &[u8; 32],
+    caller: &[u8],
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>, hpke::HpkeError> {
@@ -44,7 +57,7 @@ pub fn seal<R: CryptoRng + RngCore>(
     let (encapped, ciphertext) = hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem, R>(
         &OpModeS::Base,
         &public_key,
-        &info(vk, nonce),
+        &info(vk, nonce, caller),
         plaintext,
         &[],
         rng,
@@ -52,14 +65,20 @@ pub fn seal<R: CryptoRng + RngCore>(
     Ok([encapped.to_bytes().as_slice(), &ciphertext].concat())
 }
 
-pub(crate) fn open(private_key: &PrivateKey, vk: &Vk, nonce: &[u8; 32], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn open(
+    private_key: &PrivateKey,
+    vk: &Vk,
+    nonce: &[u8; 32],
+    caller: &[u8],
+    sealed: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
     let (encapped, ciphertext) = sealed.split_at_checked(ENCAPPED_KEY_LEN)?;
     let encapped = EncappedKey::from_bytes(encapped).ok()?;
     hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
         &OpModeR::Base,
         private_key,
         &encapped,
-        &info(vk, nonce),
+        &info(vk, nonce, caller),
         ciphertext,
         &[],
     )
