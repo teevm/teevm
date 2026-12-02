@@ -126,9 +126,9 @@ cannot silently diverge.
 | `Falcon_1024` | `m`, raw, FN-DSA context `teevm/v0/sig` | 1793-byte key; 1280-byte signature |
 
 `m` is the statement in [DESIGN.md](DESIGN.md). It binds the domain `teevm/v0/sig`, the scheme id,
-the VK, and the hashes of the decoded public-input bytes and stdout. `run` decodes the hex at the
-boundary and still rejects non-lowercase hex before the charge as a canonical encoding rule. The
-nonce is not in `m`: it is not a guest
+the VK, and the hashes of the decoded public-input bytes and stdout. `run` decodes the hex
+case-insensitively at the boundary (rejecting invalid hex before the charge), so `AB` and `ab`
+produce the same statement. The nonce is not in `m`: it is not a guest
 input, a replay presents the same nonce, and a verifier would otherwise need a value the response
 does not carry. BIP-340 permits fixed auxiliary randomness, and its nonce still depends on the key
 and the message. `m` is the BIP-340 message, so every verifier that wants 32 bytes can check it.
@@ -304,7 +304,7 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, a public input that is not lowercase hex, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, bad arguments, a public input that is not valid hex, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.

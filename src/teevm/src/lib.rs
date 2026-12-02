@@ -251,9 +251,8 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
-    // Public input arrives as hex at the boundary. Reject non-lowercase hex as a canonical
-    // encoding rule before any charge or decrypt, then use the decoded bytes everywhere except
-    // `argv[1]`.
+    // Public input arrives as hex at the boundary. Reject invalid hex before any charge or
+    // decrypt, then use the decoded bytes everywhere except `argv[1]`.
     let public_input = request.public_input.map(PublicInput::from_hex).transpose()?;
     schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
@@ -332,7 +331,7 @@ async fn run(request: RunRequest) -> RunResult {
 
 /// Public input decoded at the `run` boundary.
 ///
-/// `RunRequest.public_input` arrives as canonical lowercase hex text. Every commitment, seed, and
+/// `RunRequest.public_input` arrives as hex text (case-insensitive). Every commitment, seed, and
 /// stdout check uses `bytes`. Only `argv[1]` gets `argv_hex`, so the guest can decode it.
 #[derive(Debug, PartialEq, Eq)]
 struct PublicInput {
@@ -341,16 +340,9 @@ struct PublicInput {
 }
 
 impl PublicInput {
-    /// Validates canonical lowercase hex and decodes it to bytes.
+    /// Decodes hex case-insensitively to bytes. Invalid hex is rejected before charging.
     fn from_hex(text: String) -> Result<Self, Error> {
-        let raw = text.as_bytes();
-        let lowercase_hex =
-            raw.len().is_multiple_of(2) && raw.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if !lowercase_hex {
-            return Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()));
-        }
-        let bytes =
-            hex::decode(&text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))?;
+        let bytes = hex::decode(&text).map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
         Ok(Self { bytes, argv_hex: text })
     }
 }
@@ -830,17 +822,29 @@ mod tests {
     }
 
     #[test]
-    fn public_input_must_be_lowercase_hex() {
+    fn public_input_decodes_hex_case_insensitively() {
         let empty = super::PublicInput::from_hex(String::new()).unwrap();
         assert_eq!(empty.bytes, b"");
         assert_eq!(empty.argv_hex, "");
-        let decoded = super::PublicInput::from_hex("ab".to_string()).unwrap();
-        assert_eq!(decoded.bytes, vec![0xab]);
-        assert_eq!(decoded.argv_hex, "ab");
-        for bad in ["AB", "aB", "zz", "abc", "not hex"] {
+
+        let lower = super::PublicInput::from_hex("ab".to_string()).unwrap();
+        let upper = super::PublicInput::from_hex("AB".to_string()).unwrap();
+        let mixed = super::PublicInput::from_hex("aB".to_string()).unwrap();
+        assert_eq!(lower.bytes, vec![0xab]);
+        assert_eq!(upper.bytes, lower.bytes);
+        assert_eq!(mixed.bytes, lower.bytes);
+        assert_eq!(lower.argv_hex, "ab");
+        assert_eq!(upper.argv_hex, "AB");
+        assert_eq!(mixed.argv_hex, "aB");
+        assert_eq!(
+            signing::statement(SignatureScheme::Ed25519, &[4; 32], Some(&lower.bytes), &[0xab]),
+            signing::statement(SignatureScheme::Ed25519, &[4; 32], Some(&upper.bytes), &[0xab]),
+        );
+
+        for bad in ["zz", "abc", "not hex"] {
             assert_eq!(
                 super::PublicInput::from_hex(bad.to_string()),
-                Err(Error::InvalidArgument("public_input must be lowercase hex".to_string())),
+                Err(Error::InvalidArgument("public_input must be hex".to_string())),
                 "{bad}"
             );
         }
