@@ -56,11 +56,22 @@ thread_local! {
     /// Counts `unseal_signing_key` calls so a test can see that a failed guest never unseals.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
+    /// `UNSEAL_COUNT` at the start of `run`, before any unseal. `run_guest` compares against this
+    /// at guest entry. It does not sample a new baseline, so an unseal in `run` before the guest
+    /// fails the check.
+    #[cfg(test)]
+    static UNSEAL_BEFORE_GUEST: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn note_unseal() {
     UNSEAL_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Records how many signing keys have been unsealed. `run` calls this before it can unseal.
+#[cfg(test)]
+fn remember_unseals_before_guest() {
+    UNSEAL_BEFORE_GUEST.with(|before| before.set(UNSEAL_COUNT.with(Cell::get)));
 }
 
 /// One module per timer callback. Its stable record includes the Wasm bytes, so scanning many
@@ -244,6 +255,9 @@ const CANDID_LEN_PREFIX: usize = 5;
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
+    // Before any unseal. `run_guest` checks this count at guest entry.
+    #[cfg(test)]
+    remember_unseals_before_guest();
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
     let caller = billing::caller()?;
@@ -339,16 +353,22 @@ fn lowercase_public_input(text: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// Runs the guest. Signing keys stay sealed for the whole call; `run` unseals only in
-/// [`sign_committed`], after this returns. The test counter is checked here, around the guest,
-/// because this is the function `run` calls.
+/// [`sign_committed`], after this returns.
+///
+/// The baseline is [`remember_unseals_before_guest`], taken at the start of `run`. This function
+/// checks that count on entry and again after the guest. It does not sample a new one.
 fn run_guest(wasm: &[u8], input: GuestInput) -> Result<guest::Ran, Error> {
     #[cfg(test)]
-    let unsealed_before_guest = UNSEAL_COUNT.with(Cell::get);
+    assert_eq!(
+        UNSEAL_COUNT.with(Cell::get),
+        UNSEAL_BEFORE_GUEST.with(Cell::get),
+        "signing keys were unsealed before the guest"
+    );
     let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
     #[cfg(test)]
     assert_eq!(
         UNSEAL_COUNT.with(Cell::get),
-        unsealed_before_guest,
+        UNSEAL_BEFORE_GUEST.with(Cell::get),
         "signing keys stay sealed while the guest runs"
     );
     Ok(ran)
@@ -707,8 +727,8 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        // `run` calls `run_guest`, then later `sign_committed`. The counter is asserted inside
-        // `run_guest`, around the guest, and again here after a guest that does not commit.
+        // The baseline is recorded here, before any unseal, the same way `run` records it before
+        // it can unseal. `run_guest` checks that count on entry. It does not take a new sample.
         let ran = |wasm: &[u8]| {
             super::run_guest(
                 wasm,
@@ -722,6 +742,7 @@ mod tests {
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
+        super::remember_unseals_before_guest();
         let trapped = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&trap));
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
         let exited = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&exit));
