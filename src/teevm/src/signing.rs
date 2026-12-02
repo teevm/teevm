@@ -139,9 +139,9 @@ impl CryptoRng for WipedChaCha {}
 
 /// Overwrites a `ChaCha20Rng` in place.
 ///
-/// TODO: replace this unsafe byte-slice wipe with a zeroizing wrapper once fn-dsa takes a
+/// TODO(#29): replace this unsafe byte-slice wipe with a zeroizing wrapper once fn-dsa takes a
 /// `rand_core` newer than 0.6. `rand_chacha` 0.3, which fn-dsa 0.4 pulls in, does not implement
-/// `Zeroize`.
+/// `Zeroize`. Tracked at <https://github.com/teevm/teevm/issues/29>.
 ///
 /// Safety: `ChaCha20Rng` in rand_chacha 0.3 is a `BlockRng` of plain words, the ChaCha state and
 /// a 64-word keystream buffer. It owns no allocation and its drop is trivial, so filling the
