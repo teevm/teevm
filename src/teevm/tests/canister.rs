@@ -1248,11 +1248,14 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     assert_eq!(first.committed.as_slice(), Sha256::digest(SECRET).as_slice());
     assert_signed(scheme, &teevm.public_key(&vk, scheme).unwrap(), &vk, None, &first);
 
+    let bob_before = teevm.credits(bob).unwrap();
     assert_eq!(teevm.run_as(bob, request.clone()), Err(Error::DecryptionFailed));
-    assert_eq!(
-        teevm.credits(bob).unwrap(),
-        i128::from(100 * DOLLAR),
-        "a ciphertext sealed for someone else fails before the charge"
+    let count = recorded_run_instructions(&teevm);
+    let bob_paid = bob_before - teevm.credits(bob).unwrap();
+    assert_eq!(bob_paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(
+        bob_paid > cents(10) && bob_paid < run_cap(),
+        "a ciphertext sealed for someone else is charged base plus instructions and refunded ({bob_paid})"
     );
 
     // The same principal may submit the ciphertext again. The guest is deterministic, so the
@@ -1277,10 +1280,12 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
         schemes: vec![SignatureScheme::Ed25519],
     };
     assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
-    assert_eq!(
-        teevm.credits(teevm.user),
-        Some(balance),
-        "a ciphertext sealed with the pre-caller info is not charged"
+    let count = recorded_run_instructions(&teevm);
+    let paid = balance - teevm.credits(teevm.user).unwrap();
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(
+        paid > cents(10) && paid < run_cap(),
+        "a ciphertext sealed with the pre-caller info is charged base plus instructions and refunded ({paid})"
     );
 }
 
@@ -1714,11 +1719,6 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         ..request(&cat)
     };
     assert_eq!(teevm.run_as(alice, missing), Err(Error::ModuleNotFound));
-    let wrong_nonce = RunRequest {
-        nonce: bytes(&[36; 32]),
-        ..request(&cat)
-    };
-    assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
     assert_eq!(teevm.public_key_as(alice, &[9; 32], scheme), Err(Error::ModuleNotFound));
     assert_eq!(
         teevm.public_keys_as(alice, &cat, &[scheme, scheme]),
@@ -1775,6 +1775,22 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         let now = teevm.credits(alice).unwrap();
         std::mem::replace(&mut balance, now) - now
     };
+    let wrong_nonce = RunRequest {
+        nonce: bytes(&[36; 32]),
+        ..request(&cat)
+    };
+    assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
+    let decrypt_fail_count = recorded_run_instructions(&teevm);
+    let decrypt_fail_paid = charged();
+    assert_eq!(
+        decrypt_fail_paid,
+        i128::from(PRICES.run(decrypt_fail_count)),
+        "count {decrypt_fail_count}"
+    );
+    assert!(
+        decrypt_fail_paid > cents(10) && decrypt_fail_paid < run_cap(),
+        "{decrypt_fail_paid}"
+    );
     let mismatch = RunRequest {
         public_input: Some(hex::encode(b"not the secret")),
         ..request(&cat)
@@ -2006,4 +2022,47 @@ fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
     let paid = before - teevm.credits(teevm.user).unwrap();
     assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
     assert!(paid < run_cap(), "proc_exit(0) is refunded down from the reservation");
+}
+
+#[test]
+fn decryption_failure_charges_and_refunds_unused_reservation() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x6b);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [48; 32];
+    let bad_request = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(b"not a valid ciphertext"),
+        public_input: None,
+        schemes: vec![SignatureScheme::Ed25519],
+    };
+
+    // Charge runs before decrypt: a caller below the reservation gets BillingFailed, not
+    // DecryptionFailed, and pays nothing.
+    let short = reservation() - 1;
+    teevm.grant(alice, short).unwrap();
+    assert_eq!(teevm.run_as(alice, bad_request.clone()), Err(uncovered()));
+    assert_eq!(teevm.credits(alice), Some(i128::from(short)));
+
+    // Once the reservation fits, decrypt runs once after the charge, fails without loading the
+    // guest, and credits back the unused part of the reservation.
+    teevm.grant(alice, 1).unwrap();
+    let before = teevm.credits(alice).unwrap();
+    assert_eq!(before, run_cap());
+    assert_eq!(teevm.run_as(alice, bad_request), Err(Error::DecryptionFailed));
+    assert_logged(&teevm, "run loading", false);
+
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(alice).unwrap();
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(count > 0, "{count}");
+    assert!(
+        paid > cents(10) && paid < run_cap(),
+        "decrypt failure pays base fee plus instructions used, not the reservation ({paid})"
+    );
+    assert!(
+        teevm.credits(alice).unwrap() > 0,
+        "unused part of the reservation is refunded after decrypt failure"
+    );
 }

@@ -101,7 +101,7 @@ vetKD master key (subnet)
 ## Flows
 
 No paid method reads the caller's balance. `charge` is the only gate: before the work for
-`deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
+`deploy`, `prepare`, and `public_keys`, and before decrypting and compiling for `run`. Every `charge`
 is refused when it would leave the balance below zero, and then nothing is written. A charge that
 leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
 the base plus the instructions the call has executed when the guest returns, and the charge taken
@@ -152,37 +152,45 @@ per entry, over the same statement. Each scheme may appear only once.
    Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
    `KeyDerivationFailed` and does not start the guest. The secret stays sealed. A public input
    arrives as hex and is decoded to bytes at the boundary; non-lowercase hex is rejected as
-   `InvalidArgument` (`public_input must be lowercase hex`) before the charge as a canonical
-   encoding rule. Then open the ciphertext for this caller. If it does not decrypt, return
-   `DecryptionFailed` and do not charge. Drop that plaintext before the charge await. An await
-   checkpoints the Wasm heap, so a buffer that is still alive, `Zeroizing` included, is saved
-   with the canister, including when the charge is refused. Open the ciphertext again after the
-   charge and pass that buffer to the guest. The host copy is `Zeroizing` and is wiped when the
-   guest context is dropped. The copy `fd_read` writes into Wasmi linear memory is not wiped.
-   Wasmi does not zero that memory when the store is dropped. The HPKE private key is dropped
-   before the guest starts. A ciphertext sealed for a different principal does not open.
+   `InvalidArgument` (`public_input must be lowercase hex`) before the charge, tying the guest's
+   `argv[1]` text to the signed bytes.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
    it is still live. Charge the maximum run price before
-   compiling the module. The price is $10.10, the $0.10 base plus the
+   decrypting the private input or compiling the module. The price is $10.10, the $0.10 base plus the
    instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
    show after the guest. There is no separate balance check and no separate $5 minimum. The charge
    is `charge`: the ledger
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
-   it when the result would be negative. A refusal writes nothing and does not compile the module.
-   The charge is an await, so that counter then counts the execution that loads and runs the guest.
+   it when the result would be negative. A refusal writes nothing and does not decrypt the input
+   or compile the module.
+   The charge is an await, so that counter then counts the execution that decrypts the input,
+   loads, and runs the guest.
    `deploy` and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
-   again where it converts the amount from `Nat` to `i64`. Do not start the
-   guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
+   again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
+   guest unless the charge succeeds.
+   After the charge succeeds, open the ciphertext once for this caller. Charging before decrypting
+   stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
+   the charge await and the guest context is dropped before the `credit_unused` await, no
+   plaintext lives across any await (an await checkpoints the Wasm heap, including live
+   `Zeroizing` buffers). If the ciphertext does not decrypt (including one sealed for a different
+   principal), read `performance_counter(0)`, credit back the unused part of the reservation via
+   `credit_unused`, and return `DecryptionFailed`; the caller pays the base fee plus the
+   instructions used, not the full reservation. Otherwise pass the `Zeroizing` plaintext buffer to
+   the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
+   writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
+   dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
+   private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
    guest returns, read `performance_counter(0)` and credit back the reservation above
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
-   read never happens, so there is no credit. A non-zero exit, a Wasm trap, or oversized output
-   fails the run after the count is read, and the caller pays for the instructions used.
+   read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
+   or oversized output fails the run after the count is read, and the caller pays for the
+   instructions used.
 3. If a public input was given, check that stdout equals its decoded bytes exactly. A mismatch
    returns before any signing key is unsealed.
 4. Unseal each requested signing key, sign the statement below for each scheme, in request

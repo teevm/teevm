@@ -197,6 +197,9 @@ pub enum Error {
     /// A key this call needs is still being fetched; retry shortly.
     NotReady,
     KeyDerivationFailed(String),
+    /// The private input did not decrypt for this caller, VK, and nonce. `run` charges the
+    /// reservation first and credits back the unused part, so the caller pays the base fee plus
+    /// the instructions used.
     DecryptionFailed,
     GuestFailed(String),
     OutputTooLarge,
@@ -207,8 +210,8 @@ pub enum Error {
     NoCreditAccount,
     /// teeVM could not check or charge the call through the ledger, the run's reservation does not
     /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
-    /// charged. A credit that fails after the guest still returns the guest's result; this variant
-    /// is not used for that.
+    /// charged. A credit that fails after decryption or the guest still returns that result; this
+    /// variant is not used for that.
     BillingFailed(String),
 }
 

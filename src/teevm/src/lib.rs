@@ -21,6 +21,7 @@ use std::{
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
+use candid::Principal;
 use ic_cdk::{init, post_upgrade, query, update};
 use serde_bytes::ByteBuf;
 #[cfg(test)]
@@ -262,14 +263,6 @@ async fn run(request: RunRequest) -> RunResult {
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
     require_requested_keys(&module.signing_keys, &request.schemes)?;
-    // Drop before `charge.await`: an await checkpoints the Wasm heap, including live `Zeroizing`
-    // buffers, so a refused charge must not leave the private input alive across it.
-    {
-        let plaintext = key
-            .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
-            .ok_or(Error::DecryptionFailed)?;
-        drop(plaintext);
-    }
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -277,9 +270,10 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    let private_input = key
-        .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
-        .ok_or(Error::DecryptionFailed)?;
+    let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
+        refund_unused(caller, cap).await;
+        return Err(Error::DecryptionFailed);
+    };
     let (public_input_bytes, guest_argument) = match public_input {
         Some(input) => (Some(input.bytes), Some(input.argv_hex)),
         None => (None, None),
@@ -299,23 +293,26 @@ async fn run(request: RunRequest) -> RunResult {
         },
         public_input_bytes.as_deref(),
         |ran| async move {
-            // Counter 0: instructions since this message execution started, which is the charge
-            // reply. It resets at that await, so this is the load and the guest, not the earlier
-            // executions. Read before signing. A failure before `_start` returns never gets here,
-            // so there is no credit and the reservation stands.
-            let instructions =
-                ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
-            ic_cdk::println!("run instructions {instructions}");
-            let refund = cap.saturating_sub(PRICES.run(instructions));
-            if refund > 0
-                && let Err(error) = billing::credit_unused(caller, refund).await
-            {
-                ic_cdk::println!("teevm: crediting the account failed: {error:?}");
-            }
+            refund_unused(caller, cap).await;
             Ok(ran)
         },
     )
     .await
+}
+
+async fn refund_unused(caller: Principal, cap: u64) {
+    // Counter 0: instructions since this message execution started, which is the charge reply. It
+    // resets at that await, so this covers the decrypt, the load, and the guest, not earlier
+    // executions. Read before signing. A failure before this point never gets here, so there is no
+    // credit and the reservation stands.
+    let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
+    ic_cdk::println!("run instructions {instructions}");
+    let refund = cap.saturating_sub(PRICES.run(instructions));
+    if refund > 0
+        && let Err(error) = billing::credit_unused(caller, refund).await
+    {
+        ic_cdk::println!("teevm: crediting the account failed: {error:?}");
+    }
 }
 
 /// Public input decoded at the `run` boundary.

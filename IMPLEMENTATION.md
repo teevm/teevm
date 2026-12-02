@@ -93,14 +93,17 @@ key followed by the ciphertext. Rust clients call `teevm::envelope::seal` with t
 teeVM does not store nonces. The same caller can submit the ciphertext again; another caller
 cannot open it. The binding is the immediate caller of `run`. A shared proxy or wallet canister
 is that caller for every user behind it, so seal to the principal that actually calls `run`.
-`run` opens the ciphertext once to reject one that does not decrypt, drops that plaintext, then
-charges. The charge is an await, and an await checkpoints the Wasm heap, so the plaintext must
-not be alive across it, including when the charge is refused. After the debit, `run` opens the
-ciphertext again for the guest. The per-run HPKE private key is dropped before the guest starts.
+`run` charges the reservation before decrypting, then opens the ciphertext once for the guest.
+Because the decrypt runs after the charge await and the guest context is dropped before the
+`credit_unused` await, no plaintext lives across any await (an await checkpoints the Wasm heap,
+including live `Zeroizing` buffers). Charging first also stops callers from forcing free HPKE work
+at teeVM's cost: a bad ciphertext is charged and the unused part of the reservation is credited
+back, so the caller pays the base fee plus the instructions used. The per-run HPKE private key is
+dropped before the guest starts.
 `x25519-dalek`'s static secret is zeroized on that drop. hpke 0.15.2's X25519 `derive_keypair`
 also leaves the unclamped scalar in a `[u8; 32]` that it does not zeroize. `PrivateKey::from_bytes`
 zeroizes the clamped copy it makes. The scalar left in `derive_keypair` is best-effort zeroization
-only. hpke does not wipe the internal buffers of the validate-open. The plaintext `Vec` it
+only. hpke does not wipe its internal buffers during `open`. The plaintext `Vec` it
 returns is moved into `Zeroizing` and wiped on drop. The library's own intermediates are not.
 
 **Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
@@ -127,7 +130,9 @@ cannot silently diverge.
 
 `m` is the statement in [DESIGN.md](DESIGN.md). It binds the domain `teevm/v0/sig`, the scheme id,
 the VK, and the hashes of the decoded public-input bytes and stdout. `run` decodes the hex at the
-boundary and still rejects non-lowercase hex before the charge as a canonical encoding rule. The
+boundary and rejects non-lowercase hex before the charge; that canonical lowercase-hex check ties
+the guest's `argv[1]` text to the signed bytes (it no longer protects `m` itself, because `AB` and
+`ab` would hash the same). The
 nonce is not in `m`: it is not a guest
 input, a replay presents the same nonce, and a verifier would otherwise need a value the response
 does not carry. BIP-340 permits fixed auxiliary randomness, and its nonce still depends on the key
@@ -202,16 +207,14 @@ Guests are limited to 64 MiB of memory, one instance, and one memory.
 rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read
 immediately after `_start` returns and before the signatures. That counter is the instructions
 since the start of the current message execution. The upfront charge is an await, so the execution
-that loads and runs the guest starts when that reply arrives, and the counter has been reset. It
-does not include earlier awaits, and it does not include signing. Loading the module is in that
-execution, so compilation is in the count. The open that checks the ciphertext is before the
-charge await, so it is not in the count. The open that feeds the guest is after that await, so
-it is.
+that decrypts the input, loads, and runs the guest starts when that reply arrives, and the counter
+has been reset. It does not include earlier awaits, and it does not include signing. Decrypting the
+private input and loading the module are in that execution, so both are in the count. If decryption
+fails, the counter is read immediately and the unused part of the reservation is credited back.
 
 The instruction term is $0.000250 per megacycle: 25,000 microcents per 1,000,000 instructions,
 `ceil(instructions × 25,000 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
-count: it happens after the counter is read. Decryption is not in it either: it is an earlier
-message execution, and counter 0 resets at each await.
+count: it happens after the counter is read.
 
 ## Billing
 
@@ -274,13 +277,14 @@ only when the balance after it is zero or above. A result below zero is `Invalid
 balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
 balance that is zero or already negative. It does not use `charge`.
 
-A run does not read the balance. `charge` is the only gate, and teeVM calls it before loading the
-module. The guest runs only if that call succeeds, including when the balance after it is zero. A
-result below zero leaves the balance unchanged, the module is not loaded, and teeVM returns
-`BillingFailed` with the ledger's reason. After the guest returns it calls `credit_unused` for the unused
+A run does not read the balance. `charge` is the only gate, and teeVM calls it before decrypting
+the input and loading the module. Decryption and the guest run only if that call succeeds,
+including when the balance after it is zero. A
+result below zero leaves the balance unchanged, neither decryption nor module load runs, and teeVM returns
+`BillingFailed` with the ledger's reason. After decryption fails or the guest returns it calls `credit_unused` for the unused
 part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
-A guest that returns is then credited down to the instructions it actually had.
+A decrypt failure or a guest that returns is then credited down to the instructions it actually had.
 
 None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
 balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
@@ -304,14 +308,15 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, a public input that is not lowercase hex, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, input that does not decrypt, a reservation that does not fit in a 64-bit balance | the guest run, reserved with `charge` before the module is loaded and credited down after it returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and the module is not loaded. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, bad arguments, a public input that is not lowercase hex, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
 
-The reservation is credited down only when the guest returns and the counter can be read. A Wasm
-trap, a non-zero exit, output that does not fit, or a public input that does not match is charged
-for the instructions used. If the message hits the instruction limit, traps, or panics during the
+The reservation is credited down when decryption fails or when the guest returns and the counter
+can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, or a public
+input that does not match is charged for the base fee plus the instructions used. If the message
+hits the instruction limit, traps, or panics during the
 guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
 also stands, and the run still returns its result. A debit is committed on the ledger as soon as
 that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `deploy` derives
@@ -319,7 +324,7 @@ keys also stays charged. It is the one failure after that charge that the caller
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
 every message it receives. A caller without credits can make teeVM pay for those, but for no key
-derivation and no guest.
+derivation, no HPKE decryption, and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
