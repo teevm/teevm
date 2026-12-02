@@ -1289,7 +1289,6 @@ fn public_input_matches_decoded_bytes_not_hex_text() {
     let teevm = TeeVm::install();
     let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
     let cat_vk = vk_of(&cat);
-    // Echoes argv[1] (the hex text received by the guest) to stdout.
     let echo_argv1 = wat::parse_str(
         r#"(module
             (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))

@@ -42,12 +42,14 @@ impl DecryptionKey {
         Zeroizing::new(*hasher.finalize().as_bytes())
     }
 
+    /// Derives the per-(VK, nonce) HPKE key pair.
+    ///
+    /// hpke 0.15.2 X25519 `derive_keypair` leaves the unclamped scalar in a `[u8; 32]` that it
+    /// does not zeroize. `PrivateKey::from_bytes` zeroizes the clamped copy it makes, and the
+    /// `StaticSecret` kept here is `ZeroizeOnDrop`. The scalar left on `derive_keypair`'s stack
+    /// is best-effort only: this crate cannot wipe a frame the library has returned from.
     fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
         let ikm = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
-        // hpke 0.15.2 X25519 `derive_keypair` leaves the unclamped scalar in a `[u8; 32]` that
-        // it does not zeroize. `PrivateKey::from_bytes` zeroizes the clamped copy it makes, and
-        // the `StaticSecret` we keep is `ZeroizeOnDrop`. The scalar left on `derive_keypair`'s
-        // stack is best-effort only: this crate cannot wipe a frame the library has returned from.
         envelope::Kem::derive_keypair(ikm.as_slice())
     }
 
@@ -64,7 +66,9 @@ impl DecryptionKey {
     ///
     /// The HPKE private key is derived, used, and dropped here. hpke enables `x25519-dalek`'s
     /// `zeroize` feature, so that drop zeroes the static secret. The unclamped scalar inside
-    /// `derive_keypair` is not wiped. That part is best-effort. See [`Self::input_keypair`].
+    /// `derive_keypair` is not wiped, and hpke 0.15.2 does not wipe its own internal buffers
+    /// during open; `Zeroizing` wipes the returned plaintext `Vec` on drop. See
+    /// [`Self::input_keypair`].
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (private_key, _) = self.input_keypair(vk, nonce);
         let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
@@ -212,6 +216,10 @@ mod tests {
         let base = seed(2, b"secret", Some(&[0xab]));
 
         assert_eq!(base, seed(2, b"secret", Some(&[0xab])));
+        assert_eq!(
+            hex::encode(base),
+            "9c93f5b2dcb0419a94b030265affe6b2d599df767cff70866301f14c3bf10bca"
+        );
         for other in [
             seed(9, b"secret", Some(&[0xab])),
             seed(2, b"secreT", Some(&[0xab])),

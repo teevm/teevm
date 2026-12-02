@@ -222,9 +222,11 @@ m = H(
 `scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
 `falcon-1024`. The public-input field is the decoded public-input bytes with a leading presence
 byte, not the hex text. At the `run` boundary, `public_input` arrives as hex and is decoded into
-those bytes; non-lowercase hex is rejected before the charge as a canonical encoding rule. A
-verifier hashes the decoded bytes. Absent and empty (`""`, zero bytes) differ: `0x00` against
-`0x01`.
+those bytes; non-lowercase hex is rejected before the charge. That canonical lowercase-hex check
+ties the guest's `argv[1]` text to the signed bytes; it no longer protects `m` itself, because
+`AB` and `ab` would hash the same. A verifier hashes the decoded bytes and must check the
+`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements.
+Absent and empty (`""`, zero bytes) also differ: `0x00` against `0x01`.
 
 What each scheme does with `m`:
 

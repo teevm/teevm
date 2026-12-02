@@ -251,9 +251,6 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
-    // Public input arrives as hex at the boundary. Reject non-lowercase hex as a canonical
-    // encoding rule before any charge or decrypt, then use the decoded bytes everywhere except
-    // `argv[1]`.
     let public_input = request.public_input.map(PublicInput::from_hex).transpose()?;
     schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
@@ -264,16 +261,9 @@ async fn run(request: RunRequest) -> RunResult {
     let key = decryption_key().await?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    // A missing slot fails here, still sealed, so the guest does not start and the caller is
-    // not charged. This is the only `require_requested_keys` call. The secret is unsealed only
-    // after the guest commits, inside `sealed_sign::finish_run`.
     require_requested_keys(&module.signing_keys, &request.schemes)?;
-    // Open once so a ciphertext that does not decrypt is rejected before the charge. Then drop
-    // the plaintext. `charge` awaits, and an await checkpoints the Wasm heap: a buffer that is
-    // still alive, `Zeroizing` included, is written into that checkpoint. A refused charge must
-    // not leave the private input there. The copy the guest reads is opened again after the debit.
-    // hpke 0.15.2 does not wipe its own buffers from this open. The `Vec` it returns is what
-    // `Zeroizing` wipes on drop.
+    // Drop before `charge.await`: an await checkpoints the Wasm heap, including live `Zeroizing`
+    // buffers, so a refused charge must not leave the private input alive across it.
     {
         let plaintext = key
             .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
@@ -296,8 +286,6 @@ async fn run(request: RunRequest) -> RunResult {
     };
     let random_seed = key.guest_random_seed(&vk, &private_input, public_input_bytes.as_deref());
     ic_cdk::println!("run loading");
-    // Guest, then the credit await, then unseal. Unsealing needs a `Committed` token that only
-    // `sealed_sign::finish_run` can build, and only after the guest returns.
     sealed_sign::finish_run(
         &key,
         &vk,
@@ -781,10 +769,6 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        // Drives the same function `run` calls after the charge. Unsealing is not a public
-        // function: it needs a `Committed` token that `finish_run` builds only after the guest
-        // returns, so a call in `run` before that does not compile. This checks the failed
-        // paths still leave the counter at zero.
         let drive = |wasm: &[u8], public_input: Option<&[u8]>| {
             ready(super::sealed_sign::finish_run(
                 &key,
@@ -833,10 +817,10 @@ mod tests {
     fn public_input_must_be_lowercase_hex() {
         let empty = super::PublicInput::from_hex(String::new()).unwrap();
         assert_eq!(empty.bytes, b"");
-        assert_eq!(empty.argv_hex, "");
+        assert_eq!(hex::encode(&empty.bytes), empty.argv_hex);
         let decoded = super::PublicInput::from_hex("ab".to_string()).unwrap();
         assert_eq!(decoded.bytes, vec![0xab]);
-        assert_eq!(decoded.argv_hex, "ab");
+        assert_eq!(hex::encode(&decoded.bytes), decoded.argv_hex);
         for bad in ["AB", "aB", "zz", "abc", "not hex"] {
             assert_eq!(
                 super::PublicInput::from_hex(bad.to_string()),

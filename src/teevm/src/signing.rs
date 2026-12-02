@@ -192,8 +192,6 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
         SignatureScheme::Falcon_1024 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-            // The seed is the Falcon secret. `WipedChaCha` clears the RNG, which rand_chacha 0.3
-            // would otherwise leave behind. Best-effort: see `WipedChaCha`.
             let mut rng = WipedChaCha::from_seed(*seed);
             KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret_key, &mut public_key);
             SigningKeyPair { public_key, secret_key }
@@ -260,8 +258,6 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
                 digest
             });
             let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-            // Seeded from the Falcon secret. Wiped on drop; rand_chacha 0.3 does not zeroize.
-            // Best-effort: fn-dsa may have copied RNG words of its own.
             let mut rng = WipedChaCha::from_seed(*rng_seed);
             key.sign(&mut rng, &FALCON_CONTEXT, &HASH_ID_RAW, message, &mut signature);
             Ok(signature)
@@ -271,8 +267,9 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
 
 /// SHA-256 of each scheme's signature over `b"committed stdout"` with seed `[0x42; 32]`.
 ///
-/// Order is [`SignatureScheme::ALL`]. Native and `wasm32-wasip1` must match. Falcon's value is
-/// for the `teevm/v0/sig` context.
+/// Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature byte: Falcon signing
+/// uses floating point (native on x86_64 and emulated on wasm32), and these values must match on
+/// native and `wasm32-wasip1`. Falcon's value is for the `teevm/v0/sig` context.
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
     "e27d2233591e033e99a032a56897c893a656932dcc8334188ce291849e057293",
@@ -402,9 +399,6 @@ mod tests {
 
     #[test]
     fn signing_is_deterministic() {
-        // Replicas must agree on every signature byte. Falcon signing uses floating point, native on
-        // x86_64 and emulated on wasm32; these values hold on both. CI runs the same check on
-        // wasm32-wasip1.
         assert_eq!(
             deterministic_signing_fingerprints().each_ref().map(String::as_str),
             DETERMINISTIC_SIGNING_FINGERPRINTS
@@ -468,7 +462,6 @@ mod tests {
         assert_ne!(message, with_input);
         assert_ne!(statement(SignatureScheme::Ed25519, &vk, None, b"HI"), message);
         assert_ne!(statement(SignatureScheme::Ed25519, &vk, Some(&[]), stdout), message);
-        // Decoded bytes and ASCII hex text are distinct inputs.
         assert_ne!(
             statement(SignatureScheme::Ed25519, &vk, Some(&[0xab]), stdout),
             statement(SignatureScheme::Ed25519, &vk, Some(b"ab"), stdout)

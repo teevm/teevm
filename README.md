@@ -81,7 +81,8 @@ m = H(
 
 `scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
 input in `m` is the decoded bytes, not the hex text. `run` still rejects non-lowercase hex before
-it charges as a canonical encoding rule. The nonce is
+it charges as a canonical encoding rule. Verifiers must check the `0x00`/`0x01` presence tag,
+because `(None, S)` and `(Some(S), S)` are different statements. The nonce is
 not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
 
 | Scheme | Check |

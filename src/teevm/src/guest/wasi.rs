@@ -260,8 +260,6 @@ fn fd_read(memory: &mut [u8], ctx: &mut WasiCtx, fd: i32, iovs: i32, iovs_len: i
     for (buf, buf_len) in iovecs(memory, iovs, iovs_len)? {
         let start = ctx.stdin_offset;
         let n = (ctx.stdin.len() - start).min(buf_len as usize);
-        // This is the guest's copy of the private input. Wasmi linear memory is not wiped when
-        // the store is dropped.
         bytes_mut(memory, buf, len_u32(n)?)?.copy_from_slice(&ctx.stdin[start..start + n]);
         ctx.stdin_offset += n;
         total += n;

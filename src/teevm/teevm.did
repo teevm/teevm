@@ -64,7 +64,8 @@ type RunRequest = record {
   // An empty list is rejected before the guest starts and is not charged. Each scheme may appear
   // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
-  // Hex-encoded; passed to the guest as its only argument and must equal its stdout.
+  // Lowercase hex encoding of the public input; passed to the guest as `argv[1]`, and the
+  // guest's stdout must equal the decoded bytes.
   public_input : opt text;
   nonce : blob;
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
