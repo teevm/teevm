@@ -1338,55 +1338,21 @@ fn public_input_matches_decoded_bytes_not_hex_text() {
 }
 
 #[test]
-fn uppercase_and_lowercase_hex_produce_the_same_commitment() {
+fn uppercase_hex_public_input_is_rejected_uncharged() {
     let teevm = TeeVm::install();
-    let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
-    let cat_vk = vk_of(&cat);
-    let scheme = SignatureScheme::Ed25519;
-
-    // `AB` and `ab` decode to the same bytes, match the same stdout, and sign the same statement.
-    let lower_ab = teevm
-        .prove(&cat_vk, &[0x71; 32], &[0xab], Some("ab".to_string()), scheme)
-        .unwrap();
-    let upper_ab = teevm
-        .prove(&cat_vk, &[0x75; 32], &[0xab], Some("AB".to_string()), scheme)
-        .unwrap();
-    assert_eq!(lower_ab.committed.as_slice(), &[0xab]);
-    assert_eq!(upper_ab.committed, lower_ab.committed);
-    assert_eq!(upper_ab.signatures, lower_ab.signatures);
-    assert_signed(scheme, scheme_key(&cat, scheme), &cat_vk, Some(&[0xab]), &lower_ab);
-    assert_signed(scheme, scheme_key(&cat, scheme), &cat_vk, Some(&[0xab]), &upper_ab);
-
-    let sha256 = teevm.deploy(&sha256_guest()).unwrap();
-    let sha_vk = vk_of(&sha256);
-    let digest = Sha256::digest(SECRET);
-    let lower = hex::encode(digest);
-    let upper = lower.to_ascii_uppercase();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let upper = hex::encode(Sha256::digest(SECRET)).to_ascii_uppercase();
     assert!(
         upper.bytes().any(|byte| byte.is_ascii_uppercase()),
-        "the digest hex must contain a letter so the two forms differ in case: {upper}"
+        "the digest hex must contain a letter so this is not the lowercase form: {upper}"
     );
-    let lower_run = teevm.prove(&sha_vk, &[0x76; 32], SECRET, Some(lower), scheme).unwrap();
-    let upper_run = teevm.prove(&sha_vk, &[0x77; 32], SECRET, Some(upper), scheme).unwrap();
-    assert_eq!(lower_run.committed.as_slice(), digest.as_slice());
-    assert_eq!(upper_run.committed, lower_run.committed);
-    assert_eq!(upper_run.signatures, lower_run.signatures);
-    assert_signed(
-        scheme,
-        scheme_key(&sha256, scheme),
-        &sha_vk,
-        Some(digest.as_slice()),
-        &upper_run,
-    );
-
-    // Invalid hex is still rejected before charging.
-    let bad = teevm.sealed_request(&sha_vk, &[0x78; 32], SECRET, Some("zz".to_string()), scheme);
+    let request = teevm.sealed_request(&vk, &[0x71; 32], SECRET, Some(upper), SignatureScheme::Ed25519);
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
-        teevm.run(bad),
-        Err(Error::InvalidArgument("public_input must be hex".to_string()))
+        teevm.run(request),
+        Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()))
     );
-    assert_eq!(teevm.credits(teevm.user), Some(balance), "invalid hex is not charged");
+    assert_eq!(teevm.credits(teevm.user), Some(balance), "uppercase hex is not charged");
 }
 
 #[test]

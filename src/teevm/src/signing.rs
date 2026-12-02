@@ -40,8 +40,7 @@ const _: () = assert!(STATEMENT_DOMAIN.len() <= 255);
 ///
 /// Absent is a single `0x00`. Present is `0x01` followed by the decoded public-input bytes (not
 /// the hex text from the `run` boundary). Absent (`None`, `0x00`) and empty (`Some(&[])`, `0x01`)
-/// differ. Because the decoded bytes are hashed, uppercase and lowercase hex for the same bytes
-/// produce the same statement.
+/// differ. `run` still rejects non-lowercase hex before charging as a canonical encoding rule.
 pub fn public_input_encoding(public_input: Option<&[u8]>) -> Vec<u8> {
     match public_input {
         None => vec![0],

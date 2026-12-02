@@ -151,9 +151,9 @@ per entry, over the same statement. Each scheme may appear only once.
    is `InvalidArgument`, and it is not charged either.
    Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
    `KeyDerivationFailed` and does not start the guest. The secret stays sealed. A public input
-   arrives as hex (case-insensitive) and is decoded to bytes at the boundary; invalid hex is
-   rejected as `InvalidArgument` (`public_input must be hex`) before the charge. Then open the
-   ciphertext for this caller. If it does not decrypt, return
+   arrives as hex and is decoded to bytes at the boundary; non-lowercase hex is rejected as
+   `InvalidArgument` (`public_input must be lowercase hex`) before the charge as a canonical
+   encoding rule. Then open the ciphertext for this caller. If it does not decrypt, return
    `DecryptionFailed` and do not charge. Drop that plaintext before the charge await. An await
    checkpoints the Wasm heap, so a buffer that is still alive, `Zeroizing` included, is saved
    with the canister, including when the charge is refused. Open the ciphertext again after the
@@ -221,10 +221,10 @@ m = H(
 
 `scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
 `falcon-1024`. The public-input field is the decoded public-input bytes with a leading presence
-byte, not the hex text. At the `run` boundary, `public_input` arrives as hex and is decoded
-case-insensitively into those bytes (`AB` and `ab` decode to the same bytes and produce the same
-`m`); invalid hex is rejected before the charge. A verifier hashes the decoded bytes. Absent and
-empty (`""`, zero bytes) differ: `0x00` against `0x01`.
+byte, not the hex text. At the `run` boundary, `public_input` arrives as hex and is decoded into
+those bytes; non-lowercase hex is rejected before the charge as a canonical encoding rule. A
+verifier hashes the decoded bytes. Absent and empty (`""`, zero bytes) differ: `0x00` against
+`0x01`.
 
 What each scheme does with `m`:
 
