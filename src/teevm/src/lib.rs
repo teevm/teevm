@@ -23,6 +23,7 @@ use ic_dummy_getrandom_for_wasm as _;
 
 use ic_cdk::{init, post_upgrade, query, update};
 use serde_bytes::ByteBuf;
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
         PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult,
         RunRequest, RunResponse, RunResult, SignatureScheme,
     },
-    guest::{GuestError, GuestInput},
+    guest::GuestInput,
     secrets::DecryptionKey,
     store::{Config, DeployedModule, ModuleV0, SealedSigningKey, SigningKeys, Vk},
 };
@@ -57,21 +58,11 @@ thread_local! {
     /// Counts `unseal_signing_key` calls so a test can see that a failed guest never unseals.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
-    /// `UNSEAL_COUNT` at the start of `run`, before any pre-guest work. [`finish_run`] checks it
-    /// at guest entry and does not sample again.
-    #[cfg(test)]
-    static UNSEAL_BEFORE_GUEST: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn note_unseal() {
     UNSEAL_COUNT.with(|count| count.set(count.get().saturating_add(1)));
-}
-
-/// Records how many signing keys have been unsealed. `run` calls this before it can unseal.
-#[cfg(test)]
-fn remember_unseals_before_guest() {
-    UNSEAL_BEFORE_GUEST.with(|before| before.set(UNSEAL_COUNT.with(Cell::get)));
 }
 
 /// One module per timer callback. Its stable record includes the Wasm bytes, so scanning many
@@ -255,9 +246,6 @@ const CANDID_LEN_PREFIX: usize = 5;
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
-    // Before any unseal. `run_guest` checks this count at guest entry.
-    #[cfg(test)]
-    remember_unseals_before_guest();
     // A scheme this build does not define fails while the argument is decoded, before this
     // function runs, so the guest does not start and the caller is not charged.
     let caller = billing::caller()?;
@@ -280,12 +268,15 @@ async fn run(request: RunRequest) -> RunResult {
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
     // A missing slot fails here, still sealed, so the guest does not start and the caller is
-    // not charged. The secret is unsealed only after the guest commits, in `sign_committed`.
+    // not charged. This is the only `require_requested_keys` call. The secret is unsealed only
+    // after the guest commits, inside `sealed_sign::finish_run`.
     require_requested_keys(&module.signing_keys, &request.schemes)?;
     // Open once so a ciphertext that does not decrypt is rejected before the charge. Then drop
     // the plaintext. `charge` awaits, and an await checkpoints the Wasm heap: a buffer that is
     // still alive, `Zeroizing` included, is written into that checkpoint. A refused charge must
     // not leave the private input there. The copy the guest reads is opened again after the debit.
+    // hpke 0.15.2 does not wipe its own buffers from this open. The `Vec` it returns is what
+    // `Zeroizing` wipes on drop.
     {
         let plaintext = key
             .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
@@ -305,8 +296,9 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
     ic_cdk::println!("run loading");
-    // Guest, then the credit await, then unseal. The baseline was taken on entry to `run`.
-    finish_run(
+    // Guest, then the credit await, then unseal. Unsealing needs a `Committed` token that only
+    // `sealed_sign::finish_run` can build, and only after the guest returns.
+    sealed_sign::finish_run(
         &key,
         &vk,
         &module.wasm,
@@ -352,83 +344,141 @@ fn lowercase_public_input(text: &str) -> Result<Vec<u8>, Error> {
     hex::decode(text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))
 }
 
-/// The call order `run` uses once it is allowed to touch the guest: require the sealed slots,
-/// enter the guest, let `between` run (the credit await), then unseal in [`sign_committed`].
+/// Guest commit, and the only path that unseals signing keys.
 ///
-/// The unseal baseline is [`remember_unseals_before_guest`], taken before this function and before
-/// any pre-guest work. This checks that count at guest entry. It does not sample a new one, so an
-/// unseal in `require_requested_keys` or anywhere before the guest fails the check.
-async fn finish_run<F, Fut>(
-    key: &DecryptionKey,
-    vk: &Vk,
-    wasm: &[u8],
-    keys: &SigningKeys,
-    schemes: &[SignatureScheme],
-    input: GuestInput,
-    public_input: Option<&str>,
-    expected_output: Option<&[u8]>,
-    between: F,
-) -> Result<RunResponse, Error>
-where
-    F: FnOnce(guest::Ran) -> Fut,
-    Fut: Future<Output = Result<guest::Ran, Error>>,
-{
-    require_requested_keys(keys, schemes)?;
-    #[cfg(test)]
-    assert_eq!(
-        UNSEAL_COUNT.with(Cell::get),
-        UNSEAL_BEFORE_GUEST.with(Cell::get),
-        "signing keys were unsealed before the guest"
-    );
-    let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
-    #[cfg(test)]
-    assert_eq!(
-        UNSEAL_COUNT.with(Cell::get),
-        UNSEAL_BEFORE_GUEST.with(Cell::get),
-        "signing keys stay sealed while the guest runs"
-    );
-    let ran = between(ran).await?;
-    sign_committed(key, vk, keys, schemes, public_input, expected_output, ran)
-}
+/// [`Committed`] is private. Nothing outside this module can construct it, and
+/// [`unseal_signing_key`] requires one, so an unseal written into `run` before the guest does not
+/// compile. The constructor runs only after `guest::run` returns and the stdout check passes.
+/// `require_requested_keys` stays in `run`, before the charge, and is not called again here.
+mod sealed_sign {
+    use super::{
+        ByteBuf, DecryptionKey, Error, Future, GuestInput, RunResponse, SignatureScheme, SigningKeys, Vk, guest,
+        require_signing_key, scheme_slot, signatures_in_request_order, signing, signing_keys_pending,
+    };
+    use zeroize::Zeroizing;
 
-/// Signs the guest's stdout. Unseals signing keys only after stdout is committed and matches
-/// the public input. A trap, a non-zero exit, oversized output, or a public-input mismatch
-/// returns with the keys still sealed. Opened secrets are dropped, and zeroized, before the
-/// response is built.
-fn sign_committed(
-    key: &DecryptionKey,
-    vk: &Vk,
-    keys: &SigningKeys,
-    schemes: &[SignatureScheme],
-    public_input: Option<&str>,
-    expected_output: Option<&[u8]>,
-    ran: guest::Ran,
-) -> Result<RunResponse, Error> {
-    let committed = ran.stdout.map_err(|error| match error {
-        GuestError::OutputTooLarge => Error::OutputTooLarge,
-        GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
-        GuestError::Trap(reason) => Error::GuestFailed(reason),
-    })?;
-    if expected_output.is_some_and(|expected| expected != committed) {
-        return Err(Error::PublicInputMismatch);
+    /// Stdout the guest committed, after it matches the public input when one was given.
+    struct Committed {
+        stdout: Vec<u8>,
     }
 
-    let signatures = {
-        let signing_keys = open_requested_keys(key, vk, keys, schemes)?;
-        let signatures = signatures_in_request_order(schemes, |scheme| {
-            let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
-                Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))
+    impl Committed {
+        /// Fails when the guest trapped, exited non-zero, wrote too much, or missed the public input.
+        /// Does not unseal.
+        fn from_ran(ran: guest::Ran, expected_output: Option<&[u8]>) -> Result<Self, Error> {
+            let stdout = ran.stdout.map_err(|error| match error {
+                guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
+                guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
+                guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
             })?;
-            let message = signing::statement(scheme, vk, public_input, &committed);
-            signing::sign(scheme, secret, &message).map_err(Error::KeyDerivationFailed)
-        })?;
-        signatures
-    };
+            if expected_output.is_some_and(|expected| expected != stdout) {
+                return Err(Error::PublicInputMismatch);
+            }
+            Ok(Self { stdout })
+        }
+    }
 
-    Ok(RunResponse {
-        committed: ByteBuf::from(committed),
-        signatures,
-    })
+    /// Runs the guest, lets `between` run (the credit await), then unseals.
+    ///
+    /// A trap, a non-zero exit, oversized output, or a public-input mismatch returns with the
+    /// keys still sealed. Opened secrets are dropped, and zeroized, before the response is built.
+    pub(super) async fn finish_run<F, Fut>(
+        key: &DecryptionKey,
+        vk: &Vk,
+        wasm: &[u8],
+        keys: &SigningKeys,
+        schemes: &[SignatureScheme],
+        input: GuestInput,
+        public_input: Option<&str>,
+        expected_output: Option<&[u8]>,
+        between: F,
+    ) -> Result<RunResponse, Error>
+    where
+        F: FnOnce(guest::Ran) -> Fut,
+        Fut: Future<Output = Result<guest::Ran, Error>>,
+    {
+        #[cfg(test)]
+        let sealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
+        let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
+        #[cfg(test)]
+        assert_eq!(
+            super::UNSEAL_COUNT.with(std::cell::Cell::get),
+            sealed,
+            "signing keys stay sealed while the guest runs"
+        );
+        let ran = between(ran).await?;
+        sign(
+            key,
+            vk,
+            keys,
+            schemes,
+            public_input,
+            Committed::from_ran(ran, expected_output)?,
+        )
+    }
+
+    fn sign(
+        key: &DecryptionKey,
+        vk: &Vk,
+        keys: &SigningKeys,
+        schemes: &[SignatureScheme],
+        public_input: Option<&str>,
+        committed: Committed,
+    ) -> Result<RunResponse, Error> {
+        let signatures = {
+            let signing_keys = open_requested_keys(key, vk, keys, schemes, &committed)?;
+            signatures_in_request_order(schemes, |scheme| {
+                let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
+                    Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))
+                })?;
+                let message = signing::statement(scheme, vk, public_input, &committed.stdout);
+                signing::sign(scheme, secret, &message).map_err(Error::KeyDerivationFailed)
+            })?
+        };
+
+        Ok(RunResponse {
+            committed: ByteBuf::from(committed.stdout),
+            signatures,
+        })
+    }
+
+    /// Unseals each requested key. `committed` is the proof the guest already committed.
+    fn open_requested_keys(
+        key: &DecryptionKey,
+        vk: &Vk,
+        keys: &SigningKeys,
+        schemes: &[SignatureScheme],
+        committed: &Committed,
+    ) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()], Error> {
+        let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()] = Default::default();
+        for scheme in schemes.iter().copied() {
+            let slot = scheme_slot(scheme);
+            if opened[slot].is_none() {
+                opened[slot] = Some(unseal_signing_key(key, vk, keys, scheme, committed)?);
+            }
+        }
+        Ok(opened)
+    }
+
+    fn unseal_signing_key(
+        key: &DecryptionKey,
+        vk: &Vk,
+        keys: &SigningKeys,
+        scheme: SignatureScheme,
+        _committed: &Committed,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        #[cfg(test)]
+        super::note_unseal();
+        let stored = require_signing_key(keys, scheme)?;
+        let path = signing::derivation_path(vk, scheme);
+        key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
+            if signing_keys_pending() {
+                Error::NotReady
+            } else {
+                Error::KeyDerivationFailed(format!("stored {} key does not unseal", scheme.path_segment()))
+            }
+        })
+    }
 }
 
 /// One signature per requested scheme, in request order. The caller has already rejected an empty
@@ -505,23 +555,6 @@ fn require_requested_keys(keys: &SigningKeys, schemes: &[SignatureScheme]) -> Re
     Ok(())
 }
 
-/// Unseals each requested key. Called only after the guest has committed stdout.
-fn open_requested_keys(
-    key: &DecryptionKey,
-    vk: &Vk,
-    keys: &SigningKeys,
-    schemes: &[SignatureScheme],
-) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()], Error> {
-    let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()] = Default::default();
-    for scheme in schemes.iter().copied() {
-        let slot = scheme_slot(scheme);
-        if opened[slot].is_none() {
-            opened[slot] = Some(unseal_signing_key(key, vk, keys, scheme)?);
-        }
-    }
-    Ok(opened)
-}
-
 fn scheme_slot(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => 0,
@@ -529,25 +562,6 @@ fn scheme_slot(scheme: SignatureScheme) -> usize {
         SignatureScheme::Ed25519 => 2,
         SignatureScheme::Falcon_1024 => 3,
     }
-}
-
-fn unseal_signing_key(
-    key: &DecryptionKey,
-    vk: &Vk,
-    keys: &SigningKeys,
-    scheme: SignatureScheme,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    #[cfg(test)]
-    note_unseal();
-    let stored = require_signing_key(keys, scheme)?;
-    let path = signing::derivation_path(vk, scheme);
-    key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-        if signing_keys_pending() {
-            Error::NotReady
-        } else {
-            Error::KeyDerivationFailed(format!("stored {} key does not unseal", scheme.path_segment()))
-        }
-    })
 }
 
 fn missing_signing_key(scheme: SignatureScheme) -> Error {
@@ -757,10 +771,12 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        // Same order as `run`: record the count, then `finish_run` (sealed slots, guest entry
-        // check, guest, then sign). The test does not call `run_guest` or `sign_committed` itself.
+        // Drives the same function `run` calls after the charge. Unsealing is not a public
+        // function: it needs a `Committed` token that `finish_run` builds only after the guest
+        // returns, so a call in `run` before that does not compile. This checks the failed
+        // paths still leave the counter at zero.
         let drive = |wasm: &[u8], expected: Option<&[u8]>| {
-            ready(super::finish_run(
+            ready(super::sealed_sign::finish_run(
                 &key,
                 &vk,
                 wasm,
@@ -778,7 +794,6 @@ mod tests {
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        super::remember_unseals_before_guest();
         let trapped = drive(&trap, None);
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
         let exited = drive(&exit, None);

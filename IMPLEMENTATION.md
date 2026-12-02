@@ -53,14 +53,18 @@ keys.
 that fetches the decryption key. A call that arrives before the timer runs starts the fetch
 itself. A call that arrives while a fetch is in flight gets `NotReady` and should retry. A failed
 fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
-zeroized on drop. It stays on the heap while the guest runs. HPKE input keys are derived from
-it. Signing keys are not: `derive_sealed_signing_key` asks vetKD for a separate vetKey and uses
-the decryption key only to encrypt that secret. A leak can decrypt stored signing secrets. It
-cannot recreate them without those secrets or another vetKD result. Unsealing them only after
-the guest commits is defense in depth.
-[DESIGN.md](DESIGN.md) states that limit. A separate canister for the guest, holding no keys, is
-a possible later improvement: https://github.com/teevm/teevm/issues/27. It is not part of this
-build.
+zeroized on drop. It stays on the heap for the life of the process, including while the guest
+runs. It derives every HPKE input key and encrypts the stored signing secrets. Signing keys are
+not derived from it. Each comes from its own vetKD result, and this key only seals it for stable
+memory. A leak of this key, with no code execution, exposes the private inputs of any (VK, nonce)
+whose ciphertext the attacker has seen, and the signing secrets of any module whose sealed blob
+is also readable. The running module's blob is on the heap during the run. Code execution inside
+the canister can read stable memory, request any vetKD derivation for this canister, and call the
+ledger as teeVM. Unsealing signing keys only after the guest commits keeps plaintext secrets out
+of memory during the run. That helps against a partial or windowed leak. It does not protect
+against a guest escape. The structural fix is a guest canister that holds no keys
+(https://github.com/teevm/teevm/issues/27, not part of this build). [DESIGN.md](DESIGN.md) states
+the same limit.
 
 `deploy` derives a signing key for every scheme before it returns. Two concurrent deploys of a
 new module may both derive those keys. Derivation is deterministic, so they get the same keys, and
@@ -96,7 +100,8 @@ ciphertext again for the guest. The per-run HPKE private key is dropped before t
 `x25519-dalek`'s static secret is zeroized on that drop. hpke 0.15.2's X25519 `derive_keypair`
 also leaves the unclamped scalar in a `[u8; 32]` that it does not zeroize. `PrivateKey::from_bytes`
 zeroizes the clamped copy it makes. The scalar left in `derive_keypair` is best-effort zeroization
-only.
+only. hpke does not wipe the internal buffers of the validate-open. The plaintext `Vec` it
+returns is moved into `Zeroizing` and wiped on drop. The library's own intermediates are not.
 
 **Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A

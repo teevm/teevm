@@ -72,18 +72,19 @@ vetKD master key (subnet)
 
 - The **canister decryption key** is fetched from vetKD right after install or upgrade and held
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
-  the same canister every time, so an upgrade loses nothing. The cached key stays on the heap
-  for the life of the process, including while the guest runs. HPKE input keys are derived
-  from it. Signing keys are not. `derive_sealed_signing_key` gets each one from a separate vetKD
-  result and uses this key only to encrypt it for stable memory. A leak of the decryption key
-  can decrypt those stored secrets. It cannot recreate a signing key without the stored secret
-  or a new vetKD result for that path. `run` unseals signing keys only after the guest commits.
-  That ordering is defense in depth. It matters when a guest can see only its own linear memory.
-  A Wasmi bug that lets the guest read the host heap returns this key, and with the stored
-  secrets that opens every signing key. A possible later improvement, not part of this build, is to run the
-  guest in a separate canister that holds no keys.
-
-  Issue URL: https://github.com/teevm/teevm/issues/27 ("Run the guest in a canister that holds no keys")
+  the same canister every time, so an upgrade loses nothing. The decryption key is cached on the
+  heap for the life of the process, including while the guest runs. It derives every HPKE input
+  key and encrypts the stored signing secrets. Signing keys are not derived from it. Each comes
+  from its own vetKD result, and this key only seals it for stable memory. So a leak of this key,
+  with no code execution, exposes: (a) the private inputs of any (VK, nonce) whose ciphertext the
+  attacker has seen, past or future; and (b) the signing secrets of any module whose sealed blob
+  is also readable. The running module's blob is on the heap during the run. Code execution
+  inside the canister gets everything: it can read stable memory, request any vetKD derivation
+  for this canister, and call the ledger as teeVM. Unsealing signing keys only after the guest
+  commits keeps plaintext secrets out of memory during the run, which helps against partial or
+  windowed leaks. It does not protect against a guest escape. The structural fix is a guest
+  canister that holds no keys
+  ([issue #27](https://github.com/teevm/teevm/issues/27), "Run the guest in a canister that holds no keys", not part of this build).
 
 - **Signing keys** come from separate vetKeys, one per derivation path
   `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in

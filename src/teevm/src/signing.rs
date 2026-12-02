@@ -141,6 +141,10 @@ impl CryptoRng for WipedChaCha {}
 
 /// Overwrites a `ChaCha20Rng` in place.
 ///
+/// TODO: replace this unsafe byte-slice wipe with a zeroizing wrapper once fn-dsa takes a
+/// `rand_core` newer than 0.6. `rand_chacha` 0.3, which fn-dsa 0.4 pulls in, does not implement
+/// `Zeroize`.
+///
 /// Safety: `ChaCha20Rng` in rand_chacha 0.3 is a `BlockRng` of plain words, the ChaCha state and
 /// a 64-word keystream buffer. It owns no allocation and its drop is trivial, so filling the
 /// object with zeros does not free a pointer. The RNG is not used after this returns.
@@ -378,6 +382,24 @@ mod tests {
             hex::encode(Sha256::digest(&pair.public_key)),
             "121eb6568723c3c831433005ce8dd6784407fc181f88abdea53e7f3d56eb4c33"
         );
+    }
+
+    #[test]
+    fn wiped_chacha_zeroes_a_used_rng() {
+        fn is_zeroed(rng: &ChaCha20Rng) -> bool {
+            let len = std::mem::size_of_val(rng);
+            // SAFETY: `rng` is a live `ChaCha20Rng`. The slice is that object's bytes and is only
+            // read. The type owns no allocation.
+            let bytes = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(rng).cast::<u8>(), len) };
+            bytes.iter().all(|byte| *byte == 0)
+        }
+
+        let mut rng = WipedChaCha::from_seed([0x5a; 32]);
+        let _drawn = rng.next_u32();
+        assert!(!is_zeroed(&rng.0), "a used ChaCha RNG is not all zeros");
+        // `Drop` calls this. Observe the object while it is still live.
+        wipe_chacha20(&mut rng.0);
+        assert!(is_zeroed(&rng.0), "wipe_chacha20 leaves the RNG all zeros");
     }
 
     #[test]
