@@ -19,9 +19,9 @@ pub type PublicKey = <Kem as hpke::Kem>::PublicKey;
 type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
 
 const ENCAPPED_KEY_LEN: usize = 32;
-const INFO_PREFIX: &[u8] = b"teevm/v1/private-input";
+const INFO_PREFIX: &[u8] = b"teevm/v0/private-input";
 
-/// `b"teevm/v1/private-input" || vk || nonce || u32be(caller.len()) || caller`.
+/// `b"teevm/v0/private-input" || vk || nonce || u32be(caller.len()) || caller`.
 ///
 /// `vk` and `nonce` are 32 bytes. `caller` is the IC principal's canonical bytes
 /// (`Principal::as_slice()`), not its text form, and is the only length-prefixed field.

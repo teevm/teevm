@@ -496,7 +496,7 @@ fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Opt
     }
     let mut preimage = Vec::new();
     for field in [
-        b"teevm/v1/sig".as_slice(),
+        b"teevm/v0/sig".as_slice(),
         scheme_id,
         vk.as_slice(),
         Sha256::digest(&public_bytes).as_slice(),

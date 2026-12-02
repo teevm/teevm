@@ -187,7 +187,7 @@ public_input_bytes = 0x00                              if no public input was pa
                    = 0x01 || UTF-8(public input)       if one was passed
 
 m = H(
-    u32be(len) || "teevm/v1/sig" ||
+    u32be(len) || "teevm/v0/sig" ||
     u32be(len) || scheme_id ||
     u32be(len) || VK ||
     u32be(32)  || H(public_input_bytes) ||
@@ -207,9 +207,9 @@ What each scheme does with `m`:
 | ECDSA secp256k1 | SHA-256(`m`), RFC 6979, low-S | Pass `m` to a SHA-256 ECDSA verify. Do not hash `m` first unless the API takes a raw digest. |
 | BIP-340 | `m` itself, the 32-byte message | `verify_raw(m)`. Do not hash `m` again. |
 | Ed25519 | `m` itself, pure Ed25519 | Verify `m`, not Ed25519ph. |
-| Falcon-1024 | `m`, raw, context `teevm/v1/sig` | FN-DSA raw (`HASH_ID_RAW`) with that non-empty context. |
+| Falcon-1024 | `m`, raw, context `teevm/v0/sig` | FN-DSA raw (`HASH_ID_RAW`) with that non-empty context. |
 
-The context is the 12 bytes `teevm/v1/sig`, the same domain string, not the length-prefixed field
+The context is the 12 bytes `teevm/v0/sig`, the same domain string, not the length-prefixed field
 inside `m`. Signing keys are unchanged: their derivation paths stay `v0/...`. Only the signed
 message changed. A signature from an older build does not verify under this `m`.
 

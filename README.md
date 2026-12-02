@@ -47,13 +47,12 @@ HPKE base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. The 
 the 32-byte encapsulated key followed by the ciphertext. The `info` is:
 
 ```text
-"teevm/v1/private-input" || VK || nonce || u32be(len) || principal
+"teevm/v0/private-input" || VK || nonce || u32be(len) || principal
 ```
 
 `VK` and `nonce` are 32 bytes each. `principal` is the canonical bytes of the caller
 (`Principal::as_slice()`), not the text form, and the length is a 4-byte big-endian integer.
 The associated data is empty. Rust clients call `teevm::envelope::seal` with that principal.
-A ciphertext sealed under `teevm/v0/private-input` does not open.
 
 ## Checking a signature
 
@@ -65,7 +64,7 @@ public_input_bytes = 0x00                         if the run passed no public in
                    = 0x01 || UTF-8(public input)  if it passed one, the hex text as given
 
 m = H(
-    u32be(len) || "teevm/v1/sig" ||
+    u32be(len) || "teevm/v0/sig" ||
     u32be(len) || scheme_id ||
     u32be(len) || VK ||
     u32be(32)  || H(public_input_bytes) ||
@@ -81,7 +80,7 @@ not in `m`. It only chooses the encryption key, and a replay would carry the sam
 | ECDSA secp256k1 | SHA-256(`m`), low-S. Pass `m` to a SHA-256 ECDSA verify. Hash `m` yourself only if the API takes a raw digest. |
 | BIP-340 | `m` is the 32-byte message. Do not hash it again. |
 | Ed25519 | pure Ed25519 over `m`, not Ed25519ph |
-| Falcon-1024 | raw `m`, FN-DSA context `teevm/v1/sig` (those 12 bytes) |
+| Falcon-1024 | raw `m`, FN-DSA context `teevm/v0/sig` (those 12 bytes) |
 
 `teevm::signing::verify` does this when given `m`. `teevm::signing::statement` rebuilds `m`.
 Signatures from older builds, which signed stdout directly, do not verify.
