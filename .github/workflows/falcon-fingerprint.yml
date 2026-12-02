@@ -11,8 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # `@master` requires `toolchain`. An empty one exits before the fingerprint runs.
+      # 1.100.0 matches rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.0"
           targets: wasm32-wasip1
       - name: Install wasmtime 51
         run: |
