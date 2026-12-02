@@ -105,7 +105,8 @@ pub struct RunRequest {
     /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
     /// with this caller's principal in the HPKE `info`.
     pub encrypted_input: ByteBuf,
-    /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
+    /// Lowercase hex encoding of the public input; passed to the guest as `argv[1]`, and the
+    /// guest's stdout must equal the decoded bytes.
     pub public_input: Option<String>,
     /// Signature schemes, in the order of the signatures to return. At least one is required.
     /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear

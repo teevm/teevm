@@ -38,18 +38,16 @@ const _: () = assert!(STATEMENT_DOMAIN.len() <= 255);
 
 /// Canonical bytes of the optional public input, before they are hashed into [`statement`].
 ///
-/// Absent is a single `0x00`. Present is `0x01` followed by the public-input string's UTF-8
-/// bytes: the hex text the caller passed, not its decoded bytes. This does not case-fold.
-/// `run` rejects a public input that is not lowercase hex before it charges, so `AB` and `ab`
-/// are not two statements for the same bytes. A verifier hashes the lowercase text a successful
-/// run was given.
-pub fn public_input_encoding(public_input: Option<&str>) -> Vec<u8> {
+/// Absent is a single `0x00`. Present is `0x01` followed by the decoded public-input bytes (not
+/// the hex text from the `run` boundary). Absent (`None`, `0x00`) and empty (`Some(&[])`, `0x01`)
+/// differ. `run` still rejects non-lowercase hex before charging as a canonical encoding rule.
+pub fn public_input_encoding(public_input: Option<&[u8]>) -> Vec<u8> {
     match public_input {
         None => vec![0],
-        Some(text) => {
-            let mut bytes = Vec::with_capacity(1 + text.len());
+        Some(input) => {
+            let mut bytes = Vec::with_capacity(1 + input.len());
             bytes.push(1);
-            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(input);
             bytes
         }
     }
@@ -76,8 +74,8 @@ fn len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Lengths are big-endian. `scheme_id` is [`SignatureScheme::path_segment`]. The nonce is not a
 /// field: it only selects the HPKE key, it is not a guest input, and a replay presents the same
 /// nonce, so binding it would not stop replay. A verifier rebuilds `m` from the VK, the scheme,
-/// the public input, and the stdout.
-pub fn statement(scheme: SignatureScheme, vk: &Vk, public_input: Option<&str>, stdout: &[u8]) -> [u8; 32] {
+/// the decoded public-input bytes, and the stdout.
+pub fn statement(scheme: SignatureScheme, vk: &Vk, public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
     let public_hash = Sha256::digest(public_input_encoding(public_input));
     let stdout_hash = Sha256::digest(stdout);
     let mut preimage = Vec::with_capacity(16 + STATEMENT_DOMAIN.len() + scheme.path_segment().len() + vk.len() + 64);
@@ -449,9 +447,8 @@ mod tests {
             "8e67d493e9333c8710ca84982446dc5e83d85843f245924fa1868ebca1e83c87"
         );
 
-        public_bytes = vec![0x01];
-        public_bytes.extend_from_slice(b"ab");
-        let with_input = statement(SignatureScheme::Ecdsa_Secp256k1, &vk, Some("ab"), stdout);
+        public_bytes = vec![0x01, 0xab];
+        let with_input = statement(SignatureScheme::Ecdsa_Secp256k1, &vk, Some(&[0xab]), stdout);
         let mut preimage = Vec::new();
         for field in [
             b"teevm/v0/sig".as_slice(),
@@ -466,14 +463,15 @@ mod tests {
         assert_eq!(with_input.as_slice(), Sha256::digest(&preimage).as_slice());
         assert_eq!(
             hex::encode(with_input),
-            "8aea612ef87ca7791c10736216d0085aca097217f7f5e61e073af69a44c5a8fb"
+            "ce9a64a30f41c04807353a730b9cdf1f68f59887ac074fe4e6e5d05c33053283"
         );
         assert_ne!(message, with_input);
         assert_ne!(statement(SignatureScheme::Ed25519, &vk, None, b"HI"), message);
-        // `AB` and `ab` are different statements. `run` rejects the uppercase form.
+        assert_ne!(statement(SignatureScheme::Ed25519, &vk, Some(&[]), stdout), message);
+        // Decoded bytes and ASCII hex text are distinct inputs.
         assert_ne!(
-            statement(SignatureScheme::Ed25519, &vk, Some("ab"), stdout),
-            statement(SignatureScheme::Ed25519, &vk, Some("AB"), stdout)
+            statement(SignatureScheme::Ed25519, &vk, Some(&[0xab]), stdout),
+            statement(SignatureScheme::Ed25519, &vk, Some(b"ab"), stdout)
         );
 
         for scheme in SignatureScheme::ALL {
@@ -485,7 +483,7 @@ mod tests {
                 !verify(
                     scheme,
                     &pair.public_key,
-                    &statement(scheme, &vk, Some("ab"), stdout),
+                    &statement(scheme, &vk, Some(&[0xab]), stdout),
                     &signature
                 ),
                 "{scheme:?}"

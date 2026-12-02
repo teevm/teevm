@@ -483,7 +483,7 @@ fn seal_legacy(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext
 }
 
 /// `m` from DESIGN.md, built here rather than by `signing::statement`.
-fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Option<&str>, stdout: &[u8]) -> [u8; 32] {
+fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
     let scheme_id: &[u8] = match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
         SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
@@ -491,8 +491,8 @@ fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Opt
         SignatureScheme::Falcon_1024 => b"falcon-1024",
     };
     let mut public_bytes = vec![u8::from(public_input.is_some())];
-    if let Some(text) = public_input {
-        public_bytes.extend_from_slice(text.as_bytes());
+    if let Some(bytes) = public_input {
+        public_bytes.extend_from_slice(bytes);
     }
     let mut preimage = Vec::new();
     for field in [
@@ -530,7 +530,7 @@ fn assert_signed(
     scheme: SignatureScheme,
     public_key: &[u8],
     vk: &[u8; 32],
-    public_input: Option<&str>,
+    public_input: Option<&[u8]>,
     response: &RunResponse,
 ) {
     let [signature] = response.signatures.as_slice() else {
@@ -716,7 +716,12 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
             .prove(&vk, &[3; 32], SECRET, Some(public_input.clone()), scheme)
             .unwrap();
         assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(scheme, public_key, &vk, Some(&public_input), &response);
+        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &response);
+        let hex_text_message = statement_from_spec(scheme, &vk, Some(public_input.as_bytes()), &response.committed);
+        assert!(
+            !signing::verify(scheme, public_key, &hex_text_message, &response.signatures[0]),
+            "{scheme:?} committed the hex text instead of the decoded bytes"
+        );
 
         // The nonce is not part of the statement, so a different nonce signs the same bytes.
         let again = teevm
@@ -724,7 +729,7 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
             .unwrap();
         assert_eq!(again.committed, response.committed);
         assert_eq!(again.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, public_key, &vk, Some(&public_input), &again);
+        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &again);
 
         let without = teevm.prove(&vk, &[8; 32], SECRET, None, scheme).unwrap();
         assert_eq!(without.committed, response.committed);
@@ -774,7 +779,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
     for (scheme, signature) in schemes.iter().zip(&response.signatures) {
-        let message = statement_from_spec(*scheme, &vk, public_input.as_deref(), &response.committed);
+        let message = statement_from_spec(*scheme, &vk, Some(digest.as_slice()), &response.committed);
         assert!(
             signing::verify(*scheme, scheme_key(&deployed, *scheme), &message, signature),
             "{scheme:?}"
@@ -988,14 +993,7 @@ fn keys_are_bound_to_the_module() {
         .unwrap();
 
     assert_eq!(echoed.committed.as_slice(), SECRET);
-    let echoed_input = hex::encode(SECRET);
-    assert_signed(
-        scheme,
-        scheme_key(&cat, scheme),
-        &vk_of(&cat),
-        Some(&echoed_input),
-        &echoed,
-    );
+    assert_signed(scheme, scheme_key(&cat, scheme), &vk_of(&cat), Some(SECRET), &echoed);
     assert_signed(scheme, scheme_key(&sha256, scheme), &vk_of(&sha256), None, &hashed);
     assert_ne!(scheme_key(&cat, scheme), scheme_key(&sha256, scheme));
 }
@@ -1283,6 +1281,59 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
         teevm.credits(teevm.user),
         Some(balance),
         "a ciphertext sealed with the pre-caller info is not charged"
+    );
+}
+
+#[test]
+fn public_input_matches_decoded_bytes_not_hex_text() {
+    let teevm = TeeVm::install();
+    let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
+    let cat_vk = vk_of(&cat);
+    // Echoes argv[1] (the hex text received by the guest) to stdout.
+    let echo_argv1 = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $ptr i32) (local $len i32)
+                (drop (call $sizes (i32.const 0) (i32.const 4)))
+                (drop (call $args (i32.const 16) (i32.const 256)))
+                (local.set $ptr (i32.load (i32.const 20)))
+                (local.set $len (i32.sub (i32.sub (i32.load (i32.const 4)) (i32.sub (local.get $ptr) (i32.const 256))) (i32.const 1)))
+                (i32.store (i32.const 8) (local.get $ptr))
+                (i32.store (i32.const 12) (local.get $len))
+                (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))"#,
+    )
+    .unwrap();
+    let argv_vk = deployed_vk(&teevm, &echo_argv1);
+
+    let scheme = SignatureScheme::Ed25519;
+    let decoded = b"\xde\xad\xbe\xef";
+    let hex_text = hex::encode(decoded);
+
+    let ok = teevm
+        .prove(&cat_vk, &[0x72; 32], decoded, Some(hex_text.clone()), scheme)
+        .unwrap();
+    assert_eq!(ok.committed.as_slice(), decoded);
+    assert_signed(scheme, scheme_key(&cat, scheme), &cat_vk, Some(decoded), &ok);
+
+    assert_eq!(
+        teevm.prove(
+            &cat_vk,
+            &[0x73; 32],
+            hex_text.as_bytes(),
+            Some(hex_text.clone()),
+            scheme
+        ),
+        Err(Error::PublicInputMismatch),
+        "printing the hex text must fail the decoded-bytes stdout check"
+    );
+    assert_eq!(
+        teevm.prove(&argv_vk, &[0x74; 32], b"", Some(hex_text), scheme),
+        Err(Error::PublicInputMismatch),
+        "echoing argv[1] hex text must fail the decoded-bytes stdout check"
     );
 }
 

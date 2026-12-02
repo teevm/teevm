@@ -34,9 +34,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdout | becomes the **committed output** |
    | every clock | always 0; time never advances |
 
-   If you pass a public input, it must be lowercase hex. Uppercase hex is rejected before the
-   charge: `AB` and `ab` would match the same stdout and sign different statements. The program's
-   stdout must equal the decoded bytes, or the run fails.
+   If you pass a public input, it arrives as lowercase hex and is decoded to bytes at the
+   boundary. Non-lowercase hex is rejected before the charge as a canonical encoding rule. The
+   program's stdout must equal the decoded bytes (not the hex text), or the run fails.
    teeVM returns the committed output and one signature per scheme you named, over the statement
    below, in the same order. Name at least one scheme. An empty list is rejected before the program
    starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
@@ -67,8 +67,8 @@ Every scheme signs the same 32-byte `m`. Rebuild it from the VK, the scheme, the
 and the stdout. `H` is SHA-256. Lengths are 4-byte big-endian.
 
 ```text
-public_input_bytes = 0x00                         if the run passed no public input
-                   = 0x01 || UTF-8(public input)  if it passed one, the hex text as given
+public_input_bytes = 0x00                    if the run passed no public input
+                   = 0x01 || public_input    if it passed one (the decoded bytes)
 
 m = H(
     u32be(len) || "teevm/v0/sig" ||
@@ -80,7 +80,8 @@ m = H(
 ```
 
 `scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
-input in `m` is the lowercase hex text. `run` rejects any other hex before it charges. The nonce is
+input in `m` is the decoded bytes, not the hex text. `run` still rejects non-lowercase hex before
+it charges as a canonical encoding rule. The nonce is
 not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
 
 | Scheme | Check |

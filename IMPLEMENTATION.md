@@ -126,9 +126,9 @@ cannot silently diverge.
 | `Falcon_1024` | `m`, raw, FN-DSA context `teevm/v0/sig` | 1793-byte key; 1280-byte signature |
 
 `m` is the statement in [DESIGN.md](DESIGN.md). It binds the domain `teevm/v0/sig`, the scheme id,
-the VK, and the hashes of the public input and stdout. The public input in that hash is the hex
-text, and `run` accepts only lowercase hex, so `AB` is rejected before the charge instead of
-signing a second statement for the same decoded bytes. The nonce is not in `m`: it is not a guest
+the VK, and the hashes of the decoded public-input bytes and stdout. `run` decodes the hex at the
+boundary and still rejects non-lowercase hex before the charge as a canonical encoding rule. The
+nonce is not in `m`: it is not a guest
 input, a replay presents the same nonce, and a verifier would otherwise need a value the response
 does not carry. BIP-340 permits fixed auxiliary randomness, and its nonce still depends on the key
 and the message. `m` is the BIP-340 message, so every verifier that wants 32 bytes can check it.
@@ -175,7 +175,7 @@ The linker defines all 46 functions, so any accepted module also links.
   `ENOSYS`, so a guest cannot sleep or wait on a clock.
 - **`random_get`:** ChaCha20 seeded from `BLAKE3-KDF("teevm/v0/guest-random", decryption key ‖ VK
   ‖ inputs)`. Here `inputs` is the length-prefixed private input, then a presence byte and the
-  public input string. The prepare nonce is not an input. Callers cannot predict the stream.
+  decoded public-input bytes. The prepare nonce is not an input. Callers cannot predict the stream.
   Every replica draws the same bytes, and so does any rerun of the same module on the same
   private and public inputs, including one that uses a different nonce. A caller who copies
   someone else's VK but sends different input draws different bytes, so they cannot replay the

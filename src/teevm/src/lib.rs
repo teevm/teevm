@@ -251,13 +251,10 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
-    // `AB` and `ab` decode to the same bytes, so they would pass the stdout check, but `m` hashes
-    // the text as given. Reject uppercase before any charge or decrypt.
-    let expected_output = request
-        .public_input
-        .as_deref()
-        .map(lowercase_public_input)
-        .transpose()?;
+    // Public input arrives as hex at the boundary. Reject non-lowercase hex as a canonical
+    // encoding rule before any charge or decrypt, then use the decoded bytes everywhere except
+    // `argv[1]`.
+    let public_input = request.public_input.map(PublicInput::from_hex).transpose()?;
     schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
@@ -283,7 +280,6 @@ async fn run(request: RunRequest) -> RunResult {
             .ok_or(Error::DecryptionFailed)?;
         drop(plaintext);
     }
-    let public_input = request.public_input;
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -294,7 +290,11 @@ async fn run(request: RunRequest) -> RunResult {
     let private_input = key
         .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
         .ok_or(Error::DecryptionFailed)?;
-    let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
+    let (public_input_bytes, guest_argument) = match public_input {
+        Some(input) => (Some(input.bytes), Some(input.argv_hex)),
+        None => (None, None),
+    };
+    let random_seed = key.guest_random_seed(&vk, &private_input, public_input_bytes.as_deref());
     ic_cdk::println!("run loading");
     // Guest, then the credit await, then unseal. Unsealing needs a `Committed` token that only
     // `sealed_sign::finish_run` can build, and only after the guest returns.
@@ -306,11 +306,10 @@ async fn run(request: RunRequest) -> RunResult {
         &request.schemes,
         GuestInput {
             stdin: private_input,
-            argument: public_input.clone(),
+            argument: guest_argument,
             random_seed,
         },
-        public_input.as_deref(),
-        expected_output.as_deref(),
+        public_input_bytes.as_deref(),
         |ran| async move {
             // Counter 0: instructions since this message execution started, which is the charge
             // reply. It resets at that await, so this is the load and the guest, not the earlier
@@ -331,17 +330,29 @@ async fn run(request: RunRequest) -> RunResult {
     .await
 }
 
-/// Decodes `text` as lowercase hex.
+/// Public input decoded at the `run` boundary.
 ///
-/// Uppercase is [`Error::InvalidArgument`]. `AB` and `ab` would satisfy the same stdout check
-/// and produce different statements, because `m` hashes the text as given.
-fn lowercase_public_input(text: &str) -> Result<Vec<u8>, Error> {
-    let bytes = text.as_bytes();
-    let lowercase_hex = bytes.len() % 2 == 0 && bytes.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !lowercase_hex {
-        return Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()));
+/// `RunRequest.public_input` arrives as canonical lowercase hex text. Every commitment, seed, and
+/// stdout check uses `bytes`. Only `argv[1]` gets `argv_hex`, so the guest can decode it.
+#[derive(Debug, PartialEq, Eq)]
+struct PublicInput {
+    bytes: Vec<u8>,
+    argv_hex: String,
+}
+
+impl PublicInput {
+    /// Validates canonical lowercase hex and decodes it to bytes.
+    fn from_hex(text: String) -> Result<Self, Error> {
+        let raw = text.as_bytes();
+        let lowercase_hex =
+            raw.len().is_multiple_of(2) && raw.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !lowercase_hex {
+            return Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()));
+        }
+        let bytes =
+            hex::decode(&text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))?;
+        Ok(Self { bytes, argv_hex: text })
     }
-    hex::decode(text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))
 }
 
 /// Guest commit, and the only path that unseals signing keys.
@@ -357,21 +368,21 @@ mod sealed_sign {
     };
     use zeroize::Zeroizing;
 
-    /// Stdout the guest committed, after it matches the public input when one was given.
+    /// Stdout the guest committed, after it matches the decoded public input when one was given.
     struct Committed {
         stdout: Vec<u8>,
     }
 
     impl Committed {
-        /// Fails when the guest trapped, exited non-zero, wrote too much, or missed the public input.
-        /// Does not unseal.
-        fn from_ran(ran: guest::Ran, expected_output: Option<&[u8]>) -> Result<Self, Error> {
+        /// Fails when the guest trapped, exited non-zero, wrote too much, or missed the decoded
+        /// public-input bytes. Does not unseal.
+        fn from_ran(ran: guest::Ran, public_input: Option<&[u8]>) -> Result<Self, Error> {
             let stdout = ran.stdout.map_err(|error| match error {
                 guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
                 guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
                 guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
             })?;
-            if expected_output.is_some_and(|expected| expected != stdout) {
+            if public_input.is_some_and(|expected| expected != stdout) {
                 return Err(Error::PublicInputMismatch);
             }
             Ok(Self { stdout })
@@ -389,8 +400,7 @@ mod sealed_sign {
         keys: &SigningKeys,
         schemes: &[SignatureScheme],
         input: GuestInput,
-        public_input: Option<&str>,
-        expected_output: Option<&[u8]>,
+        public_input: Option<&[u8]>,
         between: F,
     ) -> Result<RunResponse, Error>
     where
@@ -413,7 +423,7 @@ mod sealed_sign {
             keys,
             schemes,
             public_input,
-            Committed::from_ran(ran, expected_output)?,
+            Committed::from_ran(ran, public_input)?,
         )
     }
 
@@ -422,7 +432,7 @@ mod sealed_sign {
         vk: &Vk,
         keys: &SigningKeys,
         schemes: &[SignatureScheme],
-        public_input: Option<&str>,
+        public_input: Option<&[u8]>,
         committed: Committed,
     ) -> Result<RunResponse, Error> {
         let signatures = {
@@ -775,7 +785,7 @@ mod tests {
         // function: it needs a `Committed` token that `finish_run` builds only after the guest
         // returns, so a call in `run` before that does not compile. This checks the failed
         // paths still leave the counter at zero.
-        let drive = |wasm: &[u8], expected: Option<&[u8]>| {
+        let drive = |wasm: &[u8], public_input: Option<&[u8]>| {
             ready(super::sealed_sign::finish_run(
                 &key,
                 &vk,
@@ -787,8 +797,7 @@ mod tests {
                     argument: None,
                     random_seed: [0; 32],
                 },
-                None,
-                expected,
+                public_input,
                 |ran| async move { Ok(ran) },
             ))
         };
@@ -822,11 +831,15 @@ mod tests {
 
     #[test]
     fn public_input_must_be_lowercase_hex() {
-        assert_eq!(super::lowercase_public_input("").unwrap(), b"");
-        assert_eq!(super::lowercase_public_input("ab").unwrap(), vec![0xab]);
+        let empty = super::PublicInput::from_hex(String::new()).unwrap();
+        assert_eq!(empty.bytes, b"");
+        assert_eq!(empty.argv_hex, "");
+        let decoded = super::PublicInput::from_hex("ab".to_string()).unwrap();
+        assert_eq!(decoded.bytes, vec![0xab]);
+        assert_eq!(decoded.argv_hex, "ab");
         for bad in ["AB", "aB", "zz", "abc", "not hex"] {
             assert_eq!(
-                super::lowercase_public_input(bad),
+                super::PublicInput::from_hex(bad.to_string()),
                 Err(Error::InvalidArgument("public_input must be lowercase hex".to_string())),
                 "{bad}"
             );
