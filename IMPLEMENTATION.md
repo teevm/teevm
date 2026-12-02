@@ -53,8 +53,11 @@ keys.
 that fetches the decryption key. A call that arrives before the timer runs starts the fetch
 itself. A call that arrives while a fetch is in flight gets `NotReady` and should retry. A failed
 fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
-zeroized on drop. It stays on the heap while the guest runs, and every HPKE and signing key is
-derived from it, so unsealing signing keys only after the guest commits is defense in depth.
+zeroized on drop. It stays on the heap while the guest runs. HPKE input keys are derived from
+it. Signing keys are not: `derive_sealed_signing_key` asks vetKD for a separate vetKey and uses
+the decryption key only to encrypt that secret. A leak can decrypt stored signing secrets. It
+cannot recreate them without those secrets or another vetKD result. Unsealing them only after
+the guest commits is defense in depth.
 [DESIGN.md](DESIGN.md) states that limit. A separate canister for the guest, holding no keys, is
 a possible later improvement: https://github.com/teevm/teevm/issues/27. It is not part of this
 build.

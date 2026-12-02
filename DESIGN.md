@@ -73,11 +73,14 @@ vetKD master key (subnet)
 - The **canister decryption key** is fetched from vetKD right after install or upgrade and held
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
   the same canister every time, so an upgrade loses nothing. The cached key stays on the heap
-  for the life of the process, including while the guest runs. Every HPKE private key and every
-  signing key is derived from it. `run` unseals signing keys only after the guest commits. That
-  ordering is defense in depth. It matters when a guest can see only its own linear memory. A
-  Wasmi bug that lets the guest read the host heap returns this key, and this key is enough to
-  derive every other key. A possible later improvement, not part of this build, is to run the
+  for the life of the process, including while the guest runs. HPKE input keys are derived
+  from it. Signing keys are not. `derive_sealed_signing_key` gets each one from a separate vetKD
+  result and uses this key only to encrypt it for stable memory. A leak of the decryption key
+  can decrypt those stored secrets. It cannot recreate a signing key without the stored secret
+  or a new vetKD result for that path. `run` unseals signing keys only after the guest commits.
+  That ordering is defense in depth. It matters when a guest can see only its own linear memory.
+  A Wasmi bug that lets the guest read the host heap returns this key, and with the stored
+  secrets that opens every signing key. A possible later improvement, not part of this build, is to run the
   guest in a separate canister that holds no keys.
 
   Issue URL: https://github.com/teevm/teevm/issues/27 ("Run the guest in a canister that holds no keys")

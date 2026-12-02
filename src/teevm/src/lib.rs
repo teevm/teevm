@@ -12,6 +12,7 @@ mod vetkd;
 
 use std::{
     cell::{Cell, RefCell},
+    future::Future,
     rc::Rc,
     time::Duration,
 };
@@ -56,9 +57,8 @@ thread_local! {
     /// Counts `unseal_signing_key` calls so a test can see that a failed guest never unseals.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
-    /// `UNSEAL_COUNT` at the start of `run`, before any unseal. `run_guest` compares against this
-    /// at guest entry. It does not sample a new baseline, so an unseal in `run` before the guest
-    /// fails the check.
+    /// `UNSEAL_COUNT` at the start of `run`, before any pre-guest work. [`finish_run`] checks it
+    /// at guest entry and does not sample again.
     #[cfg(test)]
     static UNSEAL_BEFORE_GUEST: Cell<u32> = const { Cell::new(0) };
 }
@@ -305,38 +305,38 @@ async fn run(request: RunRequest) -> RunResult {
         .ok_or(Error::DecryptionFailed)?;
     let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
     ic_cdk::println!("run loading");
-    // A failure here is before `_start` returns, so the counter is not read and the reservation
-    // stands. There is no credit, and signing keys stay sealed. `run_guest` checks, in tests,
-    // that this call does not unseal.
-    let ran = run_guest(
+    // Guest, then the credit await, then unseal. The baseline was taken on entry to `run`.
+    finish_run(
+        &key,
+        &vk,
         &module.wasm,
+        &module.signing_keys,
+        &request.schemes,
         GuestInput {
             stdin: private_input,
             argument: public_input.clone(),
             random_seed,
         },
-    )?;
-    // Counter 0: instructions since this message execution started, which is the charge reply.
-    // It resets at that await, so this is the load and the guest, not the earlier executions.
-    // Read before signing and before the credit below.
-    let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
-    ic_cdk::println!("run instructions {instructions}");
-    let refund = cap.saturating_sub(PRICES.run(instructions));
-    if refund > 0
-        && let Err(error) = billing::credit_unused(caller, refund).await
-    {
-        ic_cdk::println!("teevm: crediting the account failed: {error:?}");
-    }
-
-    sign_committed(
-        &key,
-        &vk,
-        &module.signing_keys,
-        &request.schemes,
         public_input.as_deref(),
         expected_output.as_deref(),
-        ran,
+        |ran| async move {
+            // Counter 0: instructions since this message execution started, which is the charge
+            // reply. It resets at that await, so this is the load and the guest, not the earlier
+            // executions. Read before signing. A failure before `_start` returns never gets here,
+            // so there is no credit and the reservation stands.
+            let instructions =
+                ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
+            ic_cdk::println!("run instructions {instructions}");
+            let refund = cap.saturating_sub(PRICES.run(instructions));
+            if refund > 0
+                && let Err(error) = billing::credit_unused(caller, refund).await
+            {
+                ic_cdk::println!("teevm: crediting the account failed: {error:?}");
+            }
+            Ok(ran)
+        },
     )
+    .await
 }
 
 /// Decodes `text` as lowercase hex.
@@ -352,12 +352,28 @@ fn lowercase_public_input(text: &str) -> Result<Vec<u8>, Error> {
     hex::decode(text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))
 }
 
-/// Runs the guest. Signing keys stay sealed for the whole call; `run` unseals only in
-/// [`sign_committed`], after this returns.
+/// The call order `run` uses once it is allowed to touch the guest: require the sealed slots,
+/// enter the guest, let `between` run (the credit await), then unseal in [`sign_committed`].
 ///
-/// The baseline is [`remember_unseals_before_guest`], taken at the start of `run`. This function
-/// checks that count on entry and again after the guest. It does not sample a new one.
-fn run_guest(wasm: &[u8], input: GuestInput) -> Result<guest::Ran, Error> {
+/// The unseal baseline is [`remember_unseals_before_guest`], taken before this function and before
+/// any pre-guest work. This checks that count at guest entry. It does not sample a new one, so an
+/// unseal in `require_requested_keys` or anywhere before the guest fails the check.
+async fn finish_run<F, Fut>(
+    key: &DecryptionKey,
+    vk: &Vk,
+    wasm: &[u8],
+    keys: &SigningKeys,
+    schemes: &[SignatureScheme],
+    input: GuestInput,
+    public_input: Option<&str>,
+    expected_output: Option<&[u8]>,
+    between: F,
+) -> Result<RunResponse, Error>
+where
+    F: FnOnce(guest::Ran) -> Fut,
+    Fut: Future<Output = Result<guest::Ran, Error>>,
+{
+    require_requested_keys(keys, schemes)?;
     #[cfg(test)]
     assert_eq!(
         UNSEAL_COUNT.with(Cell::get),
@@ -371,7 +387,8 @@ fn run_guest(wasm: &[u8], input: GuestInput) -> Result<guest::Ran, Error> {
         UNSEAL_BEFORE_GUEST.with(Cell::get),
         "signing keys stay sealed while the guest runs"
     );
-    Ok(ran)
+    let ran = between(ran).await?;
+    sign_committed(key, vk, keys, schemes, public_input, expected_output, ran)
 }
 
 /// Signs the guest's stdout. Unseals signing keys only after stdout is committed and matches
@@ -684,6 +701,19 @@ mod tests {
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
 
+    /// `finish_run`'s between-hook is ready immediately in this test. No IC await.
+    fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("finish_run waited"),
+        }
+    }
+
     #[test]
     fn a_failed_guest_does_not_unseal_signing_keys() {
         let key = secrets::DecryptionKey::from_bytes([9; 32]);
@@ -727,29 +757,35 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        // The baseline is recorded here, before any unseal, the same way `run` records it before
-        // it can unseal. `run_guest` checks that count on entry. It does not take a new sample.
-        let ran = |wasm: &[u8]| {
-            super::run_guest(
+        // Same order as `run`: record the count, then `finish_run` (sealed slots, guest entry
+        // check, guest, then sign). The test does not call `run_guest` or `sign_committed` itself.
+        let drive = |wasm: &[u8], expected: Option<&[u8]>| {
+            ready(super::finish_run(
+                &key,
+                &vk,
                 wasm,
+                &stored,
+                &schemes,
                 guest::GuestInput {
                     stdin: Zeroizing::new(Vec::new()),
                     argument: None,
                     random_seed: [0; 32],
                 },
-            )
-            .expect("the module starts")
+                None,
+                expected,
+                |ran| async move { Ok(ran) },
+            ))
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
         super::remember_unseals_before_guest();
-        let trapped = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&trap));
+        let trapped = drive(&trap, None);
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
-        let exited = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&exit));
+        let exited = drive(&exit, None);
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
-        let mismatch = super::sign_committed(&key, &vk, &stored, &schemes, None, Some(b"no"), ran(&ok));
+        let mismatch = drive(&ok, Some(b"no"));
         assert_eq!(mismatch, Err(Error::PublicInputMismatch));
-        let too_big = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&flood));
+        let too_big = drive(&flood, None);
         assert_eq!(too_big, Err(Error::OutputTooLarge));
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
@@ -757,7 +793,7 @@ mod tests {
             "a guest that does not commit never unseals"
         );
 
-        let response = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&ok)).unwrap();
+        let response = drive(&ok, None).unwrap();
         assert_eq!(response.committed.as_slice(), b"");
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         let message = signing::statement(scheme, &vk, None, b"");
