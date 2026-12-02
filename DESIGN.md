@@ -81,7 +81,9 @@ vetKD master key (subnet)
   key, stores the secret encrypted under the decryption key, and stores the public key in the
   clear. `run` signs with that stored key.
 - **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
-  are never stored. `prepare` returns the public half, and `run` recomputes the private half.
+  do not depend on the caller, and they are never stored. `prepare` returns the public half, and
+  `run` recomputes the private half, decrypts, and drops it before the guest starts. The HPKE
+  `info` also binds the caller's principal, so a ciphertext opens only for that principal.
 
 ## Flows
 
@@ -116,12 +118,14 @@ the keys in request order. The price is the call: several schemes cost the same 
 
 **prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
 no module is stored under the VK, return an error that still carries the key. That lets a
-client encrypt its input before the module lands.
+client encrypt its input before the module lands. The key is the same for every caller. The
+client seals with its own principal in the HPKE `info`, and `run` opens with the caller's
+principal, so the principal that seals must be the principal that runs.
 
 **run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
 
 `schemes` is a list of at least one scheme. The signatures in the result follow it: one signature
-per entry, over the same stdout. Each scheme may appear only once.
+per entry, over the same statement. Each scheme may appear only once.
 
 1. A scheme this build does not define fails while the request is decoded, before the guest
    starts, and the caller is not charged. An empty list is `InvalidArgument` (`schemes must name
@@ -129,9 +133,10 @@ per entry, over the same stdout. Each scheme may appear only once.
    `InvalidArgument` (`scheme <path> is repeated`) before the guest starts, and the caller is not
    charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
    is `InvalidArgument`, and it is not charged either.
-   Otherwise load the module and open each requested signing key. A missing or unreadable key
-   returns `NotReady` or `KeyDerivationFailed` and does not start the guest. Then decrypt the
-   private input with the key pair for (VK, nonce).
+   Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
+   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. Then decrypt the
+   private input with the key pair for (VK, nonce) and this caller. The HPKE private key is
+   dropped before the guest starts. A ciphertext sealed for a different principal does not open.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -154,8 +159,59 @@ per entry, over the same stdout. Each scheme may appear only once.
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
    read never happens, so there is no credit. A non-zero exit, a Wasm trap, or oversized output
    fails the run after the count is read, and the caller pays for the instructions used.
-3. If a public input was given, check that stdout equals its decoded bytes exactly.
-4. Sign stdout for each requested scheme, in that order. Return the output and the signatures.
+3. If a public input was given, check that stdout equals its decoded bytes exactly. A mismatch
+   returns before any signing key is unsealed.
+4. Unseal each requested signing key, sign the statement below for each scheme, in request
+   order, and drop the secrets. A guest that traps, exits non-zero, or writes too much is
+   rejected before any signing key is unsealed. A stored secret that does not unseal fails here,
+   after the guest and after the charge. Return the output and the signatures.
+
+The same principal may submit a ciphertext again. teeVM does not record nonces and does not
+expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
+make those ciphertexts replayable again. The guest is a function of the module and the inputs,
+so the second run prints the same stdout and produces the same signatures. Another principal
+cannot use that ciphertext. Their `run` opens with their own principal, and the HPKE `info` does
+not match.
+
+## Signatures
+
+Every scheme signs the same 32-byte message `m`. A verifier rebuilds it from the VK, the scheme,
+the public input, and the stdout. The nonce is not a field. It only selects the HPKE key, it is
+not a guest input, and a replay presents the same nonce, so putting it in `m` would not stop
+replay. It would also make a verifier depend on a value `run` does not return.
+
+`H` is SHA-256. Lengths are 4-byte big-endian.
+
+```text
+public_input_bytes = 0x00                              if no public input was passed
+                   = 0x01 || UTF-8(public input)       if one was passed
+
+m = H(
+    u32be(len) || "teevm/v0/sig" ||
+    u32be(len) || scheme_id ||
+    u32be(len) || VK ||
+    u32be(32)  || H(public_input_bytes) ||
+    u32be(32)  || H(stdout)
+)
+```
+
+`scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+`falcon-1024`. The public-input field is the hex text the caller passed, with a leading presence
+byte, not the decoded bytes and not a case-normalized form. Absent and an empty string differ:
+`0x00` against `0x01`.
+
+What each scheme does with `m`:
+
+| Scheme | Signed bytes | How to check |
+| --- | --- | --- |
+| ECDSA secp256k1 | SHA-256(`m`), RFC 6979, low-S | Pass `m` to a SHA-256 ECDSA verify. Do not hash `m` first unless the API takes a raw digest. |
+| BIP-340 | `m` itself, the 32-byte message | `verify_raw(m)`. Do not hash `m` again. |
+| Ed25519 | `m` itself, pure Ed25519 | Verify `m`, not Ed25519ph. |
+| Falcon-1024 | `m`, raw, context `teevm/v0/sig` | FN-DSA raw (`HASH_ID_RAW`) with that non-empty context. |
+
+The context is the 12 bytes `teevm/v0/sig`, the same domain string, not the length-prefixed field
+inside `m`. Signing keys are unchanged: their derivation paths stay `v0/...`. Only the signed
+message changed. A signature from an older build does not verify under this `m`.
 
 ## Storage
 
@@ -166,6 +222,9 @@ Stable memory holds two structures:
   encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
   fills slots that an older canister left empty.
 - **Config:** the vetKD key name chosen at install.
+
+Used nonces are not stored. See the note under `run` for why the same caller may replay a
+ciphertext, and why another caller cannot.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
 keeps its own stable memory: one balance per principal, the payment configuration, and every deposit

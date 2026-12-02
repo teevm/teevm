@@ -47,14 +47,24 @@ impl DecryptionKey {
         envelope::Kem::derive_keypair(ikm.as_slice())
     }
 
-    /// The key `prepare` returns for (`vk`, `nonce`).
+    /// The key `prepare` returns for (`vk`, `nonce`). It does not depend on the caller.
+    /// The caller is bound into the ciphertext, in [`Self::open_input`].
     pub fn input_encryption_key(&self, vk: &Vk, nonce: &[u8; 32]) -> Vec<u8> {
-        envelope::encode_public_key(&self.input_keypair(vk, nonce).1)
+        let (private_key, public_key) = self.input_keypair(vk, nonce);
+        let encoded = envelope::encode_public_key(&public_key);
+        drop(private_key);
+        encoded
     }
 
-    /// Decrypts private input sealed to [`Self::input_encryption_key`].
-    pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        envelope::open(&self.input_keypair(vk, nonce).0, vk, nonce, sealed)
+    /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
+    ///
+    /// The HPKE private key is derived, used, and dropped here. `hpke` enables `x25519-dalek`'s
+    /// `zeroize` feature, so that drop zeroes the static secret.
+    pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let (private_key, _) = self.input_keypair(vk, nonce);
+        let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
+        drop(private_key);
+        opened
     }
 
     /// Seed for the guest's `random_get`. Secret, and fixed by the module and the private and
@@ -144,16 +154,28 @@ mod tests {
         let dk = key(1);
         let (vk, nonce) = ([2; 32], [3; 32]);
         let mut rng = ChaCha20Rng::from_seed([5; 32]);
-        let sealed = envelope::seal(&dk.input_encryption_key(&vk, &nonce), &vk, &nonce, b"secret", &mut rng).unwrap();
+        let caller = [0x02, 0xab];
+        let sealed = envelope::seal(
+            &dk.input_encryption_key(&vk, &nonce),
+            &vk,
+            &nonce,
+            &caller,
+            b"secret",
+            &mut rng,
+        )
+        .unwrap();
 
         assert_eq!(
-            dk.open_input(&vk, &nonce, &sealed).as_deref().map(Vec::as_slice),
+            dk.open_input(&vk, &nonce, &caller, &sealed)
+                .as_deref()
+                .map(Vec::as_slice),
             Some(&b"secret"[..])
         );
-        assert!(dk.open_input(&vk, &[4; 32], &sealed).is_none());
-        assert!(dk.open_input(&[4; 32], &nonce, &sealed).is_none());
-        assert!(key(9).open_input(&vk, &nonce, &sealed).is_none());
-        assert!(dk.open_input(&vk, &nonce, &sealed[..20]).is_none());
+        assert!(dk.open_input(&vk, &nonce, &[0x02, 0xac], &sealed).is_none());
+        assert!(dk.open_input(&vk, &[4; 32], &caller, &sealed).is_none());
+        assert!(dk.open_input(&[4; 32], &nonce, &caller, &sealed).is_none());
+        assert!(key(9).open_input(&vk, &nonce, &caller, &sealed).is_none());
+        assert!(dk.open_input(&vk, &nonce, &caller, &sealed[..20]).is_none());
     }
 
     #[test]

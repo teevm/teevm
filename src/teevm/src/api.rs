@@ -102,7 +102,8 @@ pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 pub struct RunRequest {
     pub vk: ByteBuf,
     pub nonce: ByteBuf,
-    /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
+    /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
+    /// with this caller's principal in the HPKE `info`.
     pub encrypted_input: ByteBuf,
     /// Hex-encoded; passed to the guest as its only argument and must equal its stdout.
     pub public_input: Option<String>,
@@ -116,7 +117,7 @@ pub struct RunRequest {
 pub struct RunResponse {
     /// The guest's stdout.
     pub committed: ByteBuf,
-    /// One signature per requested scheme, over `committed`, in request order.
+    /// One signature per requested scheme, over the statement in DESIGN.md, in request order.
     pub signatures: Vec<ByteBuf>,
 }
 
