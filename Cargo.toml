@@ -1,5 +1,11 @@
 [workspace]
-members = ["src/teevm", "src/ledger", "src/ledger-api", "guests/sha256-preimage"]
+members = [
+    "src/teevm",
+    "src/ledger",
+    "src/ledger-api",
+    "guests/sha256-preimage",
+    "falcon-fingerprint",
+]
 resolver = "3"
 
 [workspace.package]

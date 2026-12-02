@@ -42,6 +42,10 @@ pub fn encode_public_key(key: &PublicKey) -> Vec<u8> {
 
 /// Client side: seals `plaintext` to the `encryption_key` that `prepare` returned for
 /// (`vk`, `nonce`). `caller` must be the principal that will call `run`.
+///
+/// That principal is the immediate caller of `run`. A shared proxy or wallet canister is that
+/// caller for every user behind it, so those users can submit each other's ciphertexts. Seal to
+/// the principal that actually calls `run`, not to the user who only asked the proxy to call.
 pub fn seal<R: CryptoRng>(
     encryption_key: &[u8],
     vk: &Vk,

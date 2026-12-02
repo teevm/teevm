@@ -249,12 +249,13 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
+    // `AB` and `ab` decode to the same bytes, so they would pass the stdout check, but `m` hashes
+    // the text as given. Reject uppercase before any charge or decrypt.
     let expected_output = request
         .public_input
         .as_deref()
-        .map(hex::decode)
-        .transpose()
-        .map_err(|_| Error::InvalidArgument("public_input must be hex".to_string()))?;
+        .map(lowercase_public_input)
+        .transpose()?;
     schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
@@ -267,13 +268,17 @@ async fn run(request: RunRequest) -> RunResult {
     // A missing slot fails here, still sealed, so the guest does not start and the caller is
     // not charged. The secret is unsealed only after the guest commits, in `sign_committed`.
     require_requested_keys(&module.signing_keys, &request.schemes)?;
-    let private_input = key
-        .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
-        .ok_or(Error::DecryptionFailed)?;
+    // Open once so a ciphertext that does not decrypt is rejected before the charge. Then drop
+    // the plaintext. `charge` awaits, and an await checkpoints the Wasm heap: a buffer that is
+    // still alive, `Zeroizing` included, is written into that checkpoint. A refused charge must
+    // not leave the private input there. The copy the guest reads is opened again after the debit.
+    {
+        let plaintext = key
+            .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
+            .ok_or(Error::DecryptionFailed)?;
+        drop(plaintext);
+    }
     let public_input = request.public_input;
-    let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
-    // Keep the plaintext in `Zeroizing` until the charge succeeds. A refused debit then drops
-    // it without leaving a plain copy on the heap. The guest needs its own bytes only after that.
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -281,24 +286,22 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    let stdin = {
-        let secret = private_input;
-        let stdin = secret.to_vec();
-        drop(secret);
-        stdin
-    };
+    let private_input = key
+        .open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input)
+        .ok_or(Error::DecryptionFailed)?;
+    let random_seed = key.guest_random_seed(&vk, &private_input, public_input.as_deref());
     ic_cdk::println!("run loading");
     // A failure here is before `_start` returns, so the counter is not read and the reservation
-    // stands. There is no credit, and signing keys stay sealed.
-    let ran = guest::run(
+    // stands. There is no credit, and signing keys stay sealed. `run_guest` checks, in tests,
+    // that this call does not unseal.
+    let ran = run_guest(
         &module.wasm,
         GuestInput {
-            stdin,
+            stdin: private_input,
             argument: public_input.clone(),
             random_seed,
         },
-    )
-    .map_err(Error::InvalidModule)?;
+    )?;
     // Counter 0: instructions since this message execution started, which is the charge reply.
     // It resets at that await, so this is the load and the guest, not the earlier executions.
     // Read before signing and before the credit below.
@@ -320,6 +323,35 @@ async fn run(request: RunRequest) -> RunResult {
         expected_output.as_deref(),
         ran,
     )
+}
+
+/// Decodes `text` as lowercase hex.
+///
+/// Uppercase is [`Error::InvalidArgument`]. `AB` and `ab` would satisfy the same stdout check
+/// and produce different statements, because `m` hashes the text as given.
+fn lowercase_public_input(text: &str) -> Result<Vec<u8>, Error> {
+    let bytes = text.as_bytes();
+    let lowercase_hex = bytes.len() % 2 == 0 && bytes.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !lowercase_hex {
+        return Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()));
+    }
+    hex::decode(text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))
+}
+
+/// Runs the guest. Signing keys stay sealed for the whole call; `run` unseals only in
+/// [`sign_committed`], after this returns. The test counter is checked here, around the guest,
+/// because this is the function `run` calls.
+fn run_guest(wasm: &[u8], input: GuestInput) -> Result<guest::Ran, Error> {
+    #[cfg(test)]
+    let unsealed_before_guest = UNSEAL_COUNT.with(Cell::get);
+    let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
+    #[cfg(test)]
+    assert_eq!(
+        UNSEAL_COUNT.with(Cell::get),
+        unsealed_before_guest,
+        "signing keys stay sealed while the guest runs"
+    );
+    Ok(ran)
 }
 
 /// Signs the guest's stdout. Unseals signing keys only after stdout is committed and matches
@@ -658,11 +690,30 @@ mod tests {
         )
         .unwrap();
         let ok = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#).unwrap();
+        let writes = guest::STDOUT_LIMIT / 1024 + 1;
+        let flood = wat::parse_str(format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (local $i i32)
+                    (loop
+                        (i32.store (i32.const 0) (i32.const 64))
+                        (i32.store (i32.const 4) (i32.const 1024))
+                        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if 0 (i32.lt_u (local.get $i) (i32.const {writes}))))
+                    (call $exit (i32.const 0))))"#
+        ))
+        .unwrap();
+        // `run` calls `run_guest`, then later `sign_committed`. The counter is asserted inside
+        // `run_guest`, around the guest, and again here after a guest that does not commit.
         let ran = |wasm: &[u8]| {
-            guest::run(
+            super::run_guest(
                 wasm,
                 guest::GuestInput {
-                    stdin: Vec::new(),
+                    stdin: Zeroizing::new(Vec::new()),
                     argument: None,
                     random_seed: [0; 32],
                 },
@@ -677,6 +728,8 @@ mod tests {
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
         let mismatch = super::sign_committed(&key, &vk, &stored, &schemes, None, Some(b"no"), ran(&ok));
         assert_eq!(mismatch, Err(Error::PublicInputMismatch));
+        let too_big = super::sign_committed(&key, &vk, &stored, &schemes, None, None, ran(&flood));
+        assert_eq!(too_big, Err(Error::OutputTooLarge));
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
             0,
@@ -693,6 +746,19 @@ mod tests {
             &message,
             &response.signatures[0]
         ));
+    }
+
+    #[test]
+    fn public_input_must_be_lowercase_hex() {
+        assert_eq!(super::lowercase_public_input("").unwrap(), b"");
+        assert_eq!(super::lowercase_public_input("ab").unwrap(), vec![0xab]);
+        for bad in ["AB", "aB", "zz", "abc", "not hex"] {
+            assert_eq!(
+                super::lowercase_public_input(bad),
+                Err(Error::InvalidArgument("public_input must be lowercase hex".to_string())),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,24 @@
+name: falcon-fingerprint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  wasm32-wasip1:
+    name: Falcon fingerprint (wasm32-wasip1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: wasm32-wasip1
+      - name: Install wasmtime 51
+        run: |
+          version=51.0.0
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/wasmtime-v${version}-x86_64-linux.tar.xz" -o /tmp/wasmtime.tar.xz
+          tar -xJf /tmp/wasmtime.tar.xz -C /tmp
+          echo "/tmp/wasmtime-v${version}-x86_64-linux" >> "$GITHUB_PATH"
+      - name: signing_is_deterministic
+        run: bash scripts/falcon-fingerprint-wasip1.sh

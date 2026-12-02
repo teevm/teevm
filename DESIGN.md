@@ -72,7 +72,16 @@ vetKD master key (subnet)
 
 - The **canister decryption key** is fetched from vetKD right after install or upgrade and held
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
-  the same canister every time, so an upgrade loses nothing.
+  the same canister every time, so an upgrade loses nothing. The cached key stays on the heap
+  for the life of the process, including while the guest runs. Every HPKE private key and every
+  signing key is derived from it. `run` unseals signing keys only after the guest commits. That
+  ordering is defense in depth. It matters when a guest can see only its own linear memory. A
+  Wasmi bug that lets the guest read the host heap returns this key, and this key is enough to
+  derive every other key. A possible later improvement, not part of this build, is to run the
+  guest in a separate canister that holds no keys.
+
+  Issue URL: https://github.com/teevm/teevm/issues/27 ("Run the guest in a canister that holds no keys")
+
 - **Signing keys** come from separate vetKeys, one per derivation path
   `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in
   lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
@@ -120,7 +129,10 @@ the keys in request order. The price is the call: several schemes cost the same 
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands. The key is the same for every caller. The
 client seals with its own principal in the HPKE `info`, and `run` opens with the caller's
-principal, so the principal that seals must be the principal that runs.
+principal, so the principal that seals must be the principal that runs. The binding is the
+immediate caller of `run`. A shared proxy or wallet canister is that caller for every user
+behind it, so those users can submit each other's ciphertexts. Seal to the principal that
+actually calls `run`.
 
 **run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
 
@@ -134,9 +146,16 @@ per entry, over the same statement. Each scheme may appear only once.
    charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
    is `InvalidArgument`, and it is not charged either.
    Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
-   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. Then decrypt the
-   private input with the key pair for (VK, nonce) and this caller. The HPKE private key is
-   dropped before the guest starts. A ciphertext sealed for a different principal does not open.
+   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. A public input
+   that is not lowercase hex is `InvalidArgument` (`public_input must be lowercase hex`) before
+   the charge. Then open the ciphertext for this caller. If it does not decrypt, return
+   `DecryptionFailed` and do not charge. Drop that plaintext before the charge await. An await
+   checkpoints the Wasm heap, so a buffer that is still alive, `Zeroizing` included, is saved
+   with the canister, including when the charge is refused. Open the ciphertext again after the
+   charge and pass that buffer to the guest. The host copy is `Zeroizing` and is wiped when the
+   guest context is dropped. The copy `fd_read` writes into Wasmi linear memory is not wiped.
+   Wasmi does not zero that memory when the store is dropped. The HPKE private key is dropped
+   before the guest starts. A ciphertext sealed for a different principal does not open.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -197,8 +216,9 @@ m = H(
 
 `scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
 `falcon-1024`. The public-input field is the hex text the caller passed, with a leading presence
-byte, not the decoded bytes and not a case-normalized form. Absent and an empty string differ:
-`0x00` against `0x01`.
+byte, not the decoded bytes. `run` accepts only lowercase hex and rejects anything else before
+the charge, so `AB` is not a second statement for the same bytes as `ab`. A verifier hashes the
+lowercase text. Absent and an empty string differ: `0x00` against `0x01`.
 
 What each scheme does with `m`:
 

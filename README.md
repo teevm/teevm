@@ -22,6 +22,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    together with the key, so you can encrypt early. The key does not depend on who called
    `prepare`. Seal the plaintext with your principal in the HPKE `info` (see below). `run` opens
    with the caller's principal, so the principal that seals must be the principal that runs.
+   That principal is the immediate caller. A shared proxy or wallet canister is the caller for
+   every user behind it, and those users can submit each other's ciphertexts. Seal to the
+   principal that actually calls `run`.
 3. **Run** the program. teeVM decrypts the private input inside the canister and runs the program:
 
    | The program sees | Comes from |
@@ -31,7 +34,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdout | becomes the **committed output** |
    | every clock | always 0; time never advances |
 
-   If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
+   If you pass a public input, it must be lowercase hex. Uppercase hex is rejected before the
+   charge: `AB` and `ab` would match the same stdout and sign different statements. The program's
+   stdout must equal the decoded bytes, or the run fails.
    teeVM returns the committed output and one signature per scheme you named, over the statement
    below, in the same order. Name at least one scheme. An empty list is rejected before the program
    starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
@@ -50,9 +55,11 @@ the 32-byte encapsulated key followed by the ciphertext. The `info` is:
 "teevm/v0/private-input" || VK || nonce || u32be(len) || principal
 ```
 
-`VK` and `nonce` are 32 bytes each. `principal` is the canonical bytes of the caller
+`VK` and `nonce` are 32 bytes each. `principal` is the canonical bytes of the immediate caller of `run`
 (`Principal::as_slice()`), not the text form, and the length is a 4-byte big-endian integer.
 The associated data is empty. Rust clients call `teevm::envelope::seal` with that principal.
+If a proxy or wallet canister is what calls `run`, seal to that canister. Users who share it
+can submit each other's ciphertexts.
 
 ## Checking a signature
 
@@ -72,7 +79,8 @@ m = H(
 )
 ```
 
-`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The nonce is
+`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
+input in `m` is the lowercase hex text. `run` rejects any other hex before it charges. The nonce is
 not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
 
 | Scheme | Check |

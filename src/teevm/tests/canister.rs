@@ -1265,6 +1265,77 @@ fn a_ciphertext_does_not_open_for_another_principal() {
 }
 
 #[test]
+fn a_pre_caller_binding_ciphertext_does_not_open() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let nonce = [0x72; 32];
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
+    let balance = teevm.credits(teevm.user).unwrap();
+    let request = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(&seal_legacy(&encryption_key, &vk, &nonce, SECRET)),
+        public_input: None,
+        schemes: vec![SignatureScheme::Ed25519],
+    };
+    assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance),
+        "a ciphertext sealed with the pre-caller info is not charged"
+    );
+}
+
+#[test]
+fn uppercase_hex_public_input_is_rejected_uncharged() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let upper = hex::encode(Sha256::digest(SECRET)).to_ascii_uppercase();
+    assert!(
+        upper.bytes().any(|byte| byte.is_ascii_uppercase()),
+        "the digest hex must contain a letter so this is not the lowercase form: {upper}"
+    );
+    let request = teevm.sealed_request(&vk, &[0x71; 32], SECRET, Some(upper), SignatureScheme::Ed25519);
+    let balance = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm.run(request),
+        Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()))
+    );
+    assert_eq!(teevm.credits(teevm.user), Some(balance), "uppercase hex is not charged");
+}
+
+#[test]
+fn oversized_stdout_is_output_too_large() {
+    let teevm = TeeVm::install();
+    // 1025 writes of 1024 bytes is past the 1 MiB stdout cap.
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $i i32)
+                (loop
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 1024))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if 0 (i32.lt_u (local.get $i) (i32.const 1025))))
+                (call $exit (i32.const 0))))"#,
+    )
+    .unwrap();
+    let vk = deployed_vk(&teevm, &wasm);
+    let request = teevm.sealed_request(&vk, &[0x73; 32], b"", None, SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(request), Err(Error::OutputTooLarge));
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    assert!(
+        paid > 0 && paid < run_cap(),
+        "oversized output is charged for the instructions used ({paid})"
+    );
+}
+
+#[test]
 fn each_paid_method_charges_its_price() {
     let teevm = TeeVm::install();
     let alice = principal(0x61);

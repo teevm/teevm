@@ -1,0 +1,10 @@
+[package]
+name = "falcon-fingerprint"
+version = "0.0.0"
+description = "Runs teeVM's signing fingerprint where the canister's dev-dependencies do not build"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+teevm = { path = "../src/teevm" }

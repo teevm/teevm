@@ -44,6 +44,10 @@ impl DecryptionKey {
 
     fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
         let ikm = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
+        // hpke 0.15.2 X25519 `derive_keypair` leaves the unclamped scalar in a `[u8; 32]` that
+        // it does not zeroize. `PrivateKey::from_bytes` zeroizes the clamped copy it makes, and
+        // the `StaticSecret` we keep is `ZeroizeOnDrop`. The scalar left on `derive_keypair`'s
+        // stack is best-effort only: this crate cannot wipe a frame the library has returned from.
         envelope::Kem::derive_keypair(ikm.as_slice())
     }
 
@@ -58,8 +62,9 @@ impl DecryptionKey {
 
     /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
     ///
-    /// The HPKE private key is derived, used, and dropped here. `hpke` enables `x25519-dalek`'s
-    /// `zeroize` feature, so that drop zeroes the static secret.
+    /// The HPKE private key is derived, used, and dropped here. hpke enables `x25519-dalek`'s
+    /// `zeroize` feature, so that drop zeroes the static secret. The unclamped scalar inside
+    /// `derive_keypair` is not wiped. That part is best-effort. See [`Self::input_keypair`].
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (private_key, _) = self.input_keypair(vk, nonce);
         let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
