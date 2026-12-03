@@ -83,28 +83,34 @@ It rejects a different name, which would make every stored signing key impossibl
 
 ## Encryption
 
-**Private input.** HPKE (RFC 9180) base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, and
-ChaCha20-Poly1305. The input key pair is `DeriveKeyPair(BLAKE3-KDF("teevm/v0/prepare", decryption
-key ‖ VK ‖ nonce))`. It does not depend on the caller. The HPKE `info` is
-`"teevm/v0/private-input" ‖ VK ‖ nonce ‖ u32be(len(principal)) ‖ principal`, where `principal` is
-`Principal::as_slice()`. The associated data is empty. A ciphertext opens only in a `run` whose
-caller is that principal, for the same VK and nonce. The wire format is the 32-byte encapsulated
-key followed by the ciphertext. Rust clients call `teevm::envelope::seal` with the same principal.
+**Private input.** HPKE (RFC 9180) base mode: MLKEM1024-P384 (KEM id `0x0051`), HKDF-SHA256, and
+ChaCha20-Poly1305, pinned to `hpke =0.15.2`. The 32-byte output of
+`BLAKE3-KDF("teevm/v0/prepare", decryption key ‖ VK ‖ nonce)` is the private-key seed passed
+directly to `PrivateKey::from_bytes`. `prepare` derives the 1665-byte public key with
+`Kem::sk_to_pk`, and `run` uses the private key directly. teeVM does not call `DeriveKeyPair`, so a
+library change to `DeriveKeyPair` cannot move `prepare` keys. The key does not depend on the caller.
+The HPKE `info` is `"teevm/v0/private-input" ‖ VK ‖ nonce ‖ u32be(len(principal)) ‖ principal`,
+where `principal` is `Principal::as_slice()`. The associated data is empty. A ciphertext opens only
+in a `run` whose caller is that principal, for the same VK and nonce. The wire format is the
+1665-byte encapsulated key (1568-byte ML-KEM-1024 ciphertext followed by a 97-byte uncompressed P-384
+SEC1 point) followed by the ciphertext (`1665 + len(plaintext) + 16` bytes). Rust clients call
+`teevm::envelope::seal` with the same principal.
 teeVM does not store nonces. The same caller can submit the ciphertext again; another caller
 cannot open it. The binding is the immediate caller of `run`. A shared proxy or wallet canister
 is that caller for every user behind it, so seal to the principal that actually calls `run`.
 `run` charges the reservation before decrypting, then opens the ciphertext once for the guest.
+Any open failure, including an off-curve uncompressed P-384 point that passes
+`EncappedKey::from_bytes` and fails in `decap`, maps to `DecryptionFailed`.
 Because the decrypt runs after the charge await and the guest context is dropped before the
 `credit_unused` await, no plaintext lives across any await (an await checkpoints the Wasm heap,
 including live `Zeroizing` buffers). Charging first also stops callers from forcing free HPKE work
 at teeVM's cost: a bad ciphertext is charged and the unused part of the reservation is credited
 back, so the caller pays the base fee plus the instructions used. The per-run HPKE private key is
 dropped before the guest starts.
-`x25519-dalek`'s static secret is zeroized on that drop. hpke 0.15.2's X25519 `derive_keypair`
-also leaves the unclamped scalar in a `[u8; 32]` that it does not zeroize. `PrivateKey::from_bytes`
-zeroizes the clamped copy it makes. The scalar left in `derive_keypair` is best-effort zeroization
-only. hpke does not wipe its internal buffers during `open`. The plaintext `Vec` it
-returns is moved into `Zeroizing` and wiped on drop. The library's own intermediates are not.
+`seed` is `Zeroizing`, `PrivateKey::drop` zeroizes its 32-byte seed, and the expanded ML-KEM-1024
+and P-384 secret keys zeroize themselves on drop. `hpke` 0.15.2 does not wipe its internal buffers
+during `open`. The plaintext `Vec` it returns is moved into `Zeroizing` and wiped on drop. The
+library's own intermediates are not.
 
 **Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
@@ -581,6 +587,10 @@ does.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
 on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
 scheme when a module is first deployed or when an upgrade fills a slot that was empty.
+- **HPKE PQ hybrid is a draft.** `hpke` 0.15.2 and `ml-kem` are not independently audited and
+  implement draft hybrid KEM specifications (`draft-irtf-cfrg-hybrid-kems`,
+  `draft-irtf-cfrg-concrete-hybrid-kems`, `draft-ietf-hpke-pq`). `hpke` is pinned to `=0.15.2` so
+  updates are taken deliberately.
 - **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
   standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
   reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
