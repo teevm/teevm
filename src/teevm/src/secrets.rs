@@ -126,7 +126,13 @@ fn path_nonce(path: &str) -> Nonce {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Neg;
+
     use hpke::{Deserializable, HpkeError, kem::MlKem1024P384};
+    use p384::{
+        AffinePoint,
+        elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
+    };
     use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
@@ -145,6 +151,17 @@ mod tests {
         point[48] = 1;
         point[96] = 1;
         point
+    }
+
+    fn negate_p384_y(point: &mut [u8]) {
+        let x = point[1..49].to_vec();
+        let affine = AffinePoint::from_sec1_bytes(point).expect("uncompressed point on the curve");
+        point.copy_from_slice(&affine.neg().to_uncompressed_point());
+        assert_eq!(
+            &point[1..49],
+            x.as_slice(),
+            "negation keeps x and replaces y with p - y"
+        );
     }
 
     #[test]
@@ -204,16 +221,35 @@ mod tests {
             );
         }
 
-        let mut on_curve_y = sealed.clone();
-        on_curve_y[HYBRID_KEY_LEN - 1] ^= 1;
+        let sk = dk.input_private_key(&vk, &nonce);
+        let mut off_curve_y = sealed.clone();
+        off_curve_y[HYBRID_KEY_LEN - 1] ^= 1;
+        let flipped = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve_y[..HYBRID_KEY_LEN])
+            .expect("flipping the low byte of Y keeps SEC1 syntax");
         assert!(
-            dk.open_input(&vk, &nonce, &caller, &on_curve_y).is_none(),
-            "flipping the low byte of P-384 Y stays on the curve and fails AEAD"
+            matches!(
+                <MlKem1024P384 as hpke::Kem>::decap(&sk, None, &flipped),
+                Err(HpkeError::DecapError)
+            ),
+            "flipping the low byte of Y leaves the point off P-384, rejected at point decode"
+        );
+        assert!(dk.open_input(&vk, &nonce, &caller, &off_curve_y).is_none());
+
+        let mut negated = sealed.clone();
+        negate_p384_y(&mut negated[MLKEM1024_PART_LEN..HYBRID_KEY_LEN]);
+        let on_curve = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&negated[..HYBRID_KEY_LEN])
+            .expect("0x04 || x || (p - y) is valid SEC1");
+        assert!(
+            <MlKem1024P384 as hpke::Kem>::decap(&sk, None, &on_curve).is_ok(),
+            "p - y stays on the curve, so decap succeeds"
+        );
+        assert!(
+            dk.open_input(&vk, &nonce, &caller, &negated).is_none(),
+            "the encapsulated key changed, so AEAD open fails"
         );
 
         let mut off_curve = sealed.clone();
         off_curve[MLKEM1024_PART_LEN..HYBRID_KEY_LEN].copy_from_slice(&off_curve_p384_point());
-        let sk = dk.input_private_key(&vk, &nonce);
         let enc = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve[..HYBRID_KEY_LEN])
             .expect("0x04 || x=1 || y=1 is valid SEC1 syntax");
         assert!(matches!(

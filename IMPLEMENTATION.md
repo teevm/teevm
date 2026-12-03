@@ -616,7 +616,8 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
 - **Unit tests** cover CBOR layout and round-trips, BLAKE3 VKs, WASI validation and execution in
   Wasmi, clocks frozen at 0, output limits, run prices rounded up to a whole
   microcent, HPKE and at-rest encryption, and golden values
-  for key derivation and signatures.
+  for key derivation and signatures. `precomputed-tables` and the `critical_section` shim are
+  Wasm-only, so native unit tests take the no-table path and only PocketIC covers the table path.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
   tests cover refusing anonymous callers and callers without an account, grants only by a ledger

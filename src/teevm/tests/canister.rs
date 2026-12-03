@@ -3,7 +3,7 @@
 //! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
 //! everything.
 
-use std::{path::PathBuf, time::Duration};
+use std::{ops::Neg, path::PathBuf, time::Duration};
 
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -25,6 +25,10 @@ use hpke::{
     aead::ChaCha20Poly1305,
     kdf::HkdfSha256,
     kem::{MlKem1024P384, X25519HkdfSha256},
+};
+use p384::{
+    AffinePoint,
+    elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
 };
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
@@ -463,6 +467,17 @@ impl TeeVm {
             schemes: schemes.to_vec(),
         }
     }
+}
+
+fn negate_p384_y(point: &mut [u8]) {
+    let x = point[1..49].to_vec();
+    let affine = AffinePoint::from_sec1_bytes(point).expect("uncompressed point on the curve");
+    point.copy_from_slice(&affine.neg().to_uncompressed_point());
+    assert_eq!(
+        &point[1..49],
+        x.as_slice(),
+        "negation keeps x and replaces y with p - y"
+    );
 }
 
 fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], caller: &Principal, plaintext: &[u8]) -> Vec<u8> {
@@ -1956,8 +1971,11 @@ fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
     assert_eq!(old_format.len(), 32 + SECRET.len() + 16);
 
     let sealed = seal(&encryption_key, &vk, &nonce, &alice, SECRET);
-    let mut on_curve_y = sealed.clone();
-    on_curve_y[1664] ^= 1;
+    let mut off_curve_y = sealed.clone();
+    off_curve_y[1664] ^= 1;
+
+    let mut negated = sealed.clone();
+    negate_p384_y(&mut negated[1568..1665]);
 
     let mut off_curve = sealed.clone();
     let mut point = [0u8; 97];
@@ -1972,12 +1990,25 @@ fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
         MlKem1024P384::decap(&sk, None, &enc),
         Err(HpkeError::DecapError)
     ));
+    let flipped = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve_y[..1665])
+        .expect("flipping the low byte of Y keeps SEC1 syntax");
+    assert!(
+        matches!(MlKem1024P384::decap(&sk, None, &flipped), Err(HpkeError::DecapError)),
+        "flipping the low byte of Y leaves the point off P-384, rejected at point decode"
+    );
+    let on_curve = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&negated[..1665])
+        .expect("0x04 || x || (p - y) is valid SEC1");
+    assert!(
+        MlKem1024P384::decap(&sk, None, &on_curve).is_ok(),
+        "p - y stays on the curve, so decap succeeds"
+    );
 
-    let cases: [(&str, Vec<u8>); 5] = [
+    let cases: [(&str, Vec<u8>); 6] = [
         ("empty", Vec::new()),
         ("short 1664 bytes", sealed[..1664].to_vec()),
         ("old-format X25519 ciphertext", old_format),
-        ("tampered on-curve P-384 Y byte", on_curve_y),
+        ("off-curve P-384 Y byte, rejected at point decode", off_curve_y),
+        ("on-curve negated P-384 point", negated),
         ("off-curve P-384 enc", off_curve),
     ];
 
