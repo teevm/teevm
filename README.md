@@ -39,7 +39,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
    scheme teeVM does not define, is rejected the same way. If `Ecdsa_Secp256k1` is requested and
    stdout is not exactly 32 bytes, the run fails as a whole with `InvalidOutput` before any key is
-   unsealed. Verify each signature with the public key from deploy.
+   unsealed. BIP-340, Ed25519, and Falcon-1024 attest that the guest emitted `committed`. An ECDSA
+   signature does not prove the guest emitted those bytes or knew a preimage. An ECDSA verifier has
+   to compute the expected 32-byte sighash from the transaction and check the signature against that
+   sighash.
 
    The same principal can submit a ciphertext again and gets the same stdout and the same
    signatures. teeVM does not remember nonces. A different principal cannot open that ciphertext.
@@ -61,27 +64,30 @@ can submit each other's ciphertexts.
 
 ## Checking a signature
 
-Every scheme signs the guest's raw `stdout` (`committed`) directly with no wrapper and no domain
-separation tag; the per-`(VK, scheme)` key is the only domain separation. For Bitcoin spends, the
-guest computes and writes the exact 32-byte sighash (with no trailing newline), and the returned
-signature verifies directly under Bitcoin consensus.
+BIP-340, Ed25519, and Falcon-1024 sign the guest's raw `stdout` (`committed`) with no wrapper and
+no domain tag. The per-`(VK, scheme)` key is the only domain separation, and a valid signature
+attests that the guest emitted those bytes. ECDSA secp256k1 also signs a 32-byte stdout as a raw
+prehash, but that signature does not prove the guest emitted the bytes or knew a preimage. A raw
+ECDSA prehash is existentially forgeable from the public key alone. For the all-zero 32-byte
+digest, `r = x(Q) mod n` and `s = r` (then low-S) verifies without the private key and without
+running the guest. The same holds for a digest the forger does not choose (`R = aG + bQ`,
+`r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`). `signing::verify` accepts both.
+Standalone attestation of guest output requires BIP-340, Ed25519, or Falcon-1024. An ECDSA
+verifier has to compute the expected 32-byte sighash from the transaction and check the signature
+against that sighash, never against `committed` taken as given. EVM verifiers must compute their
+Keccak-256 or EIP-712 digest themselves the same way. For a Bitcoin spend the guest writes that
+sighash with no trailing newline, so consensus — which recomputes it — can check the signature.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | Raw 32-byte prehash (no extra SHA-256), RFC 6979, low-S, compact `r ‖ s`. Rejected unless `committed.len() == 32`. For Bitcoin P2WPKH / P2WSH, DER-encode and append the sighash-type byte. |
-| BIP-340 | Raw `committed` of any length, zero aux randomness. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
-| Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. |
-| Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). |
+| ECDSA secp256k1 | Not a proof the guest emitted `committed` or knew a preimage. Compute the expected 32-byte sighash from the transaction and check compact `r ‖ s` against that sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects stdout that is not 32 bytes. |
+| BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
+| Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
+| Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). A valid signature attests that the guest emitted those bytes. |
 
-`teevm::signing::verify` checks signatures for all four schemes against raw `committed` bytes.
-Because `Ecdsa_Secp256k1` signs and verifies a raw 32-byte prehash with no extra hash, anyone
-holding only the public key `Q` can forge a valid signature for a digest they do not choose: pick
-scalars `a` and `b`, set `R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n` (normalized to low-S),
-and `z = a * s mod n`; `z = 0` with `r = x(Q) mod n`, `s = min(r, n - r)` is also accepted.
-`signing::verify` accepts both. `Ecdsa_Secp256k1` therefore only attests to a digest the verifier
-independently computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM
-verifiers must compute their Keccak-256 or EIP-712 digest themselves — never to `committed` taken
-as given. For standalone output attestation, use `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024`.
+`teevm::signing::verify` on the ECDSA branch checks a caller-supplied 32-byte digest. Pass the
+sighash computed from the transaction, never `committed` taken as given. For BIP-340, Ed25519, and
+Falcon-1024, `verify` checks the signature against raw `committed`.
 
 ## Writing a guest
 
@@ -103,11 +109,12 @@ keys.
 
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
-[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
-secret on stdin and writes its 32-byte SHA-256 digest to stdout. Request `Schnorr_Secp256k1`,
-`Ed25519`, or `Falcon_1024` to get a signature that proves knowledge of a preimage without
-revealing it; do not use `Ecdsa_Secp256k1` when the verifier takes `committed` as given instead of
-computing the digest itself.
+[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) reads a secret on stdin and writes
+its 32-byte SHA-256 digest to stdout. A BIP-340, Ed25519, or Falcon-1024 signature attests that
+the guest emitted that digest, which is knowledge of a preimage without revealing it. An ECDSA
+signature does not prove the guest emitted those bytes or knew a preimage. An ECDSA verifier has
+to compute the expected 32-byte sighash from the transaction and check the signature against that
+sighash.
 
 > **Warning: never lock coins to `guests/sha256-preimage`'s keys.** It is a universal Bitcoin
 > signer for its own keys: any caller can feed `SHA-256(BIP-143 preimage)` to produce a BIP-143
@@ -185,7 +192,10 @@ stay private only if the subnet's nodes keep canister memory sealed in trusted e
 environments. On an ordinary subnet, a node operator could read them. Mainnet creation places
 teeVM and the ledger on the public confidential subnet
 `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. You also trust the canister
-code, since a signature attests "this code produced this output", not a mathematical proof.
+code. A BIP-340, Ed25519, or Falcon-1024 signature attests that this code produced this output.
+An ECDSA signature does not: it can be forged from the public key alone, so the verifier has to
+compute the expected 32-byte sighash from the transaction and check the signature against that
+sighash. None of these is a mathematical proof of execution.
 
 ## Quick start
 

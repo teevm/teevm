@@ -2,9 +2,14 @@
 
 ## Goal
 
-Give a caller a signature over the raw stdout of a Wasm module M ("module M, given some private
-input, printed output O"), which anyone can check against M's public key — including directly on
-Bitcoin for SegWit v0 (P2WPKH, P2WSH) and Taproot script-path spends. Each signature must be:
+Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed25519, and Falcon-1024
+attest that module M, given some private input, printed output O, and anyone can check them against
+M's public key, including directly on Bitcoin for Taproot script-path spends. An ECDSA signature
+does not prove the guest emitted those bytes or knew a preimage. A raw prehash is existentially
+forgeable from the public key alone: for the all-zero 32-byte digest, `r = x(Q) mod n` and `s = r`
+(then low-S) verifies without the private key and without running the guest. An ECDSA verifier has
+to compute the expected 32-byte sighash from the transaction and check the signature against that
+sighash. That is how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature must be:
 
 - **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
   the same module keeps its keys across calls and canister upgrades.
@@ -218,7 +223,7 @@ What each scheme does with raw `stdout`:
 
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
-| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout.len() == 32` | Verify the 64-byte compact `r ‖ s` directly against `stdout` as a raw 32-byte digest (e.g. `verify_prehash`, or DER-encode + sighash byte for Bitcoin BIP-143 P2WPKH / P2WSH). |
+| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout.len() == 32` | Not a proof the guest emitted `stdout` or knew a preimage. Compute the expected 32-byte sighash from the transaction and check compact `r ‖ s` against that sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). The all-zero digest is forgeable from `Q` alone. |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
 | Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
@@ -227,10 +232,12 @@ Key derivation paths stay `v0/...`, so keys are unchanged. Because `Ecdsa_Secp25
 32-byte prehashes with no extra hash, anyone holding only the public key `Q` can forge a valid
 signature for a digest they do not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
 `z = a * s mod n`, as well as `z = 0` with `r = s = x(Q) mod n`, normalized to low-S), and
-`signing::verify` accepts both. `Ecdsa_Secp256k1` therefore only attests to a digest the verifier
-independently computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM
-verifiers must compute their Keccak-256 or EIP-712 digest themselves — never to `committed` taken
-as given; use `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for general output attestation.
+`signing::verify` accepts both. An ECDSA signature does not prove the guest emitted those bytes or
+knew a preimage. An ECDSA verifier has to compute the expected 32-byte sighash from the transaction
+and check the signature against that sighash. EVM verifiers must compute their Keccak-256 or
+EIP-712 digest themselves the same way. Never check the signature against `committed` taken as
+given. Standalone attestation of guest output requires `Schnorr_Secp256k1`, `Ed25519`, or
+`Falcon_1024`.
 
 ### Guest rules
 

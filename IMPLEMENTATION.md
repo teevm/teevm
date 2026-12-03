@@ -135,12 +135,15 @@ and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before
 unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
 truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). Because raw-prehash ECDSA is existentially forgeable from the public key alone for a digest the
 forger does not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`;
-also `z = 0`, `r = s = x(Q) mod n`, normalized to low-S), `Ecdsa_Secp256k1` only attests to a
-digest the verifier independently computes from data it holds (as Bitcoin consensus does for
-BIP-143, and as EVM verifiers must do for Keccak-256 or EIP-712 digests), never to `committed`
-taken as given; use `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for standalone output
-attestation. A mixed scheme
-list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys sealed. BIP-340
+also the all-zero 32-byte digest with `r = x(Q) mod n` and `s = r`, then low-S, which verifies
+without the private key and without running the guest), an ECDSA signature does not prove the
+guest emitted those bytes or knew a preimage. An ECDSA verifier has to compute the expected
+32-byte sighash from the transaction and check the signature against that sighash, the way
+Bitcoin consensus recomputes a BIP-143 sighash. EVM verifiers must compute their Keccak-256 or
+EIP-712 digest themselves the same way. Never check ECDSA against `committed` taken as given.
+Standalone attestation of guest output requires `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024`.
+A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys
+sealed. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.

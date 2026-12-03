@@ -1,10 +1,12 @@
-//! Example teeVM guest: proves knowledge of a SHA-256 preimage.
+//! Example teeVM guest: writes the SHA-256 digest of stdin to stdout.
 //!
-//! Reads the private input from stdin and writes its 32-byte SHA-256 digest to stdout. Request
-//! `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for a standalone preimage proof; raw-prehash
-//! `Ecdsa_Secp256k1` only attests to a digest the verifier independently computes from data it
-//! holds (such as a Bitcoin BIP-143 sighash or an EVM Keccak-256 / EIP-712 digest), never to
-//! `committed` taken as given.
+//! A BIP-340, Ed25519, or Falcon-1024 signature is a standalone attestation that the guest
+//! emitted that digest, and therefore that it knew a preimage. An ECDSA signature does not
+//! prove the guest emitted those bytes or knew a preimage. A raw ECDSA prehash is existentially
+//! forgeable from the public key alone: for the all-zero 32-byte digest, `r = x(Q) mod n` and
+//! `s = r` (then low-S) verifies without the private key and without running the guest. An
+//! ECDSA verifier has to compute the expected 32-byte sighash from the transaction and check
+//! the signature against that sighash.
 //!
 //! # Security warning: never lock coins to this guest's keys
 //!
