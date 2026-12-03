@@ -133,15 +133,15 @@ separation between signed messages is the per-`(VK, scheme)` key. For ECDSA, `si
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
 and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before any signing key is
 unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
-truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). Because raw-prehash ECDSA is existentially forgeable from the public key alone for a digest the
-forger does not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`;
-also the all-zero 32-byte digest with `r = x(Q) mod n` and `s = r`, then low-S, which verifies
-without the private key and without running the guest), an ECDSA signature does not prove the
-guest emitted those bytes or knew a preimage. An ECDSA verifier has to compute the expected
-32-byte sighash from the transaction and check the signature against that sighash, the way
-Bitcoin consensus recomputes a BIP-143 sighash. EVM verifiers must compute their Keccak-256 or
-EIP-712 digest themselves the same way. Never check ECDSA against `committed` taken as given.
-Standalone attestation of guest output requires `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024`.
+truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). The signature is
+forgeable from the public key when the verifier does not already know the committed bytes, because
+the forger invents both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`,
+`s = r / b mod n`, `z = a * s mod n`). Committed data is supposed to be known. When the verifier
+already holds those bytes, the signature still binds them, except for 32 zero bytes, which can be
+signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S) without the private key
+and without running the guest. For Bitcoin the verifier computes the 32-byte sighash from the
+transaction and checks the signature against that sighash, the way consensus recomputes a BIP-143
+sighash. EVM verifiers compute their Keccak-256 or EIP-712 digest the same way.
 A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys
 sealed. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;

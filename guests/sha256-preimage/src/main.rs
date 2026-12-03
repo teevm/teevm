@@ -1,12 +1,11 @@
 //! Example teeVM guest: writes the SHA-256 digest of stdin to stdout.
 //!
 //! A BIP-340, Ed25519, or Falcon-1024 signature is a standalone attestation that the guest
-//! emitted that digest, and therefore that it knew a preimage. An ECDSA signature does not
-//! prove the guest emitted those bytes or knew a preimage. A raw ECDSA prehash is existentially
-//! forgeable from the public key alone: for the all-zero 32-byte digest, `r = x(Q) mod n` and
-//! `s = r` (then low-S) verifies without the private key and without running the guest. An
-//! ECDSA verifier has to compute the expected 32-byte sighash from the transaction and check
-//! the signature against that sighash.
+//! emitted that digest, and therefore that it knew a preimage. An ECDSA signature binds that
+//! digest when the verifier already holds it, except for 32 zero bytes, which can be signed
+//! from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). It is forgeable when
+//! the verifier does not already know the bytes, because the forger invents both the digest and
+//! the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
 //!
 //! # Security warning: never lock coins to this guest's keys
 //!

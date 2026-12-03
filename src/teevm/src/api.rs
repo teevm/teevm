@@ -14,10 +14,12 @@ pub struct InitArgs {
 #[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignatureScheme {
-    /// Raw 32-byte prehash (no extra SHA-256). Existentially forgeable from the public key alone
-    /// (`R = aG + bQ`, `r = x(R)`, `s = r / b`, `z = a * s`; also `z = 0`, `r = s = x(Q)`), so it
-    /// only attests to a digest the verifier independently computes from data it holds (e.g. a
-    /// Bitcoin sighash or an EVM Keccak-256 / EIP-712 digest), never to `committed` taken as given.
+    /// Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key when the verifier
+    /// does not already know the committed bytes, because the forger invents both the digest and
+    /// the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
+    /// Committed data is supposed to be known. When the verifier already holds those bytes, the
+    /// signature still binds them, except for 32 zero bytes, which can be signed from the public
+    /// key alone (`r = x(Q) mod n`, `s = r`, then low-S).
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,

@@ -268,22 +268,22 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
 ///
 /// For [`SignatureScheme::Ecdsa_Secp256k1`], this verifies against a raw 32-byte prehash with no
-/// extra SHA-256. Raw-prehash ECDSA is existentially forgeable from the public key alone for a
-/// digest the forger does not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
-/// `z = a * s mod n`; also `z = 0` with `r = s = x(Q) mod n`, normalized to low-S), and this
-/// function accepts both. Only use `Ecdsa_Secp256k1` for a digest the verifier independently
-/// computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM verifiers
-/// must compute their Keccak-256 or EIP-712 digest themselves — never for `committed` taken as
-/// given. Use [`SignatureScheme::Schnorr_Secp256k1`], [`SignatureScheme::Ed25519`], or
-/// [`SignatureScheme::Falcon_1024`] for standalone output attestation.
+/// extra SHA-256. The signature is forgeable from the public key when the caller does not already
+/// know the message, because the forger invents both the digest and the signature
+/// (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`), and this function
+/// accepts that pair. Committed data is supposed to be known. When the caller already holds those
+/// bytes, a signature that verifies still binds them, except for 32 zero bytes, which can be
+/// signed from the public key alone (`r = x(Q) mod n`, `s = r`, then low-S); this function accepts
+/// that too. Bitcoin verifiers compute the BIP-143 sighash from the transaction, and EVM verifiers
+/// compute their Keccak-256 or EIP-712 digest, then check the signature against that known digest.
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
-            // WARNING: raw-prehash ECDSA verification accepts public-key-only existential
-            // forgeries (`R = aG + bQ`, `r = x(R)`, `s = r / b`, `z = a * s`; also `z = 0`,
-            // `r = s = x(Q)`). Callers must pass a digest they independently hashed from data they
-            // hold (Bitcoin sighash, or EVM Keccak-256 / EIP-712 digest), never untrusted
-            // `committed` bytes taken as given.
+            // WARNING: raw-prehash ECDSA accepts a public-key forgery when the caller does not
+            // already know the message. The forger invents both the digest and the signature
+            // (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`). Committed
+            // data is supposed to be known: bytes the caller already holds stay bound, except 32
+            // zero bytes (`r = x(Q) mod n`, `s = r`, then low-S).
             if message.len() != ECDSA_MESSAGE_LEN {
                 return false;
             }
