@@ -21,7 +21,7 @@ use bitcoin::{
 use bitcoinconsensus::Utxo;
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use hpke::{
-    Deserializable, Kem as _, OpModeS, Serializable,
+    Deserializable, HpkeError, Kem as _, OpModeS, Serializable,
     aead::ChaCha20Poly1305,
     kdf::HkdfSha256,
     kem::{MlKem1024P384, X25519HkdfSha256},
@@ -1955,14 +1955,30 @@ fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
     let old_format = seal_without_caller::<X25519HkdfSha256>(&x25519_pk.to_bytes(), &vk, &nonce, SECRET);
     assert_eq!(old_format.len(), 32 + SECRET.len() + 16);
 
-    let mut off_curve = seal(&encryption_key, &vk, &nonce, &alice, SECRET);
-    off_curve[1664] ^= 1;
+    let sealed = seal(&encryption_key, &vk, &nonce, &alice, SECRET);
+    let mut on_curve_y = sealed.clone();
+    on_curve_y[1664] ^= 1;
 
-    let cases: [(&str, Vec<u8>); 4] = [
+    let mut off_curve = sealed.clone();
+    let mut point = [0u8; 97];
+    point[0] = 0x04;
+    point[48] = 1;
+    point[96] = 1;
+    off_curve[1568..1665].copy_from_slice(&point);
+    let sk = <MlKem1024P384 as hpke::Kem>::PrivateKey::from_bytes(&[9u8; 32]).unwrap();
+    let enc = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve[..1665])
+        .expect("0x04 || x=1 || y=1 is valid SEC1 syntax");
+    assert!(matches!(
+        MlKem1024P384::decap(&sk, None, &enc),
+        Err(HpkeError::DecapError)
+    ));
+
+    let cases: [(&str, Vec<u8>); 5] = [
         ("empty", Vec::new()),
-        ("short 1664 bytes", off_curve[..1664].to_vec()),
+        ("short 1664 bytes", sealed[..1664].to_vec()),
         ("old-format X25519 ciphertext", old_format),
-        ("off-curve uncompressed P-384 enc", off_curve),
+        ("tampered on-curve P-384 Y byte", on_curve_y),
+        ("off-curve P-384 enc", off_curve),
     ];
 
     for (label, encrypted_input) in cases {

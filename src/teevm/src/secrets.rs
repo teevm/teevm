@@ -126,7 +126,7 @@ fn path_nonce(path: &str) -> Nonce {
 
 #[cfg(test)]
 mod tests {
-    use hpke::HpkeError;
+    use hpke::{Deserializable, HpkeError, kem::MlKem1024P384};
     use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
@@ -136,6 +136,15 @@ mod tests {
 
     fn key(byte: u8) -> DecryptionKey {
         DecryptionKey::from_bytes([byte; 32])
+    }
+
+    /// Uncompressed P-384 point `0x04 || x = 1 || y = 1`. It is not on the curve.
+    fn off_curve_p384_point() -> [u8; 97] {
+        let mut point = [0u8; 97];
+        point[0] = 0x04;
+        point[48] = 1;
+        point[96] = 1;
+        point
     }
 
     #[test]
@@ -186,13 +195,7 @@ mod tests {
         assert!(dk.open_input(&[4; 32], &nonce, &caller, &sealed).is_none());
         assert!(key(9).open_input(&vk, &nonce, &caller, &sealed).is_none());
 
-        for offset in [
-            0,
-            MLKEM1024_PART_LEN - 1,
-            MLKEM1024_PART_LEN,
-            HYBRID_KEY_LEN - 1,
-            sealed.len() - 1,
-        ] {
+        for offset in [0, MLKEM1024_PART_LEN - 1, MLKEM1024_PART_LEN, sealed.len() - 1] {
             let mut tampered = sealed.clone();
             tampered[offset] ^= 1;
             assert!(
@@ -200,6 +203,24 @@ mod tests {
                 "flip at byte {offset} must fail"
             );
         }
+
+        let mut on_curve_y = sealed.clone();
+        on_curve_y[HYBRID_KEY_LEN - 1] ^= 1;
+        assert!(
+            dk.open_input(&vk, &nonce, &caller, &on_curve_y).is_none(),
+            "flipping the low byte of P-384 Y stays on the curve and fails AEAD"
+        );
+
+        let mut off_curve = sealed.clone();
+        off_curve[MLKEM1024_PART_LEN..HYBRID_KEY_LEN].copy_from_slice(&off_curve_p384_point());
+        let sk = dk.input_private_key(&vk, &nonce);
+        let enc = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve[..HYBRID_KEY_LEN])
+            .expect("0x04 || x=1 || y=1 is valid SEC1 syntax");
+        assert!(matches!(
+            <MlKem1024P384 as hpke::Kem>::decap(&sk, None, &enc),
+            Err(HpkeError::DecapError)
+        ));
+        assert!(dk.open_input(&vk, &nonce, &caller, &off_curve).is_none());
 
         for short in [&sealed[..20], &sealed[..1664], &[][..]] {
             assert!(dk.open_input(&vk, &nonce, &caller, short).is_none());
