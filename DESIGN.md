@@ -103,10 +103,11 @@ vetKD master key (subnet)
   into a seed and generates the scheme's key pair from it. `deploy` derives every scheme's
   key, stores the secret encrypted under the decryption key, and stores the public key in the
   clear. `run` signs with that stored key.
-- **Input keys** are HPKE key pairs derived from the decryption key, the VK, and the nonce. They
-  do not depend on the caller, and they are never stored. `prepare` returns the public half, and
-  `run` recomputes the private half, decrypts, and drops it before the guest starts. The HPKE
-  `info` also binds the caller's principal, so a ciphertext opens only for that principal.
+- **Input keys** are post-quantum hybrid HPKE (`MLKEM1024-P384`) key pairs derived from the
+  decryption key, the VK, and the nonce. They do not depend on the caller, and they are never
+  stored. `prepare` returns the 1665-byte public half, and `run` recomputes the private half,
+  decrypts, and drops it before the guest starts. The HPKE `info` also binds the caller's
+  principal, so a ciphertext opens only for that principal.
 
 ## Flows
 
@@ -139,14 +140,14 @@ module. If no module is stored under the VK, return an error. If an upgrade is s
 requested slot an older canister left empty, return `NotReady`. Then charge $0.01 once and return
 the keys in request order. The price is the call: several schemes cost the same as one.
 
-**prepare(VK, nonce) → encryption key.** Derive the input key pair and return the public key. If
-no module is stored under the VK, return an error that still carries the key. That lets a
-client encrypt its input before the module lands. The key is the same for every caller. The
-client seals with its own principal in the HPKE `info`, and `run` opens with the caller's
-principal, so the principal that seals must be the principal that runs. The binding is the
-immediate caller of `run`. A shared proxy or wallet canister is that caller for every user
-behind it, so those users can submit each other's ciphertexts. Seal to the principal that
-actually calls `run`.
+**prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
+the 1665-byte public key. If no module is stored under the VK, return an error that still carries
+the key. That lets a client encrypt its input before the module lands. The key is the same for every
+caller. The client seals with its own principal in the HPKE `info`, and `run` opens with the
+caller's principal, so the principal that seals must be the principal that runs. The binding is the
+immediate caller of `run`. A shared proxy or wallet canister is that caller for every user behind
+it, so those users can submit each other's ciphertexts. Seal to the principal that actually calls
+`run`.
 
 **run(VK, nonce, encrypted input, schemes) → output, signatures.**
 
@@ -305,6 +306,12 @@ withdraw every deposited token to any address.
 
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.
+
+Every key still derives from the vetKD master key, which is a threshold BLS12-381 pairing-based
+key. A discrete-log break on BLS12-381 exposes the canister decryption key and every derived input
+key, signing key, and at-rest key, regardless of the KEM used to seal private inputs. Only DFINITY
+can replace the subnet's vetKD master key. A hedge against a vetKD or BLS12-381 break is a future
+item, separate from this change.
 
 ## Limits
 

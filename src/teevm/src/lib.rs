@@ -21,6 +21,23 @@ use std::{
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
+// p384's basepoint table is a lazy static. Its lock needs a critical-section
+// implementation, and this target has none. A canister runs one message at a time.
+#[cfg(target_family = "wasm")]
+mod p384_critical_section {
+    use critical_section::RawRestoreState;
+
+    struct CanisterCriticalSection;
+
+    critical_section::set_impl!(CanisterCriticalSection);
+
+    unsafe impl critical_section::Impl for CanisterCriticalSection {
+        unsafe fn acquire() -> RawRestoreState {}
+
+        unsafe fn release(_restore_state: RawRestoreState) {}
+    }
+}
+
 use candid::Principal;
 use ic_cdk::{init, post_upgrade, query, update};
 use serde_bytes::ByteBuf;

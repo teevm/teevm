@@ -56,7 +56,7 @@ type PrepareError = record {
 };
 type PrepareRequest = record { vk : blob; nonce : blob };
 type PrepareResponse = record {
-  // HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) public key for the private input.
+  // HPKE (MLKEM1024-P384 hybrid, HKDF-SHA256, ChaCha20-Poly1305) public key, 1665 bytes.
   encryption_key : blob;
 };
 type DeployResult = variant { Ok : DeployResponse; Err : Error };

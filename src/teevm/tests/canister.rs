@@ -20,7 +20,12 @@ use bitcoin::{
 };
 use bitcoinconsensus::Utxo;
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
-use hpke::{Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
+use hpke::{
+    Deserializable, HpkeError, Kem as _, OpModeS, Serializable,
+    aead::ChaCha20Poly1305,
+    kdf::HkdfSha256,
+    kem::{MlKem1024P384, X25519HkdfSha256},
+};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
     query_candid_as, update_candid, update_candid_as,
@@ -472,11 +477,18 @@ fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], caller: &Princip
     .unwrap()
 }
 
-/// The HPKE info from before the caller was bound. The legacy canister opens with this.
-fn seal_legacy(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-    let public_key = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(encryption_key).unwrap();
+/// Pre-caller-binding HPKE `info` (`"teevm/v0/private-input" || vk || nonce`), parameterized by
+/// KEM so both the current `MlKem1024P384` rejection test and the legacy `4b260aa` X25519 upgrade
+/// test share one helper.
+fn seal_without_caller<K: hpke::Kem>(
+    encryption_key: &[u8],
+    vk: &[u8; 32],
+    nonce: &[u8; 32],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let public_key = K::PublicKey::from_bytes(encryption_key).unwrap();
     let info = [b"teevm/v0/private-input".as_slice(), vk, nonce].concat();
-    let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256>(
+    let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, K>(
         &OpModeS::Base,
         &public_key,
         &info,
@@ -571,7 +583,12 @@ fn legacy_prove(
     let request = LegacyRunRequest {
         vk: bytes(vk),
         nonce: bytes(nonce),
-        encrypted_input: bytes(&seal_legacy(&encryption_key, vk, nonce, private_input)),
+        encrypted_input: bytes(&seal_without_caller::<X25519HkdfSha256>(
+            &encryption_key,
+            vk,
+            nonce,
+            private_input,
+        )),
         public_input: None,
         algorithm: scheme,
     };
@@ -632,6 +649,7 @@ fn prepare_before_deploy_returns_the_error_and_the_key() {
     else {
         panic!("prepare before deploy must return ModuleNotFound with the key");
     };
+    assert_eq!(early_key.len(), 1665);
     let sealed_early = seal(&early_key, &vk, &nonce, &teevm.user, SECRET);
 
     teevm.deploy(&guest).unwrap();
@@ -1201,7 +1219,12 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
     let request = RunRequest {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
-        encrypted_input: bytes(&seal_legacy(&encryption_key, &vk, &nonce, SECRET)),
+        encrypted_input: bytes(&seal_without_caller::<MlKem1024P384>(
+            &encryption_key,
+            &vk,
+            &nonce,
+            SECRET,
+        )),
         schemes: vec![SignatureScheme::Ed25519],
     };
     assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
@@ -1916,6 +1939,67 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         teevm.credits(alice).unwrap() > 0,
         "unused part of the reservation is refunded after decrypt failure"
     );
+}
+
+#[test]
+fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x6c);
+    teevm.grant(alice, 100 * DOLLAR).unwrap();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [49; 32];
+    let encryption_key = teevm.prepare_as(alice, &vk, &nonce).unwrap().encryption_key;
+    assert_eq!(encryption_key.len(), 1665);
+
+    let (_, x25519_pk) = X25519HkdfSha256::derive_keypair(&[0x55; 32]);
+    let old_format = seal_without_caller::<X25519HkdfSha256>(&x25519_pk.to_bytes(), &vk, &nonce, SECRET);
+    assert_eq!(old_format.len(), 32 + SECRET.len() + 16);
+
+    let sealed = seal(&encryption_key, &vk, &nonce, &alice, SECRET);
+    let mut on_curve_y = sealed.clone();
+    on_curve_y[1664] ^= 1;
+
+    let mut off_curve = sealed.clone();
+    let mut point = [0u8; 97];
+    point[0] = 0x04;
+    point[48] = 1;
+    point[96] = 1;
+    off_curve[1568..1665].copy_from_slice(&point);
+    let sk = <MlKem1024P384 as hpke::Kem>::PrivateKey::from_bytes(&[9u8; 32]).unwrap();
+    let enc = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve[..1665])
+        .expect("0x04 || x=1 || y=1 is valid SEC1 syntax");
+    assert!(matches!(
+        MlKem1024P384::decap(&sk, None, &enc),
+        Err(HpkeError::DecapError)
+    ));
+
+    let cases: [(&str, Vec<u8>); 5] = [
+        ("empty", Vec::new()),
+        ("short 1664 bytes", sealed[..1664].to_vec()),
+        ("old-format X25519 ciphertext", old_format),
+        ("tampered on-curve P-384 Y byte", on_curve_y),
+        ("off-curve P-384 enc", off_curve),
+    ];
+
+    for (label, encrypted_input) in cases {
+        let before = teevm.credits(alice).unwrap();
+        let request = RunRequest {
+            vk: bytes(&vk),
+            nonce: bytes(&nonce),
+            encrypted_input: bytes(&encrypted_input),
+            schemes: vec![SignatureScheme::Ed25519],
+        };
+        assert_eq!(teevm.run_as(alice, request), Err(Error::DecryptionFailed), "{label}");
+        assert_logged(&teevm, "run loading", false);
+
+        let count = recorded_run_instructions(&teevm);
+        let paid = before - teevm.credits(alice).unwrap();
+        assert_eq!(paid, i128::from(PRICES.run(count)), "{label}: count {count}");
+        assert!(
+            paid > cents(10) && paid < run_cap(),
+            "{label}: expected base plus instructions refunded ({paid})"
+        );
+    }
 }
 
 #[test]

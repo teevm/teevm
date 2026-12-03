@@ -52,8 +52,11 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 
 ## Sealing the private input
 
-HPKE base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. The wire format is
-the 32-byte encapsulated key followed by the ciphertext. The `info` is:
+HPKE base mode uses MLKEM1024-P384 (KEM id `0x0051`), HKDF-SHA256, and ChaCha20-Poly1305. `prepare`
+returns a 1665-byte public key, made of a 1568-byte ML-KEM-1024 encapsulation key followed by a
+97-byte uncompressed P-384 SEC1 point. The wire format is the 1665-byte encapsulated key (1568-byte
+ML-KEM-1024 ciphertext followed by a 97-byte uncompressed P-384 point) followed by the ciphertext,
+for `1665 + len(plaintext) + 16` bytes total. The `info` is:
 
 ```text
 "teevm/v0/private-input" || VK || nonce || u32be(len) || principal

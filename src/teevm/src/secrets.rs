@@ -7,7 +7,7 @@ use aes_gcm_siv::{
     Aes256GcmSiv, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use hpke::Kem as _;
+use hpke::{Deserializable as _, Kem as _};
 use ic_vetkeys::VetKey;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -42,21 +42,21 @@ impl DecryptionKey {
         Zeroizing::new(*hasher.finalize().as_bytes())
     }
 
-    /// Derives the per-(VK, nonce) HPKE key pair.
+    /// Derives the per-(VK, nonce) MLKEM1024-P384 private key directly from the 32-byte BLAKE3
+    /// seed without `DeriveKeyPair`.
     ///
-    /// hpke 0.15.2 X25519 `derive_keypair` leaves the unclamped scalar in a `[u8; 32]` that it
-    /// does not zeroize. `PrivateKey::from_bytes` zeroizes the clamped copy it makes, and the
-    /// `StaticSecret` kept here is `ZeroizeOnDrop`. The scalar left on `derive_keypair`'s stack
-    /// is best-effort only: this crate cannot wipe a frame the library has returned from.
-    fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
-        let ikm = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
-        envelope::Kem::derive_keypair(ikm.as_slice())
+    /// `seed` is `Zeroizing`. `hpke`'s `PrivateKey::drop` zeroizes its seed, and its expanded
+    /// ML-KEM-1024 and P-384 secret keys zeroize themselves on drop.
+    fn input_private_key(&self, vk: &Vk, nonce: &[u8; 32]) -> envelope::PrivateKey {
+        let seed = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
+        envelope::PrivateKey::from_bytes(seed.as_slice()).expect("MLKEM1024-P384 private key seed is 32 bytes")
     }
 
     /// The key `prepare` returns for (`vk`, `nonce`). It does not depend on the caller.
     /// The caller is bound into the ciphertext, in [`Self::open_input`].
     pub fn input_encryption_key(&self, vk: &Vk, nonce: &[u8; 32]) -> Vec<u8> {
-        let (private_key, public_key) = self.input_keypair(vk, nonce);
+        let private_key = self.input_private_key(vk, nonce);
+        let public_key = envelope::Kem::sk_to_pk(&private_key);
         let encoded = envelope::encode_public_key(&public_key);
         drop(private_key);
         encoded
@@ -64,13 +64,11 @@ impl DecryptionKey {
 
     /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
     ///
-    /// The HPKE private key is derived, used, and dropped here. hpke enables `x25519-dalek`'s
-    /// `zeroize` feature, so that drop zeroes the static secret. The unclamped scalar inside
-    /// `derive_keypair` is not wiped, and hpke 0.15.2 does not wipe its own internal buffers
-    /// during open; `Zeroizing` wipes the returned plaintext `Vec` on drop. See
-    /// [`Self::input_keypair`].
+    /// The HPKE private key is derived, used, and dropped here. `PrivateKey::drop` zeroizes its
+    /// seed and expanded keys. `hpke` 0.15.2 does not wipe its own internal buffers during open;
+    /// `Zeroizing` wipes the returned plaintext `Vec` on drop.
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        let (private_key, _) = self.input_keypair(vk, nonce);
+        let private_key = self.input_private_key(vk, nonce);
         let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
         drop(private_key);
         opened
@@ -128,11 +126,25 @@ fn path_nonce(path: &str) -> Nonce {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use hpke::{Deserializable, HpkeError, kem::MlKem1024P384};
     use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
+
+    use super::*;
+
+    const MLKEM1024_PART_LEN: usize = 1568;
+    const HYBRID_KEY_LEN: usize = 1665;
 
     fn key(byte: u8) -> DecryptionKey {
         DecryptionKey::from_bytes([byte; 32])
+    }
+
+    /// Uncompressed P-384 point `0x04 || x = 1 || y = 1`. It is not on the curve.
+    fn off_curve_p384_point() -> [u8; 97] {
+        let mut point = [0u8; 97];
+        point[0] = 0x04;
+        point[48] = 1;
+        point[96] = 1;
+        point
     }
 
     #[test]
@@ -140,12 +152,22 @@ mod tests {
         let dk = key(1);
         let (vk, nonce) = ([2; 32], [3; 32]);
 
+        let seed = dk.derive(PREPARE_CONTEXT, &[&vk, &nonce]);
+        assert_eq!(
+            hex::encode(seed.as_slice()),
+            "1eea3f837f660b40dc0eed396cfa820f22feea7132978063ade76e5d66bb729d"
+        );
+
         let encryption_key = dk.input_encryption_key(&vk, &nonce);
-        assert_eq!(encryption_key.len(), 32);
+        assert_eq!(encryption_key.len(), HYBRID_KEY_LEN);
         assert_eq!(encryption_key, dk.input_encryption_key(&vk, &nonce));
         assert_eq!(
-            hex::encode(&encryption_key),
-            "8a6612b6d2062261790092d9af0235fdec605e64dfa8279038069fbb2f5c7211"
+            hex::encode(&encryption_key[..32]),
+            "092452608578a9d01905d29a3b61329ec4b45b5ca9d5b2624d38ab58bbaa5089"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&encryption_key)),
+            "8d0d325b948e3f321eb22123bfb177fac35da14172eaa64e5bc64c6ba70fe425"
         );
         assert_ne!(encryption_key, dk.input_encryption_key(&[9; 32], &nonce));
         assert_ne!(encryption_key, dk.input_encryption_key(&vk, &[9; 32]));
@@ -158,15 +180,9 @@ mod tests {
         let (vk, nonce) = ([2; 32], [3; 32]);
         let mut rng = ChaCha20Rng::from_seed([5; 32]);
         let caller = [0x02, 0xab];
-        let sealed = envelope::seal(
-            &dk.input_encryption_key(&vk, &nonce),
-            &vk,
-            &nonce,
-            &caller,
-            b"secret",
-            &mut rng,
-        )
-        .unwrap();
+        let encryption_key = dk.input_encryption_key(&vk, &nonce);
+        let sealed = envelope::seal(&encryption_key, &vk, &nonce, &caller, b"secret", &mut rng).unwrap();
+        assert_eq!(sealed.len(), HYBRID_KEY_LEN + b"secret".len() + 16);
 
         assert_eq!(
             dk.open_input(&vk, &nonce, &caller, &sealed)
@@ -178,7 +194,66 @@ mod tests {
         assert!(dk.open_input(&vk, &[4; 32], &caller, &sealed).is_none());
         assert!(dk.open_input(&[4; 32], &nonce, &caller, &sealed).is_none());
         assert!(key(9).open_input(&vk, &nonce, &caller, &sealed).is_none());
-        assert!(dk.open_input(&vk, &nonce, &caller, &sealed[..20]).is_none());
+
+        for offset in [0, MLKEM1024_PART_LEN - 1, MLKEM1024_PART_LEN, sealed.len() - 1] {
+            let mut tampered = sealed.clone();
+            tampered[offset] ^= 1;
+            assert!(
+                dk.open_input(&vk, &nonce, &caller, &tampered).is_none(),
+                "flip at byte {offset} must fail"
+            );
+        }
+
+        let mut on_curve_y = sealed.clone();
+        on_curve_y[HYBRID_KEY_LEN - 1] ^= 1;
+        assert!(
+            dk.open_input(&vk, &nonce, &caller, &on_curve_y).is_none(),
+            "flipping the low byte of P-384 Y stays on the curve and fails AEAD"
+        );
+
+        let mut off_curve = sealed.clone();
+        off_curve[MLKEM1024_PART_LEN..HYBRID_KEY_LEN].copy_from_slice(&off_curve_p384_point());
+        let sk = dk.input_private_key(&vk, &nonce);
+        let enc = <MlKem1024P384 as hpke::Kem>::EncappedKey::from_bytes(&off_curve[..HYBRID_KEY_LEN])
+            .expect("0x04 || x=1 || y=1 is valid SEC1 syntax");
+        assert!(matches!(
+            <MlKem1024P384 as hpke::Kem>::decap(&sk, None, &enc),
+            Err(HpkeError::DecapError)
+        ));
+        assert!(dk.open_input(&vk, &nonce, &caller, &off_curve).is_none());
+
+        for short in [&sealed[..20], &sealed[..1664], &[][..]] {
+            assert!(dk.open_input(&vk, &nonce, &caller, short).is_none());
+        }
+
+        for tag in [0x02u8, 0x03, 0x00] {
+            let mut bad_enc = sealed.clone();
+            bad_enc[MLKEM1024_PART_LEN] = tag;
+            assert!(dk.open_input(&vk, &nonce, &caller, &bad_enc).is_none());
+        }
+
+        assert!(matches!(
+            envelope::seal(&encryption_key[..1664], &vk, &nonce, &caller, b"secret", &mut rng),
+            Err(HpkeError::IncorrectInputLength(HYBRID_KEY_LEN, 1664))
+        ));
+        assert!(matches!(
+            envelope::seal(&encryption_key[..32], &vk, &nonce, &caller, b"secret", &mut rng),
+            Err(HpkeError::IncorrectInputLength(HYBRID_KEY_LEN, 32))
+        ));
+
+        let mut compressed_pk = encryption_key.clone();
+        compressed_pk[MLKEM1024_PART_LEN] = 0x02;
+        assert!(matches!(
+            envelope::seal(&compressed_pk, &vk, &nonce, &caller, b"secret", &mut rng),
+            Err(HpkeError::ValidationError)
+        ));
+
+        let mut off_curve_pk = encryption_key.clone();
+        off_curve_pk[HYBRID_KEY_LEN - 1] ^= 1;
+        assert!(matches!(
+            envelope::seal(&off_curve_pk, &vk, &nonce, &caller, b"secret", &mut rng),
+            Err(HpkeError::ValidationError)
+        ));
     }
 
     #[test]
