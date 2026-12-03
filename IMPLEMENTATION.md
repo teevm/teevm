@@ -134,14 +134,14 @@ separation between signed messages is the per-`(VK, scheme)` key. For ECDSA, `si
 and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before any signing key is
 unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
 truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). The signature is
-forgeable from the public key when the verifier does not already know the committed bytes, because
-the forger invents both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`,
-`s = r / b mod n`, `z = a * s mod n`). Committed data is supposed to be known. When the verifier
-already holds those bytes, the signature still binds them, except for 32 zero bytes, which can be
-signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S) without the private key
-and without running the guest. For Bitcoin the verifier computes the 32-byte sighash from the
-transaction and checks the signature against that sighash, the way consensus recomputes a BIP-143
-sighash. EVM verifiers compute their Keccak-256 or EIP-712 digest the same way.
+forgeable from the public key if the verifier checks it against a digest supplied alongside the
+signature (such as `committed` from the run), because whoever supplies the signature can invent
+both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
+`z = a * s mod n`). The bytes must be fixed independently of, and before, whoever supplies the
+signature — a digest the verifier computes itself, such as a Bitcoin BIP-143 sighash from the
+transaction or an EVM Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero
+bytes, which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S)
+without the private key and without running the guest.
 A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys
 sealed. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;

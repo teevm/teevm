@@ -2,10 +2,11 @@
 //!
 //! A BIP-340, Ed25519, or Falcon-1024 signature is a standalone attestation that the guest
 //! emitted that digest, and therefore that it knew a preimage. An ECDSA signature binds that
-//! digest when the verifier already holds it, except for 32 zero bytes, which can be signed
-//! from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). It is forgeable when
-//! the verifier does not already know the bytes, because the forger invents both the digest and
-//! the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
+//! digest only when the verifier fixes the digest independently of, and before, whoever supplies
+//! the signature, except for 32 zero bytes, which can be signed from the public key alone
+//! (`r = x(Q) mod n` and `s = r`, then low-S). It is forgeable if the digest comes with the
+//! signature, because whoever supplies the signature can invent both the digest and the signature
+//! (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
 //!
 //! # Security warning: never lock coins to this guest's keys
 //!
