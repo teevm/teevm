@@ -47,6 +47,12 @@ zeroize = "1.9.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 ic-dummy-getrandom-for-wasm = "0.1.0"
+# Unifies `precomputed-tables` onto the p384 that hpke already builds, so fixed-base
+# scalar multiplication uses the basepoint table. `std` is off: it pulls getrandom.
+# The table code also needs primeorder's `critical-section`, which p384 does not enable.
+p384 = { version = "0.14.0", default-features = false, features = ["precomputed-tables"] }
+primeorder = { version = "0.14.0", default-features = false, features = ["critical-section"] }
+critical-section = "1.2.0"
 
 [dev-dependencies]
 bitcoin = "0.32.102"
