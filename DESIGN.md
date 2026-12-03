@@ -310,7 +310,8 @@ let anyone sign anything, though, so the signatures' integrity also rests on the
 Every key still derives from the vetKD master key, which is a threshold BLS12-381 pairing-based
 key. A discrete-log break on BLS12-381 exposes the canister decryption key and every derived input
 key, signing key, and at-rest key, regardless of the KEM used to seal private inputs. Only DFINITY
-can replace the subnet's vetKD master key.
+can replace the subnet's vetKD master key. A hedge against a vetKD or BLS12-381 break is a future
+item, separate from this change.
 
 ## Limits
 
