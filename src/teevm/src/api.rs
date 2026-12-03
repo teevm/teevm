@@ -93,7 +93,7 @@ pub struct PrepareRequest {
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PrepareResponse {
-    /// HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) public key for the private input.
+    /// HPKE (MLKEM1024-P384 hybrid, HKDF-SHA256, ChaCha20-Poly1305) public key, 1665 bytes.
     pub encryption_key: ByteBuf,
 }
 

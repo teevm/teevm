@@ -31,12 +31,13 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 
 # Cryptography. fn-dsa stays on 0.4.0: before 1.0 its releases may change keys and signatures
-# for the same seed. rand_chacha stays on 0.3 because fn-dsa 0.4.0 takes rand_core 0.6.
+# for the same seed. hpke stays on 0.15.2: the crate and ml-kem are unaudited and implement draft
+# PQ hybrid KEMs. rand_chacha stays on 0.3 because fn-dsa 0.4.0 takes rand_core 0.6.
 # Nonces are derived. The `getrandom` default does not build for wasm32-unknown-unknown.
 aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fn-dsa = "=0.4.0"
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
 # `std` enables getrandom 0.4, which does not build for wasm32-unknown-unknown.
 # Signing uses RFC 6979 and an explicit RNG.
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
@@ -51,7 +52,9 @@ ic-dummy-getrandom-for-wasm = "0.1.0"
 bitcoin = "0.32.102"
 bitcoinconsensus = "0.106.0"
 candid_parser = "0.4.2"
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
+# `x25519` is test-only, to seal inputs to the pre-upgrade legacy canister wasm in upgrade tests.
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha", "x25519"] }
 pocket-ic = "16.1.0"
 rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
+serde_json = "1.0.154"
 wat = "1.263.0"
