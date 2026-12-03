@@ -75,11 +75,27 @@ signature verifies directly under Bitcoin consensus.
 
 `teevm::signing::verify` checks signatures for all four schemes against raw `committed` bytes.
 Because `Ecdsa_Secp256k1` signs and verifies a raw 32-byte prehash with no extra hash, anyone
-holding only the public key `Q` can forge a valid signature for an attacker-chosen 32-byte value
-(for example, 32 zero bytes with `r = x(Q) mod n`, `s = min(r, n - r)`). Use `Ecdsa_Secp256k1`
-only when the verifier independently computes the expected 32-byte digest via a cryptographic hash
-(such as Bitcoin consensus computing a BIP-143 sighash); use `Schnorr_Secp256k1`, `Ed25519`, or
-`Falcon_1024` for standalone output attestation.
+holding only the public key `Q` can forge a valid signature for a digest they do not choose: pick
+scalars `a` and `b`, set `R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n` (normalized to low-S),
+and `z = a * s mod n`; `z = 0` with `r = x(Q) mod n`, `s = min(r, n - r)` is also accepted.
+`signing::verify` accepts both. `Ecdsa_Secp256k1` therefore only attests to a digest the verifier
+independently computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM
+verifiers must compute their Keccak-256 or EIP-712 digest themselves — never to `committed` taken
+as given. For standalone output attestation, use `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024`.
+
+## Writing a guest
+
+- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
+  key, to any caller who can feed it input.
+- **Commit to every input.** The output must commit to every input the guest relies on, and policy
+  checks (such as fee and destinations) must run on the data being hashed.
+- **Fix the sighash type in the program.** Never read the sighash type from input, or a caller can
+  request `ANYONECANPAY|NONE`.
+- **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
+  on `VK = BLAKE3(wasm)`.
+- **Use Taproot script path with a NUMS internal key.** Taproot key path is out of scope for v0;
+  use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
+  tapscript leaf.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
@@ -88,10 +104,15 @@ keys.
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
-secret on stdin and writes its 32-byte SHA-256 digest to stdout. Signed with `Schnorr_Secp256k1`,
-`Ed25519`, or `Falcon_1024`, that proves knowledge of a preimage without revealing it (do not use
-raw-prehash `Ecdsa_Secp256k1` for standalone preimage proofs where the verifier accepts a
-prover-supplied digest).
+secret on stdin and writes its 32-byte SHA-256 digest to stdout. Request `Schnorr_Secp256k1`,
+`Ed25519`, or `Falcon_1024` to get a signature that proves knowledge of a preimage without
+revealing it; do not use `Ecdsa_Secp256k1` when the verifier takes `committed` as given instead of
+computing the digest itself.
+
+> **Warning: never lock coins to `guests/sha256-preimage`'s keys.** It is a universal Bitcoin
+> signer for its own keys: any caller can feed `SHA-256(BIP-143 preimage)` to produce a BIP-143
+> sighash, or `SHA-256("TapSighash") ‖ SHA-256("TapSighash") ‖ 0x00 ‖ SigMsg` to produce a
+> BIP-341/342 Taproot sighash, and obtain a valid signature under the module's keys.
 
 ## Signature schemes
 

@@ -224,11 +224,34 @@ What each scheme does with raw `stdout`:
 | Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
 
 Key derivation paths stay `v0/...`, so keys are unchanged. Because `Ecdsa_Secp256k1` signs raw
-32-byte prehashes with no extra hash, a raw-prehash signature is existentially forgeable if an
-untrusted prover supplies the 32-byte value (e.g. `z = 0`, `r = x(Q) mod n`, `s = min(r, n - r)`).
-Use `Ecdsa_Secp256k1` only when the verifier independently computes the expected 32-byte hash from
-a structured payload (such as Bitcoin BIP-143); use `Schnorr_Secp256k1`, `Ed25519`, or
-`Falcon_1024` for general output attestation.
+32-byte prehashes with no extra hash, anyone holding only the public key `Q` can forge a valid
+signature for a digest they do not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
+`z = a * s mod n`, as well as `z = 0` with `r = s = x(Q) mod n`, normalized to low-S), and
+`signing::verify` accepts both. `Ecdsa_Secp256k1` therefore only attests to a digest the verifier
+independently computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM
+verifiers must compute their Keccak-256 or EIP-712 digest themselves — never to `committed` taken
+as given; use `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for general output attestation.
+
+### Guest rules
+
+- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
+  key, to any caller who can feed it input.
+- **Commit to every input.** The output must commit to every input the guest relies on, and policy
+  checks (such as fee and destinations) must run on the data being hashed.
+- **Fix the sighash type in the program.** Never take the sighash type from input, or a caller
+  could request `ANYONECANPAY|NONE`.
+- **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
+  on `VK = BLAKE3(wasm)`.
+- **Taproot key path is out of scope for v0.** Use the Taproot script path with a provably
+  unspendable NUMS internal key (e.g. BIP-341 `lift_x(0x50929b74...3ac0)`) and no key path, placing
+  the BIP-340 key in a tapscript leaf.
+- **Future changes to signed semantics require new derivation labels (`v1/`).** Because a raw
+  signature over `h` is also valid in any other protocol that signs `h`, changing what gets signed
+  must use new derivation labels (`v1/` and a new signing-seed domain).
+- **Never lock coins to `guests/sha256-preimage`'s keys.** Because it prints `SHA-256(stdin)` for
+  arbitrary input, it is a universal Bitcoin signer for its own keys: a caller can pass
+  `SHA-256(BIP-143 preimage)` for SegWit v0 or `tag ‖ tag ‖ 0x00 ‖ SigMsg` (with
+  `tag = SHA-256("TapSighash")`) for Taproot.
 
 ## Storage
 

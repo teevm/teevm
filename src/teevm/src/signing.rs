@@ -268,14 +268,22 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
 ///
 /// For [`SignatureScheme::Ecdsa_Secp256k1`], this verifies against a raw 32-byte prehash with no
-/// extra SHA-256. Raw-prehash ECDSA is existentially forgeable when an untrusted party chooses
-/// `message` (e.g. 32 zero bytes with `r = x(Q) mod n`, `s = min(r, n - r)`), so callers must only
-/// pass a 32-byte digest they independently computed via a cryptographic hash (such as a Bitcoin
-/// BIP-143 sighash). Use [`SignatureScheme::Schnorr_Secp256k1`], [`SignatureScheme::Ed25519`], or
+/// extra SHA-256. Raw-prehash ECDSA is existentially forgeable from the public key alone for a
+/// digest the forger does not choose (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
+/// `z = a * s mod n`; also `z = 0` with `r = s = x(Q) mod n`, normalized to low-S), and this
+/// function accepts both. Only use `Ecdsa_Secp256k1` for a digest the verifier independently
+/// computes from data it holds — Bitcoin verifiers compute the BIP-143 sighash, and EVM verifiers
+/// must compute their Keccak-256 or EIP-712 digest themselves — never for `committed` taken as
+/// given. Use [`SignatureScheme::Schnorr_Secp256k1`], [`SignatureScheme::Ed25519`], or
 /// [`SignatureScheme::Falcon_1024`] for standalone output attestation.
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
+            // WARNING: raw-prehash ECDSA verification accepts public-key-only existential
+            // forgeries (`R = aG + bQ`, `r = x(R)`, `s = r / b`, `z = a * s`; also `z = 0`,
+            // `r = s = x(Q)`). Callers must pass a digest they independently hashed from data they
+            // hold (Bitcoin sighash, or EVM Keccak-256 / EIP-712 digest), never untrusted
+            // `committed` bytes taken as given.
             if message.len() != ECDSA_MESSAGE_LEN {
                 return false;
             }
@@ -529,7 +537,7 @@ mod tests {
 
     #[test]
     fn bip340_matches_official_test_vectors() {
-        // BIP-340 vectors with aux_rand = 00..00 (index 0: 32-byte message; indices 15-18: variable lengths).
+        // BIP-340 vectors with aux_rand = 00..00 (index 0: 32-byte message; indices 15-17: variable lengths).
         let zero_aux_vectors = [
             (
                 "0000000000000000000000000000000000000000000000000000000000000003",
@@ -566,7 +574,7 @@ mod tests {
             assert!(verify(SignatureScheme::Schnorr_Secp256k1, &pubkey, &msg, &sig));
         }
 
-        // Additional official BIP-340 32-byte verify vectors (indices 1, 2, 3, 4 valid; 5, 6, 7, 13, 14 invalid).
+        // Additional official BIP-340 32-byte verify vectors (indices 1 and 3 valid; indices 7 and 14 invalid).
         let verify_vectors = [
             (
                 "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659",

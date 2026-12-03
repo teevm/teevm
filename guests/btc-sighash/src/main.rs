@@ -1,6 +1,13 @@
-//! Test teeVM guest: computes Bitcoin BIP-143 and BIP-341/342 sighashes from stdin and writes
+//! TEST-ONLY teeVM guest: computes Bitcoin BIP-143 and BIP-341/342 sighashes from stdin and writes
 //! the raw 32-byte digest to stdout (no trailing newline, except in mode 3 which tests the
 //! `sighash || \n` failure case).
+//!
+//! # Test-only warning
+//!
+//! Do NOT deploy this guest in production or lock coins to its keys. It reads the sighash type
+//! (and transaction without policy checks) directly from stdin so one test fixture can cover all
+//! BIP-143/341/342 vectors; real guests must hard-code the sighash type and enforce spending
+//! policy before emitting a sighash.
 
 use std::io::{Read, Write};
 
@@ -350,12 +357,15 @@ fn main() {
         MODE_BIP143 => {
             let amount = r.u64_le();
             let script_code = r.bytes_u32();
+            // Test-only: reading sighash_type from stdin lets one guest exercise all BIP vectors.
+            // Real guests must hard-code the sighash type so callers cannot request ANYONECANPAY|NONE.
             let sighash_type = r.u32_le();
             assert_eq!(r.pos, input.len(), "trailing bytes in BIP-143 input");
             let digest = bip143_sighash(&tx, input_index, amount, script_code, sighash_type);
             stdout.write_all(&digest).expect("write sighash");
         }
         MODE_BIP341_KEYPATH => {
+            // Test-only: real guests must hard-code the sighash type (never read it from input).
             let hash_type = r.u8();
             let prevouts = read_prevouts(&mut r);
             assert_eq!(r.pos, input.len(), "trailing bytes in BIP-341 input");
@@ -363,6 +373,7 @@ fn main() {
             stdout.write_all(&digest).expect("write sighash");
         }
         MODE_BIP342_TAPSCRIPT | MODE_BIP342_TAPSCRIPT_WITH_NEWLINE => {
+            // Test-only: real guests must hard-code the sighash type (never read it from input).
             let hash_type = r.u8();
             let prevouts = read_prevouts(&mut r);
             let leaf_version = r.u8();

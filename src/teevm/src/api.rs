@@ -14,6 +14,10 @@ pub struct InitArgs {
 #[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignatureScheme {
+    /// Raw 32-byte prehash (no extra SHA-256). Existentially forgeable from the public key alone
+    /// (`R = aG + bQ`, `r = x(R)`, `s = r / b`, `z = a * s`; also `z = 0`, `r = s = x(Q)`), so it
+    /// only attests to a digest the verifier independently computes from data it holds (e.g. a
+    /// Bitcoin sighash or an EVM Keccak-256 / EIP-712 digest), never to `committed` taken as given.
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,
