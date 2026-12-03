@@ -10,6 +10,7 @@ use rand_chacha::{
     rand_core::{RngCore, SeedableRng},
 };
 use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, ValType};
+use zeroize::Zeroizing;
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 
@@ -104,7 +105,9 @@ pub fn signature(name: &str) -> Option<(&'static [ValType], &'static [ValType])>
 
 pub struct WasiCtx {
     args: Vec<Vec<u8>>,
-    stdin: Vec<u8>,
+    /// Host copy of the private input. Zeroized when this context is dropped. The copy `fd_read`
+    /// writes into Wasmi linear memory is not wiped.
+    stdin: Zeroizing<Vec<u8>>,
     stdin_offset: usize,
     pub stdout: Vec<u8>,
     stdout_limit: usize,
@@ -117,7 +120,7 @@ pub struct WasiCtx {
 
 impl WasiCtx {
     pub fn new(
-        stdin: Vec<u8>,
+        stdin: Zeroizing<Vec<u8>>,
         argument: Option<String>,
         random_seed: [u8; 32],
         stdout_limit: usize,

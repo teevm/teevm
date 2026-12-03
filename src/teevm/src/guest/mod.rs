@@ -3,6 +3,7 @@
 mod wasi;
 
 use wasmi::{CompilationMode, Config, Engine, ExternType, Module, Store, StoreLimitsBuilder};
+use zeroize::Zeroizing;
 
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
@@ -17,7 +18,11 @@ pub enum GuestError {
 }
 
 pub struct GuestInput {
-    pub stdin: Vec<u8>,
+    /// Private input. Dropping this value zeroizes the host copy.
+    ///
+    /// `fd_read` copies these bytes into the guest's Wasmi linear memory. That copy is not wiped.
+    /// Wasmi does not zero a memory when the store is dropped, and this host does not either.
+    pub stdin: Zeroizing<Vec<u8>>,
     /// Passed as `argv[1]`.
     pub argument: Option<String>,
     pub random_seed: [u8; 32],
@@ -178,7 +183,7 @@ mod tests {
 
     fn input(stdin: &[u8], argument: Option<&str>) -> GuestInput {
         GuestInput {
-            stdin: stdin.to_vec(),
+            stdin: Zeroizing::new(stdin.to_vec()),
             argument: argument.map(str::to_string),
             random_seed: [7; 32],
         }

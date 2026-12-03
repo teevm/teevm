@@ -483,7 +483,7 @@ fn seal_legacy(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext
 }
 
 /// `m` from DESIGN.md, built here rather than by `signing::statement`.
-fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Option<&str>, stdout: &[u8]) -> [u8; 32] {
+fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
     let scheme_id: &[u8] = match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
         SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
@@ -491,8 +491,8 @@ fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Opt
         SignatureScheme::Falcon_1024 => b"falcon-1024",
     };
     let mut public_bytes = vec![u8::from(public_input.is_some())];
-    if let Some(text) = public_input {
-        public_bytes.extend_from_slice(text.as_bytes());
+    if let Some(bytes) = public_input {
+        public_bytes.extend_from_slice(bytes);
     }
     let mut preimage = Vec::new();
     for field in [
@@ -530,7 +530,7 @@ fn assert_signed(
     scheme: SignatureScheme,
     public_key: &[u8],
     vk: &[u8; 32],
-    public_input: Option<&str>,
+    public_input: Option<&[u8]>,
     response: &RunResponse,
 ) {
     let [signature] = response.signatures.as_slice() else {
@@ -716,7 +716,12 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
             .prove(&vk, &[3; 32], SECRET, Some(public_input.clone()), scheme)
             .unwrap();
         assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(scheme, public_key, &vk, Some(&public_input), &response);
+        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &response);
+        let hex_text_message = statement_from_spec(scheme, &vk, Some(public_input.as_bytes()), &response.committed);
+        assert!(
+            !signing::verify(scheme, public_key, &hex_text_message, &response.signatures[0]),
+            "{scheme:?} committed the hex text instead of the decoded bytes"
+        );
 
         // The nonce is not part of the statement, so a different nonce signs the same bytes.
         let again = teevm
@@ -724,7 +729,7 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
             .unwrap();
         assert_eq!(again.committed, response.committed);
         assert_eq!(again.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, public_key, &vk, Some(&public_input), &again);
+        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &again);
 
         let without = teevm.prove(&vk, &[8; 32], SECRET, None, scheme).unwrap();
         assert_eq!(without.committed, response.committed);
@@ -774,7 +779,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
     for (scheme, signature) in schemes.iter().zip(&response.signatures) {
-        let message = statement_from_spec(*scheme, &vk, public_input.as_deref(), &response.committed);
+        let message = statement_from_spec(*scheme, &vk, Some(digest.as_slice()), &response.committed);
         assert!(
             signing::verify(*scheme, scheme_key(&deployed, *scheme), &message, signature),
             "{scheme:?}"
@@ -988,14 +993,7 @@ fn keys_are_bound_to_the_module() {
         .unwrap();
 
     assert_eq!(echoed.committed.as_slice(), SECRET);
-    let echoed_input = hex::encode(SECRET);
-    assert_signed(
-        scheme,
-        scheme_key(&cat, scheme),
-        &vk_of(&cat),
-        Some(&echoed_input),
-        &echoed,
-    );
+    assert_signed(scheme, scheme_key(&cat, scheme), &vk_of(&cat), Some(SECRET), &echoed);
     assert_signed(scheme, scheme_key(&sha256, scheme), &vk_of(&sha256), None, &hashed);
     assert_ne!(scheme_key(&cat, scheme), scheme_key(&sha256, scheme));
 }
@@ -1250,11 +1248,14 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     assert_eq!(first.committed.as_slice(), Sha256::digest(SECRET).as_slice());
     assert_signed(scheme, &teevm.public_key(&vk, scheme).unwrap(), &vk, None, &first);
 
+    let bob_before = teevm.credits(bob).unwrap();
     assert_eq!(teevm.run_as(bob, request.clone()), Err(Error::DecryptionFailed));
-    assert_eq!(
-        teevm.credits(bob).unwrap(),
-        i128::from(100 * DOLLAR),
-        "a ciphertext sealed for someone else fails before the charge"
+    let count = recorded_run_instructions(&teevm);
+    let bob_paid = bob_before - teevm.credits(bob).unwrap();
+    assert_eq!(bob_paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(
+        bob_paid > cents(10) && bob_paid < run_cap(),
+        "a ciphertext sealed for someone else is charged base plus instructions and refunded ({bob_paid})"
     );
 
     // The same principal may submit the ciphertext again. The guest is deterministic, so the
@@ -1262,6 +1263,131 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     let again = teevm.run_as(alice, request).unwrap();
     assert_eq!(again.committed, first.committed);
     assert_eq!(again.signatures, first.signatures);
+}
+
+#[test]
+fn a_pre_caller_binding_ciphertext_does_not_open() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let nonce = [0x72; 32];
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
+    let balance = teevm.credits(teevm.user).unwrap();
+    let request = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(&seal_legacy(&encryption_key, &vk, &nonce, SECRET)),
+        public_input: None,
+        schemes: vec![SignatureScheme::Ed25519],
+    };
+    assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
+    let count = recorded_run_instructions(&teevm);
+    let paid = balance - teevm.credits(teevm.user).unwrap();
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(
+        paid > cents(10) && paid < run_cap(),
+        "a ciphertext sealed with the pre-caller info is charged base plus instructions and refunded ({paid})"
+    );
+}
+
+#[test]
+fn public_input_matches_decoded_bytes_not_hex_text() {
+    let teevm = TeeVm::install();
+    let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
+    let cat_vk = vk_of(&cat);
+    let echo_argv1 = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $ptr i32) (local $len i32)
+                (drop (call $sizes (i32.const 0) (i32.const 4)))
+                (drop (call $args (i32.const 16) (i32.const 256)))
+                (local.set $ptr (i32.load (i32.const 20)))
+                (local.set $len (i32.sub (i32.sub (i32.load (i32.const 4)) (i32.sub (local.get $ptr) (i32.const 256))) (i32.const 1)))
+                (i32.store (i32.const 8) (local.get $ptr))
+                (i32.store (i32.const 12) (local.get $len))
+                (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))"#,
+    )
+    .unwrap();
+    let argv_vk = deployed_vk(&teevm, &echo_argv1);
+
+    let scheme = SignatureScheme::Ed25519;
+    let decoded = b"\xde\xad\xbe\xef";
+    let hex_text = hex::encode(decoded);
+
+    let ok = teevm
+        .prove(&cat_vk, &[0x72; 32], decoded, Some(hex_text.clone()), scheme)
+        .unwrap();
+    assert_eq!(ok.committed.as_slice(), decoded);
+    assert_signed(scheme, scheme_key(&cat, scheme), &cat_vk, Some(decoded), &ok);
+
+    assert_eq!(
+        teevm.prove(
+            &cat_vk,
+            &[0x73; 32],
+            hex_text.as_bytes(),
+            Some(hex_text.clone()),
+            scheme
+        ),
+        Err(Error::PublicInputMismatch),
+        "printing the hex text must fail the decoded-bytes stdout check"
+    );
+    assert_eq!(
+        teevm.prove(&argv_vk, &[0x74; 32], b"", Some(hex_text), scheme),
+        Err(Error::PublicInputMismatch),
+        "echoing argv[1] hex text must fail the decoded-bytes stdout check"
+    );
+}
+
+#[test]
+fn uppercase_hex_public_input_is_rejected_uncharged() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let upper = hex::encode(Sha256::digest(SECRET)).to_ascii_uppercase();
+    assert!(
+        upper.bytes().any(|byte| byte.is_ascii_uppercase()),
+        "the digest hex must contain a letter so this is not the lowercase form: {upper}"
+    );
+    let request = teevm.sealed_request(&vk, &[0x71; 32], SECRET, Some(upper), SignatureScheme::Ed25519);
+    let balance = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm.run(request),
+        Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()))
+    );
+    assert_eq!(teevm.credits(teevm.user), Some(balance), "uppercase hex is not charged");
+}
+
+#[test]
+fn oversized_stdout_is_output_too_large() {
+    let teevm = TeeVm::install();
+    // 1025 writes of 1024 bytes is past the 1 MiB stdout cap.
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $i i32)
+                (loop
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 1024))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if 0 (i32.lt_u (local.get $i) (i32.const 1025))))
+                (call $exit (i32.const 0))))"#,
+    )
+    .unwrap();
+    let vk = deployed_vk(&teevm, &wasm);
+    let request = teevm.sealed_request(&vk, &[0x73; 32], b"", None, SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(request), Err(Error::OutputTooLarge));
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    assert!(
+        paid > 0 && paid < run_cap(),
+        "oversized output is charged for the instructions used ({paid})"
+    );
 }
 
 #[test]
@@ -1593,11 +1719,6 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         ..request(&cat)
     };
     assert_eq!(teevm.run_as(alice, missing), Err(Error::ModuleNotFound));
-    let wrong_nonce = RunRequest {
-        nonce: bytes(&[36; 32]),
-        ..request(&cat)
-    };
-    assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
     assert_eq!(teevm.public_key_as(alice, &[9; 32], scheme), Err(Error::ModuleNotFound));
     assert_eq!(
         teevm.public_keys_as(alice, &cat, &[scheme, scheme]),
@@ -1654,6 +1775,22 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         let now = teevm.credits(alice).unwrap();
         std::mem::replace(&mut balance, now) - now
     };
+    let wrong_nonce = RunRequest {
+        nonce: bytes(&[36; 32]),
+        ..request(&cat)
+    };
+    assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
+    let decrypt_fail_count = recorded_run_instructions(&teevm);
+    let decrypt_fail_paid = charged();
+    assert_eq!(
+        decrypt_fail_paid,
+        i128::from(PRICES.run(decrypt_fail_count)),
+        "count {decrypt_fail_count}"
+    );
+    assert!(
+        decrypt_fail_paid > cents(10) && decrypt_fail_paid < run_cap(),
+        "{decrypt_fail_paid}"
+    );
     let mismatch = RunRequest {
         public_input: Some(hex::encode(b"not the secret")),
         ..request(&cat)
@@ -1885,4 +2022,47 @@ fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
     let paid = before - teevm.credits(teevm.user).unwrap();
     assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
     assert!(paid < run_cap(), "proc_exit(0) is refunded down from the reservation");
+}
+
+#[test]
+fn decryption_failure_charges_and_refunds_unused_reservation() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x6b);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [48; 32];
+    let bad_request = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(b"not a valid ciphertext"),
+        public_input: None,
+        schemes: vec![SignatureScheme::Ed25519],
+    };
+
+    // Charge runs before decrypt: a caller below the reservation gets BillingFailed, not
+    // DecryptionFailed, and pays nothing.
+    let short = reservation() - 1;
+    teevm.grant(alice, short).unwrap();
+    assert_eq!(teevm.run_as(alice, bad_request.clone()), Err(uncovered()));
+    assert_eq!(teevm.credits(alice), Some(i128::from(short)));
+
+    // Once the reservation fits, decrypt runs once after the charge, fails without loading the
+    // guest, and credits back the unused part of the reservation.
+    teevm.grant(alice, 1).unwrap();
+    let before = teevm.credits(alice).unwrap();
+    assert_eq!(before, run_cap());
+    assert_eq!(teevm.run_as(alice, bad_request), Err(Error::DecryptionFailed));
+    assert_logged(&teevm, "run loading", false);
+
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(alice).unwrap();
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(count > 0, "{count}");
+    assert!(
+        paid > cents(10) && paid < run_cap(),
+        "decrypt failure pays base fee plus instructions used, not the reservation ({paid})"
+    );
+    assert!(
+        teevm.credits(alice).unwrap() > 0,
+        "unused part of the reservation is refunded after decrypt failure"
+    );
 }

@@ -10,9 +10,12 @@ use k256::{
     ecdsa::{self, signature::Verifier as _},
     schnorr,
 };
-use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha::{
+    ChaCha20Rng,
+    rand_core::{CryptoRng, Error as RngError, RngCore, SeedableRng},
+};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use ic_vetkeys::VetKey;
 
@@ -35,15 +38,16 @@ const _: () = assert!(STATEMENT_DOMAIN.len() <= 255);
 
 /// Canonical bytes of the optional public input, before they are hashed into [`statement`].
 ///
-/// Absent is a single `0x00`. Present is `0x01` followed by the public-input string's UTF-8
-/// bytes: the hex text the caller passed, not its decoded bytes, and not case-normalized.
-pub fn public_input_encoding(public_input: Option<&str>) -> Vec<u8> {
+/// Absent is a single `0x00`. Present is `0x01` followed by the decoded public-input bytes (not
+/// the hex text from the `run` boundary). Absent (`None`, `0x00`) and empty (`Some(&[])`, `0x01`)
+/// differ. `run` rejects non-lowercase hex before charging to tie `argv[1]` to the signed bytes.
+pub fn public_input_encoding(public_input: Option<&[u8]>) -> Vec<u8> {
     match public_input {
         None => vec![0],
-        Some(text) => {
-            let mut bytes = Vec::with_capacity(1 + text.len());
+        Some(input) => {
+            let mut bytes = Vec::with_capacity(1 + input.len());
             bytes.push(1);
-            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(input);
             bytes
         }
     }
@@ -70,8 +74,8 @@ fn len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Lengths are big-endian. `scheme_id` is [`SignatureScheme::path_segment`]. The nonce is not a
 /// field: it only selects the HPKE key, it is not a guest input, and a replay presents the same
 /// nonce, so binding it would not stop replay. A verifier rebuilds `m` from the VK, the scheme,
-/// the public input, and the stdout.
-pub fn statement(scheme: SignatureScheme, vk: &Vk, public_input: Option<&str>, stdout: &[u8]) -> [u8; 32] {
+/// the decoded public-input bytes, and the stdout.
+pub fn statement(scheme: SignatureScheme, vk: &Vk, public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
     let public_hash = Sha256::digest(public_input_encoding(public_input));
     let stdout_hash = Sha256::digest(stdout);
     let mut preimage = Vec::with_capacity(16 + STATEMENT_DOMAIN.len() + scheme.path_segment().len() + vk.len() + 64);
@@ -91,6 +95,66 @@ pub struct SigningKeyPair {
 /// The vetKD input for the key of `scheme` bound to the module `vk`.
 pub fn derivation_path(vk: &Vk, scheme: SignatureScheme) -> String {
     format!("v0/{}/{}", hex::encode(vk), scheme.path_segment())
+}
+
+/// ChaCha20 RNG whose state is wiped on drop.
+///
+/// `rand_chacha` 0.3 does not implement `Zeroize`. Falcon key generation and signing seed this
+/// RNG from secret material, and the RNG then holds that seed plus a keystream buffer. Dropping
+/// the stock type leaves both in freed memory. This wrapper overwrites the whole object. That is
+/// best-effort: it covers this process's copy, not a copy the callee already made.
+struct WipedChaCha(ChaCha20Rng);
+
+impl WipedChaCha {
+    fn from_seed(seed: [u8; 32]) -> Self {
+        Self(ChaCha20Rng::from_seed(seed))
+    }
+}
+
+impl Drop for WipedChaCha {
+    fn drop(&mut self) {
+        wipe_chacha20(&mut self.0);
+    }
+}
+
+impl RngCore for WipedChaCha {
+    fn next_u32(&mut self) -> u32 {
+        self.0.next_u32()
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.fill_bytes(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        self.0.try_fill_bytes(dest)
+    }
+}
+
+impl CryptoRng for WipedChaCha {}
+
+/// Overwrites a `ChaCha20Rng` in place.
+///
+/// TODO(#29): replace this unsafe byte-slice wipe with a zeroizing wrapper once fn-dsa takes a
+/// `rand_core` newer than 0.6. `rand_chacha` 0.3, which fn-dsa 0.4 pulls in, does not implement
+/// `Zeroize`. Tracked at <https://github.com/teevm/teevm/issues/29>.
+///
+/// Safety: `ChaCha20Rng` in rand_chacha 0.3 is a `BlockRng` of plain words, the ChaCha state and
+/// a 64-word keystream buffer. It owns no allocation and its drop is trivial, so filling the
+/// object with zeros does not free a pointer. The RNG is not used after this returns.
+fn wipe_chacha20(rng: &mut ChaCha20Rng) {
+    let len = std::mem::size_of_val(rng);
+    // SAFETY: `rng` points at one `ChaCha20Rng` and `len` is that object's size. The type owns no
+    // allocation, so writing zeros through this byte slice does not free a pointer. Callers do
+    // not use the RNG after this.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(std::ptr::from_mut(rng).cast::<u8>(), len);
+        bytes.zeroize();
+    }
 }
 
 /// The 32-byte seed [`derive`] expands into a scheme-specific key pair.
@@ -128,12 +192,8 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
         SignatureScheme::Falcon_1024 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-            KeyPairGenerator1024::default().keygen(
-                FN_DSA_LOGN_1024,
-                &mut ChaCha20Rng::from_seed(*seed),
-                &mut secret_key,
-                &mut public_key,
-            );
+            let mut rng = WipedChaCha::from_seed(*seed);
+            KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret_key, &mut public_key);
             SigningKeyPair { public_key, secret_key }
         }
     }
@@ -198,16 +258,35 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
                 digest
             });
             let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-            key.sign(
-                &mut ChaCha20Rng::from_seed(*rng_seed),
-                &FALCON_CONTEXT,
-                &HASH_ID_RAW,
-                message,
-                &mut signature,
-            );
+            let mut rng = WipedChaCha::from_seed(*rng_seed);
+            key.sign(&mut rng, &FALCON_CONTEXT, &HASH_ID_RAW, message, &mut signature);
             Ok(signature)
         }
     }
+}
+
+/// SHA-256 of each scheme's signature over `b"committed stdout"` with seed `[0x42; 32]`.
+///
+/// Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature byte: Falcon signing
+/// uses floating point (native on x86_64 and emulated on wasm32), and these values must match on
+/// native and `wasm32-wasip1`. Falcon's value is for the `teevm/v0/sig` context.
+pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
+    "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
+    "e27d2233591e033e99a032a56897c893a656932dcc8334188ce291849e057293",
+    "5af3ca4244930b4cd91fc2888220d7f2cf25f73a00bdd43c5c0ad5e6c90797e7",
+    "9fece0ce786e7f682be17ed6fbc9bb5b5b2f7941cc5430e9b4eb6dfc8c16df81",
+];
+
+/// Computes [`DETERMINISTIC_SIGNING_FINGERPRINTS`]. The wasm32 job calls this so it signs with
+/// the same function the canister uses.
+pub fn deterministic_signing_fingerprints() -> [String; 4] {
+    const SEED: [u8; 32] = [0x42; 32];
+    SignatureScheme::ALL.map(|scheme| {
+        let pair = derive(scheme, &SEED);
+        hex::encode(Sha256::digest(
+            sign(scheme, &pair.secret_key, b"committed stdout").expect("derived key signs"),
+        ))
+    })
 }
 
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
@@ -301,25 +380,28 @@ mod tests {
     }
 
     #[test]
-    fn signing_is_deterministic() {
-        let fingerprint = |scheme| {
-            let pair = derive(scheme, &SEED);
-            hex::encode(Sha256::digest(
-                sign(scheme, &pair.secret_key, b"committed stdout").unwrap(),
-            ))
-        };
+    fn wiped_chacha_zeroes_a_used_rng() {
+        fn is_zeroed(rng: &ChaCha20Rng) -> bool {
+            let len = std::mem::size_of_val(rng);
+            // SAFETY: `rng` is a live `ChaCha20Rng`. The slice is that object's bytes and is only
+            // read. The type owns no allocation.
+            let bytes = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(rng).cast::<u8>(), len) };
+            bytes.iter().all(|byte| *byte == 0)
+        }
 
-        // Replicas must agree on every signature byte. Falcon signing uses floating point, native on
-        // x86_64 and emulated on wasm32; these values hold on both. Falcon's fingerprint is for the
-        // `teevm/v0/sig` context. The other three sign this message directly.
+        let mut rng = WipedChaCha::from_seed([0x5a; 32]);
+        let _drawn = rng.next_u32();
+        assert!(!is_zeroed(&rng.0), "a used ChaCha RNG is not all zeros");
+        // `Drop` calls this. Observe the object while it is still live.
+        wipe_chacha20(&mut rng.0);
+        assert!(is_zeroed(&rng.0), "wipe_chacha20 leaves the RNG all zeros");
+    }
+
+    #[test]
+    fn signing_is_deterministic() {
         assert_eq!(
-            SignatureScheme::ALL.map(fingerprint),
-            [
-                "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
-                "e27d2233591e033e99a032a56897c893a656932dcc8334188ce291849e057293",
-                "5af3ca4244930b4cd91fc2888220d7f2cf25f73a00bdd43c5c0ad5e6c90797e7",
-                "9fece0ce786e7f682be17ed6fbc9bb5b5b2f7941cc5430e9b4eb6dfc8c16df81",
-            ]
+            deterministic_signing_fingerprints().each_ref().map(String::as_str),
+            DETERMINISTIC_SIGNING_FINGERPRINTS
         );
     }
 
@@ -359,9 +441,8 @@ mod tests {
             "8e67d493e9333c8710ca84982446dc5e83d85843f245924fa1868ebca1e83c87"
         );
 
-        public_bytes = vec![0x01];
-        public_bytes.extend_from_slice(b"ab");
-        let with_input = statement(SignatureScheme::Ecdsa_Secp256k1, &vk, Some("ab"), stdout);
+        public_bytes = vec![0x01, 0xab];
+        let with_input = statement(SignatureScheme::Ecdsa_Secp256k1, &vk, Some(&[0xab]), stdout);
         let mut preimage = Vec::new();
         for field in [
             b"teevm/v0/sig".as_slice(),
@@ -376,10 +457,15 @@ mod tests {
         assert_eq!(with_input.as_slice(), Sha256::digest(&preimage).as_slice());
         assert_eq!(
             hex::encode(with_input),
-            "8aea612ef87ca7791c10736216d0085aca097217f7f5e61e073af69a44c5a8fb"
+            "ce9a64a30f41c04807353a730b9cdf1f68f59887ac074fe4e6e5d05c33053283"
         );
         assert_ne!(message, with_input);
         assert_ne!(statement(SignatureScheme::Ed25519, &vk, None, b"HI"), message);
+        assert_ne!(statement(SignatureScheme::Ed25519, &vk, Some(&[]), stdout), message);
+        assert_ne!(
+            statement(SignatureScheme::Ed25519, &vk, Some(&[0xab]), stdout),
+            statement(SignatureScheme::Ed25519, &vk, Some(b"ab"), stdout)
+        );
 
         for scheme in SignatureScheme::ALL {
             let pair = derive(scheme, &SEED);
@@ -390,7 +476,7 @@ mod tests {
                 !verify(
                     scheme,
                     &pair.public_key,
-                    &statement(scheme, &vk, Some("ab"), stdout),
+                    &statement(scheme, &vk, Some(&[0xab]), stdout),
                     &signature
                 ),
                 "{scheme:?}"

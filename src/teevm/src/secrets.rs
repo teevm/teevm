@@ -42,6 +42,12 @@ impl DecryptionKey {
         Zeroizing::new(*hasher.finalize().as_bytes())
     }
 
+    /// Derives the per-(VK, nonce) HPKE key pair.
+    ///
+    /// hpke 0.15.2 X25519 `derive_keypair` leaves the unclamped scalar in a `[u8; 32]` that it
+    /// does not zeroize. `PrivateKey::from_bytes` zeroizes the clamped copy it makes, and the
+    /// `StaticSecret` kept here is `ZeroizeOnDrop`. The scalar left on `derive_keypair`'s stack
+    /// is best-effort only: this crate cannot wipe a frame the library has returned from.
     fn input_keypair(&self, vk: &Vk, nonce: &[u8; 32]) -> (envelope::PrivateKey, envelope::PublicKey) {
         let ikm = self.derive(PREPARE_CONTEXT, &[vk, nonce]);
         envelope::Kem::derive_keypair(ikm.as_slice())
@@ -58,8 +64,11 @@ impl DecryptionKey {
 
     /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
     ///
-    /// The HPKE private key is derived, used, and dropped here. `hpke` enables `x25519-dalek`'s
-    /// `zeroize` feature, so that drop zeroes the static secret.
+    /// The HPKE private key is derived, used, and dropped here. hpke enables `x25519-dalek`'s
+    /// `zeroize` feature, so that drop zeroes the static secret. The unclamped scalar inside
+    /// `derive_keypair` is not wiped, and hpke 0.15.2 does not wipe its own internal buffers
+    /// during open; `Zeroizing` wipes the returned plaintext `Vec` on drop. See
+    /// [`Self::input_keypair`].
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (private_key, _) = self.input_keypair(vk, nonce);
         let opened = envelope::open(&private_key, vk, nonce, caller, sealed);
@@ -68,10 +77,10 @@ impl DecryptionKey {
     }
 
     /// Seed for the guest's `random_get`. Secret, and fixed by the module and the private and
-    /// public inputs so replicas agree. The prepare nonce is not an input: the same module and
-    /// the same inputs always draw the same stream. A caller who reuses someone else's VK with
+    /// public input bytes so replicas agree. The prepare nonce is not an input: the same module
+    /// and the same inputs always draw the same stream. A caller who reuses someone else's VK with
     /// other inputs draws other bytes.
-    pub fn guest_random_seed(&self, vk: &Vk, private_input: &[u8], public_input: Option<&str>) -> [u8; 32] {
+    pub fn guest_random_seed(&self, vk: &Vk, private_input: &[u8], public_input: Option<&[u8]>) -> [u8; 32] {
         *self.derive(
             GUEST_RANDOM_CONTEXT,
             &[
@@ -79,7 +88,7 @@ impl DecryptionKey {
                 &(private_input.len() as u64).to_le_bytes(),
                 private_input,
                 &[u8::from(public_input.is_some())],
-                public_input.unwrap_or_default().as_bytes(),
+                public_input.unwrap_or_default(),
             ],
         )
     }
@@ -201,26 +210,27 @@ mod tests {
     #[test]
     fn guest_random_seed_follows_the_module_and_inputs() {
         let dk = key(1);
-        let seed = |vk: u8, private_input: &[u8], public_input: Option<&str>| {
+        let seed = |vk: u8, private_input: &[u8], public_input: Option<&[u8]>| {
             dk.guest_random_seed(&[vk; 32], private_input, public_input)
         };
-        let base = seed(2, b"secret", Some("ab"));
+        let base = seed(2, b"secret", Some(&[0xab]));
 
-        assert_eq!(base, seed(2, b"secret", Some("ab")));
+        assert_eq!(base, seed(2, b"secret", Some(&[0xab])));
         assert_eq!(
             hex::encode(base),
-            "024824c3cb76c19491eea1f0c3960435ee28d14a33401857bd2c7632b0756816"
+            "9c93f5b2dcb0419a94b030265affe6b2d599df767cff70866301f14c3bf10bca"
         );
         for other in [
-            seed(9, b"secret", Some("ab")),
-            seed(2, b"secreT", Some("ab")),
-            seed(2, b"secret", Some("AB")),
+            seed(9, b"secret", Some(&[0xab])),
+            seed(2, b"secreT", Some(&[0xab])),
+            seed(2, b"secret", Some(&[0xac])),
+            seed(2, b"secret", Some(b"ab")),
             seed(2, b"secret", None),
-            seed(2, b"secretab", Some("")),
+            seed(2, b"secret\xab", Some(b"")),
         ] {
             assert_ne!(base, other);
         }
-        assert_ne!(seed(2, b"", None), seed(2, b"", Some("")));
-        assert_ne!(key(4).guest_random_seed(&[2; 32], b"secret", Some("ab")), base);
+        assert_ne!(seed(2, b"", None), seed(2, b"", Some(b"")));
+        assert_ne!(key(4).guest_random_seed(&[2; 32], b"secret", Some(&[0xab])), base);
     }
 }

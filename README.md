@@ -22,6 +22,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    together with the key, so you can encrypt early. The key does not depend on who called
    `prepare`. Seal the plaintext with your principal in the HPKE `info` (see below). `run` opens
    with the caller's principal, so the principal that seals must be the principal that runs.
+   That principal is the immediate caller. A shared proxy or wallet canister is the caller for
+   every user behind it, and those users can submit each other's ciphertexts. Seal to the
+   principal that actually calls `run`.
 3. **Run** the program. teeVM decrypts the private input inside the canister and runs the program:
 
    | The program sees | Comes from |
@@ -31,7 +34,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdout | becomes the **committed output** |
    | every clock | always 0; time never advances |
 
-   If you pass a public input, the program's stdout must equal its decoded bytes, or the run fails.
+   If you pass a public input, it arrives as lowercase hex and is decoded to bytes at the
+   boundary. Non-lowercase hex is rejected before the charge, tying the guest's `argv[1]` text to
+   the signed bytes. The program's stdout must equal the decoded bytes (not the hex text), or the
+   run fails.
    teeVM returns the committed output and one signature per scheme you named, over the statement
    below, in the same order. Name at least one scheme. An empty list is rejected before the program
    starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
@@ -50,9 +56,11 @@ the 32-byte encapsulated key followed by the ciphertext. The `info` is:
 "teevm/v0/private-input" || VK || nonce || u32be(len) || principal
 ```
 
-`VK` and `nonce` are 32 bytes each. `principal` is the canonical bytes of the caller
+`VK` and `nonce` are 32 bytes each. `principal` is the canonical bytes of the immediate caller of `run`
 (`Principal::as_slice()`), not the text form, and the length is a 4-byte big-endian integer.
 The associated data is empty. Rust clients call `teevm::envelope::seal` with that principal.
+If a proxy or wallet canister is what calls `run`, seal to that canister. Users who share it
+can submit each other's ciphertexts.
 
 ## Checking a signature
 
@@ -60,8 +68,8 @@ Every scheme signs the same 32-byte `m`. Rebuild it from the VK, the scheme, the
 and the stdout. `H` is SHA-256. Lengths are 4-byte big-endian.
 
 ```text
-public_input_bytes = 0x00                         if the run passed no public input
-                   = 0x01 || UTF-8(public input)  if it passed one, the hex text as given
+public_input_bytes = 0x00                    if the run passed no public input
+                   = 0x01 || public_input    if it passed one (the decoded bytes)
 
 m = H(
     u32be(len) || "teevm/v0/sig" ||
@@ -72,7 +80,11 @@ m = H(
 )
 ```
 
-`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The nonce is
+`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
+input in `m` is the decoded bytes, not the hex text. `run` rejects non-lowercase hex before it
+charges, tying the guest's `argv[1]` text to the signed bytes. Verifiers must check the
+`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements. The
+nonce is
 not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
 
 | Scheme | Check |
@@ -143,15 +155,18 @@ and to nobody else, because a run's charge reveals how many instructions your ca
 calls from you may overlap. `deploy`, `prepare`, `public_keys`, and `run` ask the ledger to
 `charge` without reading the balance first. The ledger refuses that charge when it would leave the
 balance below zero, and writes nothing. A pointless-claim fee still applies from zero or below.
-A run charges its $10.10 reservation through `charge` before it compiles the module. The ledger accepts
-the debit when the balance after it is zero or above, and then the guest runs, including when that
-balance is zero. It refuses the debit when the result would be negative: nothing is written, the
-module is not loaded, and the run stops.
-If the guest returns, the unused part is credited back. If the call hits the instruction limit or
-traps during the guest, there is no credit. A request that fails its checks, such as an
-input that does not decrypt, is not charged. A module that does not validate is charged the deploy
-fee and is not stored. A guest that returns and then fails, for example a non-zero exit, is charged
-for the instructions the call had used.
+A run charges its $10.10 reservation through `charge` before it decrypts the input or compiles the
+module. The ledger accepts the debit when the balance after it is zero or above, and then
+decryption and the guest run, including when that balance is zero. It refuses the debit when the
+result would be negative: nothing is written, the input is not decrypted, the module is not
+loaded, and the run stops.
+If decryption fails or the guest returns, the unused part is credited back. If the call hits the
+instruction limit or traps during the guest, there is no credit. A request that fails its
+pre-charge checks (such as bad arguments, non-lowercase public input, or a missing module) is not
+charged. An input that does not decrypt is charged and the unused part of the reservation is
+refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that
+does not validate is charged the deploy fee and is not stored. A guest that returns and then fails,
+for example a non-zero exit, is charged for the instructions the call had used.
 
 ## What you are trusting
 

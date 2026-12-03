@@ -72,7 +72,20 @@ vetKD master key (subnet)
 
 - The **canister decryption key** is fetched from vetKD right after install or upgrade and held
   only in memory. It is never logged or written to stable memory. vetKD returns the same key for
-  the same canister every time, so an upgrade loses nothing.
+  the same canister every time, so an upgrade loses nothing. The decryption key is cached on the
+  heap for the life of the process, including while the guest runs. It derives every HPKE input
+  key and encrypts the stored signing secrets. Signing keys are not derived from it. Each comes
+  from its own vetKD result, and this key only seals it for stable memory. So a leak of this key,
+  with no code execution, exposes: (a) the private inputs of any (VK, nonce) whose ciphertext the
+  attacker has seen, past or future; and (b) the signing secrets of any module whose sealed blob
+  is also readable. The running module's blob is on the heap during the run. Code execution
+  inside the canister gets everything: it can read stable memory, request any vetKD derivation
+  for this canister, and call the ledger as teeVM. Unsealing signing keys only after the guest
+  commits keeps plaintext secrets out of memory during the run, which helps against partial or
+  windowed leaks. It does not protect against a guest escape. The structural fix is a guest
+  canister that holds no keys
+  ([issue #27](https://github.com/teevm/teevm/issues/27), "Run the guest in a canister that holds no keys", not part of this build).
+
 - **Signing keys** come from separate vetKeys, one per derivation path
   `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in
   lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
@@ -88,7 +101,7 @@ vetKD master key (subnet)
 ## Flows
 
 No paid method reads the caller's balance. `charge` is the only gate: before the work for
-`deploy`, `prepare`, and `public_keys`, and before the compile for `run`. Every `charge`
+`deploy`, `prepare`, and `public_keys`, and before decrypting and compiling for `run`. Every `charge`
 is refused when it would leave the balance below zero, and then nothing is written. A charge that
 leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
 the base plus the instructions the call has executed when the guest returns, and the charge taken
@@ -120,7 +133,10 @@ the keys in request order. The price is the call: several schemes cost the same 
 no module is stored under the VK, return an error that still carries the key. That lets a
 client encrypt its input before the module lands. The key is the same for every caller. The
 client seals with its own principal in the HPKE `info`, and `run` opens with the caller's
-principal, so the principal that seals must be the principal that runs.
+principal, so the principal that seals must be the principal that runs. The binding is the
+immediate caller of `run`. A shared proxy or wallet canister is that caller for every user
+behind it, so those users can submit each other's ciphertexts. Seal to the principal that
+actually calls `run`.
 
 **run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
 
@@ -134,31 +150,47 @@ per entry, over the same statement. Each scheme may appear only once.
    charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
    is `InvalidArgument`, and it is not charged either.
    Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
-   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. Then decrypt the
-   private input with the key pair for (VK, nonce) and this caller. The HPKE private key is
-   dropped before the guest starts. A ciphertext sealed for a different principal does not open.
+   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. A public input
+   arrives as hex and is decoded to bytes at the boundary; non-lowercase hex is rejected as
+   `InvalidArgument` (`public_input must be lowercase hex`) before the charge, tying the guest's
+   `argv[1]` text to the signed bytes.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
    it is still live. Charge the maximum run price before
-   compiling the module. The price is $10.10, the $0.10 base plus the
+   decrypting the private input or compiling the module. The price is $10.10, the $0.10 base plus the
    instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
    show after the guest. There is no separate balance check and no separate $5 minimum. The charge
    is `charge`: the ledger
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
-   it when the result would be negative. A refusal writes nothing and does not compile the module.
-   The charge is an await, so that counter then counts the execution that loads and runs the guest.
+   it when the result would be negative. A refusal writes nothing and does not decrypt the input
+   or compile the module.
+   The charge is an await, so that counter then counts the execution that decrypts the input,
+   loads, and runs the guest.
    `deploy` and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
-   again where it converts the amount from `Nat` to `i64`. Do not start the
-   guest unless the charge succeeds. Run `_start` with the private input on stdin and the public
+   again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
+   guest unless the charge succeeds.
+   After the charge succeeds, open the ciphertext once for this caller. Charging before decrypting
+   stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
+   the charge await and the guest context is dropped before the `credit_unused` await, no
+   plaintext lives across any await (an await checkpoints the Wasm heap, including live
+   `Zeroizing` buffers). If the ciphertext does not decrypt (including one sealed for a different
+   principal), read `performance_counter(0)`, credit back the unused part of the reservation via
+   `credit_unused`, and return `DecryptionFailed`; the caller pays the base fee plus the
+   instructions used, not the full reservation. Otherwise pass the `Zeroizing` plaintext buffer to
+   the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
+   writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
+   dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
+   private input on stdin and the public
    input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
    guest returns, read `performance_counter(0)` and credit back the reservation above
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
-   read never happens, so there is no credit. A non-zero exit, a Wasm trap, or oversized output
-   fails the run after the count is read, and the caller pays for the instructions used.
+   read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
+   or oversized output fails the run after the count is read, and the caller pays for the
+   instructions used.
 3. If a public input was given, check that stdout equals its decoded bytes exactly. A mismatch
    returns before any signing key is unsealed.
 4. Unseal each requested signing key, sign the statement below for each scheme, in request
@@ -184,7 +216,7 @@ replay. It would also make a verifier depend on a value `run` does not return.
 
 ```text
 public_input_bytes = 0x00                              if no public input was passed
-                   = 0x01 || UTF-8(public input)       if one was passed
+                   = 0x01 || public_input              if one was passed (decoded bytes)
 
 m = H(
     u32be(len) || "teevm/v0/sig" ||
@@ -196,9 +228,13 @@ m = H(
 ```
 
 `scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`falcon-1024`. The public-input field is the hex text the caller passed, with a leading presence
-byte, not the decoded bytes and not a case-normalized form. Absent and an empty string differ:
-`0x00` against `0x01`.
+`falcon-1024`. The public-input field is the decoded public-input bytes with a leading presence
+byte, not the hex text. At the `run` boundary, `public_input` arrives as hex and is decoded into
+those bytes; non-lowercase hex is rejected before the charge. That canonical lowercase-hex check
+ties the guest's `argv[1]` text to the signed bytes; it no longer protects `m` itself, because
+`AB` and `ab` would hash the same. A verifier hashes the decoded bytes and must check the
+`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements.
+Absent and empty (`""`, zero bytes) also differ: `0x00` against `0x01`.
 
 What each scheme does with `m`:
 
