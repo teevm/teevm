@@ -2,8 +2,17 @@
 
 ## Goal
 
-Give a caller a signed statement of the form "module M, given some private input and public input
-P, printed output O", which anyone can check against M's public key. The statement must be:
+Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed25519, and Falcon-1024
+attest that module M, given some private input, printed output O, and anyone can check them against
+M's public key, including directly on Bitcoin for Taproot script-path spends. An ECDSA signature
+is forgeable from the public key when the verifier does not already know the committed bytes,
+because the forger invents both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`,
+`s = r / b mod n`, `z = a * s mod n`). Committed data is supposed to be known. When the verifier
+already holds those bytes, the signature still binds them, except for 32 zero bytes, which can be
+signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). For a Bitcoin spend
+the verifier computes the expected 32-byte sighash from the transaction and checks the signature
+against that sighash. That is how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature
+must be:
 
 - **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
   the same module keeps its keys across calls and canister upgrades.
@@ -66,7 +75,7 @@ vetKD master key (subnet)
 ├─ vetKey("teevm:decryption-key", "v0")  ──▶  canister decryption key   (heap only)
 │     ├─ input key pair for (VK, nonce)       prepare / run
 │     ├─ at-rest key                          encrypts signing keys in stable memory
-│     └─ guest randomness seed for (VK, private input, public input)
+│     └─ guest randomness seed for (VK, private input)
 └─ vetKey("teevm:signing-key", "v0/<VK hex>/<scheme>")  ──▶  one signing key per module and scheme
 ```
 
@@ -138,10 +147,10 @@ immediate caller of `run`. A shared proxy or wallet canister is that caller for 
 behind it, so those users can submit each other's ciphertexts. Seal to the principal that
 actually calls `run`.
 
-**run(VK, nonce, encrypted input, public input?, schemes) → output, signatures.**
+**run(VK, nonce, encrypted input, schemes) → output, signatures.**
 
 `schemes` is a list of at least one scheme. The signatures in the result follow it: one signature
-per entry, over the same statement. Each scheme may appear only once.
+per entry, over the guest's raw stdout. Each scheme may appear only once.
 
 1. A scheme this build does not define fails while the request is decoded, before the guest
    starts, and the caller is not charged. An empty list is `InvalidArgument` (`schemes must name
@@ -150,10 +159,7 @@ per entry, over the same statement. Each scheme may appear only once.
    charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
    is `InvalidArgument`, and it is not charged either.
    Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
-   `KeyDerivationFailed` and does not start the guest. The secret stays sealed. A public input
-   arrives as hex and is decoded to bytes at the boundary; non-lowercase hex is rejected as
-   `InvalidArgument` (`public_input must be lowercase hex`) before the charge, tying the guest's
-   `argv[1]` text to the signed bytes.
+   `KeyDerivationFailed` and does not start the guest. The secret stays sealed.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -183,71 +189,79 @@ per entry, over the same statement. Each scheme may appear only once.
    the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
    writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
    dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
-   private input on stdin and the public
-   input (still hex) as the only argument. The subnet instruction limit bounds the guest. If the
-   guest returns, read `performance_counter(0)` and credit back the reservation above
+   private input on stdin and `argv = ["guest"]`. The subnet instruction limit bounds the guest. If
+   the guest returns, read `performance_counter(0)` and credit back the reservation above
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
    read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
-   or oversized output fails the run after the count is read, and the caller pays for the
-   instructions used.
-3. If a public input was given, check that stdout equals its decoded bytes exactly. A mismatch
-   returns before any signing key is unsealed.
-4. Unseal each requested signing key, sign the statement below for each scheme, in request
-   order, and drop the secrets. A guest that traps, exits non-zero, or writes too much is
-   rejected before any signing key is unsealed. A stored secret that does not unseal fails here,
-   after the guest and after the charge. Return the output and the signatures.
+   oversized output, or an ECDSA length mismatch fails the run after the count is read, and the
+   caller pays for the instructions used.
+3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, reject the whole
+   run with `InvalidOutput` before any signing key is unsealed (no signatures are returned for any
+   scheme).
+4. Unseal each requested signing key, sign the raw stdout for each scheme in request order, and
+   drop the secrets. A guest that traps, exits non-zero, writes too much, or fails the ECDSA
+   32-byte check is rejected before any signing key is unsealed. A stored secret that does not
+   unseal or a signing failure fails here, after the guest and after the charge, and returns no
+   signatures. Return the raw stdout and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
-make those ciphertexts replayable again. The guest is a function of the module and the inputs,
+make those ciphertexts replayable again. The guest is a function of the module and the input,
 so the second run prints the same stdout and produces the same signatures. Another principal
 cannot use that ciphertext. Their `run` opens with their own principal, and the HPKE `info` does
 not match.
 
 ## Signatures
 
-Every scheme signs the same 32-byte message `m`. A verifier rebuilds it from the VK, the scheme,
-the public input, and the stdout. The nonce is not a field. It only selects the HPKE key, it is
-not a guest input, and a replay presents the same nonce, so putting it in `m` would not stop
-replay. It would also make a verifier depend on a value `run` does not return.
+Signatures carry no domain separation. The only separation between two signed messages is the key,
+bound to (VK, scheme). Stdout is signed as is, except that ECDSA is rejected unless stdout is
+exactly 32 bytes.
 
-`H` is SHA-256. Lengths are 4-byte big-endian.
+Shaping the signed bytes is the guest program's job: for a Bitcoin spend, the guest computes and
+writes the exact 32-byte sighash (with no trailing newline). The per-(VK, scheme) vetKD key
+derivation is unchanged (`v0/<VK hex>/<scheme>`).
 
-```text
-public_input_bytes = 0x00                              if no public input was passed
-                   = 0x01 || public_input              if one was passed (decoded bytes)
-
-m = H(
-    u32be(len) || "teevm/v0/sig" ||
-    u32be(len) || scheme_id ||
-    u32be(len) || VK ||
-    u32be(32)  || H(public_input_bytes) ||
-    u32be(32)  || H(stdout)
-)
-```
-
-`scheme_id` is the path segment: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`falcon-1024`. The public-input field is the decoded public-input bytes with a leading presence
-byte, not the hex text. At the `run` boundary, `public_input` arrives as hex and is decoded into
-those bytes; non-lowercase hex is rejected before the charge. That canonical lowercase-hex check
-ties the guest's `argv[1]` text to the signed bytes; it no longer protects `m` itself, because
-`AB` and `ab` would hash the same. A verifier hashes the decoded bytes and must check the
-`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements.
-Absent and empty (`""`, zero bytes) also differ: `0x00` against `0x01`.
-
-What each scheme does with `m`:
+What each scheme does with raw `stdout`:
 
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
-| ECDSA secp256k1 | SHA-256(`m`), RFC 6979, low-S | Pass `m` to a SHA-256 ECDSA verify. Do not hash `m` first unless the API takes a raw digest. |
-| BIP-340 | `m` itself, the 32-byte message | `verify_raw(m)`. Do not hash `m` again. |
-| Ed25519 | `m` itself, pure Ed25519 | Verify `m`, not Ed25519ph. |
-| Falcon-1024 | `m`, raw, context `teevm/v0/sig` | FN-DSA raw (`HASH_ID_RAW`) with that non-empty context. |
+| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout.len() == 32` | Binds `stdout` when the verifier already holds those bytes, except 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S). Forgeable from the public key when the verifier does not already know the bytes, because the forger invents both the digest and the signature. For Bitcoin, compute the 32-byte sighash from the transaction and check compact `r ‖ s` against it (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
+| BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
+| Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
+| Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
 
-The context is the 12 bytes `teevm/v0/sig`, the same domain string, not the length-prefixed field
-inside `m`. Signing keys are unchanged: their derivation paths stay `v0/...`. Only the signed
-message changed. A signature from an older build does not verify under this `m`.
+Key derivation paths stay `v0/...`, so keys are unchanged. Because `Ecdsa_Secp256k1` signs raw
+32-byte prehashes with no extra hash, the signature is forgeable from the public key when the
+verifier does not already know the committed bytes: the forger invents both the digest and the
+signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`), and
+`signing::verify` accepts that pair. Committed data is supposed to be known. When the verifier
+already holds those bytes, the signature still binds them, except for 32 zero bytes, which can be
+signed from the public key alone (`r = x(Q) mod n`, `s = r`, then low-S); `signing::verify` accepts
+that too. For Bitcoin the verifier computes the 32-byte sighash from the transaction and checks
+the signature against that sighash. EVM verifiers compute their Keccak-256 or EIP-712 digest the
+same way.
+
+### Guest rules
+
+- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
+  key, to any caller who can feed it input.
+- **Commit to every input.** The output must commit to every input the guest relies on, and policy
+  checks (such as fee and destinations) must run on the data being hashed.
+- **Fix the sighash type in the program.** Never take the sighash type from input, or a caller
+  could request `ANYONECANPAY|NONE`.
+- **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
+  on `VK = BLAKE3(wasm)`.
+- **Taproot key path is out of scope for v0.** Use the Taproot script path with a provably
+  unspendable NUMS internal key (e.g. BIP-341 `lift_x(0x50929b74...3ac0)`) and no key path, placing
+  the BIP-340 key in a tapscript leaf.
+- **Future changes to signed semantics require new derivation labels (`v1/`).** Because a raw
+  signature over `h` is also valid in any other protocol that signs `h`, changing what gets signed
+  must use new derivation labels (`v1/` and a new signing-seed domain).
+- **Never lock coins to `guests/sha256-preimage`'s keys.** Because it prints `SHA-256(stdin)` for
+  arbitrary input, it is a universal Bitcoin signer for its own keys: a caller can pass
+  `SHA-256(BIP-143 preimage)` for SegWit v0 or `tag ‖ tag ‖ 0x00 ‖ SigMsg` (with
+  `tag = SHA-256("TapSighash")`) for Taproot.
 
 ## Storage
 

@@ -5,6 +5,20 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use bitcoin::{
+    Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+    consensus::{deserialize, serialize},
+    hashes::{Hash as _, hash160, sha256},
+    key::XOnlyPublicKey,
+    locktime::absolute::LockTime,
+    opcodes::all::{OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160},
+    script::Builder as ScriptBuilder,
+    secp256k1::{self, Message, PublicKey as SecpPublicKey, ecdsa::Signature as SecpSignature, schnorr},
+    sighash::{EcdsaSighashType, Prevouts, SighashCache, TapSighashType},
+    taproot::{LeafVersion, TapLeafHash, TaprootBuilder},
+    transaction::Version,
+};
+use bitcoinconsensus::Utxo;
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use hpke::{Deserializable, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
 use pocket_ic::{
@@ -134,6 +148,11 @@ fn ledger_base_wasm() -> Vec<u8> {
 /// Reads a preimage on stdin and prints its SHA-256.
 fn sha256_guest() -> Vec<u8> {
     artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm")
+}
+
+/// Computes Bitcoin BIP-143 and BIP-341/342 sighashes from stdin and prints the 32-byte digest.
+fn btc_sighash_guest() -> Vec<u8> {
+    artifact("BTC_SIGHASH_WASM", "wasm32-wasip1/release/btc-sighash.wasm")
 }
 
 fn init_args() -> InitArgs {
@@ -376,15 +395,8 @@ impl TeeVm {
     }
 
     /// The client flow: get the encryption key, seal the private input to it, run.
-    fn prove(
-        &self,
-        vk: &[u8; 32],
-        nonce: &[u8; 32],
-        private_input: &[u8],
-        public_input: Option<String>,
-        scheme: SignatureScheme,
-    ) -> RunResult {
-        self.prove_with(vk, nonce, private_input, public_input, &[scheme])
+    fn prove(&self, vk: &[u8; 32], nonce: &[u8; 32], private_input: &[u8], scheme: SignatureScheme) -> RunResult {
+        self.prove_with(vk, nonce, private_input, &[scheme])
     }
 
     fn prove_with(
@@ -392,10 +404,9 @@ impl TeeVm {
         vk: &[u8; 32],
         nonce: &[u8; 32],
         private_input: &[u8],
-        public_input: Option<String>,
         schemes: &[SignatureScheme],
     ) -> RunResult {
-        self.run(self.sealed_request_with(vk, nonce, private_input, public_input, schemes))
+        self.run(self.sealed_request_with(vk, nonce, private_input, schemes))
     }
 
     fn sealed_request(
@@ -403,10 +414,9 @@ impl TeeVm {
         vk: &[u8; 32],
         nonce: &[u8; 32],
         private_input: &[u8],
-        public_input: Option<String>,
         scheme: SignatureScheme,
     ) -> RunRequest {
-        self.sealed_request_with(vk, nonce, private_input, public_input, &[scheme])
+        self.sealed_request_with(vk, nonce, private_input, &[scheme])
     }
 
     fn sealed_request_with(
@@ -414,10 +424,9 @@ impl TeeVm {
         vk: &[u8; 32],
         nonce: &[u8; 32],
         private_input: &[u8],
-        public_input: Option<String>,
         schemes: &[SignatureScheme],
     ) -> RunRequest {
-        self.sealed_for(self.user, vk, nonce, private_input, public_input, schemes)
+        self.sealed_for(self.user, vk, nonce, private_input, schemes)
     }
 
     /// Prepares as the funded user. The encryption key does not depend on the caller; the
@@ -428,10 +437,9 @@ impl TeeVm {
         vk: &[u8; 32],
         nonce: &[u8; 32],
         private_input: &[u8],
-        public_input: Option<String>,
         scheme: SignatureScheme,
     ) -> RunRequest {
-        self.sealed_for(sender, vk, nonce, private_input, public_input, &[scheme])
+        self.sealed_for(sender, vk, nonce, private_input, &[scheme])
     }
 
     fn sealed_for(
@@ -440,7 +448,6 @@ impl TeeVm {
         vk: &[u8; 32],
         nonce: &[u8; 32],
         private_input: &[u8],
-        public_input: Option<String>,
         schemes: &[SignatureScheme],
     ) -> RunRequest {
         let PrepareResponse { encryption_key } = self.prepare(vk, nonce).expect("the module is deployed");
@@ -448,7 +455,6 @@ impl TeeVm {
             vk: bytes(vk),
             nonce: bytes(nonce),
             encrypted_input: bytes(&seal(&encryption_key, vk, nonce, &sender, private_input)),
-            public_input,
             schemes: schemes.to_vec(),
         }
     }
@@ -482,32 +488,6 @@ fn seal_legacy(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], plaintext
     [encapped.to_bytes().as_slice(), ciphertext.as_slice()].concat()
 }
 
-/// `m` from DESIGN.md, built here rather than by `signing::statement`.
-fn statement_from_spec(scheme: SignatureScheme, vk: &[u8; 32], public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
-    let scheme_id: &[u8] = match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
-        SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
-        SignatureScheme::Ed25519 => b"ed25519",
-        SignatureScheme::Falcon_1024 => b"falcon-1024",
-    };
-    let mut public_bytes = vec![u8::from(public_input.is_some())];
-    if let Some(bytes) = public_input {
-        public_bytes.extend_from_slice(bytes);
-    }
-    let mut preimage = Vec::new();
-    for field in [
-        b"teevm/v0/sig".as_slice(),
-        scheme_id,
-        vk.as_slice(),
-        Sha256::digest(&public_bytes).as_slice(),
-        Sha256::digest(stdout).as_slice(),
-    ] {
-        preimage.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
-        preimage.extend_from_slice(field);
-    }
-    Sha256::digest(&preimage).into()
-}
-
 fn vk_of(response: &DeployResponse) -> [u8; 32] {
     response.vk.as_slice().try_into().expect("vk is 32 bytes")
 }
@@ -526,36 +506,18 @@ fn scheme_key<'a>(response: &'a DeployResponse, scheme: SignatureScheme) -> &'a 
         .as_slice()
 }
 
-fn assert_signed(
-    scheme: SignatureScheme,
-    public_key: &[u8],
-    vk: &[u8; 32],
-    public_input: Option<&[u8]>,
-    response: &RunResponse,
-) {
+fn assert_signed(scheme: SignatureScheme, public_key: &[u8], response: &RunResponse) {
     let [signature] = response.signatures.as_slice() else {
         panic!(
             "{scheme:?} should return one signature, got {}",
             response.signatures.len()
         );
     };
-    let message = statement_from_spec(scheme, vk, public_input, &response.committed);
-    assert_eq!(
-        message,
-        signing::statement(scheme, vk, public_input, &response.committed),
-        "{scheme:?} statement helper drifted from the spec"
-    );
     assert!(!signature.is_empty(), "{scheme:?} signature is empty");
     assert!(
-        signing::verify(scheme, public_key, &message, signature),
-        "{scheme:?} signature does not verify over the documented statement"
+        signing::verify(scheme, public_key, &response.committed, signature),
+        "{scheme:?} signature does not verify over raw stdout"
     );
-    if response.committed.as_slice() != message {
-        assert!(
-            !signing::verify(scheme, public_key, &response.committed, signature),
-            "{scheme:?} still signs raw stdout"
-        );
-    }
 }
 
 fn expected_public_key_len(scheme: SignatureScheme) -> usize {
@@ -686,7 +648,6 @@ fn prepare_before_deploy_returns_the_error_and_the_key() {
             vk: bytes(&vk),
             nonce: bytes(&nonce),
             encrypted_input: bytes(&sealed_early),
-            public_input: None,
             schemes: vec![SignatureScheme::Ed25519],
         })
         .unwrap();
@@ -711,30 +672,15 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
 
     for scheme in SignatureScheme::ALL {
         let public_key = scheme_key(&deployed, scheme);
-        let public_input = hex::encode(digest);
-        let response = teevm
-            .prove(&vk, &[3; 32], SECRET, Some(public_input.clone()), scheme)
-            .unwrap();
+        let response = teevm.prove(&vk, &[3; 32], SECRET, scheme).unwrap();
         assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &response);
-        let hex_text_message = statement_from_spec(scheme, &vk, Some(public_input.as_bytes()), &response.committed);
-        assert!(
-            !signing::verify(scheme, public_key, &hex_text_message, &response.signatures[0]),
-            "{scheme:?} committed the hex text instead of the decoded bytes"
-        );
+        assert_signed(scheme, public_key, &response);
 
-        // The nonce is not part of the statement, so a different nonce signs the same bytes.
-        let again = teevm
-            .prove(&vk, &[4; 32], SECRET, Some(public_input.clone()), scheme)
-            .unwrap();
+        // The nonce only selects the HPKE key, so a different nonce signs the same bytes.
+        let again = teevm.prove(&vk, &[4; 32], SECRET, scheme).unwrap();
         assert_eq!(again.committed, response.committed);
         assert_eq!(again.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, public_key, &vk, Some(digest.as_slice()), &again);
-
-        let without = teevm.prove(&vk, &[8; 32], SECRET, None, scheme).unwrap();
-        assert_eq!(without.committed, response.committed);
-        assert_ne!(without.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, public_key, &vk, None, &without);
+        assert_signed(scheme, public_key, &again);
     }
 }
 
@@ -749,7 +695,6 @@ struct UnknownRunRequest {
     vk: ByteBuf,
     nonce: ByteBuf,
     encrypted_input: ByteBuf,
-    public_input: Option<String>,
     schemes: Vec<UnknownScheme>,
 }
 
@@ -765,7 +710,6 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
     let digest = Sha256::digest(SECRET);
-    let public_input = Some(hex::encode(digest));
     let schemes = [
         SignatureScheme::Falcon_1024,
         SignatureScheme::Ed25519,
@@ -773,20 +717,17 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         SignatureScheme::Ecdsa_Secp256k1,
     ];
 
-    let response = teevm
-        .prove_with(&vk, &[51; 32], SECRET, public_input.clone(), &schemes)
-        .unwrap();
+    let response = teevm.prove_with(&vk, &[51; 32], SECRET, &schemes).unwrap();
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
     for (scheme, signature) in schemes.iter().zip(&response.signatures) {
-        let message = statement_from_spec(*scheme, &vk, Some(digest.as_slice()), &response.committed);
         assert!(
-            signing::verify(*scheme, scheme_key(&deployed, *scheme), &message, signature),
+            signing::verify(*scheme, scheme_key(&deployed, *scheme), &response.committed, signature),
             "{scheme:?}"
         );
     }
 
-    let empty = teevm.sealed_request_with(&vk, &[52; 32], SECRET, public_input, &[]);
+    let empty = teevm.sealed_request_with(&vk, &[52; 32], SECRET, &[]);
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm.run(empty),
@@ -802,7 +743,6 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
             vk: bytes(&[0xab; 32]),
             nonce: bytes(&[55; 32]),
             encrypted_input: ByteBuf::from(vec![]),
-            public_input: None,
             schemes: vec![],
         }),
         Err(Error::InvalidArgument("schemes must name at least one".to_string())),
@@ -815,7 +755,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     );
 
     let repeated = vec![SignatureScheme::Falcon_1024; 4_000];
-    let request = teevm.sealed_request_with(&vk, &[53; 32], SECRET, None, &repeated);
+    let request = teevm.sealed_request_with(&vk, &[53; 32], SECRET, &repeated);
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm.run(request),
@@ -832,7 +772,6 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         vk: bytes(&vk),
         nonce: bytes(&[54; 32]),
         encrypted_input: ByteBuf::from(vec![]),
-        public_input: None,
         schemes: vec![UnknownScheme::NotAScheme],
     };
     let reply = teevm
@@ -931,7 +870,6 @@ fn a_repeated_scheme_is_rejected_uncharged() {
         &vk,
         &[56; 32],
         SECRET,
-        None,
         &[
             SignatureScheme::Ed25519,
             SignatureScheme::Falcon_1024,
@@ -957,23 +895,12 @@ fn run_rejects_bad_inputs() {
     let nonce = [5; 32];
     let scheme = SignatureScheme::Ed25519;
 
-    let other_digest = hex::encode(Sha256::digest(b"another preimage"));
-    assert_eq!(
-        teevm.prove(&vk, &nonce, SECRET, Some(other_digest), scheme),
-        Err(Error::PublicInputMismatch)
-    );
-    assert!(matches!(
-        teevm.prove(&vk, &nonce, SECRET, Some("not hex".to_string()), scheme),
-        Err(Error::InvalidArgument(_))
-    ));
-
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
     let sealed = bytes(&seal(&encryption_key, &vk, &nonce, &teevm.user, SECRET));
     let request = |vk: &[u8; 32], nonce: &[u8; 32]| RunRequest {
         vk: bytes(vk),
         nonce: bytes(nonce),
         encrypted_input: sealed.clone(),
-        public_input: None,
         schemes: vec![scheme],
     };
     assert_eq!(teevm.run(request(&vk, &[6; 32])), Err(Error::DecryptionFailed));
@@ -987,14 +914,12 @@ fn keys_are_bound_to_the_module() {
     let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
     let scheme = SignatureScheme::Schnorr_Secp256k1;
 
-    let hashed = teevm.prove(&vk_of(&sha256), &[7; 32], SECRET, None, scheme).unwrap();
-    let echoed = teevm
-        .prove(&vk_of(&cat), &[7; 32], SECRET, Some(hex::encode(SECRET)), scheme)
-        .unwrap();
+    let hashed = teevm.prove(&vk_of(&sha256), &[7; 32], SECRET, scheme).unwrap();
+    let echoed = teevm.prove(&vk_of(&cat), &[7; 32], SECRET, scheme).unwrap();
 
     assert_eq!(echoed.committed.as_slice(), SECRET);
-    assert_signed(scheme, scheme_key(&cat, scheme), &vk_of(&cat), Some(SECRET), &echoed);
-    assert_signed(scheme, scheme_key(&sha256, scheme), &vk_of(&sha256), None, &hashed);
+    assert_signed(scheme, scheme_key(&cat, scheme), &echoed);
+    assert_signed(scheme, scheme_key(&sha256, scheme), &hashed);
     assert_ne!(scheme_key(&cat, scheme), scheme_key(&sha256, scheme));
 }
 
@@ -1005,7 +930,7 @@ fn reusing_a_nonce_with_other_input_draws_other_randomness() {
     let nonce = [11; 32];
     let padded = |private_input: &[u8]| {
         teevm
-            .prove(&vk, &nonce, private_input, None, SignatureScheme::Ed25519)
+            .prove(&vk, &nonce, private_input, SignatureScheme::Ed25519)
             .unwrap()
             .committed
             .into_vec()
@@ -1016,7 +941,7 @@ fn reusing_a_nonce_with_other_input_draws_other_randomness() {
     assert_eq!(padded(SECRET), victim, "the same inputs must draw the same bytes");
     assert_eq!(
         teevm
-            .prove(&vk, &[12; 32], SECRET, None, SignatureScheme::Ed25519)
+            .prove(&vk, &[12; 32], SECRET, SignatureScheme::Ed25519)
             .unwrap()
             .committed
             .as_slice(),
@@ -1037,7 +962,7 @@ fn guest_clocks_read_zero_whatever_the_ic_time() {
     assert_ne!(teevm.pic.get_time().as_nanos_since_unix_epoch(), 0);
 
     for nonce in [[13; 32], [14; 32]] {
-        let response = teevm.prove(&vk, &nonce, b"", None, SignatureScheme::Ed25519).unwrap();
+        let response = teevm.prove(&vk, &nonce, b"", SignatureScheme::Ed25519).unwrap();
         assert_eq!(response.committed.as_slice(), [0; 32]);
         teevm.pic.advance_time(Duration::from_secs(3600));
     }
@@ -1048,7 +973,7 @@ fn a_guest_that_never_returns_is_rejected_and_keeps_the_reservation() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let before = teevm.credits(teevm.user).unwrap();
-    let request = teevm.sealed_request(&vk, &[8; 32], b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[8; 32], b"", SignatureScheme::Ed25519);
 
     // prepare inside sealed_request already charged $0.01.
     let prepared = teevm.credits(teevm.user).unwrap();
@@ -1068,7 +993,7 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     let vk = vk_of(&deployed);
     let nonce = [9; 32];
     let schemes = [SignatureScheme::Ed25519, SignatureScheme::Falcon_1024];
-    let before = schemes.map(|scheme| teevm.prove(&vk, &nonce, SECRET, None, scheme).unwrap());
+    let before = schemes.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap());
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
 
     teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
@@ -1083,9 +1008,9 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
         );
     }
     for (scheme, before) in schemes.into_iter().zip(before) {
-        let after = teevm.prove(&vk, &nonce, SECRET, None, scheme).unwrap();
+        let after = teevm.prove(&vk, &nonce, SECRET, scheme).unwrap();
         assert_eq!(after.signatures, before.signatures, "{scheme:?}");
-        assert_signed(scheme, scheme_key(&deployed, scheme), &vk, None, &after);
+        assert_signed(scheme, scheme_key(&deployed, scheme), &after);
     }
 
     let other_key = InitArgs {
@@ -1104,17 +1029,18 @@ fn upgrade_fills_signing_keys_when_none_were_stored() {
     teevm.wait_for_signing_keys(&sha256);
     teevm.wait_for_signing_keys(&cat);
 
-    for vk in [sha256, cat] {
+    let payload32 = [0x42u8; 32];
+    for (vk, input) in [(sha256, SECRET), (cat, payload32.as_slice())] {
         for scheme in SignatureScheme::ALL {
             let public_key = teevm.public_key(&vk, scheme).unwrap();
             assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
-            let response = teevm.prove(&vk, &[21; 32], SECRET, None, scheme).unwrap();
-            assert_signed(scheme, &public_key, &vk, None, &response);
+            let response = teevm.prove(&vk, &[21; 32], input, scheme).unwrap();
+            assert_signed(scheme, &public_key, &response);
         }
     }
     assert_eq!(
         teevm
-            .prove(&sha256, &[21; 32], SECRET, None, SignatureScheme::Ed25519)
+            .prove(&sha256, &[21; 32], SECRET, SignatureScheme::Ed25519)
             .unwrap()
             .committed
             .as_slice(),
@@ -1140,10 +1066,10 @@ fn upgrade_fills_only_the_missing_signing_keys() {
     teevm.wait_for_signing_keys(&vk);
 
     assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
-    let after = teevm.prove(&vk, &nonce, SECRET, None, kept).unwrap();
+    let after = teevm.prove(&vk, &nonce, SECRET, kept).unwrap();
     assert_eq!(after.committed, before.committed);
-    assert_ne!(after.signatures, vec![before.signature.clone()]);
-    assert_signed(kept, &before.public_key, &vk, None, &after);
+    assert_eq!(after.signatures, vec![before.signature.clone()]);
+    assert_signed(kept, &before.public_key, &after);
 
     for scheme in SignatureScheme::ALL {
         if scheme == kept {
@@ -1152,8 +1078,8 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         let public_key = teevm.public_key(&vk, scheme).unwrap();
         assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
         assert_ne!(public_key, before.public_key);
-        let response = teevm.prove(&vk, &[23; 32], SECRET, None, scheme).unwrap();
-        assert_signed(scheme, &public_key, &vk, None, &response);
+        let response = teevm.prove(&vk, &[23; 32], SECRET, scheme).unwrap();
+        assert_signed(scheme, &public_key, &response);
     }
 }
 
@@ -1164,7 +1090,7 @@ fn anonymous_callers_are_refused() {
     let guest = sha256_guest();
     let vk = deployed_vk(&teevm, &guest);
     let nonce = [30; 32];
-    let request = teevm.sealed_request(&vk, &nonce, SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &nonce, SECRET, SignatureScheme::Ed25519);
 
     assert!(matches!(
         teevm.deploy_as(anonymous, &guest),
@@ -1207,7 +1133,7 @@ fn callers_need_credits_from_a_controller() {
         })
     );
     teevm.deploy(&guest).unwrap();
-    let request = teevm.sealed_request_as(stranger, &vk, &nonce, SECRET, None, scheme);
+    let request = teevm.sealed_request_as(stranger, &vk, &nonce, SECRET, scheme);
     assert_eq!(teevm.public_key_as(stranger, &vk, scheme), Err(Error::NoCreditAccount));
     assert_eq!(teevm.run_as(stranger, request.clone()), Err(Error::NoCreditAccount));
     assert_eq!(teevm.credits(stranger), None);
@@ -1243,10 +1169,10 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     teevm.grant(alice, 100 * DOLLAR).unwrap();
     teevm.grant(bob, 100 * DOLLAR).unwrap();
 
-    let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, None, scheme);
+    let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, scheme);
     let first = teevm.run_as(alice, request.clone()).unwrap();
     assert_eq!(first.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-    assert_signed(scheme, &teevm.public_key(&vk, scheme).unwrap(), &vk, None, &first);
+    assert_signed(scheme, &teevm.public_key(&vk, scheme).unwrap(), &first);
 
     let bob_before = teevm.credits(bob).unwrap();
     assert_eq!(teevm.run_as(bob, request.clone()), Err(Error::DecryptionFailed));
@@ -1259,7 +1185,7 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     );
 
     // The same principal may submit the ciphertext again. The guest is deterministic, so the
-    // statement, and the signature, match. teeVM does not record the nonce.
+    // stdout and the signature match. teeVM does not record the nonce.
     let again = teevm.run_as(alice, request).unwrap();
     assert_eq!(again.committed, first.committed);
     assert_eq!(again.signatures, first.signatures);
@@ -1276,7 +1202,6 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(&seal_legacy(&encryption_key, &vk, &nonce, SECRET)),
-        public_input: None,
         schemes: vec![SignatureScheme::Ed25519],
     };
     assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
@@ -1287,76 +1212,6 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
         paid > cents(10) && paid < run_cap(),
         "a ciphertext sealed with the pre-caller info is charged base plus instructions and refunded ({paid})"
     );
-}
-
-#[test]
-fn public_input_matches_decoded_bytes_not_hex_text() {
-    let teevm = TeeVm::install();
-    let cat = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
-    let cat_vk = vk_of(&cat);
-    let echo_argv1 = wat::parse_str(
-        r#"(module
-            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-            (memory (export "memory") 1)
-            (func (export "_start")
-                (local $ptr i32) (local $len i32)
-                (drop (call $sizes (i32.const 0) (i32.const 4)))
-                (drop (call $args (i32.const 16) (i32.const 256)))
-                (local.set $ptr (i32.load (i32.const 20)))
-                (local.set $len (i32.sub (i32.sub (i32.load (i32.const 4)) (i32.sub (local.get $ptr) (i32.const 256))) (i32.const 1)))
-                (i32.store (i32.const 8) (local.get $ptr))
-                (i32.store (i32.const 12) (local.get $len))
-                (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))"#,
-    )
-    .unwrap();
-    let argv_vk = deployed_vk(&teevm, &echo_argv1);
-
-    let scheme = SignatureScheme::Ed25519;
-    let decoded = b"\xde\xad\xbe\xef";
-    let hex_text = hex::encode(decoded);
-
-    let ok = teevm
-        .prove(&cat_vk, &[0x72; 32], decoded, Some(hex_text.clone()), scheme)
-        .unwrap();
-    assert_eq!(ok.committed.as_slice(), decoded);
-    assert_signed(scheme, scheme_key(&cat, scheme), &cat_vk, Some(decoded), &ok);
-
-    assert_eq!(
-        teevm.prove(
-            &cat_vk,
-            &[0x73; 32],
-            hex_text.as_bytes(),
-            Some(hex_text.clone()),
-            scheme
-        ),
-        Err(Error::PublicInputMismatch),
-        "printing the hex text must fail the decoded-bytes stdout check"
-    );
-    assert_eq!(
-        teevm.prove(&argv_vk, &[0x74; 32], b"", Some(hex_text), scheme),
-        Err(Error::PublicInputMismatch),
-        "echoing argv[1] hex text must fail the decoded-bytes stdout check"
-    );
-}
-
-#[test]
-fn uppercase_hex_public_input_is_rejected_uncharged() {
-    let teevm = TeeVm::install();
-    let vk = deployed_vk(&teevm, &sha256_guest());
-    let upper = hex::encode(Sha256::digest(SECRET)).to_ascii_uppercase();
-    assert!(
-        upper.bytes().any(|byte| byte.is_ascii_uppercase()),
-        "the digest hex must contain a letter so this is not the lowercase form: {upper}"
-    );
-    let request = teevm.sealed_request(&vk, &[0x71; 32], SECRET, Some(upper), SignatureScheme::Ed25519);
-    let balance = teevm.credits(teevm.user).unwrap();
-    assert_eq!(
-        teevm.run(request),
-        Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()))
-    );
-    assert_eq!(teevm.credits(teevm.user), Some(balance), "uppercase hex is not charged");
 }
 
 #[test]
@@ -1380,7 +1235,7 @@ fn oversized_stdout_is_output_too_large() {
     )
     .unwrap();
     let vk = deployed_vk(&teevm, &wasm);
-    let request = teevm.sealed_request(&vk, &[0x73; 32], b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[0x73; 32], b"", SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request), Err(Error::OutputTooLarge));
     let paid = before - teevm.credits(teevm.user).unwrap();
@@ -1437,7 +1292,6 @@ fn each_paid_method_charges_its_price() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(&seal(&encryption_key, &vk, &nonce, &alice, private_input)),
-        public_input: None,
         schemes: vec![scheme],
     };
     assert_eq!(
@@ -1465,7 +1319,7 @@ fn each_paid_method_charges_its_price() {
 
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     charged();
-    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", None, scheme);
+    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", scheme);
     charged();
     assert_instruction_limit(&teevm.run_raw(alice, request).unwrap_err());
     assert_eq!(
@@ -1481,7 +1335,7 @@ fn a_prepare_that_would_go_negative_writes_nothing() {
     let alice = principal(0x62);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [33; 32];
-    let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, SignatureScheme::Ed25519);
 
     teevm.grant(alice, 1).unwrap();
     assert!(matches!(
@@ -1569,8 +1423,8 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [34; 32];
-    let alice_request = teevm.sealed_request_as(alice, &spin, &nonce, b"", None, SignatureScheme::Ed25519);
-    let bob_request = teevm.sealed_request_as(bob, &spin, &nonce, b"", None, SignatureScheme::Ed25519);
+    let alice_request = teevm.sealed_request_as(alice, &spin, &nonce, b"", SignatureScheme::Ed25519);
+    let bob_request = teevm.sealed_request_as(bob, &spin, &nonce, b"", SignatureScheme::Ed25519);
     let price = 2 * run_cap() + cents(1);
     teevm.grant(alice, u64::try_from(price).unwrap()).unwrap();
     teevm.grant(bob, reservation() - 1).unwrap();
@@ -1608,7 +1462,7 @@ fn overlapping_runs_from_one_microcent_do_not_start() {
     let alice = principal(0x67);
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let nonce = [37; 32];
-    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", SignatureScheme::Ed25519);
     teevm.grant(alice, 1).unwrap();
 
     let submit = |arg: Vec<u8>| teevm.pic.submit_call(teevm.id, alice, "run", arg).unwrap();
@@ -1631,7 +1485,7 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let nonce = [38; 32];
-    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", SignatureScheme::Ed25519);
 
     teevm.grant(bob, reservation()).unwrap();
     let before = teevm.credits(bob).unwrap();
@@ -1639,7 +1493,7 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
         teevm
             .run_as(
                 bob,
-                teevm.sealed_request_as(bob, &vk, &nonce, SECRET, None, SignatureScheme::Ed25519)
+                teevm.sealed_request_as(bob, &vk, &nonce, SECRET, SignatureScheme::Ed25519)
             )
             .unwrap()
             .committed
@@ -1706,14 +1560,9 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let scheme = SignatureScheme::Ed25519;
     let nonce = [35; 32];
-    let request = |vk: &[u8; 32]| teevm.sealed_request_as(alice, vk, &nonce, SECRET, None, scheme);
+    let request = |vk: &[u8; 32]| teevm.sealed_request_as(alice, vk, &nonce, SECRET, scheme);
     let start = teevm.credits(alice).unwrap();
 
-    let not_hex = RunRequest {
-        public_input: Some("not hex".to_string()),
-        ..request(&cat)
-    };
-    assert!(matches!(teevm.run_as(alice, not_hex), Err(Error::InvalidArgument(_))));
     let missing = RunRequest {
         vk: bytes(&[9; 32]),
         ..request(&cat)
@@ -1791,11 +1640,14 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         decrypt_fail_paid > cents(10) && decrypt_fail_paid < run_cap(),
         "{decrypt_fail_paid}"
     );
-    let mismatch = RunRequest {
-        public_input: Some(hex::encode(b"not the secret")),
+    let bad_ecdsa_len = RunRequest {
+        schemes: vec![SignatureScheme::Ecdsa_Secp256k1],
         ..request(&cat)
     };
-    assert_eq!(teevm.run_as(alice, mismatch), Err(Error::PublicInputMismatch));
+    assert!(matches!(
+        teevm.run_as(alice, bad_ecdsa_len),
+        Err(Error::InvalidOutput(_))
+    ));
     let cat_variable = charged() - cents(10);
     assert!(
         cat_variable > 0 && cents(10) + cat_variable < run_cap(),
@@ -1887,7 +1739,7 @@ fn nothing_is_done_when_the_ledger_cannot_charge() {
 fn a_run_the_ledger_cannot_debit_returns_no_result() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let request = teevm.sealed_request(&vk, &[39; 32], SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[39; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user);
 
     teevm.pic.stop_canister(teevm.ledger, Some(teevm.controller)).unwrap();
@@ -1925,7 +1777,7 @@ fn a_balance_under_the_reservation_does_not_load_the_module() {
     let teevm = TeeVm::install();
     let alice = principal(0x6a);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let request = teevm.sealed_request_as(alice, &vk, &[47; 32], SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request_as(alice, &vk, &[47; 32], SECRET, SignatureScheme::Ed25519);
     let short = reservation() - 1;
     teevm.grant(alice, short).unwrap();
 
@@ -1961,7 +1813,7 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     // The priced count is performance_counter(0) for the execution after the charge await,
     // which loads and runs the guest, up to the credit await.
-    let request = teevm.sealed_request(&vk, &[44; 32], SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[44; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
 
@@ -1982,7 +1834,7 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
 fn an_older_ledger_keeps_the_reservation() {
     let teevm = TeeVm::install_with(canister_wasm(), ledger_base_wasm());
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let request = teevm.sealed_request(&vk, &[45; 32], SECRET, None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[45; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
 
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
@@ -2014,7 +1866,7 @@ fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
     .unwrap();
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wasm);
-    let request = teevm.sealed_request(&vk, &[46; 32], b"", None, SignatureScheme::Ed25519);
+    let request = teevm.sealed_request(&vk, &[46; 32], b"", SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
 
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), b"A");
@@ -2034,7 +1886,6 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(b"not a valid ciphertext"),
-        public_input: None,
         schemes: vec![SignatureScheme::Ed25519],
     };
 
@@ -2065,4 +1916,798 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         teevm.credits(alice).unwrap() > 0,
         "unused part of the reservation is refunded after decrypt failure"
     );
+}
+
+#[test]
+fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_schemes_sign() {
+    let teevm = TeeVm::install();
+    let deployed = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
+    let vk = vk_of(&deployed);
+
+    let bad_payloads: [&[u8]; 3] = [&[], &[0xaa; 31], &[0xaa; 33]];
+    for (i, payload) in bad_payloads.iter().enumerate() {
+        let base_nonce = 0x80u8 + (i as u8) * 10;
+
+        // ECDSA alone is rejected with InvalidOutput, charged for instructions used, and refunded.
+        let req = teevm.sealed_request(&vk, &[base_nonce; 32], payload, SignatureScheme::Ecdsa_Secp256k1);
+        let before = teevm.credits(teevm.user).unwrap();
+        assert!(
+            matches!(teevm.run(req), Err(Error::InvalidOutput(_))),
+            "ECDSA must reject {}-byte stdout",
+            payload.len()
+        );
+        let count = recorded_run_instructions(&teevm);
+        let paid = before - teevm.credits(teevm.user).unwrap();
+        assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+        assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
+
+        // A mixed list including ECDSA fails as a whole with InvalidOutput, charged and refunded.
+        let mixed = teevm.sealed_request_with(
+            &vk,
+            &[base_nonce + 1; 32],
+            payload,
+            &[
+                SignatureScheme::Ed25519,
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Falcon_1024,
+            ],
+        );
+        let before = teevm.credits(teevm.user).unwrap();
+        assert!(
+            matches!(teevm.run(mixed), Err(Error::InvalidOutput(_))),
+            "mixed list with ECDSA must reject {}-byte stdout",
+            payload.len()
+        );
+        let count = recorded_run_instructions(&teevm);
+        let paid = before - teevm.credits(teevm.user).unwrap();
+        assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+        assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
+
+        // The exact same payload signs cleanly under BIP-340, Ed25519, and Falcon (alone and together).
+        for (j, scheme) in [
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Falcon_1024,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = teevm
+                .prove(&vk, &[base_nonce + 2 + j as u8; 32], payload, scheme)
+                .unwrap();
+            assert_eq!(response.committed.as_slice(), *payload);
+            assert_signed(scheme, scheme_key(&deployed, scheme), &response);
+        }
+    }
+
+    // A 32-byte stdout succeeds for ECDSA alone and for a mixed list including ECDSA.
+    let valid32 = [0x5au8; 32];
+    let single = teevm
+        .prove(&vk, &[0xb0; 32], &valid32, SignatureScheme::Ecdsa_Secp256k1)
+        .unwrap();
+    assert_eq!(single.committed.as_slice(), valid32.as_slice());
+    assert_signed(
+        SignatureScheme::Ecdsa_Secp256k1,
+        scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+        &single,
+    );
+
+    let all = teevm
+        .prove_with(&vk, &[0xb1; 32], &valid32, &SignatureScheme::ALL)
+        .unwrap();
+    assert_eq!(all.committed.as_slice(), valid32.as_slice());
+    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&all.signatures) {
+        assert!(
+            signing::verify(scheme, scheme_key(&deployed, scheme), &valid32, sig),
+            "{scheme:?}"
+        );
+    }
+}
+
+fn push_bytes_u32(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn encode_bip143_input(
+    tx_bytes: &[u8],
+    input_index: u32,
+    amount: u64,
+    script_code: &[u8],
+    sighash_type: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(0);
+    push_bytes_u32(&mut buf, tx_bytes);
+    buf.extend_from_slice(&input_index.to_le_bytes());
+    buf.extend_from_slice(&amount.to_le_bytes());
+    push_bytes_u32(&mut buf, script_code);
+    buf.extend_from_slice(&sighash_type.to_le_bytes());
+    buf
+}
+
+fn encode_bip341_keypath_input(tx_bytes: &[u8], input_index: u32, hash_type: u8, prevouts: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(1);
+    push_bytes_u32(&mut buf, tx_bytes);
+    buf.extend_from_slice(&input_index.to_le_bytes());
+    buf.push(hash_type);
+    buf.extend_from_slice(&u32::try_from(prevouts.len()).unwrap().to_le_bytes());
+    for (amount, spk) in prevouts {
+        buf.extend_from_slice(&amount.to_le_bytes());
+        push_bytes_u32(&mut buf, spk);
+    }
+    buf
+}
+
+struct TapscriptSighashInput<'a> {
+    mode: u8,
+    tx_bytes: &'a [u8],
+    input_index: u32,
+    hash_type: u8,
+    prevouts: &'a [(u64, &'a [u8])],
+    leaf_version: u8,
+    tapscript: &'a [u8],
+    codesep_pos: u32,
+}
+
+fn encode_bip342_tapscript_input(input: &TapscriptSighashInput<'_>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.push(input.mode);
+    push_bytes_u32(&mut buf, input.tx_bytes);
+    buf.extend_from_slice(&input.input_index.to_le_bytes());
+    buf.push(input.hash_type);
+    buf.extend_from_slice(&u32::try_from(input.prevouts.len()).unwrap().to_le_bytes());
+    for (amount, spk) in input.prevouts {
+        buf.extend_from_slice(&amount.to_le_bytes());
+        push_bytes_u32(&mut buf, spk);
+    }
+    buf.push(input.leaf_version);
+    push_bytes_u32(&mut buf, input.tapscript);
+    buf.extend_from_slice(&input.codesep_pos.to_le_bytes());
+    buf
+}
+
+#[test]
+fn btc_sighash_vectors_through_guest() {
+    let teevm = TeeVm::install();
+    let deployed = teevm.deploy(&btc_sighash_guest()).unwrap();
+    let vk = vk_of(&deployed);
+    let secp = secp256k1::Secp256k1::verification_only();
+
+    // 1. BIP-143 Native P2WPKH example from BIP-143 text (input 1, SIGHASH_ALL = 1).
+    {
+        let tx_bytes = hex::decode(
+            "0100000002fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f0000000000eeffffff\
+             ef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a0100000000ffffffff02202cb206\
+             000000001976a9148280b37df378db99f66f85c95a783a76ac7a6d5988ac9093510d000000001976a9143bde42db\
+             ee7e4dbe6a21b2d50ce2f0167faa815988ac11000000",
+        )
+        .unwrap();
+        let amount = 600_000_000u64;
+        let script_pubkey = ScriptBuf::from_bytes(hex::decode("00141d0f172a0ecb48aee1be1f2687d2963ae33f71a1").unwrap());
+        let script_code = hex::decode("76a9141d0f172a0ecb48aee1be1f2687d2963ae33f71a188ac").unwrap();
+        let expected = "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670";
+
+        let stdin = encode_bip143_input(&tx_bytes, 1, amount, &script_code, 1);
+        let resp = teevm
+            .prove(&vk, &[0xc0; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .unwrap();
+        assert_eq!(hex::encode(&resp.committed), expected);
+        assert_signed(
+            SignatureScheme::Ecdsa_Secp256k1,
+            scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+            &resp,
+        );
+
+        let tx: Transaction = deserialize(&tx_bytes).unwrap();
+        let mut cache = SighashCache::new(&tx);
+        let rust_btc = cache
+            .p2wpkh_signature_hash(1, &script_pubkey, Amount::from_sat(amount), EcdsaSighashType::All)
+            .unwrap();
+        assert_eq!(resp.committed.as_slice(), rust_btc.to_byte_array().as_slice());
+    }
+
+    // 2. BIP-143 Native P2WSH example from BIP-143 text (input 1, SIGHASH_SINGLE = 3, before and after OP_CODESEPARATOR).
+    {
+        let tx_bytes = hex::decode(
+            "0100000002fe3dc9208094f3ffd12645477b3dc56f60ec4fa8e6f5d67c565d1c6b9216b36e0000000000ffffffff\
+             0815cf020f013ed6cf91d29f4202e8a58726b1ac6c79da47c23d1bee0a6925f80000000000ffffffff0100f2052a\
+             010000001976a914a30741f8145e5acadf23f751864167f32e0963f788ac00000000",
+        )
+        .unwrap();
+        let amount = 4_900_000_000u64;
+        let tx: Transaction = deserialize(&tx_bytes).unwrap();
+
+        let cases = [
+            (
+                "21026dccc749adc2a9d0d89497ac511f760f45c47dc5ed9cf352a58ac706453880aeadab210255a9626aebf5e29c0e6538428ba0d1dcf6ca98ffdf086aa8ced5e0d0215ea465ac",
+                "82dde6e4f1e94d02c2b7ad03d2115d691f48d064e9d52f58194a6637e4194391",
+                0xc1u8,
+            ),
+            (
+                "210255a9626aebf5e29c0e6538428ba0d1dcf6ca98ffdf086aa8ced5e0d0215ea465ac",
+                "fef7bd749cce710c5c052bd796df1af0d935e59cea63736268bcbe2d2134fc47",
+                0xc2u8,
+            ),
+        ];
+
+        for (script_hex, expected, nonce_tag) in cases {
+            let script_code = hex::decode(script_hex).unwrap();
+            let stdin = encode_bip143_input(&tx_bytes, 1, amount, &script_code, 3);
+            let resp = teevm
+                .prove(&vk, &[nonce_tag; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+                .unwrap();
+            assert_eq!(hex::encode(&resp.committed), expected);
+            assert_signed(
+                SignatureScheme::Ecdsa_Secp256k1,
+                scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+                &resp,
+            );
+
+            let mut cache = SighashCache::new(&tx);
+            let rust_btc = cache
+                .p2wsh_signature_hash(
+                    1,
+                    &ScriptBuf::from_bytes(script_code),
+                    Amount::from_sat(amount),
+                    EcdsaSighashType::Single,
+                )
+                .unwrap();
+            assert_eq!(resp.committed.as_slice(), rust_btc.to_byte_array().as_slice());
+        }
+    }
+
+    // 3. BIP-341 wallet-test-vectors.json key-path sigHash values (SigMsg with ext_flag = 0, all 7 hash types).
+    {
+        let tx_bytes = hex::decode(
+            "02000000097de20cbff686da83a54981d2b9bab3586f4ca7e48f57f5b55963115f3b334e9c010000000000000000\
+             d7b7cab57b1393ace2d064f4d4a2cb8af6def61273e127517d44759b6dafdd990000000000fffffffff8e1f58338\
+             4333689228c5d28eac13366be082dc57441760d957275419a418420000000000fffffffff0689180aa63b30cb162\
+             a73c6d2a38b7eeda2a83ece74310fda0843ad604853b0100000000feffffffaa5202bdf6d8ccd2ee0f0202afbbb7\
+             461d9264a25e5bfd3c5a52ee1239e0ba6c0000000000feffffff956149bdc66faa968eb2be2d2faa29718acbfe39\
+             41215893a2a3446d32acd050000000000000000000e664b9773b88c09c32cb70a2a3e4da0ced63b7ba3b22f8485\
+             31bbb1d5d5f4c94010000000000000000e9aa6b8e6c9de67619e6a3924ae25696bb7b694bb677a632a74ef7eadfd\
+             4eabf0000000000ffffffffa778eb6a263dc090464cd125c466b5a99667720b1c110468831d058aa1b82af1010000\
+             0000ffffffff0200ca9a3b000000001976a91406afd46bcdfd22ef94ac122aa11f241244a37ecc88ac807840cb00\
+             00000020ac9a87f5594be208f8532db38cff670c450ed2fea8fcdefcc9a663f78bab962b0065cd1d",
+        )
+        .unwrap();
+        let utxos: Vec<(u64, Vec<u8>)> = vec![
+            (
+                420_000_000,
+                hex::decode("512053a1f6e454df1aa2776a2814a721372d6258050de330b3c6d10ee8f4e0dda343").unwrap(),
+            ),
+            (
+                462_000_000,
+                hex::decode("5120147c9c57132f6e7ecddba9800bb0c4449251c92a1e60371ee77557b6620f3ea3").unwrap(),
+            ),
+            (
+                294_000_000,
+                hex::decode("76a914751e76e8199196d454941c45d1b3a323f1433bd688ac").unwrap(),
+            ),
+            (
+                504_000_000,
+                hex::decode("5120e4d810fd50586274face62b8a807eb9719cef49c04177cc6b76a9a4251d5450e").unwrap(),
+            ),
+            (
+                630_000_000,
+                hex::decode("512091b64d5324723a985170e4dc5a0f84c041804f2cd12660fa5dec09fc21783605").unwrap(),
+            ),
+            (
+                378_000_000,
+                hex::decode("00147dd65592d0ab2fe0d0257d571abf032cd9db93dc").unwrap(),
+            ),
+            (
+                672_000_000,
+                hex::decode("512075169f4001aa68f15bbed28b218df1d0a62cbbcf1188c6665110c293c907b831").unwrap(),
+            ),
+            (
+                546_000_000,
+                hex::decode("5120712447206d7a5238acc7ff53fbe94a3b64539ad291c7cdbc490b7577e4b17df5").unwrap(),
+            ),
+            (
+                588_000_000,
+                hex::decode("512077e30a5522dd9f894c3f8b8bd4c4b2cf82ca7da8a3ea6a239655c39c050ab220").unwrap(),
+            ),
+        ];
+        let prevout_refs: Vec<(u64, &[u8])> = utxos.iter().map(|(a, s)| (*a, s.as_slice())).collect();
+        let tx_outs: Vec<TxOut> = utxos
+            .iter()
+            .map(|(a, s)| TxOut {
+                value: Amount::from_sat(*a),
+                script_pubkey: ScriptBuf::from_bytes(s.clone()),
+            })
+            .collect();
+        let tx: Transaction = deserialize(&tx_bytes).unwrap();
+
+        let vectors = [
+            (
+                0u32,
+                0x03u8,
+                TapSighashType::Single,
+                "2514a6272f85cfa0f45eb907fcb0d121b808ed37c6ea160a5a9046ed5526d555",
+            ),
+            (
+                1,
+                0x83,
+                TapSighashType::SinglePlusAnyoneCanPay,
+                "325a644af47e8a5a2591cda0ab0723978537318f10e6a63d4eed783b96a71a4d",
+            ),
+            (
+                3,
+                0x01,
+                TapSighashType::All,
+                "bf013ea93474aa67815b1b6cc441d23b64fa310911d991e713cd34c7f5d46669",
+            ),
+            (
+                4,
+                0x00,
+                TapSighashType::Default,
+                "4f900a0bae3f1446fd48490c2958b5a023228f01661cda3496a11da502a7f7ef",
+            ),
+            (
+                6,
+                0x02,
+                TapSighashType::None,
+                "15f25c298eb5cdc7eb1d638dd2d45c97c4c59dcaec6679cfc16ad84f30876b85",
+            ),
+            (
+                7,
+                0x82,
+                TapSighashType::NonePlusAnyoneCanPay,
+                "cd292de50313804dabe4685e83f923d2969577191a3e1d2882220dca88cbeb10",
+            ),
+            (
+                8,
+                0x81,
+                TapSighashType::AllPlusAnyoneCanPay,
+                "cccb739eca6c13a8a89e6e5cd317ffe55669bbda23f2fd37b0f18755e008edd2",
+            ),
+        ];
+
+        for (i, (input_index, hash_type_byte, tap_ht, expected)) in vectors.into_iter().enumerate() {
+            let stdin = encode_bip341_keypath_input(&tx_bytes, input_index, hash_type_byte, &prevout_refs);
+            let resp = teevm
+                .prove(&vk, &[0xc3 + i as u8; 32], &stdin, SignatureScheme::Schnorr_Secp256k1)
+                .unwrap();
+            assert_eq!(hex::encode(&resp.committed), expected, "BIP-341 vector {i}");
+            assert_signed(
+                SignatureScheme::Schnorr_Secp256k1,
+                scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1),
+                &resp,
+            );
+
+            let mut cache = SighashCache::new(&tx);
+            let rust_btc = cache
+                .taproot_key_spend_signature_hash(input_index as usize, &Prevouts::All(&tx_outs), tap_ht)
+                .unwrap();
+            assert_eq!(resp.committed.as_slice(), rust_btc.to_byte_array().as_slice());
+        }
+    }
+
+    // 4. Tapscript (ext_flag = 1) vectors from Bitcoin Core qa-assets `script_assets_test.json`,
+    // covering hash types 0x00, 0x01, 0x02, 0x03, 0x81 (2 prevouts), and 0x82.
+    {
+        struct TapscriptVector {
+            tx_hex: &'static str,
+            input_index: u32,
+            prevouts_hex: &'static [&'static str],
+            witness_sig_hex: &'static str,
+            tapscript_hex: &'static str,
+            ht_byte: u8,
+            tap_ht: TapSighashType,
+        }
+
+        let tapscript_vectors = [
+            // Entry 699: sighash/scriptpath_hashtype_0
+            TapscriptVector {
+                tx_hex: "0100000001ddb2d1de17f84bb3312c77e5e74a859e98747a5c2b4f50e6647c7a8807bcae70850000000057f30da7019a51c600000000001600140e8e3fbf119e09a5fc3f68e7b55bdfc60c826e0706020000",
+                input_index: 0,
+                prevouts_hex: &[
+                    "7a0f67010000000022512016fc48af8fffaf17dd21d4db6786ace85d6ce29e1782411bf675e522aab4dcce",
+                ],
+                witness_sig_hex: "b8e59e357c2346aef8739cd1e484db442ba1fd6fdde5f90bfea507673d0595e45c79871c307dc2de988ab4830dd87fe2f1731a07bfb84a913b3209c8995d740a",
+                tapscript_hex: "20e6454fcf98cd3d7a537d3703a89786aa0b8f93cb25cd246a035259bd81963ca1ac",
+                ht_byte: 0x00,
+                tap_ht: TapSighashType::Default,
+            },
+            // Entry 754: sighash/scriptpath_hashtype_1
+            TapscriptVector {
+                tx_hex: "d998923e01bbf0669b77628b7b1b09916390e2652a19d81974fd743ea91e828b3a0dfd767e3a000000008cacf8c50176fd6200000000001976a914372319cd886a7ebbba82b245433db332d4d8da7a88ac3bef0848",
+                input_index: 0,
+                prevouts_hex: &[
+                    "e2ff5101000000002251208eafa4b30086c92a46d11e6f07fc1ccaf97c6a08c24a10a6f94168d624b9eda7",
+                ],
+                witness_sig_hex: "ea891536a99136d8b7e49123badc80574e14466a13bf5ffda04af1f051e4b1a9f2e9b59936bfa60bf74c25072c0e61d7056102bfed6097beef81cd0ddfd8c53201",
+                tapscript_hex: "20b9e0b1e94451375dc6d27fa12c5a5e5c96bae7bb8cba7a81b02413942c837492ac",
+                ht_byte: 0x01,
+                tap_ht: TapSighashType::All,
+            },
+            // Entry 873: sighash/scriptpath_hashtype_2
+            TapscriptVector {
+                tx_hex: "a9325e89012f2f3956ee8f92af56fe14143724a2e11497a2a1e799e21067dbaed072b6718c0301000000eff73dbb0197c67100000000001600145b36ef2f9073484572ad8151963058bedccde43cc5040000",
+                input_index: 0,
+                prevouts_hex: &[
+                    "3c8b4f01000000002251201db5ca092bb4c6b7d6fb5c0e510b55c108227510d87b03096f8faeb2b4b37e49",
+                ],
+                witness_sig_hex: "5924020feceb93b6383c4d0e2848a1ab55bac33799fa778cf545fca043a68e208c85f881c262cd0d401cfb6dfcd9129ae46fcaab64a6f42f44cf430a92ae266602",
+                tapscript_hex: "20a5881c7d8e1e63d35964b5de86ac16f5174592f78c24ea1cdeadfa26c3d03c70ac",
+                ht_byte: 0x02,
+                tap_ht: TapSighashType::None,
+            },
+            // Entry 478: sighash/scriptpath_hashtype_3
+            TapscriptVector {
+                tx_hex: "0100000001ef3d424333772f3a6faf02ee3a3e1549528c323f2d14561fa8a7428994f8c330f000000000eba6094b023f95b10100000000160014e6b66ae0a3ef58ff8fddb11ccd4b38476fb54b8158020000000000001600142518e01f07e65cb73c1c0295f6dcae64b0e3e7d24b000000",
+                input_index: 0,
+                prevouts_hex: &[
+                    "8b67b3010000000022512061756be82e4de96ebc062776069f8156e9e70fa8b1f9c580457a74071381b70f",
+                ],
+                witness_sig_hex: "cc52327650e36a2eca83ea59b9009405c56c095310618c9e02abad412d7c2960c13caa9d5bb121222984ccb981b5d925e68088d168599e84e37b5f9ab546462b03",
+                tapscript_hex: "2058846598e47111c091fd8bde79c5078b074ce2ec0aa2d1c25e19d22dcc203a1dac",
+                ht_byte: 0x03,
+                tap_ht: TapSighashType::Single,
+            },
+            // Entry 2185: sighash/scriptpath_hashtype_81 (2 prevouts)
+            TapscriptVector {
+                tx_hex: "7adf833502a92dfe4b65a7bee4183a9853bcd600e582fb0ef4d568fcd55776497a9acbc28ceb01000000bf9e609287447e56572b7bf9514ce0399f9569ae114ce38e74e3ffc3fe384adf020b57aeef00000000d62ff98802cce2a2000000000017a9141dfd93168508ec47fa61c3ef08339f580beefe7e875802000000000000160014443290f2a242ecc85ccc736cdd189d591c79e3beffd6f43c",
+                input_index: 0,
+                prevouts_hex: &[
+                    "8d6c3e00000000002251201d76fccd4e33c686530ec7c775a22b12955fa496bfb92a22e12fc9cba8460409",
+                    "cfb9660000000000225120f40c5394393ae3524546d8a858e2856de82209b3ea6313f73bbd398966d76773",
+                ],
+                witness_sig_hex: "2d21b1b7b61b529e4513f603f56fb327112b203e9b68ecef4ecd2fc11aa12571daa6b2ffe022650fa145c2462a1f587869cdf4006aa0b49e603cc439e1e1013e81",
+                tapscript_hex: "20391dcc7e2924162e93a41859b03033bbe72280c7853adbd9255f530af886baedad51",
+                ht_byte: 0x81,
+                tap_ht: TapSighashType::AllPlusAnyoneCanPay,
+            },
+            // Entry 1986: sighash/scriptpath_hashtype_82
+            TapscriptVector {
+                tx_hex: "0200000001745c5bf9b9cc590b021c19df533c4851efd1906f6dfa4a0f057510f1c36e1340000100000054cdc68c0360013c000000000016001449447fb3f07af22184ecb441024edcb652f2eb805802000000000000160014868dc3a7110e3d3ab3e731089bbaea7800549b93580200000000000017a9149e5d9e5fe330d1c8cad60ea80b1f64d1bc410f27878e000000",
+                input_index: 0,
+                prevouts_hex: &[
+                    "280c3f0000000000225120fe066d422ab6708f10263a69dc6d6b2b96b7450d649e850af3b9e6a910678c38",
+                ],
+                witness_sig_hex: "31316b61fa632d96b2e65ff059f5b5c2e1f74766c96e1ee4f2de222114fd85fbe770eaaa8b9bdfe12e5b09cf74aaab099c3e8bcabe32e5c49e2dbce71d592f3382",
+                tapscript_hex: "20bade137beb79d7f0065baeecca9951a7cf97398ba6681aa235fc6f2c42f1cc80ac",
+                ht_byte: 0x82,
+                tap_ht: TapSighashType::NonePlusAnyoneCanPay,
+            },
+        ];
+
+        for (i, vec) in tapscript_vectors.iter().enumerate() {
+            let tx_bytes = hex::decode(vec.tx_hex).unwrap();
+            let tx: Transaction = deserialize(&tx_bytes).unwrap();
+            let tx_outs: Vec<TxOut> = vec
+                .prevouts_hex
+                .iter()
+                .map(|p| deserialize(&hex::decode(p).unwrap()).unwrap())
+                .collect();
+            let prevout_refs: Vec<(u64, &[u8])> = tx_outs
+                .iter()
+                .map(|o| (o.value.to_sat(), o.script_pubkey.as_bytes()))
+                .collect();
+            let tapscript = hex::decode(vec.tapscript_hex).unwrap();
+            let stdin = encode_bip342_tapscript_input(&TapscriptSighashInput {
+                mode: 2,
+                tx_bytes: &tx_bytes,
+                input_index: vec.input_index,
+                hash_type: vec.ht_byte,
+                prevouts: &prevout_refs,
+                leaf_version: 0xc0,
+                tapscript: &tapscript,
+                codesep_pos: u32::MAX,
+            });
+
+            let resp = teevm
+                .prove(&vk, &[0xd0 + i as u8; 32], &stdin, SignatureScheme::Schnorr_Secp256k1)
+                .unwrap();
+            assert_eq!(resp.committed.len(), 32);
+            assert_signed(
+                SignatureScheme::Schnorr_Secp256k1,
+                scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1),
+                &resp,
+            );
+
+            // Cross-check against rust-bitcoin SighashCache.
+            let leaf_hash = TapLeafHash::from_script(&ScriptBuf::from_bytes(tapscript.clone()), LeafVersion::TapScript);
+            let mut cache = SighashCache::new(&tx);
+            let rust_btc = cache
+                .taproot_script_spend_signature_hash(
+                    vec.input_index as usize,
+                    &Prevouts::All(&tx_outs),
+                    leaf_hash,
+                    vec.tap_ht,
+                )
+                .unwrap();
+            assert_eq!(
+                resp.committed.as_slice(),
+                rust_btc.to_byte_array().as_slice(),
+                "tapscript vector {i} mismatched rust-bitcoin"
+            );
+
+            // Verify the official Core witness signature over the guest's computed sighash.
+            let wit_sig = hex::decode(vec.witness_sig_hex).unwrap();
+            let xonly_pk = XOnlyPublicKey::from_slice(&tapscript[1..33]).unwrap();
+            let sig = schnorr::Signature::from_slice(&wit_sig[..64]).unwrap();
+            let msg = Message::from_digest(resp.committed.as_slice().try_into().unwrap());
+            assert!(
+                secp.verify_schnorr(&sig, &msg, &xonly_pk).is_ok(),
+                "Core witness signature did not verify over guest sighash for vector {i}"
+            );
+        }
+    }
+}
+
+fn dummy_outpoint(tag: u8) -> OutPoint {
+    OutPoint {
+        txid: bitcoin::Txid::from_byte_array([tag; 32]),
+        vout: 0,
+    }
+}
+
+fn receiver_script(tag: u8) -> ScriptBuf {
+    // P2WPKH to an arbitrary 20-byte program.
+    let mut bytes = vec![0x00, 0x14];
+    bytes.extend_from_slice(&[tag; 20]);
+    ScriptBuf::from_bytes(bytes)
+}
+
+#[test]
+fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
+    let teevm = TeeVm::install();
+    let deployed = teevm.deploy(&btc_sighash_guest()).unwrap();
+    let vk = vk_of(&deployed);
+    let secp = secp256k1::Secp256k1::verification_only();
+
+    let ecdsa_pk_bytes = scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1);
+    let bip340_pk_bytes = scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1);
+    assert_eq!(ecdsa_pk_bytes.len(), 33);
+    assert_eq!(bip340_pk_bytes.len(), 32);
+
+    // 1. P2WPKH end-to-end spend (ECDSA secp256k1).
+    {
+        let pubkey_hash = hash160::Hash::hash(ecdsa_pk_bytes);
+        let mut spk_bytes = vec![0x00, 0x14];
+        spk_bytes.extend_from_slice(pubkey_hash.as_byte_array());
+        let spk = ScriptBuf::from_bytes(spk_bytes);
+
+        let script_code = ScriptBuilder::new()
+            .push_opcode(OP_DUP)
+            .push_opcode(OP_HASH160)
+            .push_slice(pubkey_hash.as_byte_array())
+            .push_opcode(OP_EQUALVERIFY)
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+
+        let spent_amount = 100_000u64;
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: dummy_outpoint(0x11),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: receiver_script(0xaa),
+            }],
+        };
+        let unsigned_bytes = serialize(&tx);
+
+        let stdin = encode_bip143_input(&unsigned_bytes, 0, spent_amount, script_code.as_bytes(), 1);
+        let resp = teevm
+            .prove(&vk, &[0xe0; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .unwrap();
+        assert_eq!(resp.committed.len(), 32);
+
+        let compact_sig = SecpSignature::from_compact(&resp.signatures[0]).unwrap();
+        let mut der_sig = compact_sig.serialize_der().to_vec();
+        der_sig.push(EcdsaSighashType::All as u8);
+        tx.input[0].witness.push(der_sig);
+        tx.input[0].witness.push(ecdsa_pk_bytes);
+
+        let signed_bytes = serialize(&tx);
+        bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &signed_bytes, None, 0)
+            .expect("P2WPKH spend must verify under libbitcoinconsensus");
+
+        // Negative case: tampering the output after signing must fail verification.
+        let mut tampered = tx.clone();
+        tampered.output[0].value = Amount::from_sat(89_999);
+        assert!(
+            bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tampered), None, 0).is_err(),
+            "tampered P2WPKH output must be rejected by libbitcoinconsensus"
+        );
+    }
+
+    // 2. P2WSH end-to-end spend (`<P> OP_CHECKSIG`, ECDSA secp256k1).
+    {
+        let secp_pk = SecpPublicKey::from_slice(ecdsa_pk_bytes).unwrap();
+        let witness_script = ScriptBuilder::new()
+            .push_slice(secp_pk.serialize())
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        let script_hash = sha256::Hash::hash(witness_script.as_bytes());
+        let mut spk_bytes = vec![0x00, 0x20];
+        spk_bytes.extend_from_slice(script_hash.as_byte_array());
+        let spk = ScriptBuf::from_bytes(spk_bytes);
+
+        let spent_amount = 200_000u64;
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: dummy_outpoint(0x22),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(190_000),
+                script_pubkey: receiver_script(0xbb),
+            }],
+        };
+        let unsigned_bytes = serialize(&tx);
+
+        let stdin = encode_bip143_input(&unsigned_bytes, 0, spent_amount, witness_script.as_bytes(), 1);
+        let resp = teevm
+            .prove(&vk, &[0xe1; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .unwrap();
+        assert_eq!(resp.committed.len(), 32);
+
+        let compact_sig = SecpSignature::from_compact(&resp.signatures[0]).unwrap();
+        let mut der_sig = compact_sig.serialize_der().to_vec();
+        der_sig.push(EcdsaSighashType::All as u8);
+        tx.input[0].witness.push(der_sig);
+        tx.input[0].witness.push(witness_script.as_bytes());
+
+        let signed_bytes = serialize(&tx);
+        bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &signed_bytes, None, 0)
+            .expect("P2WSH spend must verify under libbitcoinconsensus");
+
+        // Negative case: tampering the output script after signing must fail verification.
+        let mut tampered = tx.clone();
+        tampered.output[0].script_pubkey = receiver_script(0xcc);
+        assert!(
+            bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tampered), None, 0).is_err(),
+            "tampered P2WSH output must be rejected by libbitcoinconsensus"
+        );
+    }
+
+    // 3. Taproot script-path end-to-end spend (BIP-341 / BIP-342 / BIP-340, NUMS internal key).
+    {
+        // BIP-341 provably unspendable NUMS internal key.
+        let nums_internal_key = XOnlyPublicKey::from_slice(
+            &hex::decode("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0").unwrap(),
+        )
+        .unwrap();
+        let leaf_xonly = XOnlyPublicKey::from_slice(bip340_pk_bytes).unwrap();
+        let leaf_script = ScriptBuilder::new()
+            .push_slice(leaf_xonly.serialize())
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        assert_eq!(leaf_script.as_bytes().len(), 34);
+        assert_eq!(leaf_script.as_bytes()[0], 0x20);
+        assert_eq!(leaf_script.as_bytes()[33], 0xac);
+
+        let spend_info = TaprootBuilder::new()
+            .add_leaf(0, leaf_script.clone())
+            .unwrap()
+            .finalize(&secp, nums_internal_key)
+            .unwrap();
+        let control_block = spend_info
+            .control_block(&(leaf_script.clone(), LeafVersion::TapScript))
+            .unwrap();
+        let spk = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+
+        let spent_amount = 300_000u64;
+        let base_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: dummy_outpoint(0x33),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(290_000),
+                script_pubkey: receiver_script(0xdd),
+            }],
+        };
+        let unsigned_bytes = serialize(&base_tx);
+        let prevouts = [(spent_amount, spk.as_bytes())];
+        let utxos = [Utxo {
+            script_pubkey: spk.as_bytes().as_ptr(),
+            script_pubkey_len: spk.as_bytes().len() as u32,
+            value: spent_amount as i64,
+        }];
+
+        // 3a. SIGHASH_DEFAULT (0x00) -> 64-byte witness signature.
+        let stdin_default = encode_bip342_tapscript_input(&TapscriptSighashInput {
+            mode: 2,
+            tx_bytes: &unsigned_bytes,
+            input_index: 0,
+            hash_type: 0x00,
+            prevouts: &prevouts,
+            leaf_version: 0xc0,
+            tapscript: leaf_script.as_bytes(),
+            codesep_pos: u32::MAX,
+        });
+        let resp_default = teevm
+            .prove(&vk, &[0xe2; 32], &stdin_default, SignatureScheme::Schnorr_Secp256k1)
+            .unwrap();
+        assert_eq!(resp_default.committed.len(), 32);
+        assert_eq!(resp_default.signatures[0].len(), 64);
+
+        let mut tx_default = base_tx.clone();
+        tx_default.input[0].witness.push(resp_default.signatures[0].as_slice());
+        tx_default.input[0].witness.push(leaf_script.as_bytes());
+        tx_default.input[0].witness.push(control_block.serialize());
+        bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_default), Some(&utxos), 0)
+            .expect("Taproot script-path SIGHASH_DEFAULT spend must verify under libbitcoinconsensus");
+
+        // 3b. SIGHASH_ALL (0x01) -> 65-byte witness signature (sig64 || 0x01).
+        let stdin_all = encode_bip342_tapscript_input(&TapscriptSighashInput {
+            mode: 2,
+            tx_bytes: &unsigned_bytes,
+            input_index: 0,
+            hash_type: 0x01,
+            prevouts: &prevouts,
+            leaf_version: 0xc0,
+            tapscript: leaf_script.as_bytes(),
+            codesep_pos: u32::MAX,
+        });
+        let resp_all = teevm
+            .prove(&vk, &[0xe3; 32], &stdin_all, SignatureScheme::Schnorr_Secp256k1)
+            .unwrap();
+        let mut sig65 = resp_all.signatures[0].to_vec();
+        sig65.push(TapSighashType::All as u8);
+        let mut tx_all = base_tx.clone();
+        tx_all.input[0].witness.push(sig65);
+        tx_all.input[0].witness.push(leaf_script.as_bytes());
+        tx_all.input[0].witness.push(control_block.serialize());
+        bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_all), Some(&utxos), 0)
+            .expect("Taproot script-path SIGHASH_ALL spend must verify under libbitcoinconsensus");
+
+        // 3c. Negative case: tampering the output after signing must fail verification.
+        let mut tampered = tx_default.clone();
+        tampered.output[0].value = Amount::from_sat(289_999);
+        assert!(
+            bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tampered), Some(&utxos), 0).is_err(),
+            "tampered Taproot output must be rejected by libbitcoinconsensus"
+        );
+
+        // 3d. Negative case: BIP-340-only guest writing `sighash || \n` (33 bytes) gets a valid
+        // canister signature, and Bitcoin rejects the spend.
+        let stdin_newline = encode_bip342_tapscript_input(&TapscriptSighashInput {
+            mode: 3,
+            tx_bytes: &unsigned_bytes,
+            input_index: 0,
+            hash_type: 0x00,
+            prevouts: &prevouts,
+            leaf_version: 0xc0,
+            tapscript: leaf_script.as_bytes(),
+            codesep_pos: u32::MAX,
+        });
+        let resp_newline = teevm
+            .prove(&vk, &[0xe4; 32], &stdin_newline, SignatureScheme::Schnorr_Secp256k1)
+            .unwrap();
+        assert_eq!(resp_newline.committed.len(), 33);
+        assert_eq!(resp_newline.committed[..32], resp_default.committed[..]);
+        assert_eq!(resp_newline.committed[32], b'\n');
+        assert_signed(SignatureScheme::Schnorr_Secp256k1, bip340_pk_bytes, &resp_newline);
+
+        let mut tx_newline = base_tx.clone();
+        tx_newline.input[0].witness.push(resp_newline.signatures[0].as_slice());
+        tx_newline.input[0].witness.push(leaf_script.as_bytes());
+        tx_newline.input[0].witness.push(control_block.serialize());
+        assert!(
+            bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_newline), Some(&utxos), 0).is_err(),
+            "BIP-340 signature over `sighash || \\n` must be rejected by libbitcoinconsensus"
+        );
+    }
 }

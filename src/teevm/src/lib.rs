@@ -252,7 +252,6 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
-    let public_input = request.public_input.map(PublicInput::from_hex).transpose()?;
     schemes_argument(&request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
@@ -274,11 +273,7 @@ async fn run(request: RunRequest) -> RunResult {
         refund_unused(caller, cap).await;
         return Err(Error::DecryptionFailed);
     };
-    let (public_input_bytes, guest_argument) = match public_input {
-        Some(input) => (Some(input.bytes), Some(input.argv_hex)),
-        None => (None, None),
-    };
-    let random_seed = key.guest_random_seed(&vk, &private_input, public_input_bytes.as_deref());
+    let random_seed = key.guest_random_seed(&vk, &private_input);
     ic_cdk::println!("run loading");
     sealed_sign::finish_run(
         &key,
@@ -288,10 +283,8 @@ async fn run(request: RunRequest) -> RunResult {
         &request.schemes,
         GuestInput {
             stdin: private_input,
-            argument: guest_argument,
             random_seed,
         },
-        public_input_bytes.as_deref(),
         |ran| async move {
             refund_unused(caller, cap).await;
             Ok(ran)
@@ -315,36 +308,11 @@ async fn refund_unused(caller: Principal, cap: u64) {
     }
 }
 
-/// Public input decoded at the `run` boundary.
-///
-/// `RunRequest.public_input` arrives as canonical lowercase hex text. Every commitment, seed, and
-/// stdout check uses `bytes`. Only `argv[1]` gets `argv_hex`, so the guest can decode it.
-#[derive(Debug, PartialEq, Eq)]
-struct PublicInput {
-    bytes: Vec<u8>,
-    argv_hex: String,
-}
-
-impl PublicInput {
-    /// Validates canonical lowercase hex and decodes it to bytes.
-    fn from_hex(text: String) -> Result<Self, Error> {
-        let raw = text.as_bytes();
-        let lowercase_hex =
-            raw.len().is_multiple_of(2) && raw.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        if !lowercase_hex {
-            return Err(Error::InvalidArgument("public_input must be lowercase hex".to_string()));
-        }
-        let bytes =
-            hex::decode(&text).map_err(|_| Error::InvalidArgument("public_input must be lowercase hex".to_string()))?;
-        Ok(Self { bytes, argv_hex: text })
-    }
-}
-
 /// Guest commit, and the only path that unseals signing keys.
 ///
 /// [`Committed`] is private. Nothing outside this module can construct it, and
 /// [`unseal_signing_key`] requires one, so an unseal written into `run` before the guest does not
-/// compile. The constructor runs only after `guest::run` returns and the stdout check passes.
+/// compile. The constructor runs only after `guest::run` returns and the output checks pass.
 /// `require_requested_keys` stays in `run`, before the charge, and is not called again here.
 mod sealed_sign {
     use super::{
@@ -353,22 +321,26 @@ mod sealed_sign {
     };
     use zeroize::Zeroizing;
 
-    /// Stdout the guest committed, after it matches the decoded public input when one was given.
+    /// Stdout the guest committed, after it passes the output checks for the requested schemes.
     struct Committed {
         stdout: Vec<u8>,
     }
 
     impl Committed {
-        /// Fails when the guest trapped, exited non-zero, wrote too much, or missed the decoded
-        /// public-input bytes. Does not unseal.
-        fn from_ran(ran: guest::Ran, public_input: Option<&[u8]>) -> Result<Self, Error> {
+        /// Fails when the guest trapped, exited non-zero, wrote too much, or produced an output
+        /// whose length ECDSA rejects. Does not unseal.
+        fn from_ran(ran: guest::Ran, schemes: &[SignatureScheme]) -> Result<Self, Error> {
             let stdout = ran.stdout.map_err(|error| match error {
                 guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
                 guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
                 guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
             })?;
-            if public_input.is_some_and(|expected| expected != stdout) {
-                return Err(Error::PublicInputMismatch);
+            if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) && stdout.len() != signing::ECDSA_MESSAGE_LEN {
+                return Err(Error::InvalidOutput(format!(
+                    "ecdsa-secp256k1 requires a {}-byte output, got {}",
+                    signing::ECDSA_MESSAGE_LEN,
+                    stdout.len()
+                )));
             }
             Ok(Self { stdout })
         }
@@ -376,7 +348,7 @@ mod sealed_sign {
 
     /// Runs the guest, lets `between` run (the credit await), then unseals.
     ///
-    /// A trap, a non-zero exit, oversized output, or a public-input mismatch returns with the
+    /// A trap, a non-zero exit, oversized output, or a wrong-length ECDSA output returns with the
     /// keys still sealed. Opened secrets are dropped, and zeroized, before the response is built.
     pub(super) async fn finish_run<F, Fut>(
         key: &DecryptionKey,
@@ -385,7 +357,6 @@ mod sealed_sign {
         keys: &SigningKeys,
         schemes: &[SignatureScheme],
         input: GuestInput,
-        public_input: Option<&[u8]>,
         between: F,
     ) -> Result<RunResponse, Error>
     where
@@ -402,14 +373,7 @@ mod sealed_sign {
             "signing keys stay sealed while the guest runs"
         );
         let ran = between(ran).await?;
-        sign(
-            key,
-            vk,
-            keys,
-            schemes,
-            public_input,
-            Committed::from_ran(ran, public_input)?,
-        )
+        sign(key, vk, keys, schemes, Committed::from_ran(ran, schemes)?)
     }
 
     fn sign(
@@ -417,7 +381,6 @@ mod sealed_sign {
         vk: &Vk,
         keys: &SigningKeys,
         schemes: &[SignatureScheme],
-        public_input: Option<&[u8]>,
         committed: Committed,
     ) -> Result<RunResponse, Error> {
         let signatures = {
@@ -426,8 +389,10 @@ mod sealed_sign {
                 let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
                     Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))
                 })?;
-                let message = signing::statement(scheme, vk, public_input, &committed.stdout);
-                signing::sign(scheme, secret, &message).map_err(Error::KeyDerivationFailed)
+                signing::sign(scheme, secret, &committed.stdout).map_err(|error| match error {
+                    signing::SignError::InvalidOutput(reason) => Error::InvalidOutput(reason),
+                    signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
+                })
             })?
         };
 
@@ -766,7 +731,7 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        let drive = |wasm: &[u8], public_input: Option<&[u8]>| {
+        let drive = |wasm: &[u8]| {
             ready(super::sealed_sign::finish_run(
                 &key,
                 &vk,
@@ -775,22 +740,18 @@ mod tests {
                 &schemes,
                 guest::GuestInput {
                     stdin: Zeroizing::new(Vec::new()),
-                    argument: None,
                     random_seed: [0; 32],
                 },
-                public_input,
                 |ran| async move { Ok(ran) },
             ))
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let trapped = drive(&trap, None);
+        let trapped = drive(&trap);
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
-        let exited = drive(&exit, None);
+        let exited = drive(&exit);
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
-        let mismatch = drive(&ok, Some(b"no"));
-        assert_eq!(mismatch, Err(Error::PublicInputMismatch));
-        let too_big = drive(&flood, None);
+        let too_big = drive(&flood);
         assert_eq!(too_big, Err(Error::OutputTooLarge));
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
@@ -798,32 +759,151 @@ mod tests {
             "a guest that does not commit never unseals"
         );
 
-        let response = drive(&ok, None).unwrap();
+        let response = drive(&ok).unwrap();
         assert_eq!(response.committed.as_slice(), b"");
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
-        let message = signing::statement(scheme, &vk, None, b"");
         assert!(signing::verify(
             scheme,
             &pair.public_key,
-            &message,
+            &response.committed,
             &response.signatures[0]
         ));
     }
 
     #[test]
-    fn public_input_must_be_lowercase_hex() {
-        let empty = super::PublicInput::from_hex(String::new()).unwrap();
-        assert_eq!(empty.bytes, b"");
-        assert_eq!(hex::encode(&empty.bytes), empty.argv_hex);
-        let decoded = super::PublicInput::from_hex("ab".to_string()).unwrap();
-        assert_eq!(decoded.bytes, vec![0xab]);
-        assert_eq!(hex::encode(&decoded.bytes), decoded.argv_hex);
-        for bad in ["AB", "aB", "zz", "abc", "not hex"] {
-            assert_eq!(
-                super::PublicInput::from_hex(bad.to_string()),
-                Err(Error::InvalidArgument("public_input must be lowercase hex".to_string())),
-                "{bad}"
+    fn ecdsa_length_rule_rejects_before_unseal_and_allows_other_schemes() {
+        let key = secrets::DecryptionKey::from_bytes([9; 32]);
+        let vk = [4; 32];
+        let mut stored = store::SigningKeys::default();
+        let mut public_keys: [Vec<u8>; SignatureScheme::ALL.len()] = Default::default();
+        for scheme in SignatureScheme::ALL {
+            let pair = signing::derive(scheme, &[5; 32]);
+            let path = signing::derivation_path(&vk, scheme);
+            public_keys[super::scheme_slot(scheme)] = pair.public_key.clone();
+            stored.insert_if_absent(
+                scheme,
+                store::SealedSigningKey {
+                    public_key: pair.public_key,
+                    sealed_secret: key.seal(&path, &pair.secret_key),
+                },
             );
+        }
+
+        let cat = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (local $n i32)
+                    (loop $copy
+                        (i32.store (i32.const 0) (i32.const 64))
+                        (i32.store (i32.const 4) (i32.const 1024))
+                        (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (local.set $n (i32.load (i32.const 8)))
+                        (if (local.get $n)
+                            (then
+                                (i32.store (i32.const 4) (local.get $n))
+                                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                                (br $copy))))))"#,
+        )
+        .unwrap();
+
+        let drive = |payload: &[u8], schemes: &[SignatureScheme]| {
+            ready(super::sealed_sign::finish_run(
+                &key,
+                &vk,
+                &cat,
+                &stored,
+                schemes,
+                guest::GuestInput {
+                    stdin: Zeroizing::new(payload.to_vec()),
+                    random_seed: [0; 32],
+                },
+                |ran| async move { Ok(ran) },
+            ))
+        };
+
+        let bad_payloads: [&[u8]; 3] = [&[], &[0xaa; 31], &[0xaa; 33]];
+        super::UNSEAL_COUNT.with(|count| count.set(0));
+        for payload in bad_payloads {
+            // ECDSA alone fails before unseal.
+            assert!(
+                matches!(
+                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1]),
+                    Err(Error::InvalidOutput(_))
+                ),
+                "payload len {}",
+                payload.len()
+            );
+            // Mixed list containing ECDSA fails as a whole before unseal.
+            assert!(
+                matches!(
+                    drive(
+                        payload,
+                        &[
+                            SignatureScheme::Ed25519,
+                            SignatureScheme::Schnorr_Secp256k1,
+                            SignatureScheme::Ecdsa_Secp256k1,
+                            SignatureScheme::Falcon_1024,
+                        ]
+                    ),
+                    Err(Error::InvalidOutput(_))
+                ),
+                "mixed payload len {}",
+                payload.len()
+            );
+        }
+        assert_eq!(
+            super::UNSEAL_COUNT.with(Cell::get),
+            0,
+            "wrong-length ECDSA outputs must never unseal any key"
+        );
+
+        // Non-ECDSA schemes sign those exact payloads.
+        for payload in bad_payloads {
+            for scheme in [
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Falcon_1024,
+            ] {
+                let response = drive(payload, &[scheme]).unwrap();
+                assert_eq!(response.committed.as_slice(), payload);
+                assert!(signing::verify(
+                    scheme,
+                    &public_keys[super::scheme_slot(scheme)],
+                    payload,
+                    &response.signatures[0]
+                ));
+            }
+        }
+
+        // Valid 32-byte output succeeds for ECDSA alone and for a mixed list including ECDSA.
+        super::UNSEAL_COUNT.with(|count| count.set(0));
+        let valid = [0x33u8; 32];
+        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1]).unwrap();
+        assert_eq!(single.committed.as_slice(), valid.as_slice());
+        assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
+        assert!(signing::verify(
+            SignatureScheme::Ecdsa_Secp256k1,
+            &public_keys[super::scheme_slot(SignatureScheme::Ecdsa_Secp256k1)],
+            &valid,
+            &single.signatures[0]
+        ));
+
+        let mixed = drive(&valid, &SignatureScheme::ALL).unwrap();
+        assert_eq!(mixed.committed.as_slice(), valid.as_slice());
+        assert_eq!(
+            super::UNSEAL_COUNT.with(Cell::get),
+            1 + SignatureScheme::ALL.len() as u32
+        );
+        for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&mixed.signatures) {
+            assert!(signing::verify(
+                scheme,
+                &public_keys[super::scheme_slot(scheme)],
+                &valid,
+                sig
+            ));
         }
     }
 
@@ -852,6 +932,7 @@ mod tests {
         let response = candid_type_body(&service, "RunResponse");
         assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
+        assert!(!request.contains("public_input"), "{request}");
         assert!(response.contains("signatures : vec blob"), "{response}");
         assert!(response.contains("committed"), "{response}");
         assert!(!response.contains("public_key"), "{response}");
@@ -955,7 +1036,7 @@ mod tests {
     #[test]
     fn signatures_follow_the_requested_schemes() {
         let seed = [0x5a; 32];
-        let message = b"committed stdout";
+        let message = [0x42u8; 32];
         let mut secrets: [Option<_>; SignatureScheme::ALL.len()] = Default::default();
         for scheme in SignatureScheme::ALL {
             secrets[super::scheme_slot(scheme)] = Some(signing::derive(scheme, &seed).secret_key);
@@ -968,13 +1049,13 @@ mod tests {
         ];
         let signatures = super::signatures_in_request_order(&schemes, |scheme| {
             let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
-            signing::sign(scheme, secret, message).map_err(Error::KeyDerivationFailed)
+            signing::sign(scheme, secret, &message).map_err(|error| Error::KeyDerivationFailed(error.to_string()))
         })
         .unwrap();
         assert_eq!(signatures.len(), schemes.len());
         for (scheme, signature) in schemes.into_iter().zip(&signatures) {
             let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
-            let fresh = signing::sign(scheme, secret, message).unwrap();
+            let fresh = signing::sign(scheme, secret, &message).unwrap();
             assert_eq!(signature.as_slice(), fresh.as_slice(), "{scheme:?}");
         }
     }

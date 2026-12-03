@@ -1,0 +1,10 @@
+[package]
+name = "btc-sighash"
+version = "0.1.0"
+description = "TEST-ONLY Bitcoin BIP-143 and BIP-341/342 sighash guest for teeVM tests (reads sighash type from stdin; never use in production)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sha2 = "0.11.3"

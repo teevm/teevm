@@ -30,19 +30,21 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | The program sees | Comes from |
    | --- | --- |
    | stdin | the decrypted private input |
-   | its only argument | the optional public input, as hex |
-   | stdout | becomes the **committed output** |
+   | argv | `["guest"]` |
+   | stdout | becomes the **committed output**, signed directly |
    | every clock | always 0; time never advances |
 
-   If you pass a public input, it arrives as lowercase hex and is decoded to bytes at the
-   boundary. Non-lowercase hex is rejected before the charge, tying the guest's `argv[1]` text to
-   the signed bytes. The program's stdout must equal the decoded bytes (not the hex text), or the
-   run fails.
-   teeVM returns the committed output and one signature per scheme you named, over the statement
-   below, in the same order. Name at least one scheme. An empty list is rejected before the program
-   starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
-   teeVM does not define, is rejected the same way. Verify each signature with the public key
-   from deploy.
+   teeVM returns the raw stdout (`committed`) and one signature per scheme you named, directly over
+   `committed`, in the same order. Name at least one scheme. An empty list is rejected before the
+   program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
+   scheme teeVM does not define, is rejected the same way. If `Ecdsa_Secp256k1` is requested and
+   stdout is not exactly 32 bytes, the run fails as a whole with `InvalidOutput` before any key is
+   unsealed. BIP-340, Ed25519, and Falcon-1024 attest that the guest emitted `committed`. An ECDSA
+   signature is forgeable from the public key when the verifier does not already know those bytes,
+   because the forger invents both the digest and the signature. Committed data is supposed to be
+   known. When the verifier already holds the bytes, the signature still binds them, except for 32
+   zero bytes, which can be signed from the public key alone. For Bitcoin, compute the 32-byte
+   sighash from the transaction and check the signature against that sighash.
 
    The same principal can submit a ciphertext again and gets the same stdout and the same
    signatures. teeVM does not remember nonces. A different principal cannot open that ciphertext.
@@ -64,38 +66,44 @@ can submit each other's ciphertexts.
 
 ## Checking a signature
 
-Every scheme signs the same 32-byte `m`. Rebuild it from the VK, the scheme, the public input,
-and the stdout. `H` is SHA-256. Lengths are 4-byte big-endian.
-
-```text
-public_input_bytes = 0x00                    if the run passed no public input
-                   = 0x01 || public_input    if it passed one (the decoded bytes)
-
-m = H(
-    u32be(len) || "teevm/v0/sig" ||
-    u32be(len) || scheme_id ||
-    u32be(len) || VK ||
-    u32be(32)  || H(public_input_bytes) ||
-    u32be(32)  || H(stdout)
-)
-```
-
-`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
-input in `m` is the decoded bytes, not the hex text. `run` rejects non-lowercase hex before it
-charges, tying the guest's `argv[1]` text to the signed bytes. Verifiers must check the
-`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements. The
-nonce is
-not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
+BIP-340, Ed25519, and Falcon-1024 sign the guest's raw `stdout` (`committed`) with no wrapper and
+no domain tag. The per-`(VK, scheme)` key is the only domain separation, and a valid signature
+attests that the guest emitted those bytes. ECDSA secp256k1 also signs a 32-byte stdout as a raw
+prehash. That signature is forgeable from the public key when the verifier does not already know
+the committed bytes, because the forger invents both the digest and the signature (`R = aG + bQ`,
+`r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`). `signing::verify` accepts that pair.
+Committed data is supposed to be known. When the verifier already holds those bytes, the signature
+still binds them, except for 32 zero bytes, which can be signed from the public key alone
+(`r = x(Q) mod n` and `s = r`, then low-S). For a Bitcoin spend the verifier computes the expected
+32-byte sighash from the transaction and checks the signature against that sighash. EVM verifiers
+compute their Keccak-256 or EIP-712 digest the same way. The guest writes that sighash with no
+trailing newline.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | SHA-256(`m`), low-S. Pass `m` to a SHA-256 ECDSA verify. Hash `m` yourself only if the API takes a raw digest. |
-| BIP-340 | `m` is the 32-byte message. Do not hash it again. |
-| Ed25519 | pure Ed25519 over `m`, not Ed25519ph |
-| Falcon-1024 | raw `m`, FN-DSA context `teevm/v0/sig` (those 12 bytes) |
+| ECDSA secp256k1 | Binds `committed` when the verifier already holds those bytes, except 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S). Forgeable from the public key when the verifier does not already know the bytes, because the forger invents both the digest and the signature. For Bitcoin, compute the 32-byte sighash from the transaction and check compact `r ‖ s` against it (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects stdout that is not 32 bytes. |
+| BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
+| Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
+| Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). A valid signature attests that the guest emitted those bytes. |
 
-`teevm::signing::verify` does this when given `m`. `teevm::signing::statement` rebuilds `m`.
-Signatures from older builds, which signed stdout directly, do not verify.
+`teevm::signing::verify` on the ECDSA branch checks a caller-supplied 32-byte digest. Pass bytes
+you already hold: `committed` from the run, or the sighash computed from the transaction. Those
+bytes stay bound, except 32 zero bytes. For BIP-340, Ed25519, and Falcon-1024, `verify` checks the
+signature against raw `committed`.
+
+## Writing a guest
+
+- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
+  key, to any caller who can feed it input.
+- **Commit to every input.** The output must commit to every input the guest relies on, and policy
+  checks (such as fee and destinations) must run on the data being hashed.
+- **Fix the sighash type in the program.** Never read the sighash type from input, or a caller can
+  request `ANYONECANPAY|NONE`.
+- **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
+  on `VK = BLAKE3(wasm)`.
+- **Use Taproot script path with a NUMS internal key.** Taproot key path is out of scope for v0;
+  use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
+  tapscript leaf.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
@@ -103,9 +111,17 @@ keys.
 
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
-[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
-secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
-signature that proves knowledge of the preimage without revealing it.
+[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) reads a secret on stdin and writes
+its 32-byte SHA-256 digest to stdout. A BIP-340, Ed25519, or Falcon-1024 signature attests that
+the guest emitted that digest, which is knowledge of a preimage without revealing it. An ECDSA
+signature binds that digest when the verifier already holds it, except when the digest is 32 zero
+bytes. It does not bind a digest the verifier does not already know, because the forger invents
+both the digest and the signature.
+
+> **Warning: never lock coins to `guests/sha256-preimage`'s keys.** It is a universal Bitcoin
+> signer for its own keys: any caller can feed `SHA-256(BIP-143 preimage)` to produce a BIP-143
+> sighash, or `SHA-256("TapSighash") ‖ SHA-256("TapSighash") ‖ 0x00 ‖ SigMsg` to produce a
+> BIP-341/342 Taproot sighash, and obtain a valid signature under the module's keys.
 
 ## Signature schemes
 
@@ -162,11 +178,12 @@ result would be negative: nothing is written, the input is not decrypted, the mo
 loaded, and the run stops.
 If decryption fails or the guest returns, the unused part is credited back. If the call hits the
 instruction limit or traps during the guest, there is no credit. A request that fails its
-pre-charge checks (such as bad arguments, non-lowercase public input, or a missing module) is not
+pre-charge checks (such as bad arguments or a missing module) is not
 charged. An input that does not decrypt is charged and the unused part of the reservation is
 refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that
 does not validate is charged the deploy fee and is not stored. A guest that returns and then fails,
-for example a non-zero exit, is charged for the instructions the call had used.
+for example a non-zero exit or a wrong-length ECDSA output, is charged for the instructions the
+call had used.
 
 ## What you are trusting
 
@@ -177,7 +194,11 @@ stay private only if the subnet's nodes keep canister memory sealed in trusted e
 environments. On an ordinary subnet, a node operator could read them. Mainnet creation places
 teeVM and the ledger on the public confidential subnet
 `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. You also trust the canister
-code, since a signature attests "this code produced this output", not a mathematical proof.
+code. A BIP-340, Ed25519, or Falcon-1024 signature attests that this code produced this output.
+An ECDSA signature binds committed bytes the verifier already holds, except 32 zero bytes, and is
+forgeable from the public key when the verifier does not already know those bytes. For Bitcoin,
+compute the 32-byte sighash from the transaction and check the signature against that sighash.
+None of these is a mathematical proof of execution.
 
 ## Quick start
 

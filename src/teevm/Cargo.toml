@@ -48,6 +48,8 @@ zeroize = "1.9.2"
 ic-dummy-getrandom-for-wasm = "0.1.0"
 
 [dev-dependencies]
+bitcoin = "0.32.102"
+bitcoinconsensus = "0.106.0"
 candid_parser = "0.4.2"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "x25519", "chacha"] }
 pocket-ic = "16.1.0"

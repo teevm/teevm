@@ -1,8 +1,19 @@
-//! Example teeVM guest: proves knowledge of a SHA-256 preimage.
+//! Example teeVM guest: writes the SHA-256 digest of stdin to stdout.
 //!
-//! Reads the private input from stdin and writes its SHA-256 digest to stdout. Running it with
-//! the expected digest as public input commits "I know an input that hashes to this" without
-//! revealing the input.
+//! A BIP-340, Ed25519, or Falcon-1024 signature is a standalone attestation that the guest
+//! emitted that digest, and therefore that it knew a preimage. An ECDSA signature binds that
+//! digest when the verifier already holds it, except for 32 zero bytes, which can be signed
+//! from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). It is forgeable when
+//! the verifier does not already know the bytes, because the forger invents both the digest and
+//! the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
+//!
+//! # Security warning: never lock coins to this guest's keys
+//!
+//! This module is a universal Bitcoin signer for its own keys. Any caller can supply
+//! `SHA-256(BIP-143 preimage)` on stdin to obtain a BIP-143 double-SHA-256 sighash, or
+//! `SHA-256("TapSighash") || SHA-256("TapSighash") || 0x00 || SigMsg` to obtain a BIP-341/342
+//! Taproot sighash, and receive a valid signature under this module's keys. Never send or lock
+//! coins to its derived public keys.
 
 use std::io::{Read, Write};
 

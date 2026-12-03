@@ -14,6 +14,12 @@ pub struct InitArgs {
 #[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SignatureScheme {
+    /// Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key when the verifier
+    /// does not already know the committed bytes, because the forger invents both the digest and
+    /// the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
+    /// Committed data is supposed to be known. When the verifier already holds those bytes, the
+    /// signature still binds them, except for 32 zero bytes, which can be signed from the public
+    /// key alone (`r = x(Q) mod n`, `s = r`, then low-S).
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,
@@ -105,9 +111,6 @@ pub struct RunRequest {
     /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
     /// with this caller's principal in the HPKE `info`.
     pub encrypted_input: ByteBuf,
-    /// Lowercase hex encoding of the public input; passed to the guest as `argv[1]`, and the
-    /// guest's stdout must equal the decoded bytes.
-    pub public_input: Option<String>,
     /// Signature schemes, in the order of the signatures to return. At least one is required.
     /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
     /// only once; a repeat is rejected the same way.
@@ -116,9 +119,9 @@ pub struct RunRequest {
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RunResponse {
-    /// The guest's stdout.
+    /// The guest's raw stdout, which is the signed message.
     pub committed: ByteBuf,
-    /// One signature per requested scheme, over the statement in DESIGN.md, in request order.
+    /// One signature per requested scheme, over `committed`, in request order.
     pub signatures: Vec<ByteBuf>,
 }
 
@@ -203,7 +206,9 @@ pub enum Error {
     DecryptionFailed,
     GuestFailed(String),
     OutputTooLarge,
-    PublicInputMismatch,
+    /// The guest's stdout does not meet a requested scheme's requirement (e.g. ECDSA requires
+    /// exactly 32 bytes).
+    InvalidOutput(String),
     /// Paid methods refuse the anonymous principal.
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
