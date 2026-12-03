@@ -23,8 +23,6 @@ pub struct GuestInput {
     /// `fd_read` copies these bytes into the guest's Wasmi linear memory. That copy is not wiped.
     /// Wasmi does not zero a memory when the store is dropped, and this host does not either.
     pub stdin: Zeroizing<Vec<u8>>,
-    /// Passed as `argv[1]`.
-    pub argument: Option<String>,
     pub random_seed: [u8; 32],
 }
 
@@ -99,7 +97,7 @@ fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
         .instances(1)
         .memories(1)
         .build();
-    let ctx = wasi::WasiCtx::new(input.stdin, input.argument, input.random_seed, STDOUT_LIMIT, limits);
+    let ctx = wasi::WasiCtx::new(input.stdin, input.random_seed, STDOUT_LIMIT, limits);
     let mut store = Store::new(&compiled.engine, ctx);
     store.limiter(|ctx| &mut ctx.limits);
 
@@ -181,10 +179,9 @@ mod tests {
             (i32.store (i32.const 12) (i32.load (i32.const 4)))
             (drop (call $fd_write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))"#;
 
-    fn input(stdin: &[u8], argument: Option<&str>) -> GuestInput {
+    fn input(stdin: &[u8]) -> GuestInput {
         GuestInput {
             stdin: Zeroizing::new(stdin.to_vec()),
-            argument: argument.map(str::to_string),
             random_seed: [7; 32],
         }
     }
@@ -300,20 +297,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(validate(&wasm), Ok(()));
-        assert_eq!(stdout(&wasm, input(b"", None)), Ok(vec![]));
+        assert_eq!(stdout(&wasm, input(b"")), Ok(vec![]));
     }
 
     #[test]
     fn stdin_becomes_stdout() {
         let private = b"the private input".repeat(200);
-        assert_eq!(stdout(&cat(0), input(&private, None)), Ok(private));
+        assert_eq!(stdout(&cat(0), input(&private)), Ok(private));
     }
 
     #[test]
-    fn public_input_is_the_only_argument() {
+    fn argv_is_only_guest() {
         let wasm = wat::parse_str(ECHO_ARGS).unwrap();
-        assert_eq!(stdout(&wasm, input(b"", Some("cafe"))), Ok(b"guest\0cafe\0".to_vec()));
-        assert_eq!(stdout(&wasm, input(b"", None)), Ok(b"guest\0".to_vec()));
+        assert_eq!(stdout(&wasm, input(b"")), Ok(b"guest\0".to_vec()));
     }
 
     #[test]
@@ -359,14 +355,14 @@ mod tests {
         let one_ns = [1, 0, 0, 0, 0, 0, 0, 0, 0].repeat(4);
         let unknown = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, wasi::ERRNO_INVAL as u8];
         assert_eq!(
-            stdout(&wasm, input(b"", None)),
+            stdout(&wasm, input(b"")),
             Ok([frozen.as_slice(), &unknown, &one_ns, &unknown].concat())
         );
     }
 
     #[test]
     fn nonzero_exit_fails() {
-        assert_eq!(stdout(&cat(3), input(b"x", None)), Err(GuestError::Exit(3)));
+        assert_eq!(stdout(&cat(3), input(b"x")), Err(GuestError::Exit(3)));
     }
 
     #[test]
@@ -378,9 +374,9 @@ mod tests {
                     (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#,
         )
         .unwrap();
-        let ran = run(&countdown, input(b"", None)).unwrap();
+        let ran = run(&countdown, input(b"")).unwrap();
         assert_eq!(ran.stdout, Ok(vec![]));
-        assert_eq!(run(&countdown, input(b"", None)).unwrap().stdout, ran.stdout);
+        assert_eq!(run(&countdown, input(b"")).unwrap().stdout, ran.stdout);
     }
 
     /// `_start` is the Wasm start function and exits with `proc_exit(0)` after writing one byte.
@@ -404,13 +400,13 @@ mod tests {
 
     #[test]
     fn proc_exit_zero_from_start_is_success() {
-        let ran = run(&exit_from_start(0), input(b"", None)).unwrap();
+        let ran = run(&exit_from_start(0), input(b"")).unwrap();
         assert_eq!(ran.stdout, Ok(b"A".to_vec()));
     }
 
     #[test]
     fn proc_exit_nonzero_from_start_is_a_guest_exit() {
-        let ran = run(&exit_from_start(4), input(b"", None)).unwrap();
+        let ran = run(&exit_from_start(4), input(b"")).unwrap();
         assert_eq!(ran.stdout, Err(GuestError::Exit(4)));
     }
 
@@ -425,15 +421,15 @@ mod tests {
         )
         .unwrap();
         assert!(validate(&wasm).is_ok(), "loading does not run the start section");
-        let ran = run(&wasm, input(b"", None)).unwrap();
+        let ran = run(&wasm, input(b"")).unwrap();
         assert!(matches!(ran.stdout, Err(GuestError::Trap(_))));
     }
 
     #[test]
     fn a_module_that_does_not_compile_never_starts() {
-        assert!(run(b"not wasm", input(b"", None)).is_err());
+        assert!(run(b"not wasm", input(b"")).is_err());
         let no_start = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
-        assert!(run(&no_start, input(b"", None)).unwrap_err().contains("_start"));
+        assert!(run(&no_start, input(b"")).unwrap_err().contains("_start"));
     }
 
     #[test]
@@ -470,13 +466,13 @@ mod tests {
         let (ok, badf, spipe) = (0, wasi::ERRNO_BADF as u8, wasi::ERRNO_SPIPE as u8);
 
         assert_eq!(
-            stdout(&guest(""), input(b"x", None)),
+            stdout(&guest(""), input(b"x")),
             Ok(vec![ok, badf, badf, badf, ok, badf, badf, spipe])
         );
         let write_after_closing_stdout = r#"(drop (call $close (i32.const 1)))
             (call $exit (call $write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))"#;
         assert_eq!(
-            stdout(&guest(write_after_closing_stdout), input(b"x", None)),
+            stdout(&guest(write_after_closing_stdout), input(b"x")),
             Err(GuestError::Exit(wasi::ERRNO_BADF))
         );
     }
@@ -484,7 +480,7 @@ mod tests {
     #[test]
     fn stdout_is_capped() {
         let big = vec![b'a'; STDOUT_LIMIT + 1];
-        assert_eq!(stdout(&cat(0), input(&big, None)), Err(GuestError::OutputTooLarge));
+        assert_eq!(stdout(&cat(0), input(&big)), Err(GuestError::OutputTooLarge));
     }
 
     #[test]
@@ -495,6 +491,6 @@ mod tests {
                     (if (i32.ne (memory.grow (i32.const 2048)) (i32.const -1)) (then unreachable))))"#,
         )
         .unwrap();
-        assert_eq!(stdout(&wasm, input(b"", None)), Ok(vec![]));
+        assert_eq!(stdout(&wasm, input(b"")), Ok(vec![]));
     }
 }

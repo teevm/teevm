@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 
-/// `argv[0]`; the public input, when present, is `argv[1]`.
+/// `argv[0]`, the only argument.
 const PROGRAM_NAME: &[u8] = b"guest";
 
 const ERRNO_SUCCESS: i32 = 0;
@@ -119,18 +119,9 @@ pub struct WasiCtx {
 }
 
 impl WasiCtx {
-    pub fn new(
-        stdin: Zeroizing<Vec<u8>>,
-        argument: Option<String>,
-        random_seed: [u8; 32],
-        stdout_limit: usize,
-        limits: StoreLimits,
-    ) -> Self {
-        let args = std::iter::once(PROGRAM_NAME.to_vec())
-            .chain(argument.map(String::into_bytes))
-            .collect();
+    pub fn new(stdin: Zeroizing<Vec<u8>>, random_seed: [u8; 32], stdout_limit: usize, limits: StoreLimits) -> Self {
         Self {
-            args,
+            args: vec![PROGRAM_NAME.to_vec()],
             stdin,
             stdin_offset: 0,
             stdout: Vec::new(),

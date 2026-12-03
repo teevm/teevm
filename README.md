@@ -30,19 +30,16 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | The program sees | Comes from |
    | --- | --- |
    | stdin | the decrypted private input |
-   | its only argument | the optional public input, as hex |
-   | stdout | becomes the **committed output** |
+   | argv | `["guest"]` |
+   | stdout | becomes the **committed output**, signed directly |
    | every clock | always 0; time never advances |
 
-   If you pass a public input, it arrives as lowercase hex and is decoded to bytes at the
-   boundary. Non-lowercase hex is rejected before the charge, tying the guest's `argv[1]` text to
-   the signed bytes. The program's stdout must equal the decoded bytes (not the hex text), or the
-   run fails.
-   teeVM returns the committed output and one signature per scheme you named, over the statement
-   below, in the same order. Name at least one scheme. An empty list is rejected before the program
-   starts, and that call is not charged. Each scheme may appear only once. A repeat, or a scheme
-   teeVM does not define, is rejected the same way. Verify each signature with the public key
-   from deploy.
+   teeVM returns the raw stdout (`committed`) and one signature per scheme you named, directly over
+   `committed`, in the same order. Name at least one scheme. An empty list is rejected before the
+   program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
+   scheme teeVM does not define, is rejected the same way. If `Ecdsa_Secp256k1` is requested and
+   stdout is not exactly 32 bytes, the run fails as a whole with `InvalidOutput` before any key is
+   unsealed. Verify each signature with the public key from deploy.
 
    The same principal can submit a ciphertext again and gets the same stdout and the same
    signatures. teeVM does not remember nonces. A different principal cannot open that ciphertext.
@@ -64,38 +61,19 @@ can submit each other's ciphertexts.
 
 ## Checking a signature
 
-Every scheme signs the same 32-byte `m`. Rebuild it from the VK, the scheme, the public input,
-and the stdout. `H` is SHA-256. Lengths are 4-byte big-endian.
-
-```text
-public_input_bytes = 0x00                    if the run passed no public input
-                   = 0x01 || public_input    if it passed one (the decoded bytes)
-
-m = H(
-    u32be(len) || "teevm/v0/sig" ||
-    u32be(len) || scheme_id ||
-    u32be(len) || VK ||
-    u32be(32)  || H(public_input_bytes) ||
-    u32be(32)  || H(stdout)
-)
-```
-
-`scheme_id` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `falcon-1024`. The public
-input in `m` is the decoded bytes, not the hex text. `run` rejects non-lowercase hex before it
-charges, tying the guest's `argv[1]` text to the signed bytes. Verifiers must check the
-`0x00`/`0x01` presence tag, because `(None, S)` and `(Some(S), S)` are different statements. The
-nonce is
-not in `m`. It only chooses the encryption key, and a replay would carry the same nonce anyway.
+Every scheme signs the guest's raw `stdout` (`committed`) directly with no wrapper and no domain
+separation tag; the per-`(VK, scheme)` key is the only domain separation. For Bitcoin spends, the
+guest computes and writes the exact 32-byte sighash (with no trailing newline), and the returned
+signature verifies directly under Bitcoin consensus.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | SHA-256(`m`), low-S. Pass `m` to a SHA-256 ECDSA verify. Hash `m` yourself only if the API takes a raw digest. |
-| BIP-340 | `m` is the 32-byte message. Do not hash it again. |
-| Ed25519 | pure Ed25519 over `m`, not Ed25519ph |
-| Falcon-1024 | raw `m`, FN-DSA context `teevm/v0/sig` (those 12 bytes) |
+| ECDSA secp256k1 | Raw 32-byte prehash (no extra SHA-256), RFC 6979, low-S, compact `r ‖ s`. Rejected unless `committed.len() == 32`. For Bitcoin P2WPKH / P2WSH, DER-encode and append the sighash-type byte. |
+| BIP-340 | Raw `committed` of any length, zero aux randomness. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
+| Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. |
+| Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). |
 
-`teevm::signing::verify` does this when given `m`. `teevm::signing::statement` rebuilds `m`.
-Signatures from older builds, which signed stdout directly, do not verify.
+`teevm::signing::verify` checks signatures for all four schemes against raw `committed` bytes.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
@@ -104,8 +82,8 @@ keys.
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
-secret on stdin and prints its SHA-256. Running it with the hash as public input yields a
-signature that proves knowledge of the preimage without revealing it.
+secret on stdin and writes its 32-byte SHA-256 digest to stdout, yielding a signature that proves
+knowledge of the preimage without revealing it.
 
 ## Signature schemes
 
@@ -162,11 +140,12 @@ result would be negative: nothing is written, the input is not decrypted, the mo
 loaded, and the run stops.
 If decryption fails or the guest returns, the unused part is credited back. If the call hits the
 instruction limit or traps during the guest, there is no credit. A request that fails its
-pre-charge checks (such as bad arguments, non-lowercase public input, or a missing module) is not
+pre-charge checks (such as bad arguments or a missing module) is not
 charged. An input that does not decrypt is charged and the unused part of the reservation is
 refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that
 does not validate is charged the deploy fee and is not stored. A guest that returns and then fails,
-for example a non-zero exit, is charged for the instructions the call had used.
+for example a non-zero exit or a wrong-length ECDSA output, is charged for the instructions the
+call had used.
 
 ## What you are trusting
 

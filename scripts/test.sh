@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
 cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
+cargo build --release --locked -p btc-sighash --target wasm32-wasip1
 
 # The previous canister, used to upgrade a module that has empty or partial signing-key slots.
 legacy_rev=4b260aabc492125b7e061b64a2dc4e5493677425

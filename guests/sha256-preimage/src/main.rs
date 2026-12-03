@@ -1,8 +1,7 @@
 //! Example teeVM guest: proves knowledge of a SHA-256 preimage.
 //!
-//! Reads the private input from stdin and writes its SHA-256 digest to stdout. Running it with
-//! the expected digest as public input commits "I know an input that hashes to this" without
-//! revealing the input.
+//! Reads the private input from stdin and writes its 32-byte SHA-256 digest to stdout. The
+//! signature over that digest proves knowledge of a preimage without revealing it.
 
 use std::io::{Read, Write};
 

@@ -3,6 +3,7 @@ members = [
     "src/teevm",
     "src/ledger",
     "src/ledger-api",
+    "guests/btc-sighash",
     "guests/sha256-preimage",
     "falcon-fingerprint",
 ]

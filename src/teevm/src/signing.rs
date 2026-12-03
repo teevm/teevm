@@ -1,13 +1,19 @@
 //! Module-bound signing keys: derived from a 32-byte vetKey seed, one per scheme.
 
+use std::fmt;
+
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
-    DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
+    DOMAIN_NONE, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
     SigningKey1024, VerifyingKey as _, VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
 };
+use ic_vetkeys::VetKey;
 use k256::{
     NonZeroScalar,
-    ecdsa::{self, signature::Verifier as _},
+    ecdsa::{
+        self,
+        signature::hazmat::{PrehashSigner as _, PrehashVerifier as _},
+    },
     schnorr,
 };
 use rand_chacha::{
@@ -16,8 +22,6 @@ use rand_chacha::{
 };
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
-
-use ic_vetkeys::VetKey;
 
 use crate::{api::SignatureScheme, store::Vk};
 
@@ -28,64 +32,26 @@ const FALCON_SIGNING_RNG_CONTEXT: &str = "teevm/v0/falcon-1024/signing-rng";
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 
-/// Domain string of the signed statement, and Falcon's FN-DSA context.
-///
-/// The context is at most 255 bytes. Falcon rejects a longer one.
-pub const STATEMENT_DOMAIN: &[u8] = b"teevm/v0/sig";
-const FALCON_CONTEXT: DomainContext<'static> = DomainContext(STATEMENT_DOMAIN);
+/// Exact message length required by [`SignatureScheme::Ecdsa_Secp256k1`] (a raw 32-byte prehash).
+pub const ECDSA_MESSAGE_LEN: usize = 32;
 
-const _: () = assert!(STATEMENT_DOMAIN.len() <= 255);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignError {
+    /// The message does not meet the scheme's input requirements (e.g. ECDSA requires 32 bytes).
+    InvalidOutput(String),
+    /// The secret key was malformed or the underlying signing primitive failed.
+    SigningFailed(String),
+}
 
-/// Canonical bytes of the optional public input, before they are hashed into [`statement`].
-///
-/// Absent is a single `0x00`. Present is `0x01` followed by the decoded public-input bytes (not
-/// the hex text from the `run` boundary). Absent (`None`, `0x00`) and empty (`Some(&[])`, `0x01`)
-/// differ. `run` rejects non-lowercase hex before charging to tie `argv[1]` to the signed bytes.
-pub fn public_input_encoding(public_input: Option<&[u8]>) -> Vec<u8> {
-    match public_input {
-        None => vec![0],
-        Some(input) => {
-            let mut bytes = Vec::with_capacity(1 + input.len());
-            bytes.push(1);
-            bytes.extend_from_slice(input);
-            bytes
+impl fmt::Display for SignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOutput(reason) | Self::SigningFailed(reason) => f.write_str(reason),
         }
     }
 }
 
-fn len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u32::try_from(bytes.len()).expect("a signed field fits in a u32");
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
-}
-
-/// The 32-byte message `m` that every scheme signs.
-///
-/// ```text
-/// m = SHA-256(
-///     u32be(len) || "teevm/v0/sig" ||
-///     u32be(len) || scheme_id ||
-///     u32be(len) || VK ||
-///     u32be(32)  || SHA-256(public_input_encoding) ||
-///     u32be(32)  || SHA-256(stdout)
-/// )
-/// ```
-///
-/// Lengths are big-endian. `scheme_id` is [`SignatureScheme::path_segment`]. The nonce is not a
-/// field: it only selects the HPKE key, it is not a guest input, and a replay presents the same
-/// nonce, so binding it would not stop replay. A verifier rebuilds `m` from the VK, the scheme,
-/// the decoded public-input bytes, and the stdout.
-pub fn statement(scheme: SignatureScheme, vk: &Vk, public_input: Option<&[u8]>, stdout: &[u8]) -> [u8; 32] {
-    let public_hash = Sha256::digest(public_input_encoding(public_input));
-    let stdout_hash = Sha256::digest(stdout);
-    let mut preimage = Vec::with_capacity(16 + STATEMENT_DOMAIN.len() + scheme.path_segment().len() + vk.len() + 64);
-    len_prefixed(&mut preimage, STATEMENT_DOMAIN);
-    len_prefixed(&mut preimage, scheme.path_segment().as_bytes());
-    len_prefixed(&mut preimage, vk);
-    len_prefixed(&mut preimage, &public_hash);
-    len_prefixed(&mut preimage, &stdout_hash);
-    Sha256::digest(&preimage).into()
-}
+impl std::error::Error for SignError {}
 
 pub struct SigningKeyPair {
     pub public_key: Vec<u8>,
@@ -218,25 +184,35 @@ pub const fn signature_len(scheme: SignatureScheme) -> usize {
     }
 }
 
-/// Signs `message` with a secret key produced by [`derive`].
+/// Signs raw `message` with a secret key produced by [`derive`].
 ///
-/// `run` passes [`statement`]. ECDSA signs SHA-256(message) through its prehash API (RFC 6979,
-/// low-S, 64-byte `r || s`). BIP-340 signs the message itself, which is 32 bytes when it is `m`.
-/// Ed25519 signs the message itself. Falcon-1024 signs the raw message with the domain context
-/// `teevm/v0/sig`.
+/// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; RFC 6979, low-S,
+/// 64-byte `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
+/// Ed25519, and Falcon-1024 sign raw `message` of any length (Falcon uses `DOMAIN_NONE` and
+/// `HASH_ID_RAW`).
 ///
 /// The parsed key is `ZeroizeOnDrop` and does not outlive this call.
-pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
-    let invalid = || format!("stored {} secret key is malformed", scheme.path_segment());
+pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
+    let invalid = || SignError::SigningFailed(format!("stored {} secret key is malformed", scheme.path_segment()));
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
+            if message.len() != ECDSA_MESSAGE_LEN {
+                return Err(SignError::InvalidOutput(format!(
+                    "ecdsa-secp256k1 requires a {ECDSA_MESSAGE_LEN}-byte output, got {}",
+                    message.len()
+                )));
+            }
             let key = ecdsa::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
-            let signature: ecdsa::Signature = key.sign(message);
+            let signature: ecdsa::Signature = key
+                .sign_prehash(message)
+                .map_err(|e| SignError::SigningFailed(e.to_string()))?;
             Ok(signature.normalize_s().to_bytes().to_vec())
         }
         SignatureScheme::Schnorr_Secp256k1 => {
             let key = schnorr::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
-            let signature = key.sign_raw(message, &BIP340_AUX_RAND).map_err(|e| e.to_string())?;
+            let signature = key
+                .sign_raw(message, &BIP340_AUX_RAND)
+                .map_err(|e| SignError::SigningFailed(e.to_string()))?;
             Ok(signature.to_bytes().to_vec())
         }
         SignatureScheme::Ed25519 => {
@@ -246,12 +222,11 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
         }
         SignatureScheme::Falcon_1024 => {
             let mut key = SigningKey1024::decode(secret_key).ok_or_else(invalid)?;
-            // Falcon signing consumes randomness; deriving it from the secret key, the domain,
-            // and the message keeps signing deterministic across replicas.
+            // Falcon signing consumes randomness; deriving it from the secret key and the message
+            // keeps signing deterministic across replicas.
             let rng_seed = Zeroizing::new({
                 let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_RNG_CONTEXT)
                     .update(secret_key)
-                    .update(STATEMENT_DOMAIN)
                     .update(message)
                     .finalize()
                     .into();
@@ -259,32 +234,33 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
             });
             let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
             let mut rng = WipedChaCha::from_seed(*rng_seed);
-            key.sign(&mut rng, &FALCON_CONTEXT, &HASH_ID_RAW, message, &mut signature);
+            key.sign(&mut rng, &DOMAIN_NONE, &HASH_ID_RAW, message, &mut signature);
             Ok(signature)
         }
     }
 }
 
-/// SHA-256 of each scheme's signature over `b"committed stdout"` with seed `[0x42; 32]`.
+/// SHA-256 of each scheme's signature over `SHA-256(b"committed stdout")` with seed `[0x42; 32]`.
 ///
 /// Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature byte: Falcon signing
 /// uses floating point (native on x86_64 and emulated on wasm32), and these values must match on
-/// native and `wasm32-wasip1`. Falcon's value is for the `teevm/v0/sig` context.
+/// native and `wasm32-wasip1`. Falcon's value is for `DOMAIN_NONE`.
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
-    "e27d2233591e033e99a032a56897c893a656932dcc8334188ce291849e057293",
-    "5af3ca4244930b4cd91fc2888220d7f2cf25f73a00bdd43c5c0ad5e6c90797e7",
-    "9fece0ce786e7f682be17ed6fbc9bb5b5b2f7941cc5430e9b4eb6dfc8c16df81",
+    "7480dcb275b1840483efce540cea9c9f1add5d8ff0e3d15c88aaad46a049d7c4",
+    "bb6a4efec095cc466d5ddf6a3147e0a9dac74d638e99200fbcb8f3d3125bbfc8",
+    "26d6653be12e00d30964796226d3487d21ebe9198d162d6d86c925dcb9bf2bfe",
 ];
 
 /// Computes [`DETERMINISTIC_SIGNING_FINGERPRINTS`]. The wasm32 job calls this so it signs with
 /// the same function the canister uses.
 pub fn deterministic_signing_fingerprints() -> [String; 4] {
     const SEED: [u8; 32] = [0x42; 32];
+    let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
     SignatureScheme::ALL.map(|scheme| {
         let pair = derive(scheme, &SEED);
         hex::encode(Sha256::digest(
-            sign(scheme, &pair.secret_key, b"committed stdout").expect("derived key signs"),
+            sign(scheme, &pair.secret_key, &message).expect("derived key signs"),
         ))
     })
 }
@@ -293,13 +269,16 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
+            if message.len() != ECDSA_MESSAGE_LEN {
+                return false;
+            }
             let (Ok(key), Ok(signature)) = (
                 ecdsa::VerifyingKey::from_sec1_bytes(public_key),
                 ecdsa::Signature::from_slice(signature),
             ) else {
                 return false;
             };
-            key.verify(message, &signature).is_ok()
+            key.verify_prehash(message, &signature).is_ok()
         }
         SignatureScheme::Schnorr_Secp256k1 => {
             let (Ok(key), Ok(signature)) = (
@@ -322,17 +301,23 @@ pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signat
             key.verify_strict(message, &signature).is_ok()
         }
         SignatureScheme::Falcon_1024 => VerifyingKey1024::decode(public_key)
-            .is_some_and(|key| key.verify(signature, &FALCON_CONTEXT, &HASH_ID_RAW, message)),
+            .is_some_and(|key| key.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::secp256k1::{self, Message, PublicKey as SecpPublicKey, ecdsa::Signature as SecpSignature};
     use sha2::{Digest, Sha256};
 
     use super::*;
 
     const SEED: [u8; 32] = [0x42; 32];
+    /// floor(n / 2) for secp256k1, where n = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141.
+    const SECP256K1_HALF_ORDER: [u8; 32] = [
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5d, 0x57,
+        0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+    ];
 
     #[test]
     fn derivation_path_names_module_and_scheme() {
@@ -416,89 +401,218 @@ mod tests {
         }
     }
 
-    /// The vector is SHA-256 of the length-prefixed preimage, computed outside this crate.
     #[test]
-    fn statement_matches_the_documented_encoding() {
-        let vk = [0xab; 32];
-        let stdout = b"hi";
-        let message = statement(SignatureScheme::Ed25519, &vk, None, stdout);
+    fn ecdsa_signs_prehash_matches_rfc6979_bip143_vectors() {
+        // Official BIP-143 Native P2WPKH and Native P2WSH RFC 6979 vectors.
+        let vectors = [
+            (
+                "619c335025c7f4012e556c2a58b2506e30b8511b53ade95ea316fd8c3286feb9",
+                "025476c2e83188368da1ff3e292e7acafcdb3566bb0ad253f62fc70f07aeee6357",
+                "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670",
+                "3609e17b84f6a7d30c80bfa610b5b4542f32a8a0d5447a12fb1366d7f01cc44a573a954c4518331561406f90300e8f3358f51928d43c212a8caed02de67eebee",
+            ),
+            (
+                "8e02b539b1500aa7c81cf3fed177448a546f19d2be416c0c61ff28e577d8d0cd",
+                "026dccc749adc2a9d0d89497ac511f760f45c47dc5ed9cf352a58ac706453880ae",
+                "82dde6e4f1e94d02c2b7ad03d2115d691f48d064e9d52f58194a6637e4194391",
+                "27dc95ad6b740fe5129e7e62a75dd00f291a2aeb1200b84b09d9e3789406b6c01a9ecd315dd6a0e632ab20bbb98948bc0c6fb204f2c286963bb48517a7058e27",
+            ),
+        ];
 
-        let mut public_bytes = vec![0x00];
-        let mut preimage = Vec::new();
-        for field in [
-            b"teevm/v0/sig".as_slice(),
-            b"ed25519".as_slice(),
-            vk.as_slice(),
-            Sha256::digest(&public_bytes).as_slice(),
-            Sha256::digest(stdout).as_slice(),
-        ] {
-            preimage.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
-            preimage.extend_from_slice(field);
+        let secp = secp256k1::Secp256k1::verification_only();
+        for (secret_hex, pubkey_hex, sighash_hex, expected_sig_hex) in vectors {
+            let secret = hex::decode(secret_hex).unwrap();
+            let pubkey = hex::decode(pubkey_hex).unwrap();
+            let sighash: [u8; 32] = hex::decode(sighash_hex).unwrap().try_into().unwrap();
+
+            let sig = sign(SignatureScheme::Ecdsa_Secp256k1, &secret, &sighash).unwrap();
+            assert_eq!(hex::encode(&sig), expected_sig_hex);
+            assert!(verify(SignatureScheme::Ecdsa_Secp256k1, &pubkey, &sighash, &sig));
+
+            // Cross-check with rust-bitcoin/secp256k1: verifies against raw 32 bytes, NOT SHA-256(msg).
+            let secp_pk = SecpPublicKey::from_slice(&pubkey).unwrap();
+            let secp_sig = SecpSignature::from_compact(&sig).unwrap();
+            let raw_msg = Message::from_digest(sighash);
+            assert!(secp.verify_ecdsa(&raw_msg, &secp_sig, &secp_pk).is_ok());
+
+            let hashed_msg = Message::from_digest(Sha256::digest(sighash).into());
+            assert!(
+                secp.verify_ecdsa(&hashed_msg, &secp_sig, &secp_pk).is_err(),
+                "ECDSA must sign the raw 32-byte prehash, not SHA-256(prehash)"
+            );
         }
-        assert_eq!(message.as_slice(), Sha256::digest(&preimage).as_slice());
-        assert_eq!(
-            hex::encode(message),
-            "8e67d493e9333c8710ca84982446dc5e83d85843f245924fa1868ebca1e83c87"
-        );
+    }
 
-        public_bytes = vec![0x01, 0xab];
-        let with_input = statement(SignatureScheme::Ecdsa_Secp256k1, &vk, Some(&[0xab]), stdout);
-        let mut preimage = Vec::new();
-        for field in [
-            b"teevm/v0/sig".as_slice(),
-            b"ecdsa-secp256k1".as_slice(),
-            vk.as_slice(),
-            Sha256::digest(&public_bytes).as_slice(),
-            Sha256::digest(stdout).as_slice(),
-        ] {
-            preimage.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
-            preimage.extend_from_slice(field);
+    #[test]
+    fn ecdsa_signatures_always_have_low_s() {
+        let pair = derive(SignatureScheme::Ecdsa_Secp256k1, &SEED);
+        let secp = secp256k1::Secp256k1::verification_only();
+        let secp_pk = SecpPublicKey::from_slice(&pair.public_key).unwrap();
+
+        for i in 0u32..128 {
+            let prehash: [u8; 32] = Sha256::digest(i.to_le_bytes()).into();
+            let sig = sign(SignatureScheme::Ecdsa_Secp256k1, &pair.secret_key, &prehash).unwrap();
+            let s = &sig[32..64];
+            assert!(
+                s <= SECP256K1_HALF_ORDER.as_slice(),
+                "message {i}: s = {} exceeds n/2",
+                hex::encode(s)
+            );
+            let secp_sig = SecpSignature::from_compact(&sig).unwrap();
+            assert!(
+                secp.verify_ecdsa(&Message::from_digest(prehash), &secp_sig, &secp_pk)
+                    .is_ok()
+            );
+            assert!(
+                secp.verify_ecdsa(
+                    &Message::from_digest(Sha256::digest(prehash).into()),
+                    &secp_sig,
+                    &secp_pk
+                )
+                .is_err()
+            );
         }
-        assert_eq!(with_input.as_slice(), Sha256::digest(&preimage).as_slice());
-        assert_eq!(
-            hex::encode(with_input),
-            "ce9a64a30f41c04807353a730b9cdf1f68f59887ac074fe4e6e5d05c33053283"
-        );
-        assert_ne!(message, with_input);
-        assert_ne!(statement(SignatureScheme::Ed25519, &vk, None, b"HI"), message);
-        assert_ne!(statement(SignatureScheme::Ed25519, &vk, Some(&[]), stdout), message);
-        assert_ne!(
-            statement(SignatureScheme::Ed25519, &vk, Some(&[0xab]), stdout),
-            statement(SignatureScheme::Ed25519, &vk, Some(b"ab"), stdout)
-        );
+    }
 
-        for scheme in SignatureScheme::ALL {
-            let pair = derive(scheme, &SEED);
-            let signed = statement(scheme, &vk, None, stdout);
-            let signature = sign(scheme, &pair.secret_key, &signed).unwrap();
-            assert!(verify(scheme, &pair.public_key, &signed, &signature), "{scheme:?}");
+    #[test]
+    fn ecdsa_rejects_non_32_byte_messages_while_other_schemes_sign_them() {
+        let ecdsa_pair = derive(SignatureScheme::Ecdsa_Secp256k1, &SEED);
+        let valid_32 = [0x11u8; 32];
+        let valid_sig = sign(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, &valid_32).unwrap();
+
+        let bad_payloads: [&[u8]; 3] = [&[], &[0x11u8; 31], &[0x11u8; 33]];
+        for payload in bad_payloads {
+            assert!(
+                matches!(
+                    sign(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, payload),
+                    Err(SignError::InvalidOutput(_))
+                ),
+                "ECDSA must reject {}-byte message",
+                payload.len()
+            );
             assert!(
                 !verify(
-                    scheme,
-                    &pair.public_key,
-                    &statement(scheme, &vk, Some(&[0xab]), stdout),
-                    &signature
+                    SignatureScheme::Ecdsa_Secp256k1,
+                    &ecdsa_pair.public_key,
+                    payload,
+                    &valid_sig
                 ),
-                "{scheme:?}"
+                "ECDSA verify must reject {}-byte message",
+                payload.len()
+            );
+        }
+
+        for scheme in [
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Falcon_1024,
+        ] {
+            let pair = derive(scheme, &SEED);
+            for payload in bad_payloads {
+                let sig = sign(scheme, &pair.secret_key, payload)
+                    .unwrap_or_else(|e| panic!("{scheme:?} failed on {}-byte payload: {e}", payload.len()));
+                assert!(
+                    verify(scheme, &pair.public_key, payload, &sig),
+                    "{scheme:?} failed to verify {}-byte payload",
+                    payload.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bip340_matches_official_test_vectors() {
+        // BIP-340 vectors with aux_rand = 00..00 (index 0: 32-byte message; indices 15-18: variable lengths).
+        let zero_aux_vectors = [
+            (
+                "0000000000000000000000000000000000000000000000000000000000000003",
+                "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0",
+            ),
+            (
+                "0340034003400340034003400340034003400340034003400340034003400340",
+                "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117",
+                "",
+                "71535db165ecd9fbbc046e5ffaea61186bb6ad436732fccc25291a55895464cf6069ce26bf03466228f19a3a62db8a649f2d560fac652827d1af0574e427ab63",
+            ),
+            (
+                "0340034003400340034003400340034003400340034003400340034003400340",
+                "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117",
+                "11",
+                "08a20a0afef64124649232e0693c583ab1b9934ae63b4c3511f3ae1134c6a303ea3173bfea6683bd101fa5aa5dbc1996fe7cacfc5a577d33ec14564cec2bacbf",
+            ),
+            (
+                "0340034003400340034003400340034003400340034003400340034003400340",
+                "778caa53b4393ac467774d09497a87224bf9fab6f6e68b23086497324d6fd117",
+                "0102030405060708090a0b0c0d0e0f1011",
+                "5130f39a4059b43bc7cac09a19ece52b5d8699d1a71e3c52da9afdb6b50ac370c4a482b77bf960f8681540e25b6771ece1e5a37fd80e5a51897c5566a97ea5a5",
+            ),
+        ];
+
+        for (secret_hex, pubkey_hex, msg_hex, expected_sig_hex) in zero_aux_vectors {
+            let secret = hex::decode(secret_hex).unwrap();
+            let pubkey = hex::decode(pubkey_hex).unwrap();
+            let msg = hex::decode(msg_hex).unwrap();
+            let sig = sign(SignatureScheme::Schnorr_Secp256k1, &secret, &msg).unwrap();
+            assert_eq!(hex::encode(&sig), expected_sig_hex);
+            assert!(verify(SignatureScheme::Schnorr_Secp256k1, &pubkey, &msg, &sig));
+        }
+
+        // Additional official BIP-340 32-byte verify vectors (indices 1, 2, 3, 4 valid; 5, 6, 7, 13, 14 invalid).
+        let verify_vectors = [
+            (
+                "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659",
+                "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89",
+                "6896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a",
+                true,
+            ),
+            (
+                "25d1dff95105f5253c4022f628a996ad3a0d95fbf21d468a1b33f8c160d8f517",
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "7eb0509757e246f19449885651611cb965ecc1a187dd51b64fda1edc9637d5ec97582b9cb13db3933705b32ba982af5af25fd78881ebb32771fc5922efc66ea3",
+                true,
+            ),
+            (
+                "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659",
+                "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89",
+                "1fa62e331edbc21c394792d2ab1100a7b432b013df3f6ff4f99fcb33e0e1515f28890b3edb6e7189b630448b515ce4f8622a954cfe545735aaea5134fccdb2bd",
+                false,
+            ),
+            (
+                "fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc30",
+                "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89",
+                "6cff5c3ba86c69ea4b7376f31a9bcb4f74c1976089b2d9963da2e5543e17776969e89b4c5564d00349106b8497785dd7d1d713a8ae82b32fa79d5f7fc407d39b",
+                false,
+            ),
+        ];
+
+        for (pubkey_hex, msg_hex, sig_hex, expected) in verify_vectors {
+            assert_eq!(
+                verify(
+                    SignatureScheme::Schnorr_Secp256k1,
+                    &hex::decode(pubkey_hex).unwrap(),
+                    &hex::decode(msg_hex).unwrap(),
+                    &hex::decode(sig_hex).unwrap(),
+                ),
+                expected
             );
         }
     }
 
     #[test]
     fn signatures_verify_and_bind_the_message() {
-        let message = b"committed stdout";
+        let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
+        let other: [u8; 32] = Sha256::digest(b"other stdout").into();
         for scheme in SignatureScheme::ALL {
             let pair = derive(scheme, &SEED);
-            let signature = sign(scheme, &pair.secret_key, message).unwrap();
+            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
 
-            assert!(verify(scheme, &pair.public_key, message, &signature), "{scheme:?}");
-            assert!(
-                !verify(scheme, &pair.public_key, b"other stdout", &signature),
-                "{scheme:?}"
-            );
+            assert!(verify(scheme, &pair.public_key, &message, &signature), "{scheme:?}");
+            assert!(!verify(scheme, &pair.public_key, &other, &signature), "{scheme:?}");
             assert_eq!(
                 signature,
-                sign(scheme, &pair.secret_key, message).unwrap(),
+                sign(scheme, &pair.secret_key, &message).unwrap(),
                 "{scheme:?}"
             );
         }
@@ -506,9 +620,10 @@ mod tests {
 
     #[test]
     fn key_and_signature_sizes() {
+        let message = [0xaa; 32];
         let sizes = |scheme| {
             let pair = derive(scheme, &SEED);
-            let signature = sign(scheme, &pair.secret_key, b"m").unwrap();
+            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
             (pair.public_key.len(), signature.len())
         };
         assert_eq!(sizes(SignatureScheme::Ecdsa_Secp256k1), (33, 64));

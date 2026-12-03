@@ -27,7 +27,9 @@ type Error = variant {
   NotReady;
   GuestFailed : text;
   InvalidArgument : text;
-  PublicInputMismatch;
+  // The guest's stdout does not meet a requested scheme's requirement (e.g. ECDSA requires
+  // exactly 32 bytes).
+  InvalidOutput : text;
   OutputTooLarge;
   // The private input did not decrypt for this caller, VK, and nonce. `run` charges the
   // reservation first and credits back the unused part, so the caller pays the base fee plus the
@@ -67,11 +69,9 @@ type RunRequest = record {
   // An empty list is rejected before the guest starts and is not charged. Each scheme may appear
   // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
-  // Lowercase hex encoding of the public input; passed to the guest as `argv[1]`, and the
-  // guest's stdout must equal the decoded bytes.
-  public_input : opt text;
   nonce : blob;
-  // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`.
+  // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
+  // with this caller's principal in the HPKE `info`.
   encrypted_input : blob;
 };
 // What each paid method costs, in microcents ($10⁻⁸). Only a new build changes them.
@@ -90,7 +90,7 @@ type Prices = record {
 type RunResponse = record {
   // One signature per requested scheme, over `committed`, in request order.
   signatures : vec blob;
-  // The guest's stdout.
+  // The guest's raw stdout, which is the signed message.
   committed : blob;
 };
 type SignatureScheme = variant {
