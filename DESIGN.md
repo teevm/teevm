@@ -223,7 +223,12 @@ What each scheme does with raw `stdout`:
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
 | Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
 
-Key derivation paths stay `v0/...`, so keys are unchanged.
+Key derivation paths stay `v0/...`, so keys are unchanged. Because `Ecdsa_Secp256k1` signs raw
+32-byte prehashes with no extra hash, a raw-prehash signature is existentially forgeable if an
+untrusted prover supplies the 32-byte value (e.g. `z = 0`, `r = x(Q) mod n`, `s = min(r, n - r)`).
+Use `Ecdsa_Secp256k1` only when the verifier independently computes the expected 32-byte hash from
+a structured payload (such as Bitcoin BIP-143); use `Schnorr_Secp256k1`, `Ed25519`, or
+`Falcon_1024` for general output attestation.
 
 ## Storage
 

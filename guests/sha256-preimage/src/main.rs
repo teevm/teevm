@@ -1,7 +1,9 @@
 //! Example teeVM guest: proves knowledge of a SHA-256 preimage.
 //!
-//! Reads the private input from stdin and writes its 32-byte SHA-256 digest to stdout. The
-//! signature over that digest proves knowledge of a preimage without revealing it.
+//! Reads the private input from stdin and writes its 32-byte SHA-256 digest to stdout. Sign with
+//! `Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for a standalone preimage proof; raw-prehash
+//! `Ecdsa_Secp256k1` is existentially forgeable for prover-chosen 32-byte values (such as all
+//! zeros) unless the verifier independently hashes a structured payload (e.g. a Bitcoin sighash).
 
 use std::io::{Read, Write};
 

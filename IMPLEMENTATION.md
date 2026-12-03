@@ -133,7 +133,11 @@ separation between signed messages is the per-`(VK, scheme)` key. For ECDSA, `si
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
 and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before any signing key is
 unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
-truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). A mixed scheme
+truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). Because raw-prehash
+ECDSA is existentially forgeable when a prover can choose the 32-byte digest (e.g. `z = 0`,
+`r = x(Q) mod n`, `s = min(r, n - r)`), `Ecdsa_Secp256k1` should only be used when the verifier
+independently computes the expected 32-byte hash (as Bitcoin consensus does for BIP-143); use
+`Schnorr_Secp256k1`, `Ed25519`, or `Falcon_1024` for standalone output attestation. A mixed scheme
 list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys sealed. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte

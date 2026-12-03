@@ -266,6 +266,13 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 }
 
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
+///
+/// For [`SignatureScheme::Ecdsa_Secp256k1`], this verifies against a raw 32-byte prehash with no
+/// extra SHA-256. Raw-prehash ECDSA is existentially forgeable when an untrusted party chooses
+/// `message` (e.g. 32 zero bytes with `r = x(Q) mod n`, `s = min(r, n - r)`), so callers must only
+/// pass a 32-byte digest they independently computed via a cryptographic hash (such as a Bitcoin
+/// BIP-143 sighash). Use [`SignatureScheme::Schnorr_Secp256k1`], [`SignatureScheme::Ed25519`], or
+/// [`SignatureScheme::Falcon_1024`] for standalone output attestation.
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {

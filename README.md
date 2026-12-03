@@ -74,6 +74,12 @@ signature verifies directly under Bitcoin consensus.
 | Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). |
 
 `teevm::signing::verify` checks signatures for all four schemes against raw `committed` bytes.
+Because `Ecdsa_Secp256k1` signs and verifies a raw 32-byte prehash with no extra hash, anyone
+holding only the public key `Q` can forge a valid signature for an attacker-chosen 32-byte value
+(for example, 32 zero bytes with `r = x(Q) mod n`, `s = min(r, n - r)`). Use `Ecdsa_Secp256k1`
+only when the verifier independently computes the expected 32-byte digest via a cryptographic hash
+(such as Bitcoin consensus computing a BIP-143 sighash); use `Schnorr_Secp256k1`, `Ed25519`, or
+`Falcon_1024` for standalone output attestation.
 
 Signing keys are created when the module is deployed, then kept encrypted. The same module always
 signs with the same keys, and a different module can never sign with them. `run` does not create
@@ -82,8 +88,10 @@ keys.
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is a complete example. It reads a
-secret on stdin and writes its 32-byte SHA-256 digest to stdout, yielding a signature that proves
-knowledge of the preimage without revealing it.
+secret on stdin and writes its 32-byte SHA-256 digest to stdout. Signed with `Schnorr_Secp256k1`,
+`Ed25519`, or `Falcon_1024`, that proves knowledge of a preimage without revealing it (do not use
+raw-prehash `Ecdsa_Secp256k1` for standalone preimage proofs where the verifier accepts a
+prover-supplied digest).
 
 ## Signature schemes
 
