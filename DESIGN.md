@@ -184,8 +184,14 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
    the charge await and the guest context is dropped before the `credit_unused` await, no
    plaintext lives across any await (an await checkpoints the Wasm heap, including live
-   `Zeroizing` buffers). If the ciphertext does not decrypt (including one sealed for a different
-   principal), read `performance_counter(0)`, credit back the unused part of the reservation via
+   `Zeroizing` buffers). The P-384 basepoint table is built once per Wasm instance.
+   On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
+   first `prepare` after install and 107,327,423 for the first `prepare` after an upgrade.
+   The first decrypt after an upgrade costs 160,497,327. A later `prepare` costs 28,360,829 to
+   28,389,415 instructions, and a later decrypt costs 81,529,206 to 81,529,802. The decrypt counts
+   are an AEAD failure that does not start the guest.
+   If the ciphertext does not decrypt (including one sealed for a different principal), read
+   `performance_counter(0)`, credit back the unused part of the reservation via
    `credit_unused`, and return `DecryptionFailed`; the caller pays the base fee plus the
    instructions used, not the full reservation. Otherwise pass the `Zeroizing` plaintext buffer to
    the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
