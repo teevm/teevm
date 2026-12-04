@@ -12,8 +12,26 @@ it.
 
 | Key | vetKD context | vetKD input | vetKey → 32 bytes |
 | --- | --- | --- | --- |
-| Canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
-| Signing seed per module and scheme | `teevm:signing-key` | `v0/<VK hex>/<scheme>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
+| `DK₀`, for the canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
+| `SS₀`, for the signing seed per module and scheme | `teevm:signing-key` | `v0/<VK hex>/<scheme>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
+
+teeVM then combines each value with the operator's 32-byte hedge secret S:
+
+- `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)` is the canister decryption key
+  (`RawDecryptionKey::hedge`).
+- `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)` is the signing seed
+  (`signing::hedge_seed`).
+
+Both halves are 32 bytes, so the concatenation is unambiguous. Each step reuses its vetKey's domain
+string as the BLAKE3 context, so the hedge adds no labels. The input keys, the at-rest key, and the
+guest seed derive from `DK'` as before, and every key pair comes from `SS'`.
+
+The combiner treats BLAKE3's `derive_key` under a fixed context as a dual PRF of its two halves. A
+dual PRF is a PRF when keyed by either half ([Bellare and Lysyanskaya, ePrint 2015/1198](https://eprint.iacr.org/2015/1198)).
+The dual-PRF KEM combiner in [Bindel et al., PQCrypto 2019, ePrint 2018/903](https://eprint.iacr.org/2018/903)
+uses the same assumption. Under it, `DK'` and `SS'` are pseudorandom if either the vetKey half or S
+is secret and uniform. That is heuristic. BLAKE3's compression function is not indifferentiable
+([BLAKE3 specification](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.tex)).
 
 `<scheme>` is the `SignatureScheme` variant name in lowercase, with `-` for `_`:
 
@@ -27,7 +45,7 @@ it.
 The path is bound into the key and into its sealed secret, so renaming a variant changes that
 scheme's keys for every module.
 
-Each 32-byte signing seed becomes a key pair:
+Each 32-byte signing seed `SS'` becomes a key pair:
 
 - **ECDSA and Schnorr (BIP-340):** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
   or at least the group order (probability about 2⁻¹²⁸), it is rehashed as
@@ -50,13 +68,18 @@ keys.
 ### When keys are fetched
 
 `init` cannot make inter-canister calls, so `init` and `post_upgrade` schedule a zero-delay timer
-that fetches the decryption key. A call that arrives before the timer runs starts the fetch
-itself. A call that arrives while a fetch is in flight gets `NotReady` and should retry. A failed
-fetch resets the state, so the next call retries it. The key lives in a `thread_local` and is
+that fetches `DK₀`. While S is unset, they also schedule a timer that draws the provisioning key
+(see [Provisioning S](#provisioning-s)). Once S is set, timers never draw a provisioning key.
+`deploy`, `prepare`, `public_keys`, and `run` read the hedge record first. With S unset, they
+return `NotReady` before any charge and start no fetch. With
+S set, a call that arrives before the timer runs starts the fetch itself. A call that arrives while
+a fetch is in flight gets `NotReady` and should retry. A failed fetch resets the state, so the next
+call retries it. A `DK₀` fetched before S arrives waits on the heap. Once both are held, teeVM
+computes `DK'` and drops `DK₀`. `DK'` lives in a `thread_local` and is
 zeroized on drop. It stays on the heap for the life of the process, including while the guest
 runs. It derives every HPKE input key and encrypts the stored signing secrets. Signing keys are
-not derived from it. Each comes from its own vetKD result, and this key only seals it for stable
-memory. A leak of this key, with no code execution, exposes the private inputs of any (VK, nonce)
+not derived from it. Each comes from its own vetKD result and S, and this key only seals it for
+stable memory. A leak of this key, with no code execution, exposes the private inputs of any (VK, nonce)
 whose ciphertext the attacker has seen, and the signing secrets of any module whose sealed blob
 is also readable. The running module's blob is on the heap during the run. Code execution inside
 the canister can read stable memory, request any vetKD derivation for this canister, and call the
@@ -75,11 +98,113 @@ upgrade with empty slots. `post_upgrade` schedules a timer that reads one module
 derives any missing keys, records that module's VK in stable memory, and then schedules the next
 module. A stored key is left unchanged. If a fetch fails, the next attempt waits, doubling from
 one second up to 64 seconds. Until the pass finishes, `run` and `public_keys` return `NotReady`
-for a requested scheme whose slot is empty.
+for a requested scheme whose slot is empty. On a canister whose S is still unset, `provision`
+starts the pass.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
 It rejects a different name, which would make every stored signing key impossible to decrypt.
+
+### Provisioning S
+
+S reaches the canister once, sealed with HPKE to a key pair that exists only on the canister's
+heap. teeVM does not read S from environment variables, because status viewers and subnet admins
+can read them and they are visible in transit.
+
+**Provisioning key.** While S is unset, `init` and `post_upgrade` schedule a timer that draws 32
+bytes from `raw_rand` and uses them as an MLKEM1024-P384 private-key seed
+(`PrivateKey::from_bytes`, then `Kem::sk_to_pk`). A `provisioning_key` call that arrives before
+the timer runs draws the key itself, and a call during the draw gets `NotReady`. The key pair
+lives on the heap only, is never written to stable memory, and the key pair that opened S is
+dropped when `provision` succeeds. After S is set, a later controller call to `provisioning_key`
+may draw a new heap-only key pair (at most one at a time, never from a timer) so a re-provision
+can be checked: `provision` opens it, compares against the stored S in constant time, and returns
+`Ok` with the stored check value on a match or `InvalidArgument` otherwise. A new key cannot open
+earlier `provision` ciphertexts, because the HPKE `info` binds the provisioning key's hash. An
+upgrade also drops any heap key pair, so a blob sealed to a pre-upgrade key fails to open with
+`DecryptionFailed`. Prefer `hedge_status` to re-sending S, since each re-send is another recorded
+ingress of S.
+
+**Methods.** `provisioning_key`, `provision`, and `hedge_status` are update calls. They are not
+charged. Every caller that is not a controller, the anonymous principal included, gets
+`Unauthorized`. An update reply is certified. The agent reads it from `/request_status/<id>` in the
+state tree that the subnet signs, and it checks that signature. A query is answered by one replica
+and is not certified. Call `provisioning_key` as an update, never with `--query`, and check the
+certificate before sealing S. Substituting a provisioning key then takes a forged subnet
+certificate at provisioning time.
+
+`hedge_status` returns `Ok` with a `HedgeStatus`, whose `state` is one of these:
+
+- `WaitingForProvisioningKey` until the key pair is drawn.
+- `AwaitingSecret` once `provisioning_key` can return it.
+- `Ready` once S is set. Only then is `check_value` present.
+
+**Wire format.** HPKE (RFC 9180) base mode with MLKEM1024-P384, HKDF-SHA256, and ChaCha20-Poly1305,
+the same suite as private input. The sealed blob is 1713 bytes, `1665 + 32 + 16`: the 1665-byte
+encapsulated key, then S, then the 16-byte tag. The `info` is:
+
+```text
+"teevm/v0/hedge-provision" || u32be(len(canister_id)) || canister_id || SHA-256(provisioning_pk)
+```
+
+`canister_id` is the canister's `Principal::as_slice()`, and `provisioning_pk` is the 1665-byte key
+from `provisioning_key`. The associated data is empty. A blob sealed for another canister or to
+another provisioning key does not open. `hedge::seal_provision` is the Rust sealing side.
+
+**Check value.** `BLAKE3-KDF("teevm/v0/hedge-check", S)`. `provision` returns it, and so does
+`hedge_status` once S is set. The operator computes it offline from the backup of S and compares.
+It is a KDF output of a uniform 256-bit S under its own context, so it reveals nothing usable about
+S or any key. Only controllers can read it. The public keys from `prepare` and `deploy` also
+reproduce after a reinstall with the same S, which is a second check.
+
+**Rejections.** `provision` checks the caller first. A blob that is not 1713 bytes (including one
+sealing a plaintext other than 32 bytes) is `InvalidArgument`. A 1713-byte blob that arrives before
+the key pair is drawn is `NotReady`. A blob that does not open, including an off-curve P-384 point,
+is `DecryptionFailed`. Every rejection leaves S unset.
+
+**Write-once.** S is set once per install. After S is set, a later controller call to
+`provisioning_key` may draw a new heap-only key pair (at most one at a time, never from a timer)
+so a re-provision can be checked: `provision` opens it, compares the decrypted candidate against
+the stored S in constant time (`subtle::ConstantTimeEq`), zeroizes the candidate in both cases,
+and returns `Ok` with the stored check value on a match (equal to `hedge_status`, dropping the
+key pair that opened S) or `InvalidArgument("hedge secret already set")` with no check value
+otherwise (never computing a check value from the candidate). A new key cannot open earlier
+`provision` ciphertexts, because the HPKE `info` binds the provisioning key's hash. Prefer
+`hedge_status` to re-sending S, since each re-send is another recorded ingress of S. There is no
+rotate method. A new S means new keys and new Bitcoin addresses, so rotating S requires a
+reinstall and a new `provision`. Provisioning the same S after a reinstall reproduces the same
+keys.
+
+### Installing and upgrading
+
+The hedged build is deployed by a fresh install (or reinstall), followed by `provision`, then
+redeploying modules. Upgrading a pre-hedge canister in place is unsupported. An upgrade of a
+canister that already holds S keeps S and continues normally; its backfill may still fill empty
+slots and reseal keys under `DK'` when the public key is unchanged (`insert_or_reseal_signing_key`
+never replaces a stored key pair with a different public key).
+
+### Operator steps
+
+The operator owns S. S and vetKD together are the root of every key.
+
+1. Generate S offline with `scripts/hedge-provision gen <path>`. It writes S to a new file with
+   mode 0600 and prints the check value. Keep at least two offline backups. Without S, a reinstall
+   cannot reproduce the keys.
+2. After install, read the provisioning key with a certified `provisioning_key` update call from a
+   controller.
+3. Seal S with `scripts/hedge-provision seal --canister <principal> --pk <key> --secret <path>`.
+   With `--candid`, it prints the sealed blob as the Candid argument of `provision`. Send that
+   blob to `provision`.
+4. Confirm the check value from `provision` and from `hedge_status` with
+   `scripts/hedge-provision verify --secret <path> --check <hex>`, which prints `ok` on a match.
+
+The helper reads S only from a file and never prints it.
+
+Provision once, soon after install, preferably through a boundary node that uses hybrid post-quantum
+TLS. Prefer `hedge_status` to re-sending S, since each re-send is another recorded ingress of S.
+Never put S in `icp.yaml`, environment variables, CI, or logs. Deploy the hedged build by
+reinstalling, then provisioning S, then redeploying modules. `scripts/deploy.sh` refuses
+`--mode reinstall`, so that reinstall is a separate, deliberate step.
 
 ## Encryption
 
@@ -116,10 +241,10 @@ library's own intermediates are not.
 The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
 deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
 nonce reuse. Binding to the path stops a stored key from being moved to another module or
-scheme. Earlier canisters derived the at-rest key with HKDF-SHA256. After an upgrade from one,
-the upgrade timer re-derives every stored key that no longer unseals from vetKD and reseals it,
-which costs one vetKD call per stored key. The key pair stays the same, and a slot never takes a
-different public key. Until then, `run` returns `NotReady` for that key.
+scheme. On a canister that holds S, the upgrade timer re-derives every
+stored key that no longer unseals from vetKD and reseals it, which costs one vetKD call per stored
+key. The key pair stays the same, and a slot never takes a different public key. Until then,
+`run` returns `NotReady` for that key.
 
 ## Deterministic signing
 
@@ -320,10 +445,10 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, decryption key not ready | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
-| `prepare` | anonymous caller, bad lengths, decryption key not ready | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, module not deployed, key not ready, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
+| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
+| `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
+| `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling | the public keys in the requested order |
+| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
@@ -553,13 +678,20 @@ transfer succeeded.
 
 ## Storage
 
-The `ic-stable-structures` memory manager holds two structures:
+The `ic-stable-structures` memory manager holds four structures:
 
-- **Memory 0** is a `StableBTreeMap<[u8; 32], DeployedModule>`.
-- **Memory 1** is a `Cell<Config>`: the vetKD key name. A config an earlier canister wrote may also
-  hold prices; decoding ignores them.
+- **Memory 0** (`MODULES`) is a `StableBTreeMap<[u8; 32], DeployedModule>`.
+- **Memory 1** (`CONFIG`) is a `Cell<Config>`: the vetKD key name. A config an earlier canister
+  wrote may also hold prices; decoding ignores them.
+- **Memory 2** (`BACKFILL`) is a `Cell<BackfillCursor>` that holds the last module VK the upgrade
+  backfill examined, or none.
+- **Memory 3** (`HEDGE`) is a `Cell<StoredHedgeRecord>`, bounded at 33 bytes. One tag byte says
+  which record it is: `0` for unset, or `1` followed by the 32 bytes of S. It changes at most once
+  per install. Controllers can read S, and so can anyone allowed to read the canister's snapshots,
+  because snapshots include stable memory. The hedge does not protect against controllers, who can
+  also upgrade the code.
 
-Values are CBOR (ciborium with serde) in externally tagged form:
+Memories 0 to 2 hold CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
 <bytes>}, …}}}`. Binary fields are CBOR byte strings. Missing key slots decode as empty, so adding
 slots stays compatible. Deploying an existing VK keeps the stored entry and its keys.
@@ -618,6 +750,14 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   microcent, HPKE and at-rest encryption, and golden values
   for key derivation and signatures. `precomputed-tables` and the `critical_section` shim are
   Wasm-only, so native unit tests take the no-table path and only PocketIC covers the table path.
+  Hedge unit tests pin `DK'`, `SS'`, the check value, the
+  provisioning key, its `info`, and a sealed 1713-byte blob. They also pin the `prepare` key, the
+  at-rest blob, the guest seed, the public keys, and the signatures derived under the hedge. They
+  check that a wrong length, a flipped bit, another provisioning key, another canister id, a
+  31-byte secret, and an off-curve P-384 point are rejected. They check that keys are ready only
+  with both `DK₀` and S, that `provision` is write-once and accepts the same S sealed fresh to a
+  new provisioning key while rejecting any other secret, and that the hedge record encodes in at
+  most 33 bytes with S redacted from `Debug`.
 - **End-to-end tests** run the real canister and its ledger on PocketIC with the `test_key_1` vetKD
   key, wired through environment variables as `icp deploy` wires them. Nothing is mocked. Billing
   tests cover refusing anonymous callers and callers without an account, grants only by a ledger
@@ -650,8 +790,16 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   per-module keys, guest clocks that read 0 while IC time moves, and upgrades that keep modules,
   keys, and encryption keys.
   A guest that never returns is rejected at the instruction limit, and the reservation stays
-  charged. An upgrade from the previous canister fills a module that stored no signing keys, and one that stored
-  only some, without replacing the keys it already had.
+  charged. The tests provision S through `provisioning_key` and `provision` after install. Dedicated
+  hedge tests check that `deploy`, `prepare`, `public_keys`, and `run` return `NotReady` uncharged
+  while `DK₀` or S is missing, that only a controller can call the three hedge methods, that bad
+  sealed secrets are rejected leaving S unset, that S is write-once (accepting the same S sealed
+  fresh to a lazily issued provisioning key before and after an upgrade, and rejecting a different
+  S), that reinstalling with the
+  same S reproduces every key while a different S changes them, that the provisioning key lives
+  only on the heap and is dropped when `provision` succeeds, that blobs sealed to pre-upgrade keys
+  fail with `DecryptionFailed`, and that upgrades keep S. An upgrade from the previous canister
+  that stored no signing keys serves no key before S and fills its modules once S is set.
 - **Ledger tests** cover a charge that stops at zero and refuses to go below,
   overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and

@@ -39,16 +39,23 @@ use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError,
-        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResult, RunRequest,
-        RunResponse, RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
+        MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
+        SignatureScheme,
     },
-    envelope, module_hash, signing,
+    envelope, hedge, module_hash, signing,
 };
 use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
+
+/// The operator's hedge secret S that [`TeeVm::install`] provisions.
+const TEST_HEDGE_SECRET: [u8; 32] = [0x11; 32];
+/// `BLAKE3-KDF("teevm/v0/hedge-check", TEST_HEDGE_SECRET)`, pinned in the hedge spec.
+const TEST_HEDGE_CHECK: &str = "9d5eafac1c55ca76d5e2bdf178d9d57be3e678c18dce73367b4a0cb326ee6d4e";
+const OTHER_HEDGE_SECRET: [u8; 32] = [0x22; 32];
 
 /// A WASI command that copies stdin to stdout.
 const CAT: &str = r#"(module
@@ -197,6 +204,34 @@ fn uncovered() -> Error {
     Error::BillingFailed("the balance would be below zero".to_string())
 }
 
+fn hedge_already_set() -> Error {
+    Error::InvalidArgument("hedge secret already set".to_string())
+}
+
+fn awaiting_secret() -> HedgeStatus {
+    HedgeStatus {
+        state: HedgeState::AwaitingSecret,
+        check_value: None,
+    }
+}
+
+fn test_secret_ready() -> HedgeStatus {
+    HedgeStatus {
+        state: HedgeState::Ready,
+        check_value: Some(ByteBuf::from(hex::decode(TEST_HEDGE_CHECK).unwrap())),
+    }
+}
+
+fn seal_hedge_secret(provisioning_key: &[u8], canister: Principal, secret: &[u8]) -> Vec<u8> {
+    hedge::seal_provision(
+        provisioning_key,
+        canister.as_slice(),
+        secret,
+        &mut ChaCha20Rng::from_seed([0x33; 32]),
+    )
+    .unwrap()
+}
+
 fn assert_instruction_limit(reject: &RejectResponse) {
     assert_eq!(
         reject.error_code,
@@ -217,16 +252,30 @@ struct TeeVm {
 
 impl TeeVm {
     fn install() -> Self {
-        Self::install_wasm(canister_wasm())
+        Self::install_with(canister_wasm(), ledger_wasm())
+    }
+
+    /// Installs, provisions [`TEST_HEDGE_SECRET`], and waits until teeVM is ready.
+    fn install_with(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
+        let teevm = Self::install_with_unprovisioned(wasm, ledger_module);
+        teevm.provision_and_wait(&TEST_HEDGE_SECRET);
+        teevm
+    }
+
+    fn install_unprovisioned() -> Self {
+        Self::install_with_unprovisioned(canister_wasm(), ledger_wasm())
+    }
+
+    /// A build without the hedge, such as `4b260aa`, is ready once its decryption key arrives.
+    fn install_wasm_legacy(wasm: Vec<u8>) -> Self {
+        let teevm = Self::install_with_unprovisioned(wasm, ledger_wasm());
+        teevm.wait_until_ready();
+        teevm
     }
 
     /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
-    /// grants [`TeeVm::user`] $1,000.
-    fn install_wasm(wasm: Vec<u8>) -> Self {
-        Self::install_with(wasm, ledger_wasm())
-    }
-
-    fn install_with(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
+    /// grants [`TeeVm::user`] $1,000. Sets no S and runs no round after the install.
+    fn install_with_unprovisioned(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
@@ -247,11 +296,10 @@ impl TeeVm {
         teevm
             .pic
             .install_canister(ledger, ledger_module, encode_args(()).unwrap(), Some(controller));
+        teevm.grant(teevm.user, 1_000 * DOLLAR).unwrap();
         teevm
             .pic
             .install_canister(id, wasm, encode_one(init_args()).unwrap(), Some(controller));
-        teevm.grant(teevm.user, 1_000 * DOLLAR).unwrap();
-        teevm.wait_until_ready();
         teevm
     }
 
@@ -303,7 +351,8 @@ impl TeeVm {
             .0
     }
 
-    /// The decryption key is fetched by a timer after install and upgrade.
+    /// Waits for the decryption key, which a timer fetches after install and upgrade. teeVM is
+    /// ready once it holds that key and S.
     fn wait_until_ready(&self) {
         for _ in 0..100 {
             match self.prepare(&[0; 32], &[0; 32]) {
@@ -317,10 +366,146 @@ impl TeeVm {
     }
 
     fn upgrade(&self, args: Vec<u8>) -> Result<(), RejectResponse> {
-        self.pic
-            .upgrade_canister(self.id, canister_wasm(), args, Some(self.controller))?;
+        self.upgrade_to(canister_wasm(), args)?;
         self.wait_until_ready();
         Ok(())
+    }
+
+    /// Upgrades without waiting until ready.
+    fn upgrade_to(&self, wasm: Vec<u8>, args: Vec<u8>) -> Result<(), RejectResponse> {
+        self.pic.upgrade_canister(self.id, wasm, args, Some(self.controller))
+    }
+
+    /// Wipes stable memory, S included, and installs again. Runs no round after the install.
+    fn reinstall(&self, wasm: Vec<u8>, args: Vec<u8>) {
+        self.pic
+            .reinstall_canister(self.id, wasm, args, Some(self.controller))
+            .unwrap();
+    }
+
+    fn provisioning_key(&self) -> ProvisioningKeyResult {
+        self.provisioning_key_as(self.controller)
+    }
+
+    fn provisioning_key_as(&self, sender: Principal) -> ProvisioningKeyResult {
+        update_candid_as::<_, (ProvisioningKeyResult,)>(&self.pic, self.id, sender, "provisioning_key", ())
+            .unwrap()
+            .0
+    }
+
+    fn provision(&self, sealed: &[u8]) -> ProvisionResult {
+        self.provision_as(self.controller, sealed)
+    }
+
+    fn provision_as(&self, sender: Principal, sealed: &[u8]) -> ProvisionResult {
+        update_candid_as::<_, (ProvisionResult,)>(&self.pic, self.id, sender, "provision", (bytes(sealed),))
+            .unwrap()
+            .0
+    }
+
+    fn hedge_status(&self) -> HedgeStatusResult {
+        self.hedge_status_as(self.controller)
+    }
+
+    fn hedge_status_as(&self, sender: Principal) -> HedgeStatusResult {
+        update_candid_as::<_, (HedgeStatusResult,)>(&self.pic, self.id, sender, "hedge_status", ())
+            .unwrap()
+            .0
+    }
+
+    /// The provisioning public key, once a timer after install or upgrade has drawn it.
+    fn wait_for_provisioning_key(&self) -> Vec<u8> {
+        for _ in 0..100 {
+            match self.provisioning_key() {
+                Ok(key) => return key.into_vec(),
+                Err(Error::NotReady) => self.pic.tick(),
+                Err(error) => panic!("provisioning_key failed: {error:?}"),
+            }
+        }
+        panic!("the provisioning key was never drawn");
+    }
+
+    fn seal_secret(&self, provisioning_key: &[u8], secret: &[u8]) -> Vec<u8> {
+        seal_hedge_secret(provisioning_key, self.id, secret)
+    }
+
+    fn provision_secret(&self, secret: &[u8; 32]) -> HedgeStatus {
+        let provisioning_key = self.wait_for_provisioning_key();
+        self.provision(&self.seal_secret(&provisioning_key, secret))
+            .expect("provision")
+    }
+
+    fn provision_and_wait(&self, secret: &[u8; 32]) -> HedgeStatus {
+        let status = self.provision_secret(secret);
+        self.wait_until_ready();
+        status
+    }
+
+    /// Submits `calls` as `sender` and runs one round. Panics on a call that has not finished, as a
+    /// call that awaits a vetKey from the key subnet has not.
+    fn in_one_round<const N: usize>(&self, sender: Principal, calls: [(&str, Vec<u8>); N]) -> [Vec<u8>; N] {
+        let submitted =
+            calls.map(|(method, arg)| (method, self.pic.submit_call(self.id, sender, method, arg).unwrap()));
+        self.pic.tick();
+        submitted.map(|(method, id)| {
+            self.pic
+                .ingress_status(id)
+                .unwrap_or_else(|| panic!("{method} did not finish in one round"))
+                .unwrap()
+        })
+    }
+
+    /// `deploy`, `prepare`, `run`, and `public_keys` for `vk` all fail with `error`, uncharged.
+    /// They run in one round, so no key arrives between them.
+    fn assert_refused_before_charge(&self, vk: &[u8; 32], error: &Error) {
+        let nonce = [0x5a; 32];
+        let deploy = DeployRequest {
+            wasm_module: bytes(&sha256_guest()),
+        };
+        let prepare = PrepareRequest {
+            vk: bytes(vk),
+            nonce: bytes(&nonce),
+        };
+        let run = RunRequest {
+            vk: bytes(vk),
+            nonce: bytes(&nonce),
+            encrypted_input: bytes(&[0; 64]),
+            schemes: SignatureScheme::ALL.to_vec(),
+        };
+        let public_keys = PublicKeyRequest {
+            vk: bytes(vk),
+            schemes: SignatureScheme::ALL.to_vec(),
+        };
+        let balance = self.credits(self.user);
+        let [deploy, prepare, run, public_keys] = self.in_one_round(
+            self.user,
+            [
+                ("deploy", encode_one(deploy).unwrap()),
+                ("prepare", encode_one(prepare).unwrap()),
+                ("run", encode_one(run).unwrap()),
+                ("public_keys", encode_one(public_keys).unwrap()),
+            ],
+        );
+        assert_eq!(
+            decode_one::<DeployResult>(&deploy).unwrap(),
+            Err(error.clone()),
+            "deploy"
+        );
+        assert_eq!(
+            decode_one::<PrepareResult>(&prepare).unwrap(),
+            Err(PrepareError {
+                error: error.clone(),
+                encryption_key: None,
+            }),
+            "prepare"
+        );
+        assert_eq!(decode_one::<RunResult>(&run).unwrap(), Err(error.clone()), "run");
+        assert_eq!(
+            decode_one::<PublicKeyResult>(&public_keys).unwrap(),
+            Err(error.clone()),
+            "public_keys"
+        );
+        assert_eq!(self.credits(self.user), balance, "a refused call is not charged");
     }
 
     fn wait_for_signing_keys(&self, vk: &[u8; 32]) {
@@ -1025,14 +1210,21 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
     let nonce = [9; 32];
-    let schemes = [SignatureScheme::Ed25519, SignatureScheme::Falcon_1024];
-    let before = schemes.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap());
+    let before = SignatureScheme::ALL.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap());
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
 
-    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
-    teevm.upgrade(encode_one(None::<InitArgs>).unwrap()).unwrap();
+    for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
+        teevm.upgrade_to(canister_wasm(), args).unwrap();
+        assert_eq!(
+            teevm.hedge_status(),
+            Ok(test_secret_ready()),
+            "S survives the upgrade, so the operator provisions nothing"
+        );
+        teevm.wait_until_ready();
+    }
 
     assert_eq!(teevm.prepare(&vk, &nonce).unwrap(), encryption_key);
+    assert_eq!(teevm.deploy(&sha256_guest()), Ok(deployed.clone()));
     for scheme in SignatureScheme::ALL {
         assert_eq!(
             teevm.public_key(&vk, scheme).unwrap().as_slice(),
@@ -1040,7 +1232,7 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
             "{scheme:?} key changed"
         );
     }
-    for (scheme, before) in schemes.into_iter().zip(before) {
+    for (scheme, before) in SignatureScheme::ALL.into_iter().zip(before) {
         let after = teevm.prove(&vk, &nonce, SECRET, scheme).unwrap();
         assert_eq!(after.signatures, before.signatures, "{scheme:?}");
         assert_signed(scheme, scheme_key(&deployed, scheme), &after);
@@ -1054,22 +1246,32 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
 
 #[test]
 fn upgrade_fills_signing_keys_when_none_were_stored() {
-    let teevm = TeeVm::install_wasm(legacy_canister_wasm());
+    let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
     let sha256 = legacy_deploy(&teevm, &sha256_guest());
     let cat = legacy_deploy(&teevm, &wat::parse_str(CAT).unwrap());
 
-    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    assert_eq!(
+        teevm.public_keys(&sha256, &SignatureScheme::ALL),
+        Err(Error::NotReady),
+        "no key is served before S is set"
+    );
+    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
     teevm.wait_for_signing_keys(&sha256);
     teevm.wait_for_signing_keys(&cat);
 
     let payload32 = [0x42u8; 32];
+    let mut filled = Vec::new();
     for (vk, input) in [(sha256, SECRET), (cat, payload32.as_slice())] {
-        for scheme in SignatureScheme::ALL {
-            let public_key = teevm.public_key(&vk, scheme).unwrap();
+        let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+        for (scheme, public_key) in SignatureScheme::ALL.into_iter().zip(&public_keys) {
             assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
             let response = teevm.prove(&vk, &[21; 32], input, scheme).unwrap();
-            assert_signed(scheme, &public_key, &response);
+            assert_signed(scheme, public_key, &response);
         }
+        filled.push(public_keys);
     }
     assert_eq!(
         teevm
@@ -1079,11 +1281,20 @@ fn upgrade_fills_signing_keys_when_none_were_stored() {
             .as_slice(),
         Sha256::digest(SECRET).as_slice()
     );
+
+    // The filled keys depend on S: a fresh install with the same S deploys the same keys.
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    teevm.provision_and_wait(&TEST_HEDGE_SECRET);
+    for (wasm, filled) in [sha256_guest(), wat::parse_str(CAT).unwrap()].iter().zip(filled) {
+        let deployed = teevm.deploy(wasm).unwrap();
+        let deployed: Vec<ByteBuf> = deployed.public_keys.into_iter().map(|key| key.public_key).collect();
+        assert_eq!(deployed, filled);
+    }
 }
 
 #[test]
 fn upgrade_fills_only_the_missing_signing_keys() {
-    let teevm = TeeVm::install_wasm(legacy_canister_wasm());
+    let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
     let vk = legacy_deploy(&teevm, &sha256_guest());
     let nonce = [22; 32];
     let kept = SignatureScheme::Ed25519;
@@ -1095,15 +1306,21 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         &before.signature
     ));
 
-    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
     teevm.wait_for_signing_keys(&vk);
 
+    // The already-stored slot keeps its public key; backfill never replaces a different key pair.
     assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
-    let after = teevm.prove(&vk, &nonce, SECRET, kept).unwrap();
-    assert_eq!(after.committed, before.committed);
-    assert_eq!(after.signatures, vec![before.signature.clone()]);
-    assert_signed(kept, &before.public_key, &after);
+    assert!(matches!(
+        teevm.prove(&vk, &nonce, SECRET, kept),
+        Err(Error::KeyDerivationFailed(_))
+    ));
 
+    // Only the empty slots were filled, with hedged signing keys that sign and verify.
+    let mut filled_keys = Vec::new();
     for scheme in SignatureScheme::ALL {
         if scheme == kept {
             continue;
@@ -1112,8 +1329,386 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
         assert_ne!(public_key, before.public_key);
         let response = teevm.prove(&vk, &[23; 32], SECRET, scheme).unwrap();
+        assert_eq!(response.committed, before.committed);
         assert_signed(scheme, &public_key, &response);
+        filled_keys.push((scheme, public_key));
     }
+
+    // A module deployed after S is set keeps all four hedged keys across a subsequent upgrade.
+    let hedged_module = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
+    let hedged_vk = vk_of(&hedged_module);
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    teevm.wait_until_ready();
+    teevm.wait_for_signing_keys(&vk);
+    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
+    for (scheme, public_key) in &filled_keys {
+        assert_eq!(teevm.public_key(&vk, *scheme).unwrap(), *public_key, "{scheme:?}");
+    }
+    for scheme in SignatureScheme::ALL {
+        assert_eq!(
+            teevm.public_key(&hedged_vk, scheme).unwrap().as_slice(),
+            scheme_key(&hedged_module, scheme),
+            "{scheme:?}"
+        );
+    }
+}
+
+#[test]
+fn nothing_is_served_or_charged_while_dk0_is_missing() {
+    let teevm = TeeVm::install_unprovisioned();
+    let guest = sha256_guest();
+    let vk = module_hash(&guest);
+    // S arrives a few rounds before DK₀, so these refusals see S without DK₀.
+    let provisioning_key = teevm.wait_for_provisioning_key();
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
+        Ok(test_secret_ready())
+    );
+    teevm.assert_refused_before_charge(&vk, &Error::NotReady);
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+
+    teevm.wait_until_ready();
+    let balance = teevm.credits(teevm.user).unwrap();
+    let deployed = teevm.deploy(&guest).unwrap();
+    let response = teevm.prove(&vk, &[0x71; 32], SECRET, SignatureScheme::Ed25519).unwrap();
+    assert_signed(
+        SignatureScheme::Ed25519,
+        scheme_key(&deployed, SignatureScheme::Ed25519),
+        &response,
+    );
+    let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+    assert!(teevm.credits(teevm.user).unwrap() < balance, "served calls are charged");
+
+    // An upgrade keeps S and drops DK₀ until a timer fetches it again.
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    teevm.assert_refused_before_charge(&vk, &Error::NotReady);
+    teevm.wait_until_ready();
+    assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(public_keys));
+}
+
+#[test]
+fn nothing_is_served_or_charged_until_s_is_set() {
+    let teevm = TeeVm::install_unprovisioned();
+    let vk = module_hash(&sha256_guest());
+    let provisioning_key = teevm.wait_for_provisioning_key();
+    // vetKD answers within a few rounds of the provisioning key.
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    teevm.assert_refused_before_charge(&vk, &Error::NotReady);
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
+        Ok(test_secret_ready())
+    );
+    let prepare = PrepareRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&[0x72; 32]),
+    };
+    let [prepared] = teevm.in_one_round(teevm.user, [("prepare", encode_one(prepare).unwrap())]);
+    assert!(
+        matches!(
+            decode_one::<PrepareResult>(&prepared).unwrap(),
+            Err(PrepareError {
+                error: Error::ModuleNotFound,
+                encryption_key: Some(_),
+            })
+        ),
+        "DK₀ was already held, so S alone made teeVM ready"
+    );
+}
+
+#[test]
+fn only_a_controller_can_read_or_provision_the_hedge() {
+    let teevm = TeeVm::install_unprovisioned();
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(HedgeStatus {
+            state: HedgeState::WaitingForProvisioningKey,
+            check_value: None,
+        })
+    );
+    let provisioning_key = teevm.wait_for_provisioning_key();
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+    let sealed = teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET);
+
+    let assert_refused = |when: &str| {
+        for sender in [teevm.user, principal(0x51), Principal::anonymous()] {
+            assert!(
+                matches!(teevm.provisioning_key_as(sender), Err(Error::Unauthorized(_))),
+                "provisioning_key as {sender} {when}"
+            );
+            assert!(
+                matches!(teevm.provision_as(sender, &sealed), Err(Error::Unauthorized(_))),
+                "provision as {sender} {when}"
+            );
+            assert!(
+                matches!(teevm.hedge_status_as(sender), Err(Error::Unauthorized(_))),
+                "hedge_status as {sender} {when}"
+            );
+        }
+    };
+    assert_refused("before S is set");
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(awaiting_secret()),
+        "a refused provision sets nothing"
+    );
+
+    assert_eq!(teevm.provision(&sealed), Ok(test_secret_ready()));
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+    assert_refused("after S is set");
+}
+
+#[test]
+fn a_bad_sealed_secret_is_rejected_and_s_stays_unset() {
+    let teevm = TeeVm::install_unprovisioned();
+    let provisioning_key = teevm.wait_for_provisioning_key();
+    let sealed = teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET);
+    assert_eq!(sealed.len(), 1713);
+
+    let mut long = sealed.clone();
+    long.push(0);
+    let wrong_lengths = [
+        Vec::new(),
+        sealed[..1712].to_vec(),
+        long,
+        teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET[..31]),
+    ];
+    for bad in &wrong_lengths {
+        assert!(
+            matches!(teevm.provision(bad), Err(Error::InvalidArgument(_))),
+            "{} bytes",
+            bad.len()
+        );
+    }
+
+    // The 1665-byte encapsulated key is a 1568-byte ML-KEM ciphertext, then a 97-byte P-384
+    // point. The 32-byte sealed S and its 16-byte tag follow.
+    let flipped = |offset: usize| {
+        let mut tampered = sealed.clone();
+        tampered[offset] ^= 1;
+        tampered
+    };
+    let mut off_curve = sealed.clone();
+    let mut point = [0u8; 97];
+    point[0] = 0x04;
+    point[48] = 1;
+    point[96] = 1;
+    off_curve[1568..1665].copy_from_slice(&point);
+    let other_key = hedge::EphemeralProvisioningKey::from_seed(&[0x22; 32]);
+    let undecryptable = [
+        ("ML-KEM ciphertext start", flipped(0)),
+        ("ML-KEM ciphertext end", flipped(1567)),
+        ("P-384 point prefix", flipped(1568)),
+        ("P-384 point Y", flipped(1664)),
+        ("sealed S", flipped(1665)),
+        ("tag", flipped(1712)),
+        ("off-curve P-384 point", off_curve),
+        (
+            "another provisioning key",
+            teevm.seal_secret(other_key.public_key(), &TEST_HEDGE_SECRET),
+        ),
+        (
+            "another canister",
+            seal_hedge_secret(&provisioning_key, teevm.ledger, &TEST_HEDGE_SECRET),
+        ),
+    ];
+    for (case, bad) in &undecryptable {
+        assert_eq!(bad.len(), 1713, "{case}");
+        assert_eq!(teevm.provision(bad), Err(Error::DecryptionFailed), "{case}");
+    }
+
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+    teevm.assert_refused_before_charge(&module_hash(&sha256_guest()), &Error::NotReady);
+
+    assert_eq!(teevm.provision(&sealed), Ok(test_secret_ready()));
+    teevm.wait_until_ready();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let response = teevm.prove(&vk, &[0x73; 32], SECRET, SignatureScheme::Ed25519).unwrap();
+    assert_signed(
+        SignatureScheme::Ed25519,
+        &teevm.public_key(&vk, SignatureScheme::Ed25519).unwrap(),
+        &response,
+    );
+}
+
+#[test]
+fn s_is_write_once() {
+    let teevm = TeeVm::install_unprovisioned();
+    let initial_key = teevm.wait_for_provisioning_key();
+    let initial_sealed = teevm.seal_secret(&initial_key, &TEST_HEDGE_SECRET);
+    assert_eq!(teevm.provision(&initial_sealed), Ok(test_secret_ready()));
+    teevm.wait_until_ready();
+    let deployed = teevm.deploy(&sha256_guest()).unwrap();
+    let vk = vk_of(&deployed);
+    let nonce = [0x74; 32];
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
+
+    // The initial ephemeral key was dropped on provision, and no timer draws another while S is set.
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(teevm.provision(&initial_sealed), Err(Error::NotReady));
+
+    // Before upgrade: a controller call draws a new heap-only key; same S succeeds and drops it,
+    // while a different S returns InvalidArgument and leaves keys and check value unchanged.
+    let retry_key = teevm.wait_for_provisioning_key();
+    assert_eq!(retry_key.len(), 1665);
+    assert_ne!(retry_key, initial_key);
+    assert_eq!(teevm.provision(&initial_sealed), Err(Error::DecryptionFailed));
+    let in_session = teevm.provision(&teevm.seal_secret(&retry_key, &TEST_HEDGE_SECRET));
+    assert_eq!(
+        in_session,
+        Ok(test_secret_ready()),
+        "the same S sealed fresh to a new provisioning key returns Ok"
+    );
+    assert_eq!(
+        in_session.unwrap().check_value,
+        teevm.hedge_status().unwrap().check_value
+    );
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&retry_key, &OTHER_HEDGE_SECRET)),
+        Err(Error::NotReady),
+        "the key pair that opened S is dropped when provision succeeds"
+    );
+    let mismatch_key = teevm.wait_for_provisioning_key();
+    assert_ne!(mismatch_key, retry_key);
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&mismatch_key, &OTHER_HEDGE_SECRET)),
+        Err(hedge_already_set())
+    );
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+
+    // After upgrade: S survives, no timer draws a provisioning key, pre-upgrade blobs fail with
+    // DecryptionFailed against a newly drawn key, and same-S / different-S behave identically.
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    teevm.wait_until_ready();
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&mismatch_key, &TEST_HEDGE_SECRET)),
+        Err(Error::NotReady),
+        "no ephemeral key is drawn on upgrade while S is set"
+    );
+    let post_upgrade_key = teevm.wait_for_provisioning_key();
+    assert_eq!(post_upgrade_key.len(), 1665);
+    assert_ne!(post_upgrade_key, mismatch_key);
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&mismatch_key, &TEST_HEDGE_SECRET)),
+        Err(Error::DecryptionFailed)
+    );
+    let after_upgrade = teevm.provision(&teevm.seal_secret(&post_upgrade_key, &TEST_HEDGE_SECRET));
+    assert_eq!(
+        after_upgrade,
+        Ok(test_secret_ready()),
+        "the same S sealed fresh after an upgrade returns Ok with the check value"
+    );
+    assert_eq!(
+        after_upgrade.unwrap().check_value,
+        teevm.hedge_status().unwrap().check_value
+    );
+    let post_upgrade_mismatch_key = teevm.wait_for_provisioning_key();
+    assert_ne!(post_upgrade_mismatch_key, post_upgrade_key);
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&post_upgrade_mismatch_key, &OTHER_HEDGE_SECRET)),
+        Err(hedge_already_set())
+    );
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+
+    assert_eq!(teevm.prepare(&vk, &nonce), Ok(encryption_key));
+    assert_eq!(teevm.deploy(&sha256_guest()), Ok(deployed.clone()));
+    for scheme in SignatureScheme::ALL {
+        let response = teevm.prove(&vk, &nonce, SECRET, scheme).unwrap();
+        assert_signed(scheme, scheme_key(&deployed, scheme), &response);
+    }
+}
+
+#[test]
+fn a_reinstall_with_the_same_s_reproduces_every_key() {
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let nonce = [0x75; 32];
+    let keys = |teevm: &TeeVm| {
+        let deployed = teevm.deploy(&guest).unwrap();
+        let vk = vk_of(&deployed);
+        let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
+        let signatures =
+            SignatureScheme::ALL.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap().signatures);
+        (deployed, encryption_key, signatures)
+    };
+    let first = keys(&teevm);
+
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    assert_eq!(keys(&teevm), first);
+
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    let other = teevm.provision_and_wait(&OTHER_HEDGE_SECRET);
+    assert_eq!(other.state, HedgeState::Ready);
+    assert_ne!(other.check_value, test_secret_ready().check_value);
+    let (deployed, encryption_key, _) = keys(&teevm);
+    assert_ne!(encryption_key, first.1);
+    for scheme in SignatureScheme::ALL {
+        assert_ne!(
+            scheme_key(&deployed, scheme),
+            scheme_key(&first.0, scheme),
+            "{scheme:?}"
+        );
+    }
+}
+
+#[test]
+fn the_provisioning_key_is_on_the_heap_until_s_is_set() {
+    let teevm = TeeVm::install_unprovisioned();
+    let before_upgrade = teevm.wait_for_provisioning_key();
+    assert_eq!(before_upgrade.len(), 1665);
+    assert_eq!(teevm.provisioning_key(), Ok(ByteBuf::from(before_upgrade.clone())));
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    let after_upgrade = teevm.wait_for_provisioning_key();
+    assert_eq!(after_upgrade.len(), 1665);
+    assert_ne!(
+        after_upgrade, before_upgrade,
+        "the upgrade lost the key pair, so stable memory did not hold it"
+    );
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&before_upgrade, &TEST_HEDGE_SECRET)),
+        Err(Error::DecryptionFailed)
+    );
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+
+    let sealed = teevm.seal_secret(&after_upgrade, &TEST_HEDGE_SECRET);
+    assert_eq!(teevm.provision(&sealed), Ok(test_secret_ready()));
+    assert_eq!(
+        teevm.provision(&sealed),
+        Err(Error::NotReady),
+        "the initial key pair is dropped once S is set"
+    );
+    let after_provision = teevm.wait_for_provisioning_key();
+    assert_eq!(after_provision.len(), 1665);
+    assert_ne!(
+        after_provision, after_upgrade,
+        "a later provisioning_key call draws a fresh ephemeral key on the heap"
+    );
+    assert_eq!(teevm.provision(&sealed), Err(Error::DecryptionFailed));
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&after_provision, &TEST_HEDGE_SECRET)),
+        Ok(test_secret_ready())
+    );
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
 }
 
 #[test]

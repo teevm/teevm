@@ -206,6 +206,13 @@ a Keccak-256 / EIP-712 digest), except 32 zero bytes; if the digest comes with t
 is forgeable from the public key.
 None of these is a mathematical proof of execution.
 
+Every key also depends on S, a 32-byte hedge secret that the operator generates offline and
+provisions once after install. A discrete-log break on BLS12-381, the curve behind vetKeys, does
+not reveal the keys without S. Until S is provisioned, `deploy`, `prepare`, `public_keys`, and
+`run` return `NotReady` and charge nothing. You still trust the controllers and the TEEs. ECDSA,
+BIP-340, and Ed25519 signatures stay elliptic-curve. Falcon-1024 is post-quantum.
+[DESIGN.md](DESIGN.md) lists what the hedge covers and the residual risk it accepts.
+
 ## Quick start
 
 You need Rust (the pinned toolchain in `rust-toolchain.toml` installs itself) and the
@@ -236,6 +243,17 @@ created. A canister that already exists stays on its subnet. The script keeps th
 `production` environment fixed, refuses another subnet, engine, or environment, and refuses
 `--mode reinstall`. `icp.yaml` has no subnet field, and `icp deploy` without `--subnet` selects an
 application subnet on its own. Local `icp deploy` targets the local network.
+
+After install, locally or on mainnet, the operator provisions S once. Generate it offline with
+`scripts/hedge-provision gen` and keep offline backups. Read the provisioning key with a certified
+`provisioning_key` update call from a controller, seal S with `scripts/hedge-provision seal`, and
+send the result to `provision`. Confirm the check value from `provision` and `hedge_status` with
+`scripts/hedge-provision verify`. Prefer `hedge_status` to re-sending S, since each re-send is
+another recorded ingress of S. Never put S in `icp.yaml`, environment variables, or CI. Rotating
+S requires a reinstall. Deploying the hedged build over an existing canister from a pre-hedge build
+is unsupported; reinstall, provision S, and redeploy modules. `./scripts/deploy.sh` refuses
+`--mode reinstall`, so that reinstall is a separate step. The steps are in
+[IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "Operator steps".
 
 The ledger's Ethereum RPC URL may contain an API key. `payment_config` returns that URL only to a
 controller. Anonymous callers and everyone else get `Unauthorized`. Outcall errors name the host.

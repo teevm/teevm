@@ -129,6 +129,28 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HedgeState {
+    /// The provisioning key is still being drawn; retry shortly.
+    WaitingForProvisioningKey,
+    /// `provisioning_key` returns the key to seal S to.
+    AwaitingSecret,
+    /// S is set. Rotating it requires a reinstall.
+    Ready,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HedgeStatus {
+    pub state: HedgeState,
+    /// `BLAKE3-KDF("teevm/v0/hedge-check", S)`, set when `state` is `Ready`.
+    pub check_value: Option<ByteBuf>,
+}
+
+/// The 1665-byte MLKEM1024-P384 public key to seal S to.
+pub type ProvisioningKeyResult = Result<ByteBuf, Error>;
+pub type ProvisionResult = Result<HedgeStatus, Error>;
+pub type HedgeStatusResult = Result<HedgeStatus, Error>;
+
 /// Instructions one update-message execution may run on an application subnet.
 ///
 /// `performance_counter(0)` counts from the start of the current message execution and a new
@@ -199,19 +221,20 @@ pub enum Error {
     InvalidArgument(String),
     InvalidModule(String),
     ModuleNotFound,
-    /// A key this call needs is still being fetched; retry shortly.
+    /// A key this call needs is still being fetched, or the operator has not provisioned the hedge
+    /// secret yet; retry shortly.
     NotReady,
     KeyDerivationFailed(String),
     /// The private input did not decrypt for this caller, VK, and nonce. `run` charges the
     /// reservation first and credits back the unused part, so the caller pays the base fee plus
-    /// the instructions used.
+    /// the instructions used. `provision` returns it when the sealed hedge secret does not open.
     DecryptionFailed,
     GuestFailed(String),
     OutputTooLarge,
     /// The guest's stdout does not meet a requested scheme's requirement (e.g. ECDSA requires
     /// exactly 32 bytes).
     InvalidOutput(String),
-    /// Paid methods refuse the anonymous principal.
+    /// Paid methods refuse the anonymous principal. The hedge methods refuse every non-controller.
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,

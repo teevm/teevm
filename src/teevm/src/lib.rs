@@ -5,6 +5,7 @@ pub mod api;
 mod billing;
 pub mod envelope;
 mod guest;
+pub mod hedge;
 mod secrets;
 pub mod signing;
 mod store;
@@ -40,19 +41,22 @@ mod p384_critical_section {
 
 use candid::Principal;
 use ic_cdk::{init, post_upgrade, query, update};
+use ic_cdk_management_canister::raw_rand;
 use serde_bytes::ByteBuf;
-#[cfg(test)]
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError,
-        PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKey, PublicKeyRequest, PublicKeyResult,
-        RunRequest, RunResponse, RunResult, SignatureScheme,
+        DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
+        MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
+        RunResult, SignatureScheme,
     },
     guest::GuestInput,
-    secrets::DecryptionKey,
-    store::{Config, DeployedModule, ModuleV0, SealedSigningKey, SigningKeys, Vk},
+    hedge::{EphemeralProvisioningKey, OpenProvisionError},
+    secrets::{DecryptionKey, RawDecryptionKey},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedSigningKey, SigningKeys, Vk},
 };
 
 /// The module VK: BLAKE3 of the Wasm bytes.
@@ -63,11 +67,21 @@ pub fn module_hash(wasm: &[u8]) -> Vk {
 enum DecryptionKeyState {
     Missing,
     Fetching,
+    /// `DK₀`, held until S is set.
+    Raw(RawDecryptionKey),
     Ready(Rc<DecryptionKey>),
+}
+
+enum ProvisioningKeyState {
+    Missing,
+    Generating,
+    Ready(Box<EphemeralProvisioningKey>),
 }
 
 thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
+    /// Heap only: the key pair is never written to stable memory.
+    static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
     /// Set while an upgrade is still filling signing-key slots an older canister left empty or
     /// sealed under an earlier at-rest key.
     static SIGNING_KEYS_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -100,36 +114,106 @@ impl Drop for FetchGuard {
     }
 }
 
-async fn decryption_key() -> Result<Rc<DecryptionKey>, Error> {
-    let ready = DECRYPTION_KEY.with_borrow_mut(|state| match state {
-        DecryptionKeyState::Ready(key) => Some(Ok(key.clone())),
-        DecryptionKeyState::Fetching => Some(Err(Error::NotReady)),
-        DecryptionKeyState::Missing => {
-            *state = DecryptionKeyState::Fetching;
-            None
-        }
-    });
-    if let Some(ready) = ready {
-        return ready;
-    }
+/// Resets an interrupted provisioning-key draw so a later call can retry.
+struct GenerateGuard;
 
+impl Drop for GenerateGuard {
+    fn drop(&mut self) {
+        PROVISIONING_KEY.with_borrow_mut(|state| {
+            if matches!(state, ProvisioningKeyState::Generating) {
+                *state = ProvisioningKeyState::Missing;
+            }
+        });
+    }
+}
+
+fn hedge_already_set_error() -> Error {
+    Error::InvalidArgument("hedge secret already set".to_string())
+}
+
+/// What a call that derives, serves, or opens keys needs: `DK'` and S.
+struct ReadyKeys {
+    decryption_key: Rc<DecryptionKey>,
+    hedge_secret: Zeroizing<[u8; 32]>,
+}
+
+/// `DK'` and S. Returns `NotReady` before any charge until both `DK₀` and S are held.
+async fn ready_keys() -> Result<ReadyKeys, Error> {
+    let hedge_secret = match &store::hedge_record() {
+        HedgeRecord::Provisioned(secret) => Zeroizing::new(*secret),
+        HedgeRecord::Unset => return Err(Error::NotReady),
+    };
+    if claim_decryption_key_fetch() {
+        fetch_decryption_key().await?;
+    }
+    let decryption_key = hedge_decryption_key(&hedge_secret).ok_or(Error::NotReady)?;
+    Ok(ReadyKeys {
+        decryption_key,
+        hedge_secret,
+    })
+}
+
+/// `DK'` once `DK₀` is fetched. The first call mixes in S and drops `DK₀`.
+fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
+    DECRYPTION_KEY.with_borrow_mut(|state| match state {
+        DecryptionKeyState::Ready(key) => Some(key.clone()),
+        DecryptionKeyState::Raw(raw) => {
+            let key = Rc::new(raw.hedge(secret));
+            *state = DecryptionKeyState::Ready(key.clone());
+            Some(key)
+        }
+        DecryptionKeyState::Missing | DecryptionKeyState::Fetching => None,
+    })
+}
+
+/// Marks `DK₀` as fetching unless it is held or a fetch is already running.
+fn claim_decryption_key_fetch() -> bool {
+    DECRYPTION_KEY.with_borrow_mut(|state| {
+        let missing = matches!(state, DecryptionKeyState::Missing);
+        if missing {
+            *state = DecryptionKeyState::Fetching;
+        }
+        missing
+    })
+}
+
+/// Fetches `DK₀` after [`claim_decryption_key_fetch`].
+async fn fetch_decryption_key() -> Result<(), Error> {
     let _guard = FetchGuard;
     let key_name = store::config().vetkd_key_name;
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::DECRYPTION_KEY_CONTEXT, vetkd::DECRYPTION_KEY_INPUT)
         .await
         .map_err(Error::KeyDerivationFailed)?;
-    let key = Rc::new(DecryptionKey::from_vetkey(&vetkey));
-    DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Ready(key.clone()));
-    Ok(key)
+    let raw = RawDecryptionKey::from_vetkey(&vetkey);
+    let next = match &store::hedge_record() {
+        HedgeRecord::Provisioned(secret) => DecryptionKeyState::Ready(Rc::new(raw.hedge(secret))),
+        HedgeRecord::Unset => DecryptionKeyState::Raw(raw),
+    };
+    DECRYPTION_KEY.with_borrow_mut(|state| *state = next);
+    Ok(())
 }
 
-/// Fetches the decryption key right after install or upgrade; calls before it lands retry it.
+/// Fetches `DK₀` right after install or upgrade; calls before it lands retry it.
 fn schedule_decryption_key_fetch() {
     ic_cdk_timers::set_timer(Duration::ZERO, async {
-        match decryption_key().await {
-            // `NotReady`: a call that arrived first is already fetching it.
+        if claim_decryption_key_fetch()
+            && let Err(error) = fetch_decryption_key().await
+        {
+            ic_cdk::println!("teevm: fetching the decryption key failed: {error:?}");
+        }
+    });
+}
+
+/// Draws the provisioning key pair right after install, or after an upgrade while S is unset.
+fn schedule_provisioning_key_fetch() {
+    ic_cdk_timers::set_timer(Duration::ZERO, async {
+        if !matches!(store::hedge_record(), HedgeRecord::Unset) {
+            return;
+        }
+        match provisioning_public_key().await {
+            // `NotReady`: a call that arrived first is already drawing it.
             Ok(_) | Err(Error::NotReady) => {}
-            Err(error) => ic_cdk::println!("teevm: fetching the decryption key failed: {error:?}"),
+            Err(error) => ic_cdk::println!("teevm: drawing the provisioning key failed: {error:?}"),
         }
     });
 }
@@ -143,6 +227,7 @@ fn init(args: InitArgs) {
         vetkd_key_name: args.vetkd_key_name,
     });
     schedule_decryption_key_fetch();
+    schedule_provisioning_key_fetch();
 }
 
 #[post_upgrade]
@@ -157,12 +242,155 @@ fn post_upgrade(args: Option<InitArgs>) {
         ));
     }
     schedule_decryption_key_fetch();
-    // vetKD cannot be called from here. The timer fills slots an older canister left empty and
-    // reseals keys the current at-rest key cannot open. It starts at the first module, because a
-    // pass the previous build left unfinished checked keys by that build's rules.
+    restart_signing_key_backfill();
+    match store::hedge_record() {
+        HedgeRecord::Unset => {
+            // `provision` starts the backfill once S is set.
+            schedule_provisioning_key_fetch();
+        }
+        HedgeRecord::Provisioned(_) => {
+            schedule_signing_key_backfill(Duration::ZERO);
+        }
+    }
+}
+
+/// vetKD cannot be called from `post_upgrade`. The backfill timer fills slots an older canister
+/// left empty and reseals keys the current at-rest key cannot open. It starts at the first module,
+/// because a pass the previous build left unfinished checked keys by that build's rules.
+fn restart_signing_key_backfill() {
     store::set_backfill_cursor(None);
     SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
-    schedule_signing_key_backfill(Duration::ZERO);
+}
+
+/// The hedge methods are the operator's: controllers only, never the anonymous principal.
+fn require_controller(action: &str) -> Result<(), Error> {
+    let caller = ic_cdk::api::msg_caller();
+    if caller == Principal::anonymous() || !ic_cdk::api::is_controller(&caller) {
+        return Err(Error::Unauthorized(format!("only a controller can {action}")));
+    }
+    Ok(())
+}
+
+/// The key to seal S to. Controller-only and uncharged. The client verifies the certificate on
+/// this update's reply before it seals S.
+#[update]
+async fn provisioning_key() -> ProvisioningKeyResult {
+    require_controller("read the provisioning key")?;
+    provisioning_public_key().await.map(ByteBuf::from)
+}
+
+async fn provisioning_public_key() -> Result<Vec<u8>, Error> {
+    let held = PROVISIONING_KEY.with_borrow_mut(|state| match state {
+        ProvisioningKeyState::Ready(key) => Some(Ok(key.public_key().to_vec())),
+        ProvisioningKeyState::Generating => Some(Err(Error::NotReady)),
+        ProvisioningKeyState::Missing => {
+            *state = ProvisioningKeyState::Generating;
+            None
+        }
+    });
+    match held {
+        Some(held) => held,
+        None => generate_provisioning_key().await,
+    }
+}
+
+/// Draws the provisioning key pair from `raw_rand` after its state was set to `Generating`.
+async fn generate_provisioning_key() -> Result<Vec<u8>, Error> {
+    let _guard = GenerateGuard;
+    let seed = Zeroizing::new(
+        raw_rand()
+            .await
+            .map_err(|error| Error::KeyDerivationFailed(format!("raw_rand: {error}")))?,
+    );
+    let seed: &[u8; 32] = seed
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::KeyDerivationFailed(format!("raw_rand returned {} bytes", seed.len())))?;
+    let key = Box::new(EphemeralProvisioningKey::from_seed(seed));
+    let public_key = key.public_key().to_vec();
+    PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(key));
+    Ok(public_key)
+}
+
+/// Sets S from `sealed`, S sealed to the provisioning key for this canister. Controller-only and
+/// uncharged. S is write-once: provisioning the same S again returns `Ok` with the check value,
+/// and a different S is refused.
+#[update]
+fn provision(sealed: ByteBuf) -> ProvisionResult {
+    require_controller("provision the hedge secret")?;
+    accept_hedge_secret(ic_cdk::api::canister_self().as_slice(), &sealed)
+}
+
+fn accept_hedge_secret(canister_id: &[u8], sealed: &[u8]) -> ProvisionResult {
+    if sealed.len() != hedge::PROVISION_CIPHERTEXT_LEN {
+        return Err(wrong_sealed_length(sealed.len()));
+    }
+    let secret = PROVISIONING_KEY.with_borrow(|state| match state {
+        ProvisioningKeyState::Ready(key) => key.open(canister_id, sealed).map_err(|error| match error {
+            OpenProvisionError::WrongLength { got } => wrong_sealed_length(got),
+            OpenProvisionError::DecryptionFailed => Error::DecryptionFailed,
+        }),
+        ProvisioningKeyState::Missing | ProvisioningKeyState::Generating => Err(Error::NotReady),
+    })?;
+
+    match &store::hedge_record() {
+        HedgeRecord::Provisioned(stored) => {
+            if bool::from(secret.ct_eq(stored)) {
+                PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Missing);
+                Ok(ready_hedge_status(stored))
+            } else {
+                Err(hedge_already_set_error())
+            }
+        }
+        HedgeRecord::Unset => {
+            store::set_hedge_secret(*secret);
+            PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Missing);
+            hedge_decryption_key(&secret);
+            if signing_keys_pending() {
+                BACKFILL_FAILURES.with(|failures| failures.set(0));
+                schedule_signing_key_backfill(Duration::ZERO);
+            }
+            Ok(ready_hedge_status(&secret))
+        }
+    }
+}
+
+fn wrong_sealed_length(got: usize) -> Error {
+    Error::InvalidArgument(format!(
+        "the sealed hedge secret must be {} bytes, got {got}",
+        hedge::PROVISION_CIPHERTEXT_LEN
+    ))
+}
+
+fn ready_hedge_status(secret: &[u8; 32]) -> HedgeStatus {
+    HedgeStatus {
+        state: HedgeState::Ready,
+        check_value: Some(ByteBuf::from(hedge::check_value(secret).to_vec())),
+    }
+}
+
+/// Controller-only and uncharged.
+#[update]
+fn hedge_status() -> HedgeStatusResult {
+    require_controller("read the hedge status")?;
+    current_hedge_status()
+}
+
+fn current_hedge_status() -> HedgeStatusResult {
+    match &store::hedge_record() {
+        HedgeRecord::Provisioned(secret) => Ok(ready_hedge_status(secret)),
+        HedgeRecord::Unset => {
+            let drawn = PROVISIONING_KEY.with_borrow(|state| matches!(state, ProvisioningKeyState::Ready(_)));
+            Ok(HedgeStatus {
+                state: if drawn {
+                    HedgeState::AwaitingSecret
+                } else {
+                    HedgeState::WaitingForProvisioningKey
+                },
+                check_value: None,
+            })
+        }
+    }
 }
 
 fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
@@ -183,7 +411,7 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     let wasm = request.wasm_module.into_vec();
     // The decryption key is fetched for free. Validation is the work the price pays for, so an
     // invalid module stays charged, and a module that validates is charged this once.
-    let decryption_key = decryption_key().await?;
+    let keys = ready_keys().await?;
     billing::charge(caller, PRICES.deploy(wasm.len())).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
@@ -195,7 +423,7 @@ async fn deploy(request: DeployRequest) -> DeployResult {
         if signing_keys.get(scheme).is_some() {
             continue;
         }
-        signing_keys.insert_if_absent(scheme, derive_sealed_signing_key(&decryption_key, &vk, scheme).await?);
+        signing_keys.insert_if_absent(scheme, derive_sealed_signing_key(&keys, &vk, scheme).await?);
     }
 
     let inserted = store::insert_module_if_absent(
@@ -224,6 +452,8 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     schemes_argument(&request.schemes)?;
+    // Stored keys are served only once S is set.
+    ready_keys().await?;
     let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
     let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
 
@@ -240,7 +470,7 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let caller = billing::caller().map_err(without_key)?;
     let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
-    let key = decryption_key().await.map_err(without_key)?;
+    let key = ready_keys().await.map_err(without_key)?.decryption_key;
 
     billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
@@ -275,7 +505,7 @@ async fn run(request: RunRequest) -> RunResult {
             "signatures do not fit in the response".to_string(),
         ));
     }
-    let key = decryption_key().await?;
+    let key = ready_keys().await?.decryption_key;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
     require_requested_keys(&module.signing_keys, &request.schemes)?;
@@ -610,7 +840,7 @@ fn schedule_signing_key_backfill(delay: Duration) {
 /// Fills empty slots and reseals keys that do not unseal in at most [`BACKFILL_BATCH`] modules,
 /// and records the last one examined. Returns whether another batch remains.
 async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
-    let decryption_key = decryption_key().await?;
+    let keys = ready_keys().await?;
     let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
     if vks.is_empty() {
         store::set_backfill_cursor(None);
@@ -618,17 +848,17 @@ async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
     }
 
     for vk in vks {
-        if let Some(keys) = stored_signing_keys(&vk) {
+        if let Some(stored_keys) = stored_signing_keys(&vk) {
             for scheme in SignatureScheme::ALL {
-                let opens = keys.get(scheme).is_some_and(|stored| {
-                    decryption_key
+                let opens = stored_keys.get(scheme).is_some_and(|stored| {
+                    keys.decryption_key
                         .unseal(&signing::derivation_path(&vk, scheme), &stored.sealed_secret)
                         .is_some()
                 });
                 if opens {
                     continue;
                 }
-                let sealed = derive_sealed_signing_key(&decryption_key, &vk, scheme).await?;
+                let sealed = derive_sealed_signing_key(&keys, &vk, scheme).await?;
                 store::insert_or_reseal_signing_key(&vk, scheme, sealed);
             }
         }
@@ -665,9 +895,9 @@ fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
     })
 }
 
-/// Derives the module's key for `scheme` from its vetKey. The caller stores it.
+/// Derives the module's key for `scheme` from its vetKey and S. The caller stores it.
 async fn derive_sealed_signing_key(
-    key: &DecryptionKey,
+    keys: &ReadyKeys,
     vk: &Vk,
     scheme: SignatureScheme,
 ) -> Result<SealedSigningKey, Error> {
@@ -676,10 +906,10 @@ async fn derive_sealed_signing_key(
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
-    let pair = signing::derive(scheme, &signing::seed_from_vetkey(&vetkey));
+    let pair = signing::derive(scheme, &signing::seed_from_vetkey(&vetkey, &keys.hedge_secret));
     Ok(SealedSigningKey {
         public_key: pair.public_key,
-        sealed_secret: key.seal(&path, &pair.secret_key),
+        sealed_secret: keys.decryption_key.seal(&path, &pair.secret_key),
     })
 }
 
@@ -688,6 +918,8 @@ ic_cdk::export_candid!();
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
@@ -1148,5 +1380,196 @@ mod tests {
         assert_eq!(super::backfill_retry_delay(3), Duration::from_secs(4));
         assert_eq!(super::backfill_retry_delay(7), Duration::from_secs(64));
         assert_eq!(super::backfill_retry_delay(20), Duration::from_secs(64));
+    }
+
+    const S: [u8; 32] = [0x11; 32];
+    const CANISTER_ID: [u8; 10] = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01];
+
+    fn raw_key() -> RawDecryptionKey {
+        RawDecryptionKey::from_bytes([1; 32])
+    }
+
+    /// What a key seals a fixed secret to: equal outputs mean equal keys.
+    fn seal_probe(key: &DecryptionKey) -> Vec<u8> {
+        key.seal("v0/aa/ed25519", b"probe")
+    }
+
+    fn seal_secret(public_key: &[u8], canister_id: &[u8], secret: &[u8], rng_seed: u8) -> Vec<u8> {
+        let mut rng = ChaCha20Rng::from_seed([rng_seed; 32]);
+        hedge::seal_provision(public_key, canister_id, secret, &mut rng).unwrap()
+    }
+
+    fn unset_status(state: HedgeState) -> HedgeStatusResult {
+        Ok(HedgeStatus {
+            state,
+            check_value: None,
+        })
+    }
+
+    #[test]
+    fn keys_are_ready_only_with_both_the_vetkd_key_and_s() {
+        assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "neither");
+
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "DK0 without S");
+
+        store::set_hedge_secret(S);
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Fetching);
+        assert_eq!(
+            ready(ready_keys()).err(),
+            Some(Error::NotReady),
+            "S while DK0 is fetching"
+        );
+
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        let keys = ready(ready_keys()).unwrap();
+        assert_eq!(*keys.hedge_secret, S);
+        assert_eq!(seal_probe(&keys.decryption_key), seal_probe(&raw_key().hedge(&S)));
+        assert_ne!(
+            seal_probe(&keys.decryption_key),
+            seal_probe(&DecryptionKey::from_bytes([1; 32]))
+        );
+        assert!(
+            DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))),
+            "DK0 is dropped once S is mixed in"
+        );
+        assert!(Rc::ptr_eq(
+            &ready(ready_keys()).unwrap().decryption_key,
+            &keys.decryption_key
+        ));
+    }
+
+    #[test]
+    fn provision_sets_s_once_and_hedges_the_fetched_key() {
+        PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Generating);
+        assert_eq!(ready(provisioning_public_key()), Err(Error::NotReady));
+        assert_eq!(
+            current_hedge_status(),
+            unset_status(HedgeState::WaitingForProvisioningKey)
+        );
+        assert_eq!(
+            accept_hedge_secret(&CANISTER_ID, &[0; hedge::PROVISION_CIPHERTEXT_LEN]),
+            Err(Error::NotReady)
+        );
+        assert_eq!(
+            accept_hedge_secret(&CANISTER_ID, &[0; 1712]),
+            Err(Error::InvalidArgument(
+                "the sealed hedge secret must be 1713 bytes, got 1712".to_string()
+            ))
+        );
+
+        let key = Box::new(hedge::EphemeralProvisioningKey::from_seed(&[0x21; 32]));
+        let public_key = key.public_key().to_vec();
+        PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(key));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
+        assert_eq!(ready(provisioning_public_key()), Ok(public_key.clone()));
+
+        let sealed = seal_secret(&public_key, &CANISTER_ID, &S, 0x33);
+        let mut tampered = sealed.clone();
+        tampered[hedge::PROVISION_CIPHERTEXT_LEN - 1] ^= 1;
+        for (bytes, error) in [
+            (tampered, Error::DecryptionFailed),
+            (
+                seal_secret(&public_key, &CANISTER_ID[..9], &S, 0x33),
+                Error::DecryptionFailed,
+            ),
+            (
+                seal_secret(&public_key, &CANISTER_ID, &S[..31], 0x33),
+                wrong_sealed_length(1712),
+            ),
+        ] {
+            assert_eq!(accept_hedge_secret(&CANISTER_ID, &bytes), Err(error));
+            assert_eq!(store::hedge_record(), HedgeRecord::Unset);
+            assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
+        }
+
+        assert_eq!(accept_hedge_secret(&CANISTER_ID, &sealed), Ok(ready_hedge_status(&S)));
+        assert_eq!(store::hedge_record(), HedgeRecord::Provisioned(S));
+        assert!(
+            PROVISIONING_KEY.with_borrow(|state| matches!(state, ProvisioningKeyState::Missing)),
+            "the provisioning key pair is dropped"
+        );
+        let hedged = DECRYPTION_KEY.with_borrow(|state| match state {
+            DecryptionKeyState::Ready(key) => seal_probe(key),
+            _ => panic!("the fetched DK0 is hedged when S lands"),
+        });
+        assert_eq!(hedged, seal_probe(&raw_key().hedge(&S)));
+        assert_eq!(current_hedge_status(), Ok(ready_hedge_status(&S)));
+        assert_eq!(
+            accept_hedge_secret(&CANISTER_ID, &sealed),
+            Err(Error::NotReady),
+            "after S is set, provision waits for a freshly drawn provisioning key"
+        );
+
+        let next_key = Box::new(hedge::EphemeralProvisioningKey::from_seed(&[0x22; 32]));
+        let next_public_key = next_key.public_key().to_vec();
+        assert_ne!(next_public_key, public_key);
+        PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(next_key));
+        assert_eq!(ready(provisioning_public_key()), Ok(next_public_key.clone()));
+        assert_eq!(
+            accept_hedge_secret(&CANISTER_ID, &sealed),
+            Err(Error::DecryptionFailed),
+            "ciphertext sealed to the dropped key does not open"
+        );
+        assert_eq!(
+            accept_hedge_secret(&CANISTER_ID, &seal_secret(&next_public_key, &CANISTER_ID, &S, 0x34)),
+            Ok(ready_hedge_status(&S)),
+            "the same S sealed fresh to a new key returns Ok with the check value"
+        );
+        assert!(
+            PROVISIONING_KEY.with_borrow(|state| matches!(state, ProvisioningKeyState::Missing)),
+            "the key pair that opened S is dropped when provision succeeds"
+        );
+        let mismatch_key = Box::new(hedge::EphemeralProvisioningKey::from_seed(&[0x23; 32]));
+        let mismatch_public_key = mismatch_key.public_key().to_vec();
+        PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(mismatch_key));
+        assert_eq!(
+            accept_hedge_secret(
+                &CANISTER_ID,
+                &seal_secret(&mismatch_public_key, &CANISTER_ID, &[0x12; 32], 0x35)
+            ),
+            Err(hedge_already_set_error())
+        );
+        assert_eq!(store::hedge_record(), HedgeRecord::Provisioned(S));
+    }
+
+    #[test]
+    fn hedge_methods_are_updates_with_typed_results() {
+        let service = __export_service();
+        let method = |name: &str| {
+            service
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("{name} : (")))
+                .unwrap_or_else(|| panic!("{name}: {service}"))
+        };
+        let result = |line: &str| {
+            let name = line
+                .rsplit("-> (")
+                .next()
+                .and_then(|rest| rest.split(')').next())
+                .unwrap_or_else(|| panic!("{line}"));
+            candid_type_body(&service, name)
+        };
+
+        for (name, argument, ok) in [
+            ("provisioning_key", "()", "Ok : blob"),
+            ("provision", "(blob)", "Ok : HedgeStatus"),
+            ("hedge_status", "()", "Ok : HedgeStatus"),
+        ] {
+            let line = method(name);
+            assert!(line.contains(&format!("{name} : {argument} -> (")), "{line}");
+            assert!(!line.contains("query"), "{line}");
+            let body = result(line);
+            assert!(body.contains(ok) && body.contains("Err : Error"), "{body}");
+        }
+
+        let status = candid_type_body(&service, "HedgeStatus");
+        assert!(status.contains("state : HedgeState"), "{status}");
+        assert!(status.contains("check_value : opt blob"), "{status}");
+        let state = candid_type_body(&service, "HedgeState");
+        for label in ["WaitingForProvisioningKey", "AwaitingSecret", "Ready"] {
+            assert!(state.contains(label), "{state}");
+        }
     }
 }

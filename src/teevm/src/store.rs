@@ -1,6 +1,7 @@
-//! Stable memory: the source of truth for deployed modules and sealed signing keys.
+//! Stable memory: the source of truth for deployed modules, sealed signing keys, and the hedge
+//! secret S.
 
-use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
+use std::{borrow::Cow, cell::RefCell, fmt, ops::Bound as RangeBound};
 
 use ic_stable_structures::{
     Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
@@ -8,6 +9,7 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::api::SignatureScheme;
 
@@ -19,6 +21,7 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const BACKFILL_MEMORY: MemoryId = MemoryId::new(2);
+const HEDGE_MEMORY: MemoryId = MemoryId::new(3);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
@@ -126,6 +129,95 @@ cbor_storable!(DeployedModule);
 cbor_storable!(Config);
 cbor_storable!(BackfillCursor);
 
+/// The operator's hedge secret S. It is write-once per install.
+#[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub enum HedgeRecord {
+    #[default]
+    Unset,
+    Provisioned([u8; 32]),
+}
+
+impl fmt::Debug for HedgeRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unset => f.write_str("Unset"),
+            Self::Provisioned(_) => f.write_str("Provisioned([REDACTED])"),
+        }
+    }
+}
+
+const HEDGE_UNSET: u8 = 0;
+const HEDGE_PROVISIONED: u8 = 1;
+
+/// Inline tagged buffer for [`HedgeRecord`] so `Storable::to_bytes` borrows directly with no
+/// heap allocation carrying S.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+struct StoredHedgeRecord {
+    bytes: [u8; 33],
+    len: u8,
+}
+
+impl Default for StoredHedgeRecord {
+    fn default() -> Self {
+        Self::from_record(&HedgeRecord::Unset)
+    }
+}
+
+impl StoredHedgeRecord {
+    fn from_record(record: &HedgeRecord) -> Self {
+        let mut bytes = [0u8; 33];
+        let len = match record {
+            HedgeRecord::Unset => {
+                bytes[0] = HEDGE_UNSET;
+                1
+            }
+            HedgeRecord::Provisioned(secret) => {
+                bytes[0] = HEDGE_PROVISIONED;
+                bytes[1..33].copy_from_slice(secret);
+                33
+            }
+        };
+        Self { bytes, len }
+    }
+
+    fn to_record(&self) -> HedgeRecord {
+        match &self.bytes[..usize::from(self.len)] {
+            [] | [HEDGE_UNSET] => HedgeRecord::Unset,
+            [HEDGE_PROVISIONED, secret @ ..] => {
+                HedgeRecord::Provisioned(secret.try_into().expect("a provisioned hedge record holds 32 bytes"))
+            }
+            _ => panic!("stable memory holds a hedge record this canister encoded"),
+        }
+    }
+}
+
+impl Storable for StoredHedgeRecord {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.bytes[..usize::from(self.len)])
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes[..usize::from(self.len)].to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let slice = bytes.as_ref();
+        match slice {
+            [] | [HEDGE_UNSET] => Self::from_record(&HedgeRecord::Unset),
+            [HEDGE_PROVISIONED, secret @ ..] => {
+                let secret: [u8; 32] = secret.try_into().expect("a provisioned hedge record holds 32 bytes");
+                Self::from_record(&HedgeRecord::Provisioned(secret))
+            }
+            _ => panic!("stable memory holds a hedge record this canister encoded"),
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 33,
+        is_fixed_size: false,
+    };
+}
+
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
@@ -142,6 +234,24 @@ thread_local! {
         MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
         BackfillCursor::default(),
     ));
+
+    static HEDGE: RefCell<Cell<StoredHedgeRecord, Memory>> = RefCell::new(Cell::init(
+        MEMORY_MANAGER.with_borrow(|m| m.get(HEDGE_MEMORY)),
+        StoredHedgeRecord::default(),
+    ));
+}
+
+pub fn hedge_record() -> HedgeRecord {
+    HEDGE.with_borrow(|cell| cell.get().to_record())
+}
+
+pub fn set_hedge_secret(secret: [u8; 32]) {
+    let record = HedgeRecord::Provisioned(secret);
+    let stored = StoredHedgeRecord::from_record(&record);
+    HEDGE.with_borrow_mut(|cell| {
+        let mut old = cell.set(stored);
+        old.zeroize();
+    });
 }
 
 pub fn config() -> Config {
@@ -362,6 +472,51 @@ mod tests {
         assert_eq!(stored(), Some(resealed.clone()));
         insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, sealed(2));
         assert_eq!(stored(), Some(resealed));
+    }
+
+    #[test]
+    fn hedge_record_encoding_roundtrips() {
+        let secret = [0x11; 32];
+        for (record, bytes) in [
+            (HedgeRecord::Unset, vec![0]),
+            (HedgeRecord::Provisioned(secret), [&[1][..], &secret].concat()),
+        ] {
+            let stored = StoredHedgeRecord::from_record(&record);
+            let encoded = stored.to_bytes();
+            assert!(matches!(encoded, Cow::Borrowed(_)), "to_bytes borrows without a Vec");
+            assert_eq!(encoded.as_ref(), bytes.as_slice(), "{record:?}");
+            assert_eq!(stored.clone().into_bytes(), bytes, "{record:?}");
+            assert_eq!(StoredHedgeRecord::from_bytes(Cow::Owned(bytes)).to_record(), record);
+        }
+        assert_eq!(
+            StoredHedgeRecord::from_bytes(Cow::Borrowed(&[])).to_record(),
+            HedgeRecord::Unset
+        );
+        let Bound::Bounded { max_size, .. } = StoredHedgeRecord::BOUND else {
+            panic!("the hedge record is bounded");
+        };
+        assert_eq!(
+            max_size as usize,
+            StoredHedgeRecord::from_record(&HedgeRecord::Provisioned(secret))
+                .to_bytes()
+                .len()
+        );
+    }
+
+    #[test]
+    fn hedge_record_debug_redacts_the_secret() {
+        assert_eq!(
+            format!("{:?}", HedgeRecord::Provisioned([0xab; 32])),
+            "Provisioned([REDACTED])"
+        );
+        assert_eq!(format!("{:?}", HedgeRecord::Unset), "Unset");
+    }
+
+    #[test]
+    fn hedge_record_starts_unset_and_keeps_what_is_written() {
+        assert_eq!(hedge_record(), HedgeRecord::Unset);
+        set_hedge_secret([0x11; 32]);
+        assert_eq!(hedge_record(), HedgeRecord::Provisioned([0x11; 32]));
     }
 
     #[test]

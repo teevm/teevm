@@ -1,4 +1,5 @@
-//! Module-bound signing keys: derived from a 32-byte vetKey seed, one per scheme.
+//! Module-bound signing keys: derived from a 32-byte seed, a vetKey seed hedged with S, one per
+//! scheme.
 
 use std::fmt;
 
@@ -123,10 +124,19 @@ fn wipe_chacha20(rng: &mut ChaCha20Rng) {
     }
 }
 
-/// The 32-byte seed [`derive`] expands into a scheme-specific key pair.
-pub fn seed_from_vetkey(vetkey: &VetKey) -> Zeroizing<[u8; 32]> {
+/// The 32-byte seed [`derive`] expands into a scheme-specific key pair: the vetKey's seed
+/// `SS₀` hedged with S by [`hedge_seed`].
+pub fn seed_from_vetkey(vetkey: &VetKey, hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let bytes = Zeroizing::new(vetkey.derive_symmetric_key(VETKEY_SEED_DOMAIN, 32));
-    Zeroizing::new(bytes.as_slice().try_into().expect("requested 32 bytes"))
+    hedge_seed(bytes.as_slice().try_into().expect("requested 32 bytes"), hedge)
+}
+
+/// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`.
+pub fn hedge_seed(seed: &[u8; 32], hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key(VETKEY_SEED_DOMAIN);
+    hasher.update(seed);
+    hasher.update(hedge);
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
@@ -404,6 +414,46 @@ mod tests {
         assert_eq!(
             deterministic_signing_fingerprints().each_ref().map(String::as_str),
             DETERMINISTIC_SIGNING_FINGERPRINTS
+        );
+    }
+
+    #[test]
+    fn hedged_keys_and_signatures_match_the_pinned_vectors() {
+        const S: [u8; 32] = [0x11; 32];
+        let hedged = hedge_seed(&SEED, &S);
+        assert_eq!(
+            hex::encode(*hedged),
+            "7bac03dfcf6d787f30ebc96045de1b1b29b501d5cf79800152c77a8dfa143246"
+        );
+        assert_ne!(*hedge_seed(&SEED, &[0x12; 32]), *hedged);
+        assert_ne!(*hedge_seed(&[0x43; 32], &S), *hedged);
+
+        let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
+        let pins = SignatureScheme::ALL.map(|scheme| {
+            let pair = derive(scheme, &hedged);
+            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            (
+                hex::encode(Sha256::digest(&pair.public_key)),
+                hex::encode(Sha256::digest(&signature)),
+            )
+        });
+        assert_eq!(
+            pins.each_ref().map(|(public_key, _)| public_key.as_str()),
+            [
+                "c9ae8abfaa181821030fb5e198cef2a0bc2562a43b4d79c37f6452d88493db8e",
+                "4719449befce578d205dd30cc7ffbef14cb0eef1f04cd38ee2dbc1dadb0d6562",
+                "7155641b6ac2f0460eb5b8e1018f30dad5875a85874f7e88d1b9670a884c3d6d",
+                "295e9baf4e8ddec09eef41b8f0b3d75fb5c3f619e0e99b3eeee1ccaaac048b79",
+            ]
+        );
+        assert_eq!(
+            pins.each_ref().map(|(_, signature)| signature.as_str()),
+            [
+                "3a071c0d8ba3df1ee7811f9d67f78a6d9c3cd23fcdce063d0df2192facee3aca",
+                "a0b40229e1bea5cfe8ccc25d73bc965cb7108c183562e579ebcd36155f950ae9",
+                "f207a8f7e6a0b6ea46590e71beddb1a819a10208013fbbd6b6700f0a0063e082",
+                "981a564523a5f71292519c98d3591c510b2b8d84aa97b58585593a3aad8e8d0f",
+            ]
         );
     }
 

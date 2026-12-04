@@ -47,7 +47,9 @@ purchase.
 ```
 
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
-  prices are constants in the build, and the `prices` query returns them.
+  prices are constants in the build, and the `prices` query returns them. Three free update
+  methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
+  Only controllers can call them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
   canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
   balance and debits it together. `run` debits the maximum run price before compiling the module,
@@ -64,28 +66,53 @@ purchase.
 - **Guest runtime.** Wasmi, an interpreter, runs the guest inside the canister with a minimal WASI
   preview 1 host: stdin, stdout, arguments, clocks frozen at time 0, and randomness. There is no
   filesystem, network, or environment, and every replica computes the same result.
-- **Key material.** Every key comes from vetKD, the ICP service that derives secret keys for
-  a canister from a subnet-held master key.
-- **Stable storage.** Deployed modules and their encrypted signing keys. This is the source of
+- **Key material.** Every key combines a vetKey with S. vetKD is the ICP service that derives
+  secret keys for a canister from a subnet-held master key. S is a 32-byte secret that the
+  operator generates offline and provisions once after install.
+- **Stable storage.** Deployed modules, their encrypted signing keys, and S. This is the source of
   truth and survives upgrades.
 
 ## Keys
 
 ```
+S = the operator's 32-byte hedge secret, written once to stable memory
+
 vetKD master key (subnet)
-├─ vetKey("teevm:decryption-key", "v0")  ──▶  canister decryption key   (heap only)
-│     ├─ input key pair for (VK, nonce)       prepare / run
-│     ├─ at-rest key                          encrypts signing keys in stable memory
-│     └─ guest randomness seed for (VK, private input)
-└─ vetKey("teevm:signing-key", "v0/<VK hex>/<scheme>")  ──▶  one signing key per module and scheme
+├─ vetKey("teevm:decryption-key", "v0")  ──▶  DK₀
+│     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
+│           ├─ input key pair for (VK, nonce)       prepare / run
+│           ├─ at-rest key                          encrypts signing keys in stable memory
+│           └─ guest randomness seed for (VK, private input)
+└─ vetKey("teevm:signing-key", "v0/<VK hex>/<scheme>")  ──▶  SS₀
+      └─ SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)  ──▶  one signing key per module and scheme
 ```
 
-- The **canister decryption key** is fetched from vetKD right after install or upgrade and held
-  only in memory. It is never logged or written to stable memory. vetKD returns the same key for
-  the same canister every time, so an upgrade loses nothing. The decryption key is cached on the
+- **S, the hedge secret.** `DK₀` and `SS₀` are the 32-byte values teeVM takes from each vetKey.
+  teeVM combines each with S, so every key depends on both vetKD and S. Nothing below `DK'` and
+  `SS'` changes. The operator chooses S, and it is not drawn from `raw_rand`. While S is unset,
+  `init` and `post_upgrade` schedule a timer to draw an ephemeral provisioning key pair. The key
+  pair lives on the heap only, is never written to stable memory, and the key pair that opened S
+  is dropped when `provision` succeeds. After S is set, a later controller call to
+  `provisioning_key` may draw a new heap-only key pair (at most one at a time, never from a timer)
+  so a re-provision can be checked: `provision` opens it, compares against the stored S in
+  constant time, and returns `Ok` with the stored check value on a match or `InvalidArgument`
+  otherwise. A new key cannot open earlier `provision` ciphertexts, because the HPKE `info` binds
+  the provisioning key's hash. Prefer `hedge_status` to re-sending S, since each re-send is
+  another recorded ingress of S. A reinstall that provisions the same S reproduces the same keys
+  and the same Bitcoin addresses. A different S gives different keys, so rotating S requires a
+  reinstall.
+- **Readiness.** teeVM is ready only when it holds both `DK₀` and S. Until then, `deploy`,
+  `prepare`, `public_keys`, and `run` return `NotReady` before any charge. `public_keys` is gated
+  too, so it never serves a stored key before S is set. Deploy the hedged build by a fresh install
+  (or reinstall), then provision S, then deploy modules; upgrading a pre-hedge canister in place is
+  unsupported. IMPLEMENTATION.md has the details.
+- The **canister decryption key** `DK'` combines `DK₀`, which is fetched from vetKD right after
+  install or upgrade, with S. It is held only in memory. It is never logged or written to stable
+  memory. vetKD returns the same `DK₀` for the same canister every time and S stays in stable
+  memory, so an upgrade loses nothing. The decryption key is cached on the
   heap for the life of the process, including while the guest runs. It derives every HPKE input
   key and encrypts the stored signing secrets. Signing keys are not derived from it. Each comes
-  from its own vetKD result, and this key only seals it for stable memory. So a leak of this key,
+  from its own vetKD result and S, and this key only seals it for stable memory. So a leak of this key,
   with no code execution, exposes: (a) the private inputs of any (VK, nonce) whose ciphertext the
   attacker has seen, past or future; and (b) the signing secrets of any module whose sealed blob
   is also readable. The running module's blob is on the heap during the run. Code execution
@@ -100,7 +127,8 @@ vetKD master key (subnet)
   `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in
   lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `falcon-1024`. vetKD only produces BLS-based key material, so the canister turns each vetKey
-  into a seed and generates the scheme's key pair from it. `deploy` derives every scheme's
+  into a seed `SS₀`, combines it with S into `SS'`, and generates the scheme's key pair from
+  `SS'`. `deploy` derives every scheme's
   key, stores the secret encrypted under the decryption key, and stores the public key in the
   clear. `run` signs with that stored key.
 - **Input keys** are post-quantum hybrid HPKE (`MLKEM1024-P384`) key pairs derived from the
@@ -273,13 +301,15 @@ too.
 
 ## Storage
 
-Stable memory holds two structures:
+Stable memory holds these structures:
 
 - **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
   `V0`: the Wasm bytes plus one slot per signature scheme. A slot holds the public key and the
   encrypted secret key. `deploy` writes every slot once, and a stored slot never changes. An upgrade
   fills slots that an older canister left empty.
 - **Config:** the vetKD key name chosen at install.
+- **Hedge record:** memory 3, written once per install. It is unset or holds S. Only a reinstall
+  clears the record.
 
 Used nonces are not stored. See the note under `run` for why the same caller may replay a
 ciphertext, and why another caller cannot.
@@ -313,11 +343,30 @@ withdraw every deposited token to any address.
 Consensus stops a minority of replicas from changing a run's result. A leaked signing key would
 let anyone sign anything, though, so the signatures' integrity also rests on the TEEs.
 
-Every key still derives from the vetKD master key, which is a threshold BLS12-381 pairing-based
-key. A discrete-log break on BLS12-381 exposes the canister decryption key and every derived input
-key, signing key, and at-rest key, regardless of the KEM used to seal private inputs. Only DFINITY
-can replace the subnet's vetKD master key. A hedge against a vetKD or BLS12-381 break is a future
-item, separate from this change.
+vetKeys come from the subnet's vetKD master key, a threshold BLS12-381 pairing-based key. Only
+DFINITY can replace it. A discrete-log break on BLS12-381 is passive and offline. An attacker
+with that break needs only the public master key to compute every vetKey, and from them `DK₀` and
+every `SS₀`. S is the hedge
+against that break. teeVM mixes S into every key, so the break alone yields no input key, at-rest
+key, guest seed, or signing key. The combining step is BLAKE3-KDF, treated as a dual PRF. Its output
+stays pseudorandom while either half is secret. That argument is heuristic. IMPLEMENTATION.md has
+the details.
+
+S changes no other trust assumption. Controllers can still upgrade the code to leak S or any key,
+and they can read S from stable memory and from snapshots. The TEEs still guard canister memory.
+An attacker who forges a subnet-certified reply at provisioning time can substitute their own
+provisioning key and read S. That is an active attack at one moment. The hedge targets the passive
+break.
+
+One residual risk is accepted. The ephemeral provisioning key comes from `raw_rand`, which a
+threshold BLS VRF seeds. A BLS12-381 break that also yields the random beacon secret can recompute
+that key. An attacker who also recorded the `provision` ingress message then recovers S, and the
+hedge is lost. To narrow that risk, the operator provisions S once, preferably through a boundary node
+that uses hybrid post-quantum TLS.
+
+The hedge protects keys, not the signature schemes. ECDSA, BIP-340, and Ed25519 signatures stay
+elliptic-curve. A discrete-log break on their curves forges them from the public key, whatever S
+is. Falcon-1024 is post-quantum.
 
 ## Limits
 
