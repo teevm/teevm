@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Generates the hedge secret S, seals it to a canister's provisioning key, and checks its backup.
+# Confirm S with `hedge_status` rather than re-sending `provision`. See `scripts/hedge-provision --help`.
+set -euo pipefail
+
+# Runs from the caller's directory, so relative paths in the arguments stay relative to it.
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+# rustup reads rust-toolchain.toml from the working directory, not from --manifest-path.
+if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]]; then
+    RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo_root/rust-toolchain.toml")
+    export RUSTUP_TOOLCHAIN
+fi
+exec cargo run --quiet --locked --manifest-path "$repo_root/Cargo.toml" -p hedge-provision -- "$@"

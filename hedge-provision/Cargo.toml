@@ -1,0 +1,19 @@
+[package]
+name = "hedge-provision"
+version = "0.0.0"
+description = "Generates teeVM's hedge secret S, seals it to a canister's provisioning key, and checks its backup"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+teevm = { path = "../src/teevm" }
+candid = "0.10.41"
+getrandom = "0.4.3"
+hex = "0.4.3"
+rand_chacha = "0.10.0"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+candid_parser = "0.4.2"
+sha2 = "0.11.3"
