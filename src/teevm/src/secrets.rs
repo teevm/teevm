@@ -1,7 +1,8 @@
 //! The canister decryption key and everything derived from it.
 //!
-//! The key comes from vetKD at startup and lives only on the heap; it is never written to stable
-//! memory or logged. Losing it (an upgrade) is harmless: vetKD derives the same key again.
+//! The key combines a vetKD-derived key with the operator's hedge secret S, and lives only on the
+//! heap; it is never written to stable memory or logged. Losing it (an upgrade) is harmless:
+//! vetKD derives the same key again and S is in stable memory.
 
 use aes_gcm_siv::{
     Aes256GcmSiv, Nonce,
@@ -19,15 +20,35 @@ const PREPARE_CONTEXT: &str = "teevm/v0/prepare";
 const AT_REST_CONTEXT: &str = "teevm/v0/at-rest";
 const GUEST_RANDOM_CONTEXT: &str = "teevm/v0/guest-random";
 
+/// `DK₀`, the key vetKD derives. It seals and opens nothing until [`Self::hedge`] mixes in S.
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub struct DecryptionKey([u8; 32]);
+pub struct RawDecryptionKey([u8; 32]);
 
-impl DecryptionKey {
+impl RawDecryptionKey {
     pub fn from_vetkey(vetkey: &VetKey) -> Self {
         let bytes = Zeroizing::new(vetkey.derive_symmetric_key(VETKEY_DOMAIN, 32));
         Self(bytes.as_slice().try_into().expect("requested 32 bytes"))
     }
 
+    #[cfg(test)]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ || S)`.
+    pub fn hedge(&self, secret: &[u8; 32]) -> DecryptionKey {
+        let mut hasher = blake3::Hasher::new_derive_key(VETKEY_DOMAIN);
+        hasher.update(&self.0);
+        hasher.update(secret);
+        DecryptionKey(*hasher.finalize().as_bytes())
+    }
+}
+
+/// `DK'`, the hedged key every input key, at-rest key, and guest seed derives from.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct DecryptionKey([u8; 32]);
+
+impl DecryptionKey {
     #[cfg(test)]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -332,5 +353,42 @@ mod tests {
             assert_ne!(base, other);
         }
         assert_ne!(key(4).guest_random_seed(&[2; 32], b"secret"), base);
+    }
+
+    #[test]
+    fn the_hedged_key_matches_the_pinned_vectors() {
+        const S: [u8; 32] = [0x11; 32];
+        let raw = RawDecryptionKey::from_bytes([1; 32]);
+        let dk = raw.hedge(&S);
+        assert_eq!(
+            hex::encode(dk.0),
+            "e501601f5c59a8525819c1fd13eae096c219304965cd3c2123166b3a263d593f"
+        );
+        assert_ne!(RawDecryptionKey::from_bytes([1; 32]).hedge(&[0x12; 32]).0, dk.0);
+        assert_ne!(RawDecryptionKey::from_bytes([4; 32]).hedge(&S).0, dk.0);
+
+        let (vk, nonce) = ([2; 32], [3; 32]);
+        assert_eq!(
+            hex::encode(dk.derive(PREPARE_CONTEXT, &[&vk, &nonce]).as_slice()),
+            "4a33f55f6cac2373c16ebded1171b77770f04b1029fc69c26b0517c438626ae8"
+        );
+        let encryption_key = dk.input_encryption_key(&vk, &nonce);
+        assert_eq!(encryption_key.len(), HYBRID_KEY_LEN);
+        assert_eq!(
+            hex::encode(&encryption_key[..32]),
+            "a96a79615a68872466d22a9b920aa0a71517c4831dd328064de7b66297645ac6"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&encryption_key)),
+            "795281606d95ac71fbc65da44dfbc6843cac89ec02a8c3b17ec3195139a7c71d"
+        );
+        assert_eq!(
+            hex::encode(dk.seal("v0/aa/ed25519", b"signing secret")),
+            "60e58f7ad6195413a14cbb3b35e22b0e38265a5570f6b3922aed4e5590bc"
+        );
+        assert_eq!(
+            hex::encode(dk.guest_random_seed(&[2; 32], b"secret")),
+            "f8286669220896c9094f8a9d574934d01961c32659d520483de9ba77d96c516a"
+        );
     }
 }

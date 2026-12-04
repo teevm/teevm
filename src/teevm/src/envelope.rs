@@ -17,9 +17,9 @@ use crate::store::Vk;
 pub type Kem = MlKem1024P384;
 pub type PrivateKey = <Kem as hpke::Kem>::PrivateKey;
 pub type PublicKey = <Kem as hpke::Kem>::PublicKey;
-type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
+pub(crate) type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
 
-const ENCAPPED_KEY_LEN: usize = 1665;
+pub(crate) const ENCAPPED_KEY_LEN: usize = 1665;
 const INFO_PREFIX: &[u8] = b"teevm/v0/private-input";
 
 /// `b"teevm/v0/private-input" || vk || nonce || u32be(caller.len()) || caller`.
