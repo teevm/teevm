@@ -157,10 +157,10 @@ It is a KDF output of a uniform 256-bit S under its own context, so it reveals n
 S or any key. Only controllers can read it. The public keys from `prepare` and `deploy` also
 reproduce after a reinstall with the same S, which is a second check.
 
-**Rejections.** `provision` checks the caller first. A blob that is not 1713 bytes is
-`InvalidArgument`. A 1713-byte blob that arrives before the key pair is drawn is `NotReady`. A blob
-that does not open, including an off-curve P-384 point, is `DecryptionFailed`. A plaintext that is
-not 32 bytes is `InvalidArgument`. Every rejection leaves S unset.
+**Rejections.** `provision` checks the caller first. A blob that is not 1713 bytes (including one
+sealing a plaintext other than 32 bytes) is `InvalidArgument`. A 1713-byte blob that arrives before
+the key pair is drawn is `NotReady`. A blob that does not open, including an off-curve P-384 point,
+is `DecryptionFailed`. Every rejection leaves S unset.
 
 **Write-once.** S is set once per install. After S is set, a later controller call to
 `provisioning_key` may draw a new heap-only key pair (at most one at a time, never from a timer)

@@ -90,7 +90,9 @@ impl EphemeralProvisioningKey {
             )
             .map_err(|_| OpenProvisionError::DecryptionFailed)?,
         );
-        debug_assert_eq!(plaintext.len(), SECRET_LEN);
+        if plaintext.len() != SECRET_LEN {
+            return Err(OpenProvisionError::DecryptionFailed);
+        }
         let mut secret = Zeroizing::new([0; SECRET_LEN]);
         secret.copy_from_slice(&plaintext);
         Ok(secret)

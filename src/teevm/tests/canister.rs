@@ -753,6 +753,51 @@ fn legacy_deploy(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
     vk.as_slice().try_into().expect("vk is 32 bytes")
 }
 
+/// `run` on the previous canister takes one scheme in a field still named `algorithm`, and
+/// returns that signature with the public key. The field name is the old Candid label, so an
+/// upgrade test can call that canister.
+#[derive(CandidType, Deserialize, Clone, Debug)]
+struct LegacyRunRequest {
+    vk: ByteBuf,
+    nonce: ByteBuf,
+    encrypted_input: ByteBuf,
+    public_input: Option<String>,
+    algorithm: SignatureScheme,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+struct LegacyRunResponse {
+    committed: ByteBuf,
+    signature: ByteBuf,
+    public_key: ByteBuf,
+}
+
+fn legacy_prove(
+    teevm: &TeeVm,
+    vk: &[u8; 32],
+    nonce: &[u8; 32],
+    private_input: &[u8],
+    scheme: SignatureScheme,
+) -> LegacyRunResponse {
+    let PrepareResponse { encryption_key } = teevm.prepare(vk, nonce).expect("the module is deployed");
+    let request = LegacyRunRequest {
+        vk: bytes(vk),
+        nonce: bytes(nonce),
+        encrypted_input: bytes(&seal_without_caller::<X25519HkdfSha256>(
+            &encryption_key,
+            vk,
+            nonce,
+            private_input,
+        )),
+        public_input: None,
+        algorithm: scheme,
+    };
+    update_candid::<_, (Result<LegacyRunResponse, Error>,)>(&teevm.pic, teevm.id, "run", (request,))
+        .unwrap()
+        .0
+        .expect("legacy run")
+}
+
 #[test]
 fn deploy_returns_the_vk_and_every_public_key() {
     let teevm = TeeVm::install();
@@ -1244,6 +1289,69 @@ fn upgrade_fills_signing_keys_when_none_were_stored() {
         let deployed = teevm.deploy(wasm).unwrap();
         let deployed: Vec<ByteBuf> = deployed.public_keys.into_iter().map(|key| key.public_key).collect();
         assert_eq!(deployed, filled);
+    }
+}
+
+#[test]
+fn upgrade_fills_only_the_missing_signing_keys() {
+    let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
+    let vk = legacy_deploy(&teevm, &sha256_guest());
+    let nonce = [22; 32];
+    let kept = SignatureScheme::Ed25519;
+    let before = legacy_prove(&teevm, &vk, &nonce, SECRET, kept);
+    assert!(signing::verify(
+        kept,
+        &before.public_key,
+        &before.committed,
+        &before.signature
+    ));
+
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    teevm.wait_for_signing_keys(&vk);
+
+    // The already-stored slot keeps its public key; backfill never replaces a different key pair.
+    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
+    assert!(matches!(
+        teevm.prove(&vk, &nonce, SECRET, kept),
+        Err(Error::KeyDerivationFailed(_))
+    ));
+
+    // Only the empty slots were filled, with hedged signing keys that sign and verify.
+    let mut filled_keys = Vec::new();
+    for scheme in SignatureScheme::ALL {
+        if scheme == kept {
+            continue;
+        }
+        let public_key = teevm.public_key(&vk, scheme).unwrap();
+        assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
+        assert_ne!(public_key, before.public_key);
+        let response = teevm.prove(&vk, &[23; 32], SECRET, scheme).unwrap();
+        assert_eq!(response.committed, before.committed);
+        assert_signed(scheme, &public_key, &response);
+        filled_keys.push((scheme, public_key));
+    }
+
+    // A module deployed after S is set keeps all four hedged keys across a subsequent upgrade.
+    let hedged_module = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
+    let hedged_vk = vk_of(&hedged_module);
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    teevm.wait_until_ready();
+    teevm.wait_for_signing_keys(&vk);
+    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
+    for (scheme, public_key) in &filled_keys {
+        assert_eq!(teevm.public_key(&vk, *scheme).unwrap(), *public_key, "{scheme:?}");
+    }
+    for scheme in SignatureScheme::ALL {
+        assert_eq!(
+            teevm.public_key(&hedged_vk, scheme).unwrap().as_slice(),
+            scheme_key(&hedged_module, scheme),
+            "{scheme:?}"
+        );
     }
 }
 
