@@ -200,6 +200,7 @@ pub const PRICES: Prices = Prices {
 
 const _: () = assert!(PRICES.run_instruction_denominator > 0);
 const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == PRICES.run_base + 10 * DOLLAR);
+const _: () = assert!(PRICES.public_keys(MAX_RUN_INSTRUCTIONS) == 10 * DOLLAR);
 
 impl Prices {
     pub const fn deploy(&self, wasm_len: usize) -> u64 {
@@ -207,17 +208,37 @@ impl Prices {
         fit_u64(total)
     }
 
+    /// The instruction term `ceil(instructions * numerator / denominator)`, rounded up so a
+    /// fraction of a microcent is not free. `numerator * instructions` is computed in 128 bits.
+    pub const fn instruction_term(&self, instructions: u64) -> u64 {
+        let term = (self.run_instruction_numerator as u128 * instructions as u128)
+            .div_ceil(self.run_instruction_denominator as u128);
+        fit_u64(term)
+    }
+
     /// The base plus the instruction term, rounded up so a fraction of a microcent is not free.
     /// `numerator * instructions` is computed in 128 bits, then the price is returned as `u64`.
     pub const fn run(&self, instructions: u64) -> u64 {
-        let term = (self.run_instruction_numerator as u128 * instructions as u128)
-            .div_ceil(self.run_instruction_denominator as u128);
-        fit_u64(self.run_base as u128 + term)
+        fit_u64(self.run_base as u128 + self.instruction_term(instructions) as u128)
+    }
+
+    /// The `public_keys` price for `instructions`: the instruction term with a floor of
+    /// `public_key`.
+    pub const fn public_keys(&self, instructions: u64) -> u64 {
+        let term = self.instruction_term(instructions);
+        if term > self.public_key { term } else { self.public_key }
     }
 
     /// `run(instructions)` when that price fits in the ledger's `i64` balance, otherwise `None`.
     pub const fn reservation(&self, instructions: u64) -> Option<u64> {
         let cap = self.run(instructions);
+        if cap > i64::MAX as u64 { None } else { Some(cap) }
+    }
+
+    /// `public_keys(instructions)` when that price fits in the ledger's `i64` balance, otherwise
+    /// `None`.
+    pub const fn public_keys_reservation(&self, instructions: u64) -> Option<u64> {
+        let cap = self.public_keys(instructions);
         if cap > i64::MAX as u64 { None } else { Some(cap) }
     }
 }
@@ -315,6 +336,21 @@ mod tests {
             "$0.000250 per million instructions"
         );
         assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(1_010_000_000));
+        assert_eq!(prices.public_keys(0), cents(1), "public_keys floor applies at zero");
+        assert_eq!(
+            prices.public_keys(40_000_000),
+            cents(1),
+            "40M instructions equals the $0.01 floor"
+        );
+        assert_eq!(
+            prices.public_keys(40_000_001),
+            cents(1) + 1,
+            "above 40M instructions bills the instruction term"
+        );
+        assert_eq!(
+            prices.public_keys_reservation(MAX_RUN_INSTRUCTIONS),
+            Some(1_000_000_000)
+        );
     }
 
     #[test]

@@ -3,9 +3,7 @@
 //! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
 //! everything.
 
-use std::{
-    borrow::Cow, cell::RefCell, collections::BTreeMap, io::Write, ops::Neg, path::PathBuf, rc::Rc, time::Duration,
-};
+use std::{io::Write, ops::Neg, path::PathBuf, time::Duration};
 
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -29,21 +27,15 @@ use hpke::{
     kdf::HkdfSha256,
     kem::{MlKem1024P384, X25519HkdfSha256},
 };
-use ic_stable_structures::{
-    StableBTreeMap, Storable,
-    memory_manager::{MemoryId, MemoryManager},
-    storable::Bound,
-};
 use p384::{
     AffinePoint,
     elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
 };
 use pocket_ic::{
-    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse,
-    common::rest::BlobCompression, query_candid, query_candid_as, update_candid_as,
+    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
+    query_candid_as, update_candid_as,
 };
 use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
-use serde::Serialize;
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
@@ -1311,7 +1303,12 @@ fn public_keys_follow_the_requested_schemes() {
 
     let before = teevm.credits(teevm.user).unwrap();
     let keys = teevm.public_keys(&vk, &schemes).unwrap();
-    assert_eq!(before - teevm.credits(teevm.user).unwrap(), cents(1));
+    let count = recorded_instructions(&teevm, "public_keys");
+    assert_eq!(
+        before - teevm.credits(teevm.user).unwrap(),
+        i128::from(PRICES.public_keys(count)),
+        "count {count}"
+    );
     assert_eq!(keys.len(), schemes.len());
     for (scheme, key) in schemes.iter().zip(&keys) {
         assert_eq!(
@@ -1541,70 +1538,6 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
         vetkd_key_name: "key_1".to_string(),
     };
     assert!(teevm.upgrade(encode_one(other_key).unwrap()).is_err());
-}
-
-#[test]
-fn post_upgrade_traps_on_incompatible_module_record() {
-    #[derive(Serialize)]
-    enum LegacyDeployedModule {
-        V0(LegacyModuleV0),
-    }
-    #[derive(Serialize)]
-    struct LegacyModuleV0 {
-        #[serde(with = "serde_bytes")]
-        wasm: Vec<u8>,
-        signing_keys: BTreeMap<String, Vec<u8>>,
-    }
-    struct RawRecord(Vec<u8>);
-    impl Storable for RawRecord {
-        fn to_bytes(&self) -> Cow<'_, [u8]> {
-            Cow::Borrowed(&self.0)
-        }
-        fn into_bytes(self) -> Vec<u8> {
-            self.0
-        }
-        fn from_bytes(bytes: Cow<[u8]>) -> Self {
-            Self(bytes.into_owned())
-        }
-        const BOUND: Bound = Bound::Unbounded;
-    }
-
-    let teevm = TeeVm::install();
-    let guest = sha256_guest();
-    let vk = deployed_vk(&teevm, &guest);
-
-    let mem = Rc::new(RefCell::new(teevm.pic.get_stable_memory(teevm.id)));
-    {
-        let manager = MemoryManager::init(mem.clone());
-        let mut modules: StableBTreeMap<[u8; 32], RawRecord, _> = StableBTreeMap::init(manager.get(MemoryId::new(0)));
-        let mut legacy_cbor = Vec::new();
-        ciborium::into_writer(
-            &LegacyDeployedModule::V0(LegacyModuleV0 {
-                wasm: guest.clone(),
-                signing_keys: BTreeMap::new(),
-            }),
-            &mut legacy_cbor,
-        )
-        .unwrap();
-        modules.insert(vk, RawRecord(legacy_cbor));
-    }
-    let mutated = Rc::try_unwrap(mem).unwrap().into_inner();
-    teevm
-        .pic
-        .set_stable_memory(teevm.id, mutated, BlobCompression::NoCompression);
-
-    let err = teevm
-        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
-        .expect_err("upgrading over a pre-nonce module record must trap in post_upgrade");
-    assert!(
-        err.reject_message.contains("incompatible stable-memory record"),
-        "{err:?}"
-    );
-    assert!(err.reject_message.contains("reinstall"), "{err:?}");
-
-    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
-    teevm.provision_and_wait(&TEST_HEDGE_SECRET);
-    assert_eq!(deployed_vk(&teevm, &guest), vk);
 }
 
 #[test]
@@ -2170,8 +2103,30 @@ fn each_paid_method_charges_its_price() {
     assert_eq!(charged(), cents(1));
     teevm.public_key_as(alice, &vk, scheme).unwrap();
     assert_eq!(charged(), cents(1));
+    teevm
+        .public_keys_as(
+            alice,
+            &vk,
+            &[
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Ed25519,
+            ],
+        )
+        .unwrap();
+    assert_eq!(charged(), cents(1), "fast schemes stay at the $0.01 floor");
     teevm.public_keys_as(alice, &vk, &SignatureScheme::ALL).unwrap();
-    assert_eq!(charged(), cents(1), "several schemes cost the same $0.01");
+    let all_keys_count = recorded_instructions(&teevm, "public_keys");
+    let all_keys_paid = charged();
+    assert_eq!(
+        all_keys_paid,
+        i128::from(PRICES.public_keys(all_keys_count)),
+        "count {all_keys_count}"
+    );
+    assert!(
+        all_keys_paid > cents(1) && all_keys_paid < public_keys_cap(),
+        "Falcon-1024 derivation exceeds the $0.01 floor ({all_keys_paid})"
+    );
     assert_eq!(
         teevm.public_keys_as(alice, &vk, &[]),
         Err(Error::InvalidArgument("schemes must name at least one".to_string()))
@@ -2685,19 +2640,33 @@ fn a_balance_under_the_reservation_does_not_load_the_module() {
     assert!(teevm.credits(alice).unwrap() > 0);
 }
 
-/// The instruction count `run` priced, from its log line.
-fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
+fn public_keys_reservation() -> u64 {
+    PRICES.public_keys_reservation(MAX_RUN_INSTRUCTIONS).unwrap()
+}
+
+fn public_keys_cap() -> i128 {
+    i128::from(public_keys_reservation())
+}
+
+/// The instruction count a paid method priced, from its log line.
+fn recorded_instructions(teevm: &TeeVm, label: &str) -> u64 {
+    let prefix = format!("{label} instructions ");
     let logs = teevm
         .pic
         .fetch_canister_logs(teevm.id, teevm.controller)
         .expect("canister logs");
     for record in logs.iter().rev() {
         let text = String::from_utf8_lossy(&record.content);
-        if let Some(count) = text.strip_prefix("run instructions ") {
+        if let Some(count) = text.strip_prefix(&prefix) {
             return count.trim().parse().expect(count);
         }
     }
-    panic!("run did not record an instruction count: {logs:?}");
+    panic!("{label} did not record an instruction count: {logs:?}");
+}
+
+/// The instruction count `run` priced, from its log line.
+fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
+    recorded_instructions(teevm, "run")
 }
 
 #[test]
@@ -2705,7 +2674,8 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     // The priced count is performance_counter(0) for the execution after the charge await,
-    // which loads and runs the guest, up to the credit await.
+    // which decrypts input, loads and runs the guest, derives keys, and signs stdout up to the
+    // credit await.
     let request = teevm.sealed_request(&vk, &[44; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
@@ -2721,6 +2691,109 @@ fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
         "instructions are priced at 25,000 microcents per million, not one each"
     );
     assert!(price < run_cap());
+}
+
+#[test]
+fn run_bills_key_derivation_and_signing_instructions() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let nonce = [47; 32];
+    let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
+    let encrypted_input = seal(&encryption_key, &vk, &nonce, &teevm.user, SECRET);
+    let make_request = |scheme: SignatureScheme, committed: Option<&[u8]>| RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&nonce),
+        encrypted_input: bytes(&encrypted_input),
+        schemes: vec![scheme],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: committed.map(bytes),
+    };
+
+    // Committed mismatch runs the exact same guest but exits before unsealing, deriving, or signing.
+    let before_no_sign = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm.run(make_request(SignatureScheme::Ed25519, Some(b"wrong"))),
+        Err(Error::InvalidOutput("output does not match committed".to_string()))
+    );
+    let no_sign_count = recorded_run_instructions(&teevm);
+    let no_sign_paid = before_no_sign - teevm.credits(teevm.user).unwrap();
+    assert_eq!(no_sign_paid, i128::from(PRICES.run(no_sign_count)));
+
+    // Ed25519 signing runs the same guest plus Ed25519 key derivation and signing.
+    let before_ed25519 = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm
+            .run(make_request(SignatureScheme::Ed25519, None))
+            .unwrap()
+            .committed
+            .as_slice(),
+        SECRET
+    );
+    let ed25519_count = recorded_run_instructions(&teevm);
+    let ed25519_paid = before_ed25519 - teevm.credits(teevm.user).unwrap();
+    assert_eq!(ed25519_paid, i128::from(PRICES.run(ed25519_count)));
+    assert!(
+        ed25519_count > no_sign_count,
+        "signing run must count derivation and signing instructions ({ed25519_count} vs {no_sign_count})"
+    );
+    assert!(ed25519_paid > no_sign_paid);
+
+    // Falcon-1024 adds >400M instructions of key derivation and signing on top of the same guest.
+    let before_falcon = teevm.credits(teevm.user).unwrap();
+    let falcon_response = teevm.run(make_request(SignatureScheme::Falcon_1024, None)).unwrap();
+    assert_eq!(falcon_response.committed.as_slice(), SECRET);
+    let falcon_count = recorded_run_instructions(&teevm);
+    let falcon_paid = before_falcon - teevm.credits(teevm.user).unwrap();
+    assert_eq!(falcon_paid, i128::from(PRICES.run(falcon_count)));
+    assert!(
+        falcon_count > ed25519_count + 400_000_000,
+        "Falcon-1024 derive+sign must be counted inside the run instruction bill ({falcon_count} vs {ed25519_count})"
+    );
+    assert!(
+        falcon_paid > ed25519_paid + cents(10) && falcon_paid < run_cap(),
+        "Falcon-1024 signing adds >$0.10 to the run bill ({falcon_paid} vs {ed25519_paid})"
+    );
+}
+
+#[test]
+fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x6d);
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+
+    let short = public_keys_reservation() - 1;
+    teevm.grant(alice, short).unwrap();
+    assert_eq!(
+        teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519),
+        Err(uncovered())
+    );
+    assert_eq!(teevm.credits(alice), Some(i128::from(short)));
+
+    // Landing on exactly zero during the reservation succeeds and refunds down to the $0.01 floor.
+    teevm.grant(alice, 1).unwrap();
+    let before_ed25519 = teevm.credits(alice).unwrap();
+    assert_eq!(before_ed25519, public_keys_cap());
+    assert!(teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519).is_ok());
+    let ed25519_count = recorded_instructions(&teevm, "public_keys");
+    assert!(ed25519_count <= 40_000_000, "{ed25519_count}");
+    assert_eq!(before_ed25519 - teevm.credits(alice).unwrap(), cents(1));
+
+    // Falcon-1024 derivation exceeds 40M instructions and bills the instruction term above the floor.
+    teevm.grant(alice, 100 * DOLLAR).unwrap();
+    let before_falcon = teevm.credits(alice).unwrap();
+    assert!(teevm.public_key_as(alice, &vk, SignatureScheme::Falcon_1024).is_ok());
+    let falcon_count = recorded_instructions(&teevm, "public_keys");
+    let falcon_paid = before_falcon - teevm.credits(alice).unwrap();
+    assert!(falcon_count > 400_000_000, "{falcon_count}");
+    assert_eq!(
+        falcon_paid,
+        i128::from(PRICES.public_keys(falcon_count)),
+        "count {falcon_count}"
+    );
+    assert!(
+        falcon_paid > cents(10) && falcon_paid < public_keys_cap(),
+        "Falcon-1024 public_keys bills >$0.10 ({falcon_paid})"
+    );
 }
 
 #[test]

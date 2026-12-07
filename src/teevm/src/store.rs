@@ -4,7 +4,7 @@
 use std::{borrow::Cow, cell::RefCell, fmt};
 
 use ic_stable_structures::{
-    Cell, DefaultMemoryImpl, Memory as StableMemory, StableBTreeMap, Storable,
+    Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
     memory_manager::{MemoryId, MemoryManager, VirtualMemory},
     storable::Bound,
 };
@@ -47,12 +47,8 @@ fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
     bytes
 }
 
-fn try_from_cbor<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ciborium::de::Error<std::io::Error>> {
-    ciborium::from_reader(bytes)
-}
-
 fn from_cbor<T: DeserializeOwned>(bytes: &[u8]) -> T {
-    try_from_cbor(bytes).expect("stable memory holds a value this canister encoded")
+    ciborium::from_reader(bytes).expect("stable memory holds a value this canister encoded")
 }
 
 macro_rules! cbor_storable {
@@ -214,46 +210,6 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
-/// Raw CBOR value wrapper so [`validate_modules`] can decode each record fallibly instead of
-/// panicking inside [`Storable::from_bytes`].
-struct RawModuleBytes(Vec<u8>);
-
-impl Storable for RawModuleBytes {
-    fn to_bytes(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(&self.0)
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-
-    fn from_bytes(bytes: Cow<[u8]>) -> Self {
-        Self(bytes.into_owned())
-    }
-
-    const BOUND: Bound = Bound::Unbounded;
-}
-
-/// Checks that every module record in stable memory decodes as the current [`DeployedModule`].
-pub fn validate_modules() -> Result<(), String> {
-    let memory = MEMORY_MANAGER.with_borrow(|m| m.get(MODULES_MEMORY));
-    if memory.size() == 0 {
-        return Ok(());
-    }
-    let raw: StableBTreeMap<Vk, RawModuleBytes, Memory> = StableBTreeMap::init(memory);
-    for entry in raw.iter() {
-        let vk = *entry.key();
-        let bytes = entry.value().0;
-        if let Err(error) = try_from_cbor::<DeployedModule>(&bytes) {
-            return Err(format!(
-                "module {} uses an incompatible stable-memory record ({error}); reinstall the canister instead of upgrading in place",
-                hex::encode(vk)
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Stores `module` under `vk` unless a module is already stored there, keeping its stored fields.
 /// Returns whether this call stored `module`.
 pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
@@ -269,8 +225,6 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     #[test]
@@ -360,45 +314,6 @@ mod tests {
         let DeployedModule::V0(module) = get_module(&vk).unwrap();
         assert_eq!(module.wasm, vec![1, 2, 3]);
         assert_eq!(module.sealed_signing_seed, vec![0x11; 48]);
-    }
-
-    #[test]
-    fn validate_modules_rejects_pre_nonce_record_without_signing_seed() {
-        #[derive(Serialize)]
-        enum LegacyDeployedModule {
-            V0(LegacyModuleV0),
-        }
-        #[derive(Serialize)]
-        struct LegacyModuleV0 {
-            #[serde(with = "serde_bytes")]
-            wasm: Vec<u8>,
-            signing_keys: BTreeMap<String, Vec<u8>>,
-        }
-
-        assert_eq!(validate_modules(), Ok(()));
-
-        let current_vk = [0x11; 32];
-        assert!(insert_module_if_absent(
-            current_vk,
-            DeployedModule::V0(ModuleV0 {
-                wasm: vec![1, 2, 3],
-                sealed_signing_seed: vec![0x5a; 48],
-            }),
-        ));
-        assert_eq!(validate_modules(), Ok(()));
-
-        let legacy_vk = [0x22; 32];
-        let legacy_cbor = to_cbor(&LegacyDeployedModule::V0(LegacyModuleV0 {
-            wasm: b"\0asm\x01\0\0\0".to_vec(),
-            signing_keys: BTreeMap::new(),
-        }));
-        let mut raw: StableBTreeMap<Vk, RawModuleBytes, Memory> =
-            StableBTreeMap::init(MEMORY_MANAGER.with_borrow(|m| m.get(MODULES_MEMORY)));
-        raw.insert(legacy_vk, RawModuleBytes(legacy_cbor));
-
-        let err = validate_modules().unwrap_err();
-        assert!(err.contains(&hex::encode(legacy_vk)), "{err}");
-        assert!(err.contains("reinstall"), "{err}");
     }
 
     #[test]

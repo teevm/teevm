@@ -389,8 +389,8 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents, from `performance_counter(0)` after key derivation ($10.00 reservation, credited down) |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after key derivation and signing |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
@@ -419,11 +419,13 @@ this fits in an `i64`. If a build's reservation would not, `run` returns `Billin
 not charge or start the guest. If the counted price is above the reservation, nothing is credited
 back; the caller keeps the reservation rather than being charged again.
 
-**When a call is charged.** Raw `deploy`, `prepare`, and `public_keys` make one ledger call,
+**When a call is charged.** Raw `deploy` and `prepare` make one ledger call,
 `charge`; gzipped `deploy` charges `deploy_base` before decompression and the remaining raw-byte
 fee after (skipping the second call when the decompressed length is 0).
-`public_keys` makes that one call for the whole list. Naming several schemes costs the same
-$0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
+`public_keys` reserves the 40-billion-instruction term ($10.00) with `charge` before deriving keys
+and credits back the unused part down to a floor of `PRICES.public_key` ($0.01), so fast schemes
+under 40 million instructions cost $0.01 while Falcon-1024 pays for its derivation instructions. An
+empty list, a repeated scheme, and an unknown scheme are refused before it.
 teeVM does not read the balance before that call. The ledger takes that amount
 only when the balance after it is zero or above. A result below zero is `InvalidArgument` (`the
 balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
@@ -433,10 +435,11 @@ A run does not read the balance. `charge` is the only gate, and teeVM calls it b
 the input and loading the module. Decryption and the guest run only if that call succeeds,
 including when the balance after it is zero. A
 result below zero leaves the balance unchanged, neither decryption nor module load runs, and teeVM returns
-`BillingFailed` with the ledger's reason. After decryption fails or the guest returns it calls `credit_unused` for the unused
+`BillingFailed` with the ledger's reason. After decryption fails, guest output checks fail, or
+signing completes, it calls `credit_unused` once for the unused
 part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
-A decrypt failure or a guest that returns is then credited down to the instructions it actually had.
+A decrypt failure or a finished run is then credited down to the instructions it actually had.
 
 None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
 balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
@@ -459,8 +462,8 @@ teeVM checks what costs it little first:
 | --- | --- | --- |
 | `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, deriving and sealing `SS'` once via vetKD if absent, and storing the raw module. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same module (raw or gzipped, which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed | deriving the public keys locally from the stored `SS'` and `signing_nonce` (no vetKD), in the requested order |
-| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, then unsealing `SS'` locally and deriving each requested scheme key and signature (no vetKD). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
+| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` (no vetKD), in the requested order, reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and credited down once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A failure before the refund keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. Every
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips

@@ -377,9 +377,6 @@ fn post_upgrade(args: Option<InitArgs>) {
             config.vetkd_key_name
         ));
     }
-    if let Err(error) = store::validate_modules() {
-        ic_cdk::trap(error);
-    }
     schedule_decryption_key_fetch(Duration::ZERO);
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         schedule_provisioning_key_fetch();
@@ -595,8 +592,15 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         DeployedModule::V0(module) => module.sealed_signing_seed,
     };
 
-    billing::charge(caller, PRICES.public_key).await?;
-    sealed_sign::public_keys(&key, &vk, &sealed_signing_seed, &signing_nonce, &request.schemes)
+    let Some(cap) = PRICES.public_keys_reservation(MAX_RUN_INSTRUCTIONS) else {
+        return Err(Error::BillingFailed(
+            "the public_keys price does not fit in a 64-bit balance".to_string(),
+        ));
+    };
+    billing::charge(caller, cap).await?;
+    let keys = sealed_sign::public_keys(&key, &vk, &sealed_signing_seed, &signing_nonce, &request.schemes)?;
+    refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
+    Ok(keys)
 }
 
 #[update]
@@ -656,7 +660,7 @@ async fn run(request: RunRequest) -> RunResult {
     };
     billing::charge(caller, cap).await?;
     let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
-        refund_unused(caller, cap).await;
+        refund_unused(caller, cap, "run", |n| PRICES.run(n)).await;
         return Err(Error::DecryptionFailed);
     };
     // The prepare nonce and `committed` are not inputs. The guest seed follows the module and the
@@ -671,10 +675,7 @@ async fn run(request: RunRequest) -> RunResult {
             stdin: private_input,
             random_seed,
         },
-        |ran| async move {
-            refund_unused(caller, cap).await;
-            Ok(ran)
-        },
+        || refund_unused(caller, cap, "run", |n| PRICES.run(n)),
         &key,
         &vk,
         &module.sealed_signing_seed,
@@ -714,14 +715,15 @@ fn parse_committed<'a>(committed: Option<&'a ByteBuf>, schemes: &[SignatureSchem
     }
 }
 
-async fn refund_unused(caller: Principal, cap: u64) {
+async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnOnce(u64) -> u64) {
     // Counter 0: instructions since this message execution started, which is the charge reply. It
-    // resets at that await, so this covers the decrypt, the load, and the guest, not earlier
-    // executions. Read before signing. A failure before this point never gets here, so there is no
+    // resets at that await, so this covers every step between `charge` and here in one execution
+    // (for `run`, decrypt, module load, guest execution, key derivation, and signing; for
+    // `public_keys`, key derivation). A failure before this point never gets here, so there is no
     // credit and the reservation stands.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
-    ic_cdk::println!("run instructions {instructions}");
-    let refund = cap.saturating_sub(PRICES.run(instructions));
+    ic_cdk::println!("{label} instructions {instructions}");
+    let refund = cap.saturating_sub(price(instructions));
     if refund > 0
         && let Err(error) = billing::credit_unused(caller, refund).await
     {
@@ -819,55 +821,30 @@ mod sealed_sign {
         Ok(out)
     }
 
-    /// Runs the guest, lets `between` run (the credit await), then unseals the module's signing
-    /// seed and derives each scheme key locally.
+    /// Runs the guest, checks the committed output, unseals the module's signing seed to derive
+    /// each scheme key and sign stdout locally, and only then runs `after` (the credit-unused
+    /// refund await) so derivation and signing instructions are billed in the same message
+    /// execution.
     ///
-    /// A trap, a non-zero exit, oversized output, an ECDSA length mismatch, or a stdout that does
-    /// not equal a provided `committed` returns before the signing seed is unsealed.
+    /// A module load failure (`InvalidModule`) or an internal unseal/signing failure returns
+    /// before `after`, keeping the reservation. A guest trap, non-zero exit, oversized output,
+    /// ECDSA length mismatch, or `committed` mismatch never unseals the signing seed and runs
+    /// `after` before returning its error.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_run<F, Fut>(
         wasm: &[u8],
         schemes: &[SignatureScheme],
         precommitted: Option<&[u8]>,
         input: GuestInput,
-        between: F,
+        after: F,
         key: &DecryptionKey,
         vk: &Vk,
         sealed_seed: &[u8],
         signing_nonce: &[u8; 32],
     ) -> Result<RunResponse, Error>
     where
-        F: FnOnce(guest::Ran) -> Fut,
-        Fut: Future<Output = Result<guest::Ran, Error>>,
-    {
-        let committed = commit(wasm, schemes, precommitted, input, between).await?;
-        let seed = committed.unseal_seed(key, vk, sealed_seed)?;
-        let mut signatures = Vec::with_capacity(schemes.len());
-        for scheme in schemes.iter().copied() {
-            let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
-            let pair = signing::derive(scheme, &mixed);
-            let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout)?;
-            drop(pair);
-            drop(mixed);
-            signatures.push(ByteBuf::from(signature));
-        }
-        drop(seed);
-        Ok(RunResponse {
-            committed: ByteBuf::from(committed.stdout),
-            signatures,
-        })
-    }
-
-    async fn commit<F, Fut>(
-        wasm: &[u8],
-        schemes: &[SignatureScheme],
-        precommitted: Option<&[u8]>,
-        input: GuestInput,
-        between: F,
-    ) -> Result<Committed, Error>
-    where
-        F: FnOnce(guest::Ran) -> Fut,
-        Fut: Future<Output = Result<guest::Ran, Error>>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
     {
         #[cfg(test)]
         let unsealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
@@ -878,8 +855,29 @@ mod sealed_sign {
             unsealed,
             "signing seed stays sealed while the guest runs"
         );
-        let ran = between(ran).await?;
-        Committed::from_ran(ran, schemes, precommitted)
+        let committed = match Committed::from_ran(ran, schemes, precommitted) {
+            Ok(committed) => committed,
+            Err(error) => {
+                after().await;
+                return Err(error);
+            }
+        };
+        let response = {
+            let seed = committed.unseal_seed(key, vk, sealed_seed)?;
+            let mut signatures = Vec::with_capacity(schemes.len());
+            for scheme in schemes.iter().copied() {
+                let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
+                let pair = signing::derive(scheme, &mixed);
+                let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout)?;
+                signatures.push(ByteBuf::from(signature));
+            }
+            RunResponse {
+                committed: ByteBuf::from(committed.stdout),
+                signatures,
+            }
+        };
+        after().await;
+        Ok(response)
     }
 
     fn sign_stdout(scheme: SignatureScheme, secret: &[u8], stdout: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1021,7 +1019,9 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        let drive = |wasm: &[u8]| {
+        let refunds = Cell::new(0u32);
+        let unseals_at_refund = Cell::new(0u32);
+        let drive = |wasm: &[u8], sealed: &[u8]| {
             ready(super::sealed_sign::finish_run(
                 wasm,
                 &schemes,
@@ -1030,30 +1030,49 @@ mod tests {
                     stdin: Zeroizing::new(Vec::new()),
                     random_seed: [0; 32],
                 },
-                |ran| async move { Ok(ran) },
+                || async {
+                    unseals_at_refund.set(super::UNSEAL_COUNT.with(Cell::get));
+                    refunds.set(refunds.get() + 1);
+                },
                 &dk,
                 &vk,
-                &sealed_seed,
+                sealed,
                 &signing_nonce,
             ))
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let trapped = drive(&trap);
+        let invalid = drive(b"not wasm", &sealed_seed);
+        assert!(matches!(invalid, Err(Error::InvalidModule(_))), "{invalid:?}");
+        assert_eq!(refunds.get(), 0, "InvalidModule keeps the reservation");
+
+        let trapped = drive(&trap, &sealed_seed);
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
-        let exited = drive(&exit);
+        let exited = drive(&exit, &sealed_seed);
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
-        let too_big = drive(&flood);
+        let too_big = drive(&flood, &sealed_seed);
         assert_eq!(too_big, Err(Error::OutputTooLarge));
+        assert_eq!(refunds.get(), 3, "failed committed guests still refund once");
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
             0,
             "a guest that does not commit never unseals the signing seed"
         );
 
-        let response = drive(&ok).unwrap();
+        let bad_seed = drive(&ok, b"corrupt sealed seed");
+        assert!(matches!(bad_seed, Err(Error::KeyDerivationFailed(_))), "{bad_seed:?}");
+        assert_eq!(
+            refunds.get(),
+            3,
+            "a signing failure before the refund keeps the reservation"
+        );
+
+        super::UNSEAL_COUNT.with(|count| count.set(0));
+        let response = drive(&ok, &sealed_seed).unwrap();
         assert_eq!(response.committed.as_slice(), b"");
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
+        assert_eq!(refunds.get(), 4);
+        assert_eq!(unseals_at_refund.get(), 1, "refund runs after unsealing and signing");
         assert!(signing::verify(
             scheme,
             &public_key,
@@ -1101,7 +1120,7 @@ mod tests {
                     stdin: Zeroizing::new(payload.to_vec()),
                     random_seed: [0; 32],
                 },
-                |ran| async move { Ok(ran) },
+                || async {},
                 &dk,
                 &vk,
                 &sealed_seed,

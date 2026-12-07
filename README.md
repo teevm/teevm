@@ -168,19 +168,20 @@ $0.25, even when the balance is zero or negative, including an empty list. A cla
 something adds that fee back, and the credit is not reduced by it. A claim that credits
 anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
-either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`, `prepare`, and `public_keys` are charged after the request is checked and before the
+either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy` and `prepare` are charged after the request is checked and before the
 work. Every `deploy` call is charged, including a repeat deploy of the same bytes (which validates
-and returns the same VK without calling vetKD again). A `public_keys` call is one charge for the
-whole list. `run`
-charges the maximum run price before the guest starts, and after the guest
-returns credits back what that price did not use:
+and returns the same VK without calling vetKD again). `public_keys` reserves the maximum instruction
+price ($10.00) before deriving keys, then credits back down to the greater of the $0.01 floor
+(`public_key`) and the instruction term. `run` charges the maximum run price before the guest starts,
+and after signing finishes (or decryption / guest output checks fail) credits back what that price
+did not use:
 
 | Method | Price |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation ($10.00 reservation, unused part credited back; fast schemes stay at the $0.01 floor while Falcon-1024 pays for its derivation instructions) |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` after key derivation and signing (or on decryption / guest output failure). The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
 only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
