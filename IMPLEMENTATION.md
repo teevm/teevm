@@ -6,7 +6,7 @@ These notes record the decisions you cannot read off the code. For the overall s
 ## Keys from vetKD
 
 vetKD gives a canister a deterministic secret (a "vetKey") per `(canister, context, input)`. It
-does not produce ECDSA, BIP-340, Ed25519, or Falcon keys. teeVM uses the smallest construction
+does not produce ECDSA, BIP-340, Ed25519, or fn-dsa keys. teeVM uses the smallest construction
 that works for all four schemes: take vetKey material, then derive the scheme's key pair from
 it.
 
@@ -42,17 +42,21 @@ uses the same assumption. Under it, `DK'` and `SS'` are pseudorandom if either t
 is secret and uniform. That is heuristic. BLAKE3's compression function is not indifferentiable
 ([BLAKE3 specification](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.tex)).
 
-`<scheme>` is the `SignatureScheme` variant name in lowercase, with `-` for `_`:
+`<scheme>` is the derivation label:
 
-| `SignatureScheme` | `<scheme>` |
-| --- | --- |
-| `Ecdsa_Secp256k1` | `ecdsa-secp256k1` |
-| `Schnorr_Secp256k1` | `schnorr-secp256k1` |
-| `Ed25519` | `ed25519` |
-| `Falcon_1024` | `falcon-1024` |
+| `SignatureScheme` | Scheme id | `<scheme>` |
+| --- | --- | --- |
+| `Ecdsa_Secp256k1` | `ecdsa-secp256k1` | `ecdsa-secp256k1` |
+| `Schnorr_Secp256k1` | `schnorr-secp256k1` | `schnorr-secp256k1` |
+| `Ed25519` | `ed25519` | `ed25519` |
+| `Fn_Dsa_1024_V0_4_0` | `fn-dsa-1024-v0.4.0` | `falcon-1024` |
 
-The scheme string is bound into the local `SK` derivation, so renaming a variant changes that
-scheme's keys for every module.
+The scheme label is bound into the local `SK` derivation (`teevm/v0/signing-nonce`), so renaming a
+label changes that scheme's keys for every module. `falcon-1024` stays the frozen derivation label
+for `Fn_Dsa_1024_V0_4_0`; the scheme id `fn-dsa-1024-v0.4.0` is not that label. `signing_nonce` is
+a public label that anyone can use; not binding it to the caller is intentional, because a
+signature under a nonce-derived key attests that this module produced this stdout, not who asked
+for it.
 
 Each 32-byte derived seed `SK` becomes a key pair locally:
 
@@ -62,7 +66,7 @@ Each 32-byte derived seed `SK` becomes a key pair locally:
   is BLAKE3's `derive_key` mode. The two schemes pass different scheme strings into
   `mix_signing_nonce`, so they get independent scalars.
 - **Ed25519:** the seed is the RFC 8032 secret key.
-- **Falcon-1024:** local fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
+- **`fn-dsa-1024-v0.4.0`:** local fn-dsa 0.4.0 key generation at degree 1024, with a ChaCha20 RNG seeded by the seed.
 
 The canister decrypts vetKeys itself. The transport key is seeded from `raw_rand`, and the result
 is checked against `vetkd_public_key` (`decrypt_and_verify`). The subnet's replicas know
@@ -70,7 +74,7 @@ is checked against `vetkd_public_key` (`decrypt_and_verify`). The subnet's repli
 teeVM is confidential only if the subnet's TEEs are.**
 
 ICP's threshold signing APIs could sign ECDSA, BIP-340, and Ed25519 without the canister ever
-holding a secret. They cannot sign Falcon, though, and the spec asks for one construction across
+holding a secret. They cannot sign fn-dsa, though, and the spec asks for one construction across
 all four schemes. Switching a scheme to threshold signing later would change its public
 keys.
 
@@ -210,9 +214,12 @@ The helper reads S only from a file and never prints it.
 
 Provision once, soon after install, preferably through a boundary node that uses hybrid post-quantum
 TLS. Prefer `hedge_status` to re-sending S, since each re-send is another recorded ingress of S.
-Never put S in `icp.yaml`, environment variables, CI, or logs. Deploy the hedged build by
-reinstalling, then provisioning S, then redeploying modules. `scripts/deploy.sh` refuses
-`--mode reinstall`, so that reinstall is a separate, deliberate step.
+Never put S in `icp.yaml`, environment variables, CI, or logs. Deploy this build over an older
+pre-hedge or pre-nonce canister by running `./scripts/deploy.sh --mode reinstall teevm`, then
+provisioning S, then redeploying modules. `scripts/deploy.sh` checks the deployed `teevm`
+canister's `candid:service` metadata, refuses an in-place upgrade when the deployed canister uses
+an older pre-hedge or pre-nonce format, always refuses reinstalling `ledger`, and refuses
+reinstalling a `teevm` canister that already uses the current format.
 
 ## Encryption
 
@@ -265,10 +272,12 @@ cannot silently diverge.
 | `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed` | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
 | `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = 32 zero bytes | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
-| `Falcon_1024` | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | 1793-byte public key; 1280-byte signature |
+| `Fn_Dsa_1024_V0_4_0` | raw `stdout` of any length, context `teevm/v0/stdout`, `HASH_ID_RAW` | 1793-byte public key, header `0x0A`; 1280-byte signature, header `0x3A` |
 
-Every scheme signs the guest's raw stdout directly, with no wrapper or domain tag. The only domain
-separation between signed messages is the per-`(VK, scheme, signing_nonce)` key. For ECDSA, `sign_prehash` and
+ECDSA, BIP-340, and Ed25519 sign the guest's raw stdout directly, with no wrapper or domain tag.
+For those three, the only domain separation is the per-`(VK, scheme, signing_nonce)` key.
+`fn-dsa-1024-v0.4.0` signs the same raw stdout and also binds the context `teevm/v0/stdout`.
+For ECDSA, `sign_prehash` and
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
 and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
 derived (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
@@ -288,19 +297,53 @@ for any scheme, `Committed::from_ran` rejects a stdout that does not equal `comm
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
-Falcon signing consumes randomness. teeVM seeds it with
-BLAKE3-KDF(`"teevm/v0/falcon-1024/signing-rng"`, secret key ‖ message), so it
-differs per message and matches on every replica. `rand_chacha` 0.3 does not zeroize, so the
-Falcon signing RNG, and the key-generation RNG seeded from the same secret seed, are wiped after
-use by overwriting the RNG object. That wipe is best-effort: it covers this process's copy, not
-a copy fn-dsa already made. Signing keys are unsealed only after the guest
-has committed stdout, and the parsed key is dropped as soon as the signature bytes are copied out.
+`fn-dsa-1024-v0.4.0` signing consumes randomness. teeVM seeds it with
+BLAKE3-KDF(`"teevm/v0/fn-dsa-0.4.0/signing-seed"`, secret key ‖ message). The context contains
+`FN_DSA_IMPL_TAG` (`fn-dsa-0.4.0`). Bumping the `fn-dsa` crate requires bumping that tag, so a
+new implementation does not reuse a salt for the same key and message. Two signatures of one
+GPV hash point leak the secret (ePrint 2007/432). The salt differs per message and matches on
+every replica. fn-dsa reads a 40-byte seed from the ChaCha20 stream seeded by that 32-byte KDF
+output, then hedges it into a 40-byte derived seed via SHAKE256(hashed signing key ‖ `mu` ‖
+seed40). On each signing attempt (`counter` in `0..27`), fn-dsa seeds a SHAKE256 PRNG with
+`derived_seed ‖ counter`, takes the first 40 bytes as the nonce stored in the signature, and draws
+Gaussian samples from the rest of that stream. `rand_chacha` 0.3 does not zeroize, so the signing
+RNG, and the key-generation RNG seeded from the same secret seed, are wiped after use by
+overwriting the RNG object. That wipe is best-effort: it covers this process's copy, not a copy
+fn-dsa already made. The module's signing seed is unsealed only after the guest has committed
+stdout, and the parsed key is dropped as soon as the signature bytes are copied out.
 
-Falcon signing also uses floating point. fn-dsa uses hardware `f64` on x86_64 and aarch64 and
+fn-dsa's `sign` returns `None` when the private key is invalid. `signing::sign` then returns
+`SigningFailed` and drops the 1280-byte buffer, which starts as zeros. When `sign` returns
+`Some`, teeVM verifies the signature under the public key encoded from the signing key. A failed
+verify is also `SigningFailed`, and those bytes are dropped.
+
+fn-dsa 0.4.0 is the author's pre-1.0 best guess at the FN-DSA draft, adjusted on 2026-07-22. It
+is not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys.
+Round-3 verifiers (PQClean, liboqs) reject these signatures. Keys and signatures may change
+before fn-dsa 1.0.
+
+For `HASH_ID_RAW` the caller does not pre-hash. `hvk` is SHAKE256 of the verifying key, 64
+bytes, and is also the last 64 bytes of the signing key. The context is the 15-byte string
+`teevm/v0/stdout`. `mu` is SHAKE256(`hvk` ‖ `0x00` ‖ `0x0F` ‖ context ‖ message), 64 bytes.
+`0x00` selects the raw-message form. `0x0F` is the context length. The public key's first byte
+is `0x0A` (`0x00 + logn` for `logn` 10). The rest is the public polynomial in NTT, little-endian,
+14 bits per coefficient modulo 12289. The signature's first byte is `0x3A` (`0x30 + logn`). The
+next 40 bytes are the nonce. The remainder is the compressed signature polynomial, zero-padded
+out to 1280 bytes. The L-infinity norm bound is 840.
+
+The published vectors live in `src/teevm/testdata/fn-dsa-1024-v0.4.0.txt`. They record verifying
+keys and signatures across four message lengths (empty, 5 bytes, 32-byte SHA-256 of
+`committed stdout`, and a 256-byte multi-block message) and two seeds. Unit tests also pin the
+versions and `Cargo.lock` checksums of all five `fn-dsa*` crates (`fn-dsa`, `fn-dsa-comm`,
+`fn-dsa-kgen`, `fn-dsa-sign`, `fn-dsa-vrfy`). CI runs those vectors on native x86_64 and on
+`wasm32-wasip1`. The tests fail if any crate or signature byte changes while the tag and vectors
+still name `fn-dsa-0.4.0`.
+
+fn-dsa signing also uses floating point. fn-dsa uses hardware `f64` on x86_64 and aarch64 and
 integer emulation on wasm32. Keys and signatures for the same seed were checked to be
 byte-identical on x86_64 and on wasm32 (run under wasmtime). The tests `key_derivation_is_stable`
-and `signing_is_deterministic` pin those values. CI runs `signing_is_deterministic` on
-`wasm32-wasip1` under wasmtime.
+and `signing_is_deterministic` pin those values. CI runs those tests, including the published
+fn-dsa vectors, on `wasm32-wasip1` under wasmtime.
 
 ## Guest runtime
 
@@ -570,8 +613,11 @@ recorded in [`.icp/data/mappings/production.ids.json`](.icp/data/mappings/produc
 | ledger | `thdmq-qqaaa-aaaay-aae4a-cai` |
 
 `./scripts/deploy.sh` runs `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
-With those IDs recorded, that upgrades the existing canisters and keeps stable memory. `--subnet`
-applies only when a canister is created. The script refuses `--mode reinstall`.
+With those IDs recorded, that upgrades compatible canisters and keeps stable memory. `--subnet`
+applies only when a canister is created. The script always refuses reinstalling `ledger`, inspects
+`teevm`'s `candid:service` metadata before deploying, requires `--mode reinstall teevm` when
+deployed `teevm` uses an incompatible pre-hedge or pre-nonce format, and refuses `--mode reinstall`
+when `teevm` already uses the current format.
 
 Stop teeVM and wait until it is stopped before upgrading the ledger. The teeVM already on mainnet
 charges after the guest returns. This ledger's `charge` rejects a debit that would leave the
@@ -735,7 +781,7 @@ does.
   The script refuses another subnet, engine, or environment. `icp.yaml` has no subnet field, and
   `icp deploy` without `--subnet` selects an application subnet on its own.
 - **vetKD key types.** vetKD emits only BLS12-381 vetKeys. The ECDSA, BIP-340, Ed25519, and
-  Falcon keys are derived from them in the canister, as described above. ICP's threshold
+  fn-dsa keys are derived from them in the canister, as described above. ICP's threshold
   ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four schemes.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
 on `test_key_1` at the time of writing. That is one call per install or upgrade (for `DK₀`), plus
@@ -744,12 +790,12 @@ one call per module when first deployed. `public_keys` and `run` make no vetKD c
   implement draft hybrid KEM specifications (`draft-irtf-cfrg-hybrid-kems`,
   `draft-irtf-cfrg-concrete-hybrid-kems`, `draft-ietf-hpke-pq`). `hpke` is pinned to `=0.15.2` so
   updates are taken deliberately.
-- **FN-DSA is not final.** fn-dsa 0.4.0 implements its author's best guess at the upcoming FN-DSA
-  standard. Its keys and signatures may differ from final FN-DSA and from the round-3 Falcon
-  reference encoding, and the crate promises compatibility only from 1.0 on. The dependency is
-  pinned exactly. Verifiers need fn-dsa 0.4.0's verification, which Rust clients get through
-  `teevm::signing::verify`. Upgrading fn-dsa needs a migration plan for stored Falcon keys, and
-  the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
+- **fn-dsa 0.4.0 is not FIPS 206.** The crate is the author's pre-1.0 best guess at the
+  unpublished FN-DSA draft. Keys and signatures may differ from FIPS 206 and from round-3 Falcon.
+  The dependency is pinned at `=0.4.0`. Bumping it requires bumping `FN_DSA_IMPL_TAG`. FIPS 206
+  will be a separate scheme with separate keys. Verifiers need fn-dsa 0.4.0, which Rust clients
+  get through `teevm::signing::verify`. The scheme id is `fn-dsa-1024-v0.4.0`. The golden
+  tests flag any signature change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds private-input size and compressed `deploy`
   payloads. `deploy` accepts raw Wasm or RFC 1952 gzip (magic `0x1f 0x8b`, single or multi-member,
@@ -811,7 +857,7 @@ one call per module when first deployed. `public_keys` and `run` make no vetKD c
   not for another, `committed` precommit enforcement (missing or non-32-byte ECDSA `committed`
   rejected uncharged, a stdout that does not equal a provided `committed` rejected before derivation
   with `InvalidOutput` for every scheme, charged and refunded, a matching `committed` succeeds, and
-  `committed` is not stdin, argv, or the guest seed, while BIP-340, Ed25519, and Falcon still run
+  `committed` is not stdin, argv, or the guest seed, while BIP-340, Ed25519, and fn-dsa still run
   with `committed` omitted), one run that signs
   several schemes, an empty list rejected before the guest starts and
   not charged, a repeated scheme rejected before the guest starts and not charged, an unknown

@@ -798,7 +798,7 @@ fn expected_public_key_len(scheme: SignatureScheme) -> usize {
         SignatureScheme::Ecdsa_Secp256k1 => 33,
         SignatureScheme::Schnorr_Secp256k1 => 32,
         SignatureScheme::Ed25519 => 32,
-        SignatureScheme::Falcon_1024 => 1793,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 1793,
     }
 }
 
@@ -1201,7 +1201,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     let vk = vk_of(&deployed);
     let digest = Sha256::digest(SECRET);
     let schemes = [
-        SignatureScheme::Falcon_1024,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
         SignatureScheme::Ed25519,
         SignatureScheme::Schnorr_Secp256k1,
         SignatureScheme::Ecdsa_Secp256k1,
@@ -1253,12 +1253,14 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         "rejecting an empty list for a missing module is not charged"
     );
 
-    let repeated = vec![SignatureScheme::Falcon_1024; 4_000];
+    let repeated = vec![SignatureScheme::Fn_Dsa_1024_V0_4_0; 4_000];
     let request = teevm.sealed_request_with(&vk, &[53; 32], SECRET, &repeated);
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm.run(request),
-        Err(Error::InvalidArgument("scheme falcon-1024 is repeated".to_string()))
+        Err(Error::InvalidArgument(
+            "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+        ))
     );
     assert_eq!(
         teevm.credits(teevm.user),
@@ -1295,7 +1297,7 @@ fn public_keys_follow_the_requested_schemes() {
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
     let schemes = [
-        SignatureScheme::Falcon_1024,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
         SignatureScheme::Ed25519,
         SignatureScheme::Schnorr_Secp256k1,
         SignatureScheme::Ecdsa_Secp256k1,
@@ -1342,9 +1344,11 @@ fn public_keys_follow_the_requested_schemes() {
     assert_eq!(
         teevm.public_keys(
             &[0xab; 32],
-            &[SignatureScheme::Falcon_1024, SignatureScheme::Falcon_1024],
+            &[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0],
         ),
-        Err(Error::InvalidArgument("scheme falcon-1024 is repeated".to_string())),
+        Err(Error::InvalidArgument(
+            "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+        )),
         "a repeated scheme is rejected before the module is loaded"
     );
     assert_eq!(
@@ -1383,7 +1387,7 @@ fn a_repeated_scheme_is_rejected_uncharged() {
         SECRET,
         &[
             SignatureScheme::Ed25519,
-            SignatureScheme::Falcon_1024,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
             SignatureScheme::Ed25519,
         ],
     );
@@ -2740,7 +2744,9 @@ fn run_bills_key_derivation_and_signing_instructions() {
 
     // Falcon-1024 adds >400M instructions of key derivation and signing on top of the same guest.
     let before_falcon = teevm.credits(teevm.user).unwrap();
-    let falcon_response = teevm.run(make_request(SignatureScheme::Falcon_1024, None)).unwrap();
+    let falcon_response = teevm
+        .run(make_request(SignatureScheme::Fn_Dsa_1024_V0_4_0, None))
+        .unwrap();
     assert_eq!(falcon_response.committed.as_slice(), SECRET);
     let falcon_count = recorded_run_instructions(&teevm);
     let falcon_paid = before_falcon - teevm.credits(teevm.user).unwrap();
@@ -2781,7 +2787,11 @@ fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
     // Falcon-1024 derivation exceeds 40M instructions and bills the instruction term above the floor.
     teevm.grant(alice, 100 * DOLLAR).unwrap();
     let before_falcon = teevm.credits(alice).unwrap();
-    assert!(teevm.public_key_as(alice, &vk, SignatureScheme::Falcon_1024).is_ok());
+    assert!(
+        teevm
+            .public_key_as(alice, &vk, SignatureScheme::Fn_Dsa_1024_V0_4_0)
+            .is_ok()
+    );
     let falcon_count = recorded_instructions(&teevm, "public_keys");
     let falcon_paid = before_falcon - teevm.credits(alice).unwrap();
     assert!(falcon_count > 400_000_000, "{falcon_count}");
@@ -3006,7 +3016,7 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
                 SignatureScheme::Ed25519,
                 SignatureScheme::Schnorr_Secp256k1,
                 SignatureScheme::Ecdsa_Secp256k1,
-                SignatureScheme::Falcon_1024,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
             ],
             &SIGNING_NONCE,
             Some(&[0x11; 32]),
@@ -3022,11 +3032,11 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
         assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
 
-        // The exact same payload signs cleanly under BIP-340, Ed25519, and Falcon (alone and together).
+        // The exact same payload signs cleanly under BIP-340, Ed25519, and fn-dsa (alone and together).
         for (j, scheme) in [
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ed25519,
-            SignatureScheme::Falcon_1024,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
         ]
         .into_iter()
         .enumerate()

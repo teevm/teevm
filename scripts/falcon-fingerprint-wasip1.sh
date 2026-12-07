@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs falcon-fingerprint's signing_is_deterministic on wasm32-wasip1 under wasmtime.
-# Falcon signing uses integer-emulated f64 on wasm32. The golden fingerprint must match the native one.
+# Runs falcon-fingerprint on wasm32-wasip1 under wasmtime.
+# Falcon signing uses integer-emulated f64 on wasm32. The golden fingerprint and the
+# published signature bytes must match the native ones.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,4 +36,4 @@ print(found)
 
 # Linking teevm pulls in ic-cdk's `ic0::*` imports. This test never calls them. An unknown
 # import traps instead of refusing to instantiate.
-wasmtime run -W unknown-imports-trap=y "$exe" -- --exact signing_is_deterministic
+wasmtime run -W unknown-imports-trap=y "$exe" -- --test-threads=1

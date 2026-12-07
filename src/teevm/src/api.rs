@@ -26,7 +26,10 @@ pub enum SignatureScheme {
     /// BIP-340.
     Schnorr_Secp256k1,
     Ed25519,
-    Falcon_1024,
+    /// `fn-dsa-1024-v0.4.0`: fn-dsa 0.4.0, degree 1024, signing context `teevm/v0/stdout`.
+    /// Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
+    /// separate scheme with separate keys. The derivation label stays `falcon-1024`.
+    Fn_Dsa_1024_V0_4_0,
 }
 
 impl SignatureScheme {
@@ -34,18 +37,31 @@ impl SignatureScheme {
         SignatureScheme::Ecdsa_Secp256k1,
         SignatureScheme::Schnorr_Secp256k1,
         SignatureScheme::Ed25519,
-        SignatureScheme::Falcon_1024,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
     ];
 
-    /// The `<scheme>` label mixed into local signing-key derivation (`teevm/v0/signing-nonce`):
-    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key, so
-    /// changing it changes that scheme's keys for every module.
+    /// The name callers see. [`Self::path_segment`] is the frozen derivation label mixed into
+    /// `teevm/v0/signing-nonce`, and for [`Self::Fn_Dsa_1024_V0_4_0`] the two differ so the
+    /// scheme can be renamed without moving keys.
+    pub fn id(self) -> &'static str {
+        match self {
+            SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
+            SignatureScheme::Schnorr_Secp256k1 => "schnorr-secp256k1",
+            SignatureScheme::Ed25519 => "ed25519",
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => "fn-dsa-1024-v0.4.0",
+        }
+    }
+
+    /// The `<scheme>` label mixed into local signing-key derivation (`teevm/v0/signing-nonce`).
+    /// It is bound into every derived key, so changing it changes that scheme's keys for every
+    /// module. For the three elliptic-curve schemes this is the variant name in lowercase, with
+    /// `-` for `_`. `Fn_Dsa_1024_V0_4_0` keeps the frozen label `falcon-1024`.
     pub fn path_segment(self) -> &'static str {
         match self {
             SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
             SignatureScheme::Schnorr_Secp256k1 => "schnorr-secp256k1",
             SignatureScheme::Ed25519 => "ed25519",
-            SignatureScheme::Falcon_1024 => "falcon-1024",
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => "falcon-1024",
         }
     }
 }
@@ -71,9 +87,10 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
-    /// 32-byte nonce mixed into each scheme's signing-key derivation. Any other length is
-    /// rejected before a key is derived and is not charged. The same module, scheme, and nonce
-    /// always yield the same key. A different nonce yields a different key.
+    /// 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use
+    /// any nonce; a signature attests that this module produced this stdout, not who asked for it.
+    /// Any other length is rejected before a key is derived and is not charged. The same module,
+    /// scheme, and nonce always yield the same key. A different nonce yields a different key.
     pub signing_nonce: ByteBuf,
     /// Signature schemes, in the order of the public keys to return. At least one is required.
     /// An empty list is rejected before any key is derived and is not charged. Each scheme may
@@ -117,9 +134,11 @@ pub struct RunRequest {
     /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
     /// only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
-    /// 32-byte nonce mixed into each scheme's signing-key derivation, the same nonce
-    /// `public_keys` uses. Any other length is rejected before the guest starts and is not
-    /// charged. It is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
+    /// 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
+    /// `public_keys` uses. Any caller may use any nonce; not binding it to the caller is
+    /// intentional, because a signature attests that this module produced this stdout, not who
+    /// asked for it. Any other length is rejected before the guest starts and is not charged. It
+    /// is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
     pub signing_nonce: ByteBuf,
     /// Optional expected stdout. Required and must be 32 bytes when `schemes` includes
     /// [`SignatureScheme::Ecdsa_Secp256k1`]; for other schemes, if present, it may be up to the
@@ -284,16 +303,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn path_segment_is_the_variant_name_in_kebab_case() {
-        for scheme in SignatureScheme::ALL {
+    fn scheme_ids_and_derivation_labels() {
+        assert_eq!(
+            SignatureScheme::ALL.map(SignatureScheme::id),
+            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0.4.0"]
+        );
+        // The derivation label is frozen. Renaming it would give every module a new key.
+        assert_eq!(
+            SignatureScheme::ALL.map(SignatureScheme::path_segment),
+            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
+        );
+        for scheme in [
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+        ] {
+            assert_eq!(scheme.id(), scheme.path_segment());
             assert_eq!(
                 scheme.path_segment(),
                 format!("{scheme:?}").to_lowercase().replace('_', "-")
             );
         }
-        assert_eq!(
-            SignatureScheme::ALL.map(SignatureScheme::path_segment),
-            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
+        assert_ne!(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0.id(),
+            SignatureScheme::Fn_Dsa_1024_V0_4_0.path_segment()
         );
     }
 

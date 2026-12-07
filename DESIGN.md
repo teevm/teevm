@@ -2,8 +2,9 @@
 
 ## Goal
 
-Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed25519, and Falcon-1024
-attest that module M, given some private input, printed output O, and anyone can check them against
+Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed25519, and
+`fn-dsa-1024-v0.4.0` attest that module M, given some private input, printed output O,
+and anyone can check them against
 M's public key, including directly on Bitcoin for Taproot script-path spends. An ECDSA signature
 is forgeable from the public key if the verifier checks it against a digest supplied alongside the
 signature (such as `committed` from the run), because whoever supplies the signature can invent
@@ -18,8 +19,10 @@ must be:
 - **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
   the same module keeps its keys across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
-- **Verifiable with standard tools.** Signatures use ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
-  Falcon-1024. A run names one or more schemes and signs its stdout once for each.
+- **Verifiable.** ECDSA secp256k1, BIP-340 Schnorr, and Ed25519 use those standards.
+  `fn-dsa-1024-v0.4.0` verifies with fn-dsa 0.4.0 (a pre-1.0 FN-DSA draft; round-3 Falcon
+  verifiers reject it, and it is not FIPS 206).
+  A run names one or more schemes and signs its stdout once for each.
 
 Each call is charged to the caller's identity in USD credits, which callers buy with USDC or USDT
 on Ethereum.
@@ -139,10 +142,14 @@ vetKD master key (subnet)
   `raw_rand`, or `vetkd_public_key`. Instead they unseal `SS'` locally, mix the caller's 32-byte
   `signing_nonce` and `<scheme>` (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `falcon-1024`) via `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`,
-  derive the scheme key pair locally (including local Falcon-1024 keygen), use it, and drop the
-  secret. Scheme separation lives in that local derivation, not in per-call vetKD paths. The same
-  module, scheme, and nonce always yield the same key. A different nonce yields a different key. No
-  method returns a nonce-independent public key.
+  derive the scheme key pair locally (including local fn-dsa 0.4.0 keygen), use it, and drop the
+  secret. The derivation label `falcon-1024` is frozen for `Fn_Dsa_1024_V0_4_0` (scheme id
+  `fn-dsa-1024-v0.4.0`): renaming the label would move every module's key. Scheme separation lives
+  in that local derivation, not in per-call vetKD paths. The same module, scheme, and nonce always
+  yield the same key. A different nonce yields a different key. No method returns a
+  nonce-independent public key. `signing_nonce` is a public label that any caller can use; not
+  binding it to the caller is intentional, because a signature under a nonce-derived key attests
+  that this module produced this stdout, not who asked for it.
 - **Input keys** are post-quantum hybrid HPKE (`MLKEM1024-P384`) key pairs derived from the
   decryption key, the VK, and the nonce. They do not depend on the caller, and they are never
   stored. `prepare` returns the 1665-byte public half, and `run` recomputes the private half,
@@ -185,16 +192,16 @@ A different nonce yields a different key.
 
 A scheme this build does not define fails while the request is decoded, and the caller is not
 charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
-key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
-is repeated`, where `<path>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`falcon-1024`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
+key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <id>
+is repeated`, where `<id>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+`fn-dsa-1024-v0.4.0`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
 return an error. Then reserve the maximum instruction price ($10.00, the instruction term at 40
 billion instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
 BLAKE3-KDF, generate each requested public key locally (no vetKD), drop the secrets, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of
 $0.01 (`public_key`) and the instruction term, and return the public keys in request order. Fast
 schemes under 40 million instructions land at the $0.01 floor (several fast schemes together still
-cost $0.01), while Falcon-1024 pays its instruction term. If the call traps or fails before the
+cost $0.01), while `fn-dsa-1024-v0.4.0` pays its instruction term. If the call traps or fails before the
 refund, the reservation stands.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
@@ -289,16 +296,19 @@ not match.
 
 ## Signatures
 
-Signatures carry no domain separation. The only separation between two signed messages is the key,
-bound to (VK, scheme, signing_nonce). Stdout is signed as is. ECDSA is rejected unless stdout is
-exactly 32 bytes and those bytes are the caller's `committed`. Non-ECDSA schemes may omit
+ECDSA, BIP-340, and Ed25519 sign stdout with no domain string. The only separation between two
+of those signatures is the key, bound to `(VK, scheme, signing_nonce)`. `fn-dsa-1024-v0.4.0`
+also binds the context string `teevm/v0/stdout`. Stdout is signed as is. ECDSA is rejected unless
+stdout is exactly 32 bytes and those bytes are the caller's `committed`. Non-ECDSA schemes may omit
 `committed` and then sign raw stdout of any length up to the existing limit; whenever `committed`
 is provided for any scheme, stdout must equal `committed` or the run fails with `InvalidOutput`.
 
 Shaping the signed bytes is the guest program's job: for a Bitcoin spend, the guest computes and
 writes the exact 32-byte sighash (with no trailing newline). Each module's hedged signing seed
 comes from vetKD once at `deploy` on path `v0/<VK hex>`, and `public_keys` and `run` mix
-`signing_nonce` and the scheme name locally.
+`signing_nonce` and the scheme label locally. `signing_nonce` is a public label that anyone can
+use; not binding it to the caller is intentional, because a signature attests that this module
+produced this stdout, not who asked for it.
 
 What each scheme does with raw `stdout`:
 
@@ -307,7 +317,7 @@ What each scheme does with raw `stdout`:
 | ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed` | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
-| Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
+| `fn-dsa-1024-v0.4.0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
 
 The module vetKD path is `v0/<VK hex>`, and the hedge label stays `teevm/v0/signing-seed`.
 `public_keys` and `run` mix `signing_nonce` and the scheme name locally under
@@ -324,14 +334,14 @@ too.
 
 ### Guest rules
 
-- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
-  key, to any caller who can feed it input.
+- **The program is the policy.** A guest signs whatever it prints, under its own
+  `(VK, scheme, signing_nonce)` key, to any caller who can feed it input.
 - **Commit to every input.** The output must commit to every input the guest relies on, and policy
   checks (such as fee and destinations) must run on the data being hashed.
 - **Fix the sighash type in the program.** Never take the sighash type from input, or a caller
   could request `ANYONECANPAY|NONE`.
 - **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
-  on `VK = BLAKE3(wasm)`.
+  on `VK = BLAKE3(wasm)` and on `signing_nonce`.
 - **Taproot key path is out of scope for v0.** Use the Taproot script path with a provably
   unspendable NUMS internal key (e.g. BIP-341 `lift_x(0x50929b74...3ac0)`) and no key path, placing
   the BIP-340 key in a tapscript leaf.
@@ -410,7 +420,7 @@ that uses hybrid post-quantum TLS.
 
 The hedge protects keys, not the signature schemes. ECDSA, BIP-340, and Ed25519 signatures stay
 elliptic-curve. A discrete-log break on their curves forges them from the public key, whatever S
-is. Falcon-1024 is post-quantum.
+is. `fn-dsa-1024-v0.4.0` is post-quantum.
 
 ## Limits
 
@@ -418,6 +428,5 @@ The main limits come from the platform. Ingress messages are limited to 2 MiB, w
 compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
 message is limited to 40 billion instructions, which bounds the execution after `charge`
 (decryption, guest work, key derivation, and signing for `run`; key derivation for `public_keys`)
-and is what instruction-billed calls are measured in. vetKD calls cost cycles. FN-DSA is not yet a final
-standard. IMPLEMENTATION.md has the
-details.
+and is what instruction-billed calls are measured in. vetKD calls cost cycles. fn-dsa 0.4.0 is
+not FIPS 206. IMPLEMENTATION.md has the details.

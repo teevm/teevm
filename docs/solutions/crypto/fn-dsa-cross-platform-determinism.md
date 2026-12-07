@@ -1,5 +1,5 @@
 ---
-title: fn-dsa (Falcon-1024) is byte-identical on x86_64 and wasm32, but pin it exactly
+title: fn-dsa 0.4.0 is byte-identical on x86_64 and wasm32, but pin it exactly
 date: 2026-11-22
 category: crypto
 tags: [falcon, fn-dsa, determinism, wasm32, replicated-execution]
@@ -23,5 +23,6 @@ compiled the real `signing.rs` with `#[path]`.
 - fn-dsa before 1.0 does not promise stable keys or signatures across releases. The 2026-07-22
   release targets a "best guess" FN-DSA draft. Pin `fn-dsa = "=0.4.0"`, and keep the golden tests
   `key_derivation_is_stable` and `signing_is_deterministic`.
-- Falcon signing needs randomness. Derive it deterministically from the secret key and the message.
-  Never use the OS RNG in a canister.
+- fn-dsa signing needs randomness. Derive it from the secret key, the message, and the
+  implementation tag `fn-dsa-0.4.0`. The signing context is `teevm/v0/stdout`. Never use the OS
+  RNG in a canister.

@@ -905,18 +905,15 @@ fn signatures_in_request_order(
 
 /// `InvalidArgument` when `schemes` is empty or names one scheme twice.
 ///
-/// An empty list is `schemes must name at least one`. A repeat uses that scheme's derivation-path
-/// segment, such as `ed25519` (`scheme ed25519 is repeated`). Callers check this before they read
-/// a signing key or start the guest, so neither failure does that work or is charged.
+/// An empty list is `schemes must name at least one`. A repeat uses that scheme's id, such as
+/// `ed25519` (`scheme ed25519 is repeated`). Callers check this before they read a signing key or
+/// start the guest, so neither failure does that work or is charged.
 fn schemes_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
     if schemes.is_empty() {
         return Err(Error::InvalidArgument("schemes must name at least one".to_string()));
     }
     match repeated_scheme(schemes) {
-        Some(scheme) => Err(Error::InvalidArgument(format!(
-            "scheme {} is repeated",
-            scheme.path_segment()
-        ))),
+        Some(scheme) => Err(Error::InvalidArgument(format!("scheme {} is repeated", scheme.id()))),
         None => Ok(()),
     }
 }
@@ -950,7 +947,7 @@ fn scheme_slot(scheme: SignatureScheme) -> usize {
         SignatureScheme::Ecdsa_Secp256k1 => 0,
         SignatureScheme::Schnorr_Secp256k1 => 1,
         SignatureScheme::Ed25519 => 2,
-        SignatureScheme::Falcon_1024 => 3,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
     }
 }
 
@@ -1149,7 +1146,7 @@ mod tests {
                             SignatureScheme::Ed25519,
                             SignatureScheme::Schnorr_Secp256k1,
                             SignatureScheme::Ecdsa_Secp256k1,
-                            SignatureScheme::Falcon_1024,
+                            SignatureScheme::Fn_Dsa_1024_V0_4_0,
                         ],
                         Some(&[0x11; 32]),
                     ),
@@ -1171,7 +1168,7 @@ mod tests {
             for scheme in [
                 SignatureScheme::Schnorr_Secp256k1,
                 SignatureScheme::Ed25519,
-                SignatureScheme::Falcon_1024,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
             ] {
                 let response = drive(payload, &[scheme], None).unwrap();
                 assert_eq!(response.committed.as_slice(), payload);
@@ -1287,7 +1284,7 @@ mod tests {
         assert_eq!(super::repeated_scheme(&SignatureScheme::ALL), None);
         assert_eq!(
             super::repeated_scheme(&[
-                SignatureScheme::Falcon_1024,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
                 SignatureScheme::Ed25519,
                 SignatureScheme::Schnorr_Secp256k1,
                 SignatureScheme::Ed25519,
@@ -1297,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_scheme_list_is_rejected_and_a_repeat_names_its_path() {
+    fn an_empty_scheme_list_is_rejected_and_a_repeat_names_its_id() {
         assert_eq!(
             super::schemes_argument(&[]),
             Err(Error::InvalidArgument("schemes must name at least one".to_string()))
@@ -1306,11 +1303,17 @@ mod tests {
         assert_eq!(super::schemes_argument(&[SignatureScheme::Ed25519]), Ok(()));
         assert_eq!(
             super::schemes_argument(&[
-                SignatureScheme::Falcon_1024,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
                 SignatureScheme::Ed25519,
                 SignatureScheme::Ed25519,
             ]),
             Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+        );
+        assert_eq!(
+            super::schemes_argument(&[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0]),
+            Err(Error::InvalidArgument(
+                "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+            ))
         );
     }
 
@@ -1395,7 +1398,7 @@ mod tests {
             SignatureScheme::Ed25519,
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ecdsa_Secp256k1,
-            SignatureScheme::Falcon_1024,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
         ];
         let signatures = super::signatures_in_request_order(&schemes, |scheme| {
             let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
@@ -1441,11 +1444,11 @@ mod tests {
                 fitting.len()
             );
         }
-        assert!(largest_fitting(SignatureScheme::Ed25519) > largest_fitting(SignatureScheme::Falcon_1024));
+        assert!(largest_fitting(SignatureScheme::Ed25519) > largest_fitting(SignatureScheme::Fn_Dsa_1024_V0_4_0));
         assert!(!super::signatures_fit(&vec![
-            SignatureScheme::Falcon_1024;
+            SignatureScheme::Fn_Dsa_1024_V0_4_0;
             largest_fitting(
-                SignatureScheme::Falcon_1024
+                SignatureScheme::Fn_Dsa_1024_V0_4_0
             ) + 1
         ]));
     }
