@@ -105,21 +105,23 @@ Falcon-1024, `verify` checks the signature against raw `committed`.
 
 ## Writing a guest
 
-- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
-  key, to any caller who can feed it input.
+- **The program is the policy.** A guest signs whatever it prints, under the key for its VK, the
+  scheme, and the caller's `signing_nonce`, to any caller who can feed it input.
 - **Commit to every input.** The output must commit to every input the guest relies on, and policy
   checks (such as fee and destinations) must run on the data being hashed.
 - **Fix the sighash type in the program.** Never read the sighash type from input, or a caller can
   request `ANYONECANPAY|NONE`.
 - **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
-  on `VK = BLAKE3(wasm)`.
+  on `VK = BLAKE3(wasm)` and on the caller's `signing_nonce`.
 - **Use Taproot script path with a NUMS internal key.** Taproot key path is out of scope for v0;
   use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
   tapscript leaf.
 
-Signing keys are created when the module is deployed, then kept encrypted. The same module always
-signs with the same keys, and a different module can never sign with them. `run` does not create
-keys.
+Deploy does not create signing keys. `public_keys` and `run` derive them from the module, the
+scheme, and the 32-byte `signing_nonce` you send. The same module, scheme, and nonce always yield
+the same key, and a different nonce yields a different key. Keep that nonce with the public key.
+`run` signs with the keys for the nonce on that call. It does not return a key that is independent
+of the nonce.
 
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 

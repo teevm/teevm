@@ -417,8 +417,9 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let mut public_keys = Vec::with_capacity(request.schemes.len());
     for scheme in request.schemes {
         // Drop the secret before the next vetKD await. Only the public key leaves this iteration.
-        let pair = derive_signing_keypair(&vk, scheme, &signing_nonce).await?;
-        public_keys.push(ByteBuf::from(pair.public_key));
+        public_keys.push(ByteBuf::from(
+            sealed_sign::public_key(&vk, scheme, &signing_nonce).await?,
+        ));
     }
     Ok(public_keys)
 }
@@ -500,11 +501,8 @@ async fn run(request: RunRequest) -> RunResult {
             refund_unused(caller, cap).await;
             Ok(ran)
         },
-        |scheme| {
-            let vk = vk;
-            let signing_nonce = signing_nonce;
-            async move { signing_secret(&vk, scheme, &signing_nonce).await }
-        },
+        &vk,
+        &signing_nonce,
     )
     .await
 }
@@ -542,13 +540,15 @@ async fn refund_unused(caller: Principal, cap: u64) {
     }
 }
 
-/// Guest commit, and the only path that derives a signing key.
+/// Guest commit, and the only path that returns a signing secret.
 ///
-/// [`Committed`] is private. The constructor runs only after `guest::run` returns and the output
-/// checks pass, and `derive` is called only with a `Committed`. A signing key written into `run`
-/// before the guest does not compile.
+/// [`Committed`] is private. Nothing outside this module can construct it, and
+/// [`Committed::signing_secret`] requires one, so a secret read written into `run` before the
+/// guest does not compile. [`public_key`] returns only the public half.
 mod sealed_sign {
-    use super::{ByteBuf, Error, Future, GuestInput, RunResponse, SignatureScheme, guest, signing};
+    use super::{
+        ByteBuf, Error, Future, GuestInput, HedgeRecord, RunResponse, SignatureScheme, Vk, guest, signing, store, vetkd,
+    };
     use zeroize::Zeroizing;
 
     /// Stdout the guest committed, after it passes the output checks for the requested schemes.
@@ -588,13 +588,92 @@ mod sealed_sign {
             }
             Ok(Self { stdout })
         }
+
+        /// The signing secret for this committed stdout. Callers outside this module cannot build
+        /// a [`Committed`], so they cannot ask for a secret before the guest has committed.
+        async fn signing_secret(
+            &self,
+            vk: &Vk,
+            scheme: SignatureScheme,
+            signing_nonce: &[u8; 32],
+        ) -> Result<Zeroizing<Vec<u8>>, Error> {
+            {
+                let _proof = self;
+            }
+            Ok(derive_signing_keypair(vk, scheme, signing_nonce).await?.secret_key)
+        }
+    }
+
+    /// The public half for `(vk, scheme, signing_nonce)`. The secret is dropped here.
+    pub(super) async fn public_key(
+        vk: &Vk,
+        scheme: SignatureScheme,
+        signing_nonce: &[u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        Ok(derive_signing_keypair(vk, scheme, signing_nonce).await?.public_key)
+    }
+
+    /// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`, then
+    /// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce)`.
+    async fn derive_signing_keypair(
+        vk: &Vk,
+        scheme: SignatureScheme,
+        signing_nonce: &[u8; 32],
+    ) -> Result<signing::SigningKeyPair, Error> {
+        let path = signing::derivation_path(vk, scheme);
+        let key_name = store::config().vetkd_key_name;
+        let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
+            .await
+            .map_err(Error::KeyDerivationFailed)?;
+        // Read S only after vetKD returns, so it is not live across that await. The record wipes
+        // its copy on drop; `hedge` borrows that copy and is not a second plain array.
+        let record = store::hedge_record();
+        let hedge = match &record {
+            HedgeRecord::Provisioned(secret) => secret,
+            HedgeRecord::Unset => return Err(Error::NotReady),
+        };
+        let seed = signing::seed_from_vetkey(&vetkey, hedge);
+        let mixed = signing::mix_signing_nonce(&seed, signing_nonce);
+        Ok(signing::derive(scheme, &mixed))
     }
 
     /// Runs the guest, lets `between` run (the credit await), then derives signing keys.
     ///
     /// A trap, a non-zero exit, oversized output, or an ECDSA stdout that is not the precommitted
-    /// bytes returns before `derive` is called. Each secret is dropped before the next derivation.
-    pub(super) async fn finish_run<F, Fut, D, DFut>(
+    /// bytes returns before any signing secret is derived.
+    pub(super) async fn finish_run<F, Fut>(
+        wasm: &[u8],
+        schemes: &[SignatureScheme],
+        precommitted: Option<[u8; 32]>,
+        input: GuestInput,
+        between: F,
+        vk: &Vk,
+        signing_nonce: &[u8; 32],
+    ) -> Result<RunResponse, Error>
+    where
+        F: FnOnce(guest::Ran) -> Fut,
+        Fut: Future<Output = Result<guest::Ran, Error>>,
+    {
+        let committed = commit(wasm, schemes, precommitted, input, between).await?;
+        let mut signatures = Vec::with_capacity(schemes.len());
+        for scheme in schemes.iter().copied() {
+            let signature = {
+                let secret = committed.signing_secret(vk, scheme, signing_nonce).await?;
+                let signature = sign_stdout(scheme, &secret, &committed.stdout)?;
+                drop(secret);
+                signature
+            };
+            signatures.push(ByteBuf::from(signature));
+        }
+        Ok(RunResponse {
+            committed: ByteBuf::from(committed.stdout),
+            signatures,
+        })
+    }
+
+    /// Same guest path as [`finish_run`], with a test double in place of vetKD.
+    #[cfg(test)]
+    pub(super) async fn finish_run_with<F, Fut, D, DFut>(
         wasm: &[u8],
         schemes: &[SignatureScheme],
         precommitted: Option<[u8; 32]>,
@@ -608,6 +687,21 @@ mod sealed_sign {
         D: Fn(SignatureScheme) -> DFut,
         DFut: Future<Output = Result<Zeroizing<Vec<u8>>, Error>>,
     {
+        let committed = commit(wasm, schemes, precommitted, input, between).await?;
+        sign(schemes, committed, |scheme, _committed| derive(scheme)).await
+    }
+
+    async fn commit<F, Fut>(
+        wasm: &[u8],
+        schemes: &[SignatureScheme],
+        precommitted: Option<[u8; 32]>,
+        input: GuestInput,
+        between: F,
+    ) -> Result<Committed, Error>
+    where
+        F: FnOnce(guest::Ran) -> Fut,
+        Fut: Future<Output = Result<guest::Ran, Error>>,
+    {
         #[cfg(test)]
         let derived = super::UNSEAL_COUNT.with(std::cell::Cell::get);
         let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
@@ -618,23 +712,19 @@ mod sealed_sign {
             "signing keys stay underived while the guest runs"
         );
         let ran = between(ran).await?;
-        let committed = Committed::from_ran(ran, schemes, precommitted.as_ref())?;
-        sign(schemes, committed, derive).await
+        Committed::from_ran(ran, schemes, precommitted.as_ref())
     }
 
     async fn sign<D, DFut>(schemes: &[SignatureScheme], committed: Committed, derive: D) -> Result<RunResponse, Error>
     where
-        D: Fn(SignatureScheme) -> DFut,
+        D: Fn(SignatureScheme, &Committed) -> DFut,
         DFut: Future<Output = Result<Zeroizing<Vec<u8>>, Error>>,
     {
         let mut signatures = Vec::with_capacity(schemes.len());
         for scheme in schemes.iter().copied() {
             let signature = {
-                let secret = derive(scheme).await?;
-                let signature = signing::sign(scheme, &secret, &committed.stdout).map_err(|error| match error {
-                    signing::SignError::InvalidOutput(reason) => Error::InvalidOutput(reason),
-                    signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
-                })?;
+                let secret = derive(scheme, &committed).await?;
+                let signature = sign_stdout(scheme, &secret, &committed.stdout)?;
                 drop(secret);
                 signature
             };
@@ -646,39 +736,13 @@ mod sealed_sign {
             signatures,
         })
     }
-}
 
-/// The scheme key for `(vk, scheme, signing_nonce)`.
-///
-/// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`, then
-/// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce)`. The secret is dropped by
-/// the caller. It is not stored, and no nonce-independent public key is returned.
-async fn derive_signing_keypair(
-    vk: &Vk,
-    scheme: SignatureScheme,
-    signing_nonce: &[u8; 32],
-) -> Result<signing::SigningKeyPair, Error> {
-    let path = signing::derivation_path(vk, scheme);
-    let key_name = store::config().vetkd_key_name;
-    let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
-        .await
-        .map_err(Error::KeyDerivationFailed)?;
-    // Read S only after vetKD returns, so it is not live across that await.
-    let HedgeRecord::Provisioned(hedge) = store::hedge_record() else {
-        return Err(Error::NotReady);
-    };
-    let seed = signing::seed_from_vetkey(&vetkey, &hedge);
-    let mixed = signing::mix_signing_nonce(&seed, signing_nonce);
-    Ok(signing::derive(scheme, &mixed))
-}
-
-/// The secret half of [`derive_signing_keypair`]. Dropped by the caller before the next await.
-async fn signing_secret(
-    vk: &Vk,
-    scheme: SignatureScheme,
-    signing_nonce: &[u8; 32],
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    Ok(derive_signing_keypair(vk, scheme, signing_nonce).await?.secret_key)
+    fn sign_stdout(scheme: SignatureScheme, secret: &[u8], stdout: &[u8]) -> Result<Vec<u8>, Error> {
+        signing::sign(scheme, secret, stdout).map_err(|error| match error {
+            signing::SignError::InvalidOutput(reason) => Error::InvalidOutput(reason),
+            signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
+        })
+    }
 }
 
 /// One signature per requested scheme, in request order. The caller has already rejected an empty
@@ -806,7 +870,7 @@ mod tests {
         let secret = pair.secret_key.clone();
         let drive = |wasm: &[u8]| {
             let secret = secret.clone();
-            ready(super::sealed_sign::finish_run(
+            ready(super::sealed_sign::finish_run_with(
                 wasm,
                 &schemes,
                 None,
@@ -880,7 +944,7 @@ mod tests {
 
         let drive = |payload: &[u8], schemes: &[SignatureScheme], precommitted: Option<[u8; 32]>| {
             let secrets = secrets.clone();
-            ready(super::sealed_sign::finish_run(
+            ready(super::sealed_sign::finish_run_with(
                 &cat,
                 schemes,
                 precommitted,
