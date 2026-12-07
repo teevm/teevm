@@ -3507,17 +3507,14 @@ fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
 fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
     let teevm = TeeVm::install();
     let alice = principal(0x72);
+    let stranger = principal(0x74);
+    let broke = principal(0x75);
+    let partial = principal(0x76);
     let raw = sha256_guest();
     let valid = gzip_bytes(&raw);
     let bad_wasm = b"not wasm";
+    let base_fee = i128::from(PRICES.deploy_base);
     let bad_wasm_fee = i128::from(PRICES.deploy(bad_wasm.len()));
-    teevm
-        .grant(
-            alice,
-            u64::try_from(bad_wasm_fee + i128::from(PRICES.deploy(raw.len()))).unwrap(),
-        )
-        .unwrap();
-    let start = teevm.credits(alice).unwrap();
 
     let mut corrupt_body = valid.clone();
     corrupt_body[12] ^= 0xff;
@@ -3538,7 +3535,27 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
     assert!(over_cap.len() < 64 * 1024);
     assert!(big_bomb.len() < 64 * 1024);
 
-    for (label, payload) in [
+    assert_eq!(teevm.deploy_as(stranger, &big_bomb), Err(Error::NoCreditAccount));
+
+    teevm.grant(broke, PRICES.prepare).unwrap();
+    let _ = teevm.prepare_as(broke, &[0x75; 32], &[0x75; 32]);
+    assert_eq!(teevm.credits(broke), Some(0));
+    assert_eq!(teevm.deploy_as(broke, &big_bomb), Err(uncovered()));
+    assert_eq!(teevm.credits(broke), Some(0));
+
+    let short_balance = PRICES.deploy(raw.len()) - 1;
+    teevm.grant(partial, short_balance).unwrap();
+    assert_eq!(teevm.deploy_as(partial, &valid), Err(uncovered()));
+    assert_eq!(
+        teevm.credits(partial),
+        Some(i128::from(short_balance - PRICES.deploy_base))
+    );
+    assert_eq!(
+        teevm.public_key(&module_hash(&raw), SignatureScheme::Ed25519),
+        Err(Error::ModuleNotFound)
+    );
+
+    let cases = [
         ("magic only", vec![0x1f, 0x8b]),
         ("truncated", valid[..valid.len() - 4].to_vec()),
         ("corrupt body", corrupt_body),
@@ -3546,22 +3563,29 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
         ("trailing byte", trailing_byte),
         ("over cap", over_cap),
         ("32 MiB bomb", big_bomb),
-    ] {
+        ("empty gzip", gzip_bytes(b"")),
+    ];
+    let total_grant =
+        base_fee * i128::try_from(cases.len()).unwrap() + bad_wasm_fee + i128::from(PRICES.deploy(raw.len()));
+    teevm.grant(alice, u64::try_from(total_grant).unwrap()).unwrap();
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    for (label, payload) in cases {
         let result = teevm.deploy_as(alice, &payload);
         assert!(matches!(result, Err(Error::InvalidModule(_))), "{label}: {result:?}");
+        assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
     }
-    assert_eq!(
-        teevm.credits(alice),
-        Some(start),
-        "corrupt and oversized gzip fail before charging"
-    );
 
     let gzipped_junk = gzip_bytes(bad_wasm);
     assert!(matches!(
         teevm.deploy_as(alice, &gzipped_junk),
         Err(Error::InvalidModule(_))
     ));
-    assert_eq!(teevm.credits(alice), Some(start - bad_wasm_fee));
+    assert_eq!(charged(), bad_wasm_fee);
     assert_eq!(
         teevm.public_key(&module_hash(bad_wasm), SignatureScheme::Ed25519),
         Err(Error::ModuleNotFound)
@@ -3569,6 +3593,8 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
 
     let deployed = teevm.deploy_as(alice, &valid).unwrap();
     assert_eq!(vk_of(&deployed), module_hash(&raw));
+    assert_eq!(charged(), i128::from(PRICES.deploy(raw.len())));
+    assert_eq!(teevm.credits(alice), Some(0));
 }
 
 fn push_uleb128(out: &mut Vec<u8>, mut value: usize) {

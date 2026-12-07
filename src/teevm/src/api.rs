@@ -53,8 +53,9 @@ impl SignatureScheme {
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
     /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
-    /// Gzipped input is decompressed up to [`crate::MAX_DECOMPRESSED_WASM_BYTES`] before
-    /// charging, validation, hashing, and storage.
+    /// Gzipped input is charged `deploy_base` before decompression up to
+    /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
+    /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
 }
 

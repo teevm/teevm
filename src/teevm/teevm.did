@@ -1,5 +1,6 @@
 type DeployRequest = record {
-  // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed).
+  // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed;
+  // gzipped input charges `deploy_base` before decompression and the raw-byte fee after).
   wasm_module : blob;
 };
 type PublicKey = record {

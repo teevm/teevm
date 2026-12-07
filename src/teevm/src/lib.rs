@@ -441,12 +441,23 @@ fn prices() -> Prices {
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::caller()?;
-    // The decryption key is fetched for free. Validation is the work the price pays for, so an
-    // invalid module stays charged, and a module that validates is charged this once.
+    let bytes = request.wasm_module.into_vec();
+    // The decryption key is fetched for free. Decompression and validation are the work the price
+    // pays for, so an invalid module or bad gzip stays charged, and a valid module pays the exact
+    // raw-byte deploy price once.
     let keys = ready_keys().await?;
-    let wasm = decode_wasm_module(request.wasm_module.into_vec(), MAX_DECOMPRESSED_WASM_BYTES)
-        .map_err(Error::InvalidModule)?;
-    billing::charge(caller, PRICES.deploy(wasm.len())).await?;
+    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+        billing::charge(caller, PRICES.deploy_base).await?;
+        let wasm = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule)?;
+        let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
+        if byte_fee > 0 {
+            billing::charge(caller, byte_fee).await?;
+        }
+        wasm
+    } else {
+        billing::charge(caller, PRICES.deploy(bytes.len())).await?;
+        bytes
+    };
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
     if let Some(response) = stored_deploy_response(&vk) {

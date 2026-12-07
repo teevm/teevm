@@ -11,9 +11,10 @@ that an output came from that module, without ever seeing the private input.
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
 1. **Deploy** the program. `wasm_module` may be raw Wasm or gzipped (magic `0x1f 0x8b`, up to
-   10 MiB decompressed). teeVM decompresses gzipped input first, then charges per raw byte, checks
-   that the raw bytes are a valid WASI command module, stores them raw, and creates a signing key
-   for every supported scheme. The raw module's BLAKE3 hash is its **VK**.
+   10 MiB decompressed). For gzipped input, teeVM charges `deploy_base` ($0.70) before
+   decompressing and the remaining per-raw-byte fee after, then checks that the raw bytes are a
+   valid WASI command module, stores them raw, and creates a signing key for every supported
+   scheme. The raw module's BLAKE3 hash is its **VK**.
    Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
    in the order you name. Name at least one scheme. You can name several. An empty list is
    rejected before any key is read, and that call is not charged. Each scheme may appear only
