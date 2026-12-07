@@ -52,14 +52,17 @@ impl SignatureScheme {
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
-    /// A WASI preview 1 command module.
+    /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
+    /// Gzipped input is charged `deploy_base` before decompression up to
+    /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
+    /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
 }
 
 /// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// BLAKE3 of the Wasm bytes.
+    /// BLAKE3 of the raw Wasm bytes.
     pub vk: ByteBuf,
 }
 
@@ -172,7 +175,7 @@ pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
-    /// Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+    /// Per byte of raw Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
     pub deploy_per_byte: u64,
     pub prepare: u64,
     pub public_key: u64,
@@ -247,9 +250,11 @@ pub enum Error {
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
     /// teeVM could not check or charge the call through the ledger, the run's reservation does not
-    /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
-    /// charged. A credit that fails after decryption or the guest still returns that result; this
-    /// variant is not used for that.
+    /// fit in a 64-bit balance, or the charge would take the balance below zero. Nothing was
+    /// charged, except on a gzipped `deploy` whose second (per-byte) charge fails after
+    /// `deploy_base` was already debited; in that case `deploy_base` stays charged. A credit that
+    /// fails after decryption or the guest still returns that result; this variant is not used for
+    /// that.
     BillingFailed(String),
 }
 
