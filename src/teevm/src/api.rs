@@ -242,9 +242,11 @@ pub enum Error {
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
     /// teeVM could not check or charge the call through the ledger, the run's reservation does not
-    /// fit in a 64-bit balance, or that reservation would take the balance below zero. Nothing was
-    /// charged. A credit that fails after decryption or the guest still returns that result; this
-    /// variant is not used for that.
+    /// fit in a 64-bit balance, or the charge would take the balance below zero. Nothing was
+    /// charged, except on a gzipped `deploy` whose second (per-byte) charge fails after
+    /// `deploy_base` was already debited; in that case `deploy_base` stays charged. A credit that
+    /// fails after decryption or the guest still returns that result; this variant is not used for
+    /// that.
     BillingFailed(String),
 }
 

@@ -479,7 +479,8 @@ only controllers can change them. If either one is missing or wrong, paid calls 
 **When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
 always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
-the same call. A run debits the reservation before the guest. If that debit fails, the guest does
+the same call; for a gzipped `deploy`, if the second charge for the remaining raw-byte fee fails,
+`deploy_base` stays charged. A run debits the reservation before the guest. If that debit fails, the guest does
 not start and teeVM returns `BillingFailed`. A credit that fails after the guest leaves the
 reservation charged and still returns the result.
 
