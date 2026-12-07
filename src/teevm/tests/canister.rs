@@ -3570,3 +3570,68 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
     let deployed = teevm.deploy_as(alice, &valid).unwrap();
     assert_eq!(vk_of(&deployed), module_hash(&raw));
 }
+
+fn push_uleb128(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn append_custom_section(wasm: &mut Vec<u8>, name: &str, payload: &[u8]) {
+    let mut name_len = Vec::new();
+    push_uleb128(&mut name_len, name.len());
+    let section_len = name_len.len() + name.len() + payload.len();
+    wasm.push(0x00);
+    push_uleb128(wasm, section_len);
+    wasm.extend_from_slice(&name_len);
+    wasm.extend_from_slice(name.as_bytes());
+    wasm.extend_from_slice(payload);
+}
+
+#[test]
+fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x73);
+    let ingress_limit = 2 * 1024 * 1024;
+    let mut raw = sha256_guest();
+    append_custom_section(&mut raw, "pad", &vec![0u8; ingress_limit + 256 * 1024]);
+    let gzipped = gzip_bytes(&raw);
+    assert!(raw.len() > ingress_limit, "raw {} must exceed 2 MiB", raw.len());
+    assert!(raw.len() <= MAX_DECOMPRESSED_WASM_BYTES);
+    assert!(
+        gzipped.len() < ingress_limit,
+        "gzipped {} must fit under 2 MiB ingress",
+        gzipped.len()
+    );
+
+    let raw_price = PRICES.deploy(raw.len());
+    teevm.grant(alice, raw_price).unwrap();
+
+    let deployed = teevm.deploy_as(alice, &gzipped).unwrap();
+    assert_eq!(teevm.credits(alice), Some(0));
+    let vk = vk_of(&deployed);
+    assert_eq!(vk, module_hash(&raw));
+    assert_ne!(vk, module_hash(&gzipped));
+
+    let expected_digest = Sha256::digest(SECRET);
+    let run_response = teevm
+        .prove_with(&vk, &[0x73; 32], SECRET, &SignatureScheme::ALL)
+        .unwrap();
+    assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
+    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&run_response.signatures) {
+        assert!(signing::verify(
+            scheme,
+            scheme_key(&deployed, scheme),
+            &run_response.committed,
+            sig
+        ));
+    }
+}
