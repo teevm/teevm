@@ -9,9 +9,10 @@ type DeployResponse = record {
 };
 type PublicKeyRequest = record {
   vk : blob;
-  // 32-byte nonce mixed into each scheme's signing-key derivation. Any other length is rejected
-  // before a key is derived and is not charged. The same module, scheme, and nonce always yield
-  // the same key. A different nonce yields a different key.
+  // 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use any
+  // nonce; a signature attests that this module produced this stdout, not who asked for it. Any
+  // other length is rejected before a key is derived and is not charged. The same module, scheme,
+  // and nonce always yield the same key. A different nonce yields a different key.
   signing_nonce : blob;
   // Signature schemes, in the order of the public keys to return. At least one is required.
   // An empty list is rejected before any key is derived and is not charged. Each scheme may appear
@@ -93,9 +94,11 @@ type RunRequest = record {
   // An empty list is rejected before the guest starts and is not charged. Each scheme may appear
   // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
-  // 32-byte nonce mixed into each scheme's signing-key derivation, the same nonce `public_keys`
-  // uses. Any other length is rejected before the guest starts and is not charged. It is not the
-  // prepare nonce, not stdin, not argv, and not the guest PRNG seed.
+  // 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
+  // `public_keys` uses. Any caller may use any nonce; not binding it to the caller is intentional,
+  // because a signature attests that this module produced this stdout, not who asked for it. Any
+  // other length is rejected before the guest starts and is not charged. It is not the prepare
+  // nonce, not stdin, not argv, and not the guest PRNG seed.
   signing_nonce : blob;
   // Optional expected stdout. Required and must be 32 bytes when `schemes` includes
   // `Ecdsa_Secp256k1`; for other schemes, if present, it may be up to the stdout limit. A missing
@@ -125,7 +128,10 @@ type RunResponse = record {
   committed : blob;
 };
 type SignatureScheme = variant {
-  Falcon_1024;
+  // fn-dsa-1024-v0.4.0: fn-dsa 0.4.0, degree 1024, signing context teevm/v0/stdout.
+  // Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
+  // separate scheme with separate keys. The derivation label stays falcon-1024.
+  Fn_Dsa_1024_V0_4_0;
   Ed25519;
   // Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key if checked against a
   // digest supplied alongside the signature (such as `committed` from the run), because whoever

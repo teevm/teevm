@@ -5,7 +5,7 @@ use std::fmt;
 
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
-    DOMAIN_NONE, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
+    DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
     SigningKey1024, VerifyingKey as _, VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
 };
 use ic_vetkeys::VetKey;
@@ -29,7 +29,18 @@ use crate::{api::SignatureScheme, store::Vk};
 /// BIP-340 auxiliary randomness. Fixed so every replica produces the same signature, which
 /// BIP-340 permits; the nonce still depends on the secret key and the message.
 const BIP340_AUX_RAND: [u8; 32] = [0; 32];
-const FALCON_SIGNING_RNG_CONTEXT: &str = "teevm/v0/falcon-1024/signing-rng";
+/// fn-dsa release bound into the signing salt.
+///
+/// Bumping the `fn-dsa` crate requires bumping this tag. The salt is
+/// BLAKE3-KDF of the secret key and the message under [`FALCON_SIGNING_SEED_CONTEXT`],
+/// which contains the tag, so a new implementation does not reuse a salt for the same
+/// key and message. Two signatures of one GPV hash point leak the secret
+/// (ePrint 2007/432).
+pub const FN_DSA_IMPL_TAG: &str = "fn-dsa-0.4.0";
+pub const FALCON_SIGNING_SEED_CONTEXT: &str = "teevm/v0/fn-dsa-0.4.0/signing-seed";
+/// Domain separation for `fn-dsa-1024-v0.4.0`. fn-dsa hashes this into `mu`.
+pub const FN_DSA_SIGNING_CONTEXT: &[u8] = b"teevm/v0/stdout";
+const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 const SIGNING_NONCE_DOMAIN: &str = "teevm/v0/signing-nonce";
@@ -181,7 +192,7 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
                 secret_key: Zeroizing::new(seed.to_vec()),
             }
         }
-        SignatureScheme::Falcon_1024 => {
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
             let mut rng = WipedChaCha::from_seed(*seed);
@@ -206,7 +217,7 @@ fn secp256k1_scalar(seed: &[u8; 32]) -> NonZeroScalar {
 pub const fn signature_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => 64,
-        SignatureScheme::Falcon_1024 => 1280,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 1280,
     }
 }
 
@@ -214,12 +225,13 @@ pub const fn signature_len(scheme: SignatureScheme) -> usize {
 ///
 /// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; RFC 6979, low-S,
 /// 64-byte `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
-/// Ed25519, and Falcon-1024 sign raw `message` of any length (Falcon uses `DOMAIN_NONE` and
-/// `HASH_ID_RAW`).
+/// Ed25519, and `fn-dsa-1024-v0.4.0` sign raw `message` of any length. `fn-dsa-1024-v0.4.0`
+/// uses [`FN_DSA_SIGNING_CONTEXT`] and `HASH_ID_RAW`. A signature is returned only after
+/// `sign` succeeds and the signature verifies under the signing key's public key.
 ///
 /// The parsed key is `ZeroizeOnDrop` and does not outlive this call.
 pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
-    let invalid = || SignError::SigningFailed(format!("stored {} secret key is malformed", scheme.path_segment()));
+    let invalid = || SignError::SigningFailed(format!("stored {} secret key is malformed", scheme.id()));
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
             if message.len() != ECDSA_MESSAGE_LEN {
@@ -246,24 +258,44 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
             let key = ed25519_dalek::SigningKey::from_bytes(seed);
             Ok(key.sign(message).to_bytes().to_vec())
         }
-        SignatureScheme::Falcon_1024 => {
-            let mut key = SigningKey1024::decode(secret_key).ok_or_else(invalid)?;
-            // Falcon signing consumes randomness; deriving it from the secret key and the message
-            // keeps signing deterministic across replicas.
-            let rng_seed = Zeroizing::new({
-                let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_RNG_CONTEXT)
-                    .update(secret_key)
-                    .update(message)
-                    .finalize()
-                    .into();
-                digest
-            });
-            let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-            let mut rng = WipedChaCha::from_seed(*rng_seed);
-            key.sign(&mut rng, &DOMAIN_NONE, &HASH_ID_RAW, message, &mut signature);
-            Ok(signature)
-        }
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_fn_dsa_with(secret_key, message, |key, rng, signature| {
+            key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, signature)
+        }),
     }
+}
+
+/// Decodes `secret_key`, derives the deterministic signing RNG seed, runs `signer`, and returns
+/// the signature only if `signer` succeeds and the signature verifies under the signing key's
+/// public key. Either failure drops the signature buffer and returns [`SignError::SigningFailed`].
+fn sign_fn_dsa_with(
+    secret_key: &[u8],
+    message: &[u8],
+    signer: impl FnOnce(&mut SigningKey1024, &mut WipedChaCha, &mut [u8]) -> Option<()>,
+) -> Result<Vec<u8>, SignError> {
+    let id = SignatureScheme::Fn_Dsa_1024_V0_4_0.id();
+    let mut key = SigningKey1024::decode(secret_key)
+        .ok_or_else(|| SignError::SigningFailed(format!("stored {id} secret key is malformed")))?;
+    // Deterministic across replicas. `FALCON_SIGNING_SEED_CONTEXT` includes `FN_DSA_IMPL_TAG`.
+    let rng_seed = Zeroizing::new({
+        let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_SEED_CONTEXT)
+            .update(secret_key)
+            .update(message)
+            .finalize()
+            .into();
+        digest
+    });
+    let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
+    let mut rng = WipedChaCha::from_seed(*rng_seed);
+    signer(&mut key, &mut rng, &mut signature)
+        .ok_or_else(|| SignError::SigningFailed(format!("{id} signing failed")))?;
+    let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
+    key.to_verifying_key(&mut public_key);
+    if !verify(SignatureScheme::Fn_Dsa_1024_V0_4_0, &public_key, message, &signature) {
+        return Err(SignError::SigningFailed(format!(
+            "{id} signature did not verify against its public key"
+        )));
+    }
+    Ok(signature)
 }
 
 /// SHA-256 of each scheme's signature over `SHA-256(b"committed stdout")`.
@@ -272,13 +304,14 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
 /// `BLAKE3-KDF("teevm/v0/signing-nonce", [0x42; 32] || [0x24; 32] || scheme)`: the fixed seed
 /// mixed locally with a fixed signing nonce and scheme, the same step a canister key takes after
 /// the vetKD hedge. Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature
-/// byte: Falcon signing uses floating point (native on x86_64 and emulated on wasm32), and these
-/// values must match on native and `wasm32-wasip1`. Falcon's value is for `DOMAIN_NONE`.
+/// byte: fn-dsa signing uses floating point (native on x86_64 and emulated on wasm32), and these
+/// values must match on native and `wasm32-wasip1`. The fn-dsa value is for [`FN_DSA_IMPL_TAG`]
+/// and [`FN_DSA_SIGNING_CONTEXT`].
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "02a6a665d4d36342520a67090813bbca4412c8b681fc907857420ab0be043e3a",
     "811a754df7ed190461e738bdf7df4356ff9944bbacbbc3f407ddcd5f6dbbceba",
     "04edc1a79f3bf9fb42e393c58fd2cea38f6dd46b3f673044078739ac5a49afdd",
-    "a0719cde0a3eb7f86a5bb9c424f7cbb1b9a2667031c9032d2a1030bd2ca4bcd5",
+    "af3fe4070ac4bdfbc7eeab5768a1e48ee9c8942bb81264af60713c750cb4f1ed",
 ];
 
 /// The signing nonce mixed into [`deterministic_signing_fingerprints`].
@@ -350,14 +383,15 @@ pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signat
             };
             key.verify_strict(message, &signature).is_ok()
         }
-        SignatureScheme::Falcon_1024 => VerifyingKey1024::decode(public_key)
-            .is_some_and(|key| key.verify(signature, &DOMAIN_NONE, &HASH_ID_RAW, message)),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => VerifyingKey1024::decode(public_key)
+            .is_some_and(|key| key.verify(signature, &FN_DSA_DOMAIN, &HASH_ID_RAW, message)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use bitcoin::secp256k1::{self, Message, PublicKey as SecpPublicKey, ecdsa::Signature as SecpSignature};
+    use fn_dsa::DOMAIN_NONE;
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -428,6 +462,18 @@ mod tests {
         let ecdsa = derive(SignatureScheme::Ecdsa_Secp256k1, &mixed_all[0]);
         let schnorr = derive(SignatureScheme::Schnorr_Secp256k1, &mixed_all[1]);
         assert_ne!(*ecdsa.secret_key, *schnorr.secret_key);
+
+        // `Fn_Dsa_1024_V0_4_0` keeps the frozen `falcon-1024` derivation label, not its scheme id.
+        let mut frozen = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
+        frozen.update(&SEED);
+        frozen.update(&FINGERPRINT_SIGNING_NONCE);
+        frozen.update(b"falcon-1024");
+        assert_eq!(*mixed_all[3], *frozen.finalize().as_bytes());
+        let mut by_id = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
+        by_id.update(&SEED);
+        by_id.update(&FINGERPRINT_SIGNING_NONCE);
+        by_id.update(SignatureScheme::Fn_Dsa_1024_V0_4_0.id().as_bytes());
+        assert_ne!(*mixed_all[3], *by_id.finalize().as_bytes());
     }
 
     #[test]
@@ -503,7 +549,7 @@ mod tests {
                 "152aade9e99ca41ae3f2e809771f4752d1fccb88de7589f3e0c00ac792c5f308",
                 "9a7e3a4e9cc8091281f4f3a34c197955cd88a8c3749b1b951419734715f39cf3",
                 "35e1b7377121d6d19f30853c41d14c7ce1a7e08888f294a79e836ad4cdb17589",
-                "64a3cd0390ad03641a0591799e39549d06f77af936dbaf1ff10ebb77ee4e282a",
+                "e06237cfb3ef193f3ac0a7c40e882a2afa8e073b6945f426a05779a7aa9205f4",
             ]
         );
     }
@@ -623,7 +669,7 @@ mod tests {
         for scheme in [
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ed25519,
-            SignatureScheme::Falcon_1024,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
         ] {
             let pair = derive(scheme, &SEED);
             for payload in bad_payloads {
@@ -747,9 +793,212 @@ mod tests {
         assert_eq!(sizes(SignatureScheme::Ecdsa_Secp256k1), (33, 64));
         assert_eq!(sizes(SignatureScheme::Schnorr_Secp256k1), (32, 64));
         assert_eq!(sizes(SignatureScheme::Ed25519), (32, 64));
-        assert_eq!(sizes(SignatureScheme::Falcon_1024), (1793, 1280));
+        assert_eq!(sizes(SignatureScheme::Fn_Dsa_1024_V0_4_0), (1793, 1280));
         for scheme in SignatureScheme::ALL {
             assert_eq!(sizes(scheme).1, signature_len(scheme), "{scheme:?}");
         }
+    }
+
+    #[test]
+    fn fn_dsa_tag_is_the_pinned_crate_and_the_signing_salt() {
+        let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        let pin = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("fn-dsa "))
+            .expect("fn-dsa pin");
+        assert_eq!(pin.trim(), "fn-dsa = \"=0.4.0\"");
+        assert_eq!(FN_DSA_IMPL_TAG, "fn-dsa-0.4.0");
+        assert_eq!(
+            FALCON_SIGNING_SEED_CONTEXT,
+            format!("teevm/v0/{FN_DSA_IMPL_TAG}/signing-seed")
+        );
+        assert_eq!(FN_DSA_SIGNING_CONTEXT, b"teevm/v0/stdout");
+
+        let contexts = [
+            VETKEY_SEED_DOMAIN,
+            SIGNING_NONCE_DOMAIN,
+            SECP256K1_SCALAR_CONTEXT,
+            FALCON_SIGNING_SEED_CONTEXT,
+            std::str::from_utf8(FN_DSA_SIGNING_CONTEXT).unwrap(),
+        ];
+        let unique: std::collections::BTreeSet<&str> = contexts.into_iter().collect();
+        assert_eq!(unique.len(), contexts.len(), "signing KDF contexts must not collide");
+
+        let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
+        let mut locked_fn_dsa: Vec<(&str, &str, &str)> = Vec::new();
+        for block in lock.split("[[package]]").skip(1) {
+            let mut name = None;
+            let mut version = None;
+            let mut checksum = None;
+            for line in block.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("name = ") {
+                    name = Some(rest.trim_matches('"'));
+                } else if let Some(rest) = line.strip_prefix("version = ") {
+                    version = Some(rest.trim_matches('"'));
+                } else if let Some(rest) = line.strip_prefix("checksum = ") {
+                    checksum = Some(rest.trim_matches('"'));
+                }
+            }
+            if let Some(pkg) = name
+                && pkg.starts_with("fn-dsa")
+            {
+                locked_fn_dsa.push((
+                    pkg,
+                    version.expect("fn-dsa version"),
+                    checksum.expect("fn-dsa checksum"),
+                ));
+            }
+        }
+        locked_fn_dsa.sort_unstable();
+        assert_eq!(
+            locked_fn_dsa,
+            [
+                (
+                    "fn-dsa",
+                    "0.4.0",
+                    "13662b90285f1d8d0cf7bc600808b036a52802eeadbd9912992bc9a357fbdfd0",
+                ),
+                (
+                    "fn-dsa-comm",
+                    "0.4.0",
+                    "1635e68ba9d301da36ab5fb4a78e5dc006c3b0faa8ea07f2acb986d880512579",
+                ),
+                (
+                    "fn-dsa-kgen",
+                    "0.4.0",
+                    "d1dcea5794c0cd70a7b084851a6ab8b070c956b332d8b91760d569e5a6778218",
+                ),
+                (
+                    "fn-dsa-sign",
+                    "0.4.0",
+                    "01a64adea5213c0f5d5f77d862b5d06b56a47dc317f19d7e3b164830c92f4693",
+                ),
+                (
+                    "fn-dsa-vrfy",
+                    "0.4.0",
+                    "1028459ccd32c695ce0ca44ae5d59ea7046a04bc145004cc1b8aabd91d3457a7",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn falcon_signing_failure_does_not_release_bytes() {
+        let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
+        let nonce = [0x91; 32];
+        let mixed = mix_signing_nonce(&SEED, scheme, &nonce);
+        let pair = derive(scheme, &mixed);
+        let message = b"committed stdout";
+        let signature = sign(scheme, &pair.secret_key, message).unwrap();
+        assert_eq!(signature.len(), 1280);
+        assert_ne!(signature, vec![0u8; 1280]);
+        assert!(verify(scheme, &pair.public_key, message, &signature));
+        assert!(
+            !VerifyingKey1024::decode(&pair.public_key).unwrap().verify(
+                &signature,
+                &DOMAIN_NONE,
+                &HASH_ID_RAW,
+                message
+            ),
+            "nonce-derived fn-dsa signature must bind FN_DSA_SIGNING_CONTEXT, not DOMAIN_NONE"
+        );
+
+        // Flipping a bit in the trailing 64-byte `hashed_vrfy_key` passes `SigningKey1024::decode`
+        // and `SigningKey1024::sign` (`Some(())`), producing a signature over the wrong `mu`.
+        // Calling `sign` directly proves the verify-after-sign check runs on the real code path.
+        let mut wrong_hvk = pair.secret_key.to_vec();
+        *wrong_hvk.last_mut().unwrap() ^= 0x01;
+        assert!(
+            SigningKey1024::decode(&wrong_hvk).is_some(),
+            "corrupted hashed_vrfy_key must still decode so sign() reaches verify-after-sign"
+        );
+        match sign(scheme, &wrong_hvk, message) {
+            Err(SignError::SigningFailed(reason)) => assert!(reason.contains("did not verify"), "{reason}"),
+            other => panic!("expected verify-after-sign failure, got {other:?}"),
+        }
+
+        // Single code path: `sign()` delegates to `sign_fn_dsa_with`, which rejects both `None`
+        // (leaving the 1280-byte buffer zeroed) and a corrupted signature buffer.
+        assert!(matches!(
+            sign_fn_dsa_with(&pair.secret_key, message, |_, _, _| None),
+            Err(SignError::SigningFailed(_))
+        ));
+        assert!(matches!(
+            sign_fn_dsa_with(&pair.secret_key, message, |_, _, _| Some(())),
+            Err(SignError::SigningFailed(_))
+        ));
+        assert!(matches!(
+            sign_fn_dsa_with(&pair.secret_key, message, |key, rng, sig| {
+                key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)?;
+                sig[1] ^= 0x01;
+                Some(())
+            }),
+            Err(SignError::SigningFailed(_))
+        ));
+
+        let malformed = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
+        assert!(matches!(
+            sign(scheme, &malformed, message),
+            Err(SignError::SigningFailed(_))
+        ));
+    }
+
+    // The vectors are for `FN_DSA_IMPL_TAG`. Bumping fn-dsa requires bumping that tag.
+    // This fails when the signature bytes change and the vectors still name the old tag.
+    #[test]
+    fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
+        let raw = include_str!("../testdata/fn-dsa-1024-v0.4.0.txt");
+        let mut blocks = raw.split("\n\n").filter(|block| !block.trim().is_empty());
+        let header = golden_fields(blocks.next().expect("golden header"));
+        assert_eq!(header["implementation"], FN_DSA_IMPL_TAG);
+        assert_eq!(header["scheme"], SignatureScheme::Fn_Dsa_1024_V0_4_0.id());
+        assert_eq!(header["context"], std::str::from_utf8(FN_DSA_SIGNING_CONTEXT).unwrap());
+        assert_eq!(header["salt-context"], FALCON_SIGNING_SEED_CONTEXT);
+        assert!(FALCON_SIGNING_SEED_CONTEXT.contains(FN_DSA_IMPL_TAG));
+
+        let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
+        let vectors: Vec<_> = blocks.map(golden_fields).collect();
+        assert!(vectors.len() >= 4, "expected at least 4 golden vectors");
+
+        let mut lengths = Vec::new();
+        for fields in vectors {
+            let name = fields["name"];
+            let seed: [u8; 32] = decode_hex(fields["seed"]).try_into().unwrap();
+            let message = decode_hex(fields["message"]);
+            lengths.push(message.len());
+            let pair = derive(scheme, &seed);
+            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            assert_eq!(hex::encode(&pair.public_key), fields["vk"], "{name}");
+            assert_eq!(hex::encode(&signature), fields["sig"], "{name}");
+            assert_eq!(signature.len(), 1280, "{name}");
+            assert_eq!(signature[0], 0x3A, "{name}");
+            assert_eq!(pair.public_key[0], 0x0A, "{name}");
+            assert!(verify(scheme, &pair.public_key, &message, &signature), "{name}");
+            assert!(
+                !VerifyingKey1024::decode(&pair.public_key).unwrap().verify(
+                    &signature,
+                    &DOMAIN_NONE,
+                    &HASH_ID_RAW,
+                    &message
+                ),
+                "{name}: must not verify under DOMAIN_NONE"
+            );
+        }
+        assert!(lengths.contains(&0), "must cover empty message");
+        assert!(lengths.iter().any(|&n| n > 0 && n < 32), "must cover short message");
+        assert!(lengths.contains(&32), "must cover 32-byte message");
+        assert!(lengths.iter().any(|&n| n > 136), "must cover multi-block message");
+    }
+
+    fn golden_fields(text: &str) -> std::collections::BTreeMap<&str, &str> {
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once('=').expect("golden field"))
+            .collect()
+    }
+
+    fn decode_hex(text: &str) -> Vec<u8> {
+        hex::decode(text).expect("hex")
     }
 }
