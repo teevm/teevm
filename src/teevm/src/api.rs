@@ -52,7 +52,9 @@ impl SignatureScheme {
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
-    /// A WASI preview 1 command module.
+    /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
+    /// Gzipped input is decompressed up to [`crate::MAX_DECOMPRESSED_WASM_BYTES`] before
+    /// charging, validation, hashing, and storage.
     pub wasm_module: ByteBuf,
 }
 
@@ -66,7 +68,7 @@ pub struct PublicKey {
 /// The module VK and a public key for every supported signature scheme.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// BLAKE3 of the Wasm bytes.
+    /// BLAKE3 of the raw Wasm bytes.
     pub vk: ByteBuf,
     /// Public keys in [`SignatureScheme::ALL`] order.
     pub public_keys: Vec<PublicKey>,
@@ -164,7 +166,7 @@ pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
-    /// Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+    /// Per byte of raw Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
     pub deploy_per_byte: u64,
     pub prepare: u64,
     pub public_key: u64,

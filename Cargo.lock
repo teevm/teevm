@@ -3712,6 +3712,7 @@ dependencies = [
  "ciborium",
  "critical-section",
  "ed25519-dalek",
+ "flate2",
  "fn-dsa",
  "hex",
  "hpke",

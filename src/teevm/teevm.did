@@ -1,5 +1,5 @@
 type DeployRequest = record {
-  // A WASI preview 1 command module.
+  // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed).
   wasm_module : blob;
 };
 type PublicKey = record {
@@ -7,7 +7,7 @@ type PublicKey = record {
   public_key : blob;
 };
 type DeployResponse = record {
-  // BLAKE3 of the Wasm bytes.
+  // BLAKE3 of the raw Wasm bytes.
   vk : blob;
   // Public keys in `SignatureScheme::ALL` order.
   public_keys : vec PublicKey;
@@ -95,7 +95,7 @@ type RunRequest = record {
 // What each paid method costs, in microcents ($10⁻⁸). Only a new build changes them.
 type Prices = record {
   deploy_base : nat64;
-  // Per byte of Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
+  // Per byte of raw Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
   deploy_per_byte : nat64;
   prepare : nat64;
   public_key : nat64;

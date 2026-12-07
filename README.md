@@ -10,8 +10,10 @@ that an output came from that module, without ever seeing the private input.
 
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
-1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
-   creates a signing key for every supported scheme. The module's BLAKE3 hash is its **VK**.
+1. **Deploy** the program. `wasm_module` may be raw Wasm or gzipped (magic `0x1f 0x8b`, up to
+   10 MiB decompressed). teeVM decompresses gzipped input first, then charges per raw byte, checks
+   that the raw bytes are a valid WASI command module, stores them raw, and creates a signing key
+   for every supported scheme. The raw module's BLAKE3 hash is its **VK**.
    Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
    in the order you name. Name at least one scheme. You can name several. An empty list is
    rejected before any key is read, and that call is not charged. Each scheme may appear only
@@ -161,7 +163,7 @@ returns credits back what that price did not use:
 
 | Method | Price |
 | --- | --- |
-| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |

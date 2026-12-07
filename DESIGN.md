@@ -147,12 +147,15 @@ the base plus the instructions the call has executed when the guest returns, and
 first is the most that count can be. The difference is credited back.
 IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
-preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
-`memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
-BLAKE3 and store it under the hash. Derive a signing key for every scheme and return the VK
-with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
-once.
+**deploy(wasm) → VK, public keys.** `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). Gzipped
+input is streaming-decompressed up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`) before charging,
+validating, hashing, and storing raw Wasm; corrupt, truncated, trailing-garbage, or oversized gzip
+is rejected with `InvalidModule` before charging. Charge the deploy price per raw byte, then
+validate that the raw bytes are a WASI preview 1 command module: valid Wasm, only WASI imports with
+correct signatures, and `_start` and `memory` exports. An invalid module stays charged and is not
+stored. Hash a valid raw module with BLAKE3 and store it raw under the hash. Derive a signing key
+for every scheme and return the VK with each public key. Deploying the same module again (raw or
+gzipped) returns the same VK and keys, and is charged once per raw byte.
 
 **public_keys(VK, schemes) → public keys.**
 
@@ -371,7 +374,8 @@ is. Falcon-1024 is post-quantum.
 ## Limits
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
-module and input size. A single message is limited to 40 billion instructions, which bounds guest
+compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
+message is limited to 40 billion instructions, which bounds guest
 work and is what a run's price is measured in. vetKD calls cost cycles. FN-DSA is not yet a final
 standard. IMPLEMENTATION.md has the
 details.

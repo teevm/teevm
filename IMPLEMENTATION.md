@@ -377,7 +377,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 
 | Method | Price |
 | --- | --- |
-| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
@@ -445,7 +445,7 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
+| `deploy` | anonymous caller, not ready (`DK₀` or S missing), corrupt/truncated/trailing-garbage or oversized (> 10 MiB decompressed) gzip | validating the raw module (after decompressing gzip if present), then storing it raw and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling | the public keys in the requested order |
 | `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
@@ -730,8 +730,11 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   `teevm::signing::verify`. Upgrading fn-dsa needs a migration plan for stored Falcon keys, and
   the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
-- **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
-  40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
+- **Message limits.** The 2 MiB ingress limit bounds private-input size and compressed `deploy`
+  payloads. `deploy` accepts raw Wasm or RFC 1952 gzip (magic `0x1f 0x8b`, single or multi-member,
+  rejecting trailing non-gzip bytes) and streaming-decompresses up to 10 MiB
+  (`MAX_DECOMPRESSED_WASM_BYTES`) before charging, validating, hashing, and storing the raw Wasm.
+  The 40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
   `run` charges the reservation and runs the guest in that call's callback, then signs after
   crediting back the unused part. Each of those message executions has its own 40 billion limit.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
