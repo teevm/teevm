@@ -3,7 +3,9 @@
 //! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
 //! everything.
 
-use std::{io::Write, ops::Neg, path::PathBuf, time::Duration};
+use std::{
+    borrow::Cow, cell::RefCell, collections::BTreeMap, io::Write, ops::Neg, path::PathBuf, rc::Rc, time::Duration,
+};
 
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -27,15 +29,21 @@ use hpke::{
     kdf::HkdfSha256,
     kem::{MlKem1024P384, X25519HkdfSha256},
 };
+use ic_stable_structures::{
+    StableBTreeMap, Storable,
+    memory_manager::{MemoryId, MemoryManager},
+    storable::Bound,
+};
 use p384::{
     AffinePoint,
     elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
 };
 use pocket_ic::{
-    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
-    query_candid_as, update_candid_as,
+    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse,
+    common::rest::BlobCompression, query_candid, query_candid_as, update_candid_as,
 };
 use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
+use serde::Serialize;
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
@@ -1533,6 +1541,70 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
         vetkd_key_name: "key_1".to_string(),
     };
     assert!(teevm.upgrade(encode_one(other_key).unwrap()).is_err());
+}
+
+#[test]
+fn post_upgrade_traps_on_incompatible_module_record() {
+    #[derive(Serialize)]
+    enum LegacyDeployedModule {
+        V0(LegacyModuleV0),
+    }
+    #[derive(Serialize)]
+    struct LegacyModuleV0 {
+        #[serde(with = "serde_bytes")]
+        wasm: Vec<u8>,
+        signing_keys: BTreeMap<String, Vec<u8>>,
+    }
+    struct RawRecord(Vec<u8>);
+    impl Storable for RawRecord {
+        fn to_bytes(&self) -> Cow<'_, [u8]> {
+            Cow::Borrowed(&self.0)
+        }
+        fn into_bytes(self) -> Vec<u8> {
+            self.0
+        }
+        fn from_bytes(bytes: Cow<[u8]>) -> Self {
+            Self(bytes.into_owned())
+        }
+        const BOUND: Bound = Bound::Unbounded;
+    }
+
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let vk = deployed_vk(&teevm, &guest);
+
+    let mem = Rc::new(RefCell::new(teevm.pic.get_stable_memory(teevm.id)));
+    {
+        let manager = MemoryManager::init(mem.clone());
+        let mut modules: StableBTreeMap<[u8; 32], RawRecord, _> = StableBTreeMap::init(manager.get(MemoryId::new(0)));
+        let mut legacy_cbor = Vec::new();
+        ciborium::into_writer(
+            &LegacyDeployedModule::V0(LegacyModuleV0 {
+                wasm: guest.clone(),
+                signing_keys: BTreeMap::new(),
+            }),
+            &mut legacy_cbor,
+        )
+        .unwrap();
+        modules.insert(vk, RawRecord(legacy_cbor));
+    }
+    let mutated = Rc::try_unwrap(mem).unwrap().into_inner();
+    teevm
+        .pic
+        .set_stable_memory(teevm.id, mutated, BlobCompression::NoCompression);
+
+    let err = teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .expect_err("upgrading over a pre-nonce module record must trap in post_upgrade");
+    assert!(
+        err.reject_message.contains("incompatible stable-memory record"),
+        "{err:?}"
+    );
+    assert!(err.reject_message.contains("reinstall"), "{err:?}");
+
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    teevm.provision_and_wait(&TEST_HEDGE_SECRET);
+    assert_eq!(deployed_vk(&teevm, &guest), vk);
 }
 
 #[test]

@@ -377,6 +377,9 @@ fn post_upgrade(args: Option<InitArgs>) {
             config.vetkd_key_name
         ));
     }
+    if let Err(error) = store::validate_modules() {
+        ic_cdk::trap(error);
+    }
     schedule_decryption_key_fetch(Duration::ZERO);
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         schedule_provisioning_key_fetch();
