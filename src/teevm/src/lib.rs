@@ -547,10 +547,9 @@ async fn run(request: RunRequest) -> RunResult {
     // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = key.guest_random_seed(&vk, &private_input);
     ic_cdk::println!("run loading");
-    let schemes = request.schemes;
     sealed_sign::finish_run(
         &module.wasm,
-        &schemes,
+        &request.schemes,
         precommitted,
         GuestInput {
             stdin: private_input,
@@ -568,18 +567,31 @@ async fn run(request: RunRequest) -> RunResult {
     .await
 }
 
-/// `committed`, when the caller sent one, must be 32 bytes. ECDSA requires it.
+/// `committed` is optional except for ECDSA, which requires a 32-byte digest.
 ///
-/// A missing or wrong-length value is `InvalidArgument` and is not charged. The guest's stdout is
-/// checked against these bytes later, after the guest returns.
-fn parse_committed(committed: Option<&ByteBuf>, schemes: &[SignatureScheme]) -> Result<Option<[u8; 32]>, Error> {
+/// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, or a value larger than
+/// [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not charged. Whenever `committed` is
+/// provided, the guest's stdout must equal it after the guest returns, regardless of scheme.
+fn parse_committed<'a>(committed: Option<&'a ByteBuf>, schemes: &[SignatureScheme]) -> Result<Option<&'a [u8]>, Error> {
+    let needs_ecdsa = schemes.contains(&SignatureScheme::Ecdsa_Secp256k1);
     match committed {
-        Some(bytes) => bytes
-            .as_slice()
-            .try_into()
-            .map(Some)
-            .map_err(|_| Error::InvalidArgument(format!("committed must be 32 bytes, got {}", bytes.len()))),
-        None if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) => Err(Error::InvalidArgument(
+        Some(bytes) if needs_ecdsa => {
+            if bytes.len() != signing::ECDSA_MESSAGE_LEN {
+                return Err(Error::InvalidArgument(format!(
+                    "committed must be {} bytes for ecdsa-secp256k1, got {}",
+                    signing::ECDSA_MESSAGE_LEN,
+                    bytes.len()
+                )));
+            }
+            Ok(Some(bytes.as_slice()))
+        }
+        Some(bytes) if bytes.len() > guest::STDOUT_LIMIT => Err(Error::InvalidArgument(format!(
+            "committed must be at most {} bytes, got {}",
+            guest::STDOUT_LIMIT,
+            bytes.len()
+        ))),
+        Some(bytes) => Ok(Some(bytes.as_slice())),
+        None if needs_ecdsa => Err(Error::InvalidArgument(
             "committed is required for ecdsa-secp256k1".to_string(),
         )),
         None => Ok(None),
@@ -617,22 +629,19 @@ mod sealed_sign {
     }
 
     impl Committed {
-        /// Fails when the guest trapped, exited non-zero, wrote too much, or an ECDSA stdout is
-        /// not the precommitted 32 bytes. Does not unseal the module's signing seed.
-        fn from_ran(
-            ran: guest::Ran,
-            schemes: &[SignatureScheme],
-            precommitted: Option<&[u8; 32]>,
-        ) -> Result<Self, Error> {
+        /// Fails when the guest trapped, exited non-zero, wrote too much, emitted a non-32-byte
+        /// ECDSA output, or did not match a caller-supplied `committed` value. Does not unseal the
+        /// module's signing seed.
+        fn from_ran(ran: guest::Ran, schemes: &[SignatureScheme], precommitted: Option<&[u8]>) -> Result<Self, Error> {
             let stdout = ran.stdout.map_err(|error| match error {
                 guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
                 guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
                 guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
             })?;
             if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
-                let Some(expected) = precommitted else {
+                if precommitted.is_none() {
                     return Err(Error::InvalidOutput("ecdsa-secp256k1 requires committed".to_string()));
-                };
+                }
                 if stdout.len() != signing::ECDSA_MESSAGE_LEN {
                     return Err(Error::InvalidOutput(format!(
                         "ecdsa-secp256k1 requires a {}-byte output, got {}",
@@ -640,11 +649,11 @@ mod sealed_sign {
                         stdout.len()
                     )));
                 }
-                if stdout.as_slice() != expected {
-                    return Err(Error::InvalidOutput(
-                        "ecdsa-secp256k1 output does not match committed".to_string(),
-                    ));
-                }
+            }
+            if let Some(expected) = precommitted
+                && stdout.as_slice() != expected
+            {
+                return Err(Error::InvalidOutput("output does not match committed".to_string()));
             }
             Ok(Self { stdout })
         }
@@ -697,13 +706,13 @@ mod sealed_sign {
     /// Runs the guest, lets `between` run (the credit await), then unseals the module's signing
     /// seed and derives each scheme key locally.
     ///
-    /// A trap, a non-zero exit, oversized output, or an ECDSA stdout that is not the precommitted
-    /// bytes returns before the signing seed is unsealed.
+    /// A trap, a non-zero exit, oversized output, an ECDSA length mismatch, or a stdout that does
+    /// not equal a provided `committed` returns before the signing seed is unsealed.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_run<F, Fut>(
         wasm: &[u8],
         schemes: &[SignatureScheme],
-        precommitted: Option<[u8; 32]>,
+        precommitted: Option<&[u8]>,
         input: GuestInput,
         between: F,
         key: &DecryptionKey,
@@ -736,7 +745,7 @@ mod sealed_sign {
     async fn commit<F, Fut>(
         wasm: &[u8],
         schemes: &[SignatureScheme],
-        precommitted: Option<[u8; 32]>,
+        precommitted: Option<&[u8]>,
         input: GuestInput,
         between: F,
     ) -> Result<Committed, Error>
@@ -754,7 +763,7 @@ mod sealed_sign {
             "signing seed stays sealed while the guest runs"
         );
         let ran = between(ran).await?;
-        Committed::from_ran(ran, schemes, precommitted.as_ref())
+        Committed::from_ran(ran, schemes, precommitted)
     }
 
     fn sign_stdout(scheme: SignatureScheme, secret: &[u8], stdout: &[u8]) -> Result<Vec<u8>, Error> {
@@ -966,7 +975,7 @@ mod tests {
         )
         .unwrap();
 
-        let drive = |payload: &[u8], schemes: &[SignatureScheme], precommitted: Option<[u8; 32]>| {
+        let drive = |payload: &[u8], schemes: &[SignatureScheme], precommitted: Option<&[u8]>| {
             ready(super::sealed_sign::finish_run(
                 &cat,
                 schemes,
@@ -989,7 +998,7 @@ mod tests {
             // ECDSA alone fails before unseal.
             assert!(
                 matches!(
-                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1], Some([0x11; 32])),
+                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1], Some(&[0x11; 32])),
                     Err(Error::InvalidOutput(_))
                 ),
                 "payload len {}",
@@ -1006,7 +1015,7 @@ mod tests {
                             SignatureScheme::Ecdsa_Secp256k1,
                             SignatureScheme::Falcon_1024,
                         ],
-                        Some([0x11; 32]),
+                        Some(&[0x11; 32]),
                     ),
                     Err(Error::InvalidOutput(_))
                 ),
@@ -1020,7 +1029,8 @@ mod tests {
             "wrong-length ECDSA outputs must never unseal the signing seed"
         );
 
-        // Non-ECDSA schemes sign those exact payloads, with committed omitted.
+        // Non-ECDSA schemes sign those exact payloads when committed is omitted or matches,
+        // and reject a mismatched committed before unsealing the signing seed.
         for payload in bad_payloads {
             for scheme in [
                 SignatureScheme::Schnorr_Secp256k1,
@@ -1035,21 +1045,38 @@ mod tests {
                     payload,
                     &response.signatures[0]
                 ));
+
+                let matched = drive(payload, &[scheme], Some(payload)).unwrap();
+                assert_eq!(matched.committed.as_slice(), payload);
+                assert_eq!(matched.signatures, response.signatures);
+
+                let unsealed = super::UNSEAL_COUNT.with(Cell::get);
+                assert!(matches!(
+                    drive(payload, &[scheme], Some(b"not-the-stdout")),
+                    Err(Error::InvalidOutput(_))
+                ));
+                assert_eq!(
+                    super::UNSEAL_COUNT.with(Cell::get),
+                    unsealed,
+                    "{scheme:?} committed mismatch must not unseal the signing seed"
+                );
             }
         }
 
         // A 32-byte stdout that is not the precommit fails with no signature and no unseal.
         let valid = [0x33u8; 32];
         let unsealed = super::UNSEAL_COUNT.with(Cell::get);
-        assert!(matches!(
-            drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some([0x44; 32])),
-            Err(Error::InvalidOutput(_))
-        ));
+        for scheme in SignatureScheme::ALL {
+            assert!(matches!(
+                drive(&valid, &[scheme], Some(&[0x44; 32])),
+                Err(Error::InvalidOutput(_))
+            ));
+        }
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), unsealed);
 
         // Valid 32-byte output that matches committed succeeds for ECDSA alone and for a mixed list.
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some(valid)).unwrap();
+        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some(&valid)).unwrap();
         assert_eq!(single.committed.as_slice(), valid.as_slice());
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         assert!(signing::verify(
@@ -1059,7 +1086,7 @@ mod tests {
             &single.signatures[0]
         ));
 
-        let mixed = drive(&valid, &SignatureScheme::ALL, Some(valid)).unwrap();
+        let mixed = drive(&valid, &SignatureScheme::ALL, Some(&valid)).unwrap();
         assert_eq!(mixed.committed.as_slice(), valid.as_slice());
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 2);
         for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&mixed.signatures) {
@@ -1152,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_is_required_for_ecdsa_and_must_be_32_bytes() {
+    fn committed_is_required_for_ecdsa_and_bounded_for_other_schemes() {
         let ecdsa = [SignatureScheme::Ecdsa_Secp256k1];
         let ed25519 = [SignatureScheme::Ed25519];
         assert_eq!(
@@ -1170,12 +1197,30 @@ mod tests {
         let long = ByteBuf::from(vec![1; 33]);
         for (bytes, len) in [(&short, 31), (&long, 33)] {
             assert_eq!(
-                super::parse_committed(Some(bytes), &ed25519),
-                Err(Error::InvalidArgument(format!("committed must be 32 bytes, got {len}")))
+                super::parse_committed(Some(bytes), &ecdsa),
+                Err(Error::InvalidArgument(format!(
+                    "committed must be 32 bytes for ecdsa-secp256k1, got {len}"
+                )))
+            );
+            assert_eq!(
+                super::parse_committed(Some(bytes), &ed25519).unwrap(),
+                Some(bytes.as_slice())
             );
         }
+        let oversized = ByteBuf::from(vec![0; guest::STDOUT_LIMIT + 1]);
+        assert_eq!(
+            super::parse_committed(Some(&oversized), &ed25519),
+            Err(Error::InvalidArgument(format!(
+                "committed must be at most {} bytes, got {}",
+                guest::STDOUT_LIMIT,
+                guest::STDOUT_LIMIT + 1
+            )))
+        );
         let exact = ByteBuf::from(vec![0x7a; 32]);
-        assert_eq!(super::parse_committed(Some(&exact), &ecdsa).unwrap(), Some([0x7a; 32]));
+        assert_eq!(
+            super::parse_committed(Some(&exact), &ecdsa).unwrap(),
+            Some(exact.as_slice())
+        );
     }
 
     #[test]

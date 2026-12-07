@@ -251,7 +251,7 @@ as the nonce and `"v0/<VK hex>"` as AAD, and stores the 48-byte ciphertext in
 `ModuleV0.sealed_signing_seed`. Derived scheme keys are never stored. `public_keys` and `run`
 unseal `SS'` locally, derive `SK` for `(signing_nonce, scheme)` via BLAKE3-KDF, generate the scheme
 key pair locally, use it, and drop the secret immediately (with no await while secrets are live).
-`run` unseals `SS'` only after the guest has committed stdout and the ECDSA precommit check has
+`run` unseals `SS'` only after the guest has committed stdout and the output / `committed` check has
 passed.
 
 ## Deterministic signing
@@ -282,7 +282,9 @@ transaction or an EVM Keccak-256 / EIP-712 digest. Those bytes stay bound, excep
 bytes, which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S)
 without the private key and without running the guest.
 A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
-Non-ECDSA schemes may omit `committed` and then sign raw stdout. BIP-340
+Non-ECDSA schemes may omit `committed` and then sign raw stdout; whenever `committed` is provided
+for any scheme, `Committed::from_ran` rejects a stdout that does not equal `committed` with
+`InvalidOutput` before unsealing `SS'`. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
@@ -456,15 +458,15 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, deriving and sealing `SS'` once via vetKD if absent, and storing it. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same bytes (which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed | deriving the public keys locally from the stored `SS'` and `signing_nonce` (no vetKD), in the requested order |
-| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, a `committed` that is present and not 32 bytes, and ECDSA without `committed`), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, then unsealing `SS'` locally and deriving each requested scheme key and signature (no vetKD). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, then unsealing `SS'` locally and deriving each requested scheme key and signature (no vetKD). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. Every
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
 vetKD).
 
 The reservation is credited down when decryption fails or when the guest returns and the counter
-can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, or an
-ECDSA output that is not the 32-byte `committed` (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
+can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, a
+wrong-length ECDSA output, or a stdout that does not match a provided `committed` (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
 hits the instruction limit, traps, or panics during the
 guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
 also stands, and the run still returns its result. A debit is committed on the ledger as soon as
@@ -786,10 +788,11 @@ one call per module when first deployed. `public_keys` and `run` make no vetKD c
   rejected before any key is derived and not charged, an
   unknown scheme rejected the same way `run` rejects one, `prepare` before deploy, runs with all
   four schemes over raw stdout where each signature verifies with `public_keys` for that nonce and
-  not for another, the ECDSA precommit (missing `committed` rejected uncharged, a stdout that is
-  not `committed` rejected before derivation with `InvalidOutput`, charged and refunded, a matching
-  `committed` succeeds, and `committed` is not stdin, argv, or the guest seed, while BIP-340,
-  Ed25519, and Falcon still run with `committed` omitted), one run that signs
+  not for another, `committed` precommit enforcement (missing or non-32-byte ECDSA `committed`
+  rejected uncharged, a stdout that does not equal a provided `committed` rejected before derivation
+  with `InvalidOutput` for every scheme, charged and refunded, a matching `committed` succeeds, and
+  `committed` is not stdin, argv, or the guest seed, while BIP-340, Ed25519, and Falcon still run
+  with `committed` omitted), one run that signs
   several schemes, an empty list rejected before the guest starts and
   not charged, a repeated scheme rejected before the guest starts and not charged, an unknown
   scheme rejected before the guest starts, decryption failures,

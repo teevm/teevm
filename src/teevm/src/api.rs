@@ -118,10 +118,12 @@ pub struct RunRequest {
     /// `public_keys` uses. Any other length is rejected before the guest starts and is not
     /// charged. It is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
     pub signing_nonce: ByteBuf,
-    /// Required when `schemes` includes [`SignatureScheme::Ecdsa_Secp256k1`]. If present it must
-    /// be exactly 32 bytes; any other length is rejected before the guest starts and is not
-    /// charged. It is not passed to the guest. After the guest finishes, an ECDSA run's stdout
-    /// must be these exact bytes or the run fails with no signature.
+    /// Optional expected stdout. Required and must be 32 bytes when `schemes` includes
+    /// [`SignatureScheme::Ecdsa_Secp256k1`]; for other schemes, if present, it may be up to the
+    /// stdout limit. A missing ECDSA value or an out-of-bounds length is rejected before the guest
+    /// starts and is not charged. It is not passed to the guest. Whenever `committed` is provided,
+    /// the guest's stdout must equal these exact bytes after the guest finishes or the run fails
+    /// with no signature, regardless of scheme.
     pub committed: Option<ByteBuf>,
 }
 

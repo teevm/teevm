@@ -43,12 +43,12 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
    scheme teeVM does not define, is rejected the same way. `run` takes the same 32-byte
    `signing_nonce` as `public_keys` and signs with those keys. It is not the prepare nonce, and it
-   does not change the guest's random bytes. When the schemes include `Ecdsa_Secp256k1`, `run`
-   also requires a 32-byte `committed`. That field is not passed to the guest. If stdout is not
-   exactly those bytes, the run fails as a whole with `InvalidOutput` before any key is derived,
-   on the same charge and refund path as a wrong-length ECDSA output. BIP-340, Ed25519, and
-   Falcon-1024 may omit `committed` and then sign raw stdout. They attest that the guest emitted
-   that stdout. An ECDSA
+   does not change the guest's random bytes.    When the schemes include `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed`. For
+   BIP-340, Ed25519, and Falcon-1024, `committed` is optional (up to the 1 MiB stdout limit); when
+   omitted, they sign raw stdout and attest that the guest emitted it. `committed` is not passed to
+   the guest, and whenever `committed` is provided (for any scheme), stdout must equal those exact
+   bytes or the run fails as a whole with `InvalidOutput` before any key is derived, on the same
+   charge and refund path as a wrong-length ECDSA output. An ECDSA
    signature is forgeable from the public key if the digest comes with the signature (such as
    `committed` from the run), because whoever supplies the signature can invent both the digest
    and the signature. Verify ECDSA only against a 32-byte digest fixed independently of, and

@@ -884,7 +884,9 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     );
     assert_eq!(
         teevm.run(bad_commit),
-        Err(Error::InvalidArgument("committed must be 32 bytes, got 31".to_string()))
+        Err(Error::InvalidArgument(
+            "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
+        ))
     );
     assert_eq!(teevm.credits(teevm.user), Some(balance), "bad requests are not charged");
 
@@ -919,22 +921,27 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &signed.signatures[0]
     ));
 
-    let before = teevm.credits(teevm.user).unwrap();
-    let mismatch = teevm.sealed_signing(
-        teevm.user,
-        &vk,
-        &[5; 32],
-        SECRET,
-        &[SignatureScheme::Ecdsa_Secp256k1],
-        &nonce_a,
-        Some(&[0x11; 32]),
-    );
-    assert!(matches!(teevm.run(mismatch), Err(Error::InvalidOutput(_))));
-    let paid = before - teevm.credits(teevm.user).unwrap();
-    assert!(
-        paid > cents(10) && paid < run_cap(),
-        "mismatch is charged and refunded ({paid})"
-    );
+    for check_scheme in SignatureScheme::ALL {
+        let before = teevm.credits(teevm.user).unwrap();
+        let mismatch = teevm.sealed_signing(
+            teevm.user,
+            &vk,
+            &[5; 32],
+            SECRET,
+            &[check_scheme],
+            &nonce_a,
+            Some(&[0x11; 32]),
+        );
+        assert!(
+            matches!(teevm.run(mismatch), Err(Error::InvalidOutput(_))),
+            "{check_scheme:?} must reject a mismatched committed"
+        );
+        let paid = before - teevm.credits(teevm.user).unwrap();
+        assert!(
+            paid > cents(10) && paid < run_cap(),
+            "{check_scheme:?} mismatch is charged and refunded ({paid})"
+        );
+    }
 
     let matched = teevm
         .run(teevm.sealed_signing(
@@ -974,12 +981,24 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
             SECRET,
             &[scheme],
             &nonce_a,
-            Some(&[0x99; 32]),
+            Some(omitted.committed.as_slice()),
         ))
         .unwrap();
     assert_eq!(with_commit.committed, omitted.committed);
     assert_eq!(with_commit.signatures, omitted.signatures);
     assert_ne!(omitted.committed.as_slice(), SECRET);
+    assert!(matches!(
+        teevm.run(teevm.sealed_signing(
+            teevm.user,
+            &xor,
+            &[7; 32],
+            SECRET,
+            &[scheme],
+            &nonce_a,
+            Some(&[0x99; 32]),
+        )),
+        Err(Error::InvalidOutput(_))
+    ));
 
     let other_signing_nonce = teevm
         .run(teevm.sealed_signing(teevm.user, &xor, &[7; 32], SECRET, &[scheme], &nonce_b, None))
@@ -992,9 +1011,13 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
 
     let argv = deployed_vk(&teevm, &wat::parse_str(ARGV).unwrap());
     let args = teevm
-        .run(teevm.sealed_signing(teevm.user, &argv, &[8; 32], b"", &[scheme], &nonce_a, Some(&digest)))
+        .run(teevm.sealed_signing(teevm.user, &argv, &[8; 32], b"", &[scheme], &nonce_a, Some(b"guest\0")))
         .unwrap();
     assert_eq!(args.committed.as_slice(), b"guest\0");
+    assert!(matches!(
+        teevm.run(teevm.sealed_signing(teevm.user, &argv, &[8; 32], b"", &[scheme], &nonce_a, Some(&digest))),
+        Err(Error::InvalidOutput(_))
+    ));
 }
 
 #[test]

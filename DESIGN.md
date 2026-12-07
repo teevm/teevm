@@ -203,12 +203,13 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    is `InvalidArgument`, and it is not charged either. `signing_nonce` must be 32 bytes
    (`signing_nonce must be 32 bytes, got <n>`); any other length is `InvalidArgument` before the
    guest starts and is not charged. It is not the prepare nonce and it is not the guest PRNG seed.
-   `committed` is optional. If it is present it must be exactly 32 bytes (`committed must be 32
-   bytes, got <n>`), or the call is `InvalidArgument` before the guest starts and is not charged.
-   It is required when `schemes` includes `Ecdsa_Secp256k1` (`committed is required for
-   ecdsa-secp256k1`); a missing value is `InvalidArgument` before the guest starts and is not
-   charged. `committed` is not passed to the guest: not stdin, not argv, and not the guest seed.
-   Otherwise load the module. A missing module does not start the guest.
+   `committed` is optional except when `schemes` includes `Ecdsa_Secp256k1`, which requires it
+   (`committed is required for ecdsa-secp256k1`) and requires it to be exactly 32 bytes
+   (`committed must be 32 bytes for ecdsa-secp256k1, got <n>`). For other schemes, if `committed`
+   is present it may be up to the 1 MiB stdout limit (`committed must be at most 1048576 bytes,
+   got <n>`). A missing ECDSA value or invalid length is `InvalidArgument` before the guest starts
+   and is not charged. `committed` is not passed to the guest: not stdin, not argv, and not the
+   guest seed. Otherwise load the module. A missing module does not start the guest.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -249,16 +250,17 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
    read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
-   oversized output, or an ECDSA output that is not the precommit fails the run after the count is
-   read, and the caller pays for the instructions used.
-3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, or those 32 bytes
-   are not identical to `committed`, reject the whole run with `InvalidOutput` before any signing
-   key is derived (no signatures are returned for any scheme). This is the same charge and refund
-   path as the previous ECDSA length failure.
+   oversized output, an ECDSA length mismatch, or a stdout that does not match a provided
+   `committed` fails the run after the count is read, and the caller pays for the instructions
+   used.
+3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, or if `committed`
+   was provided (for any scheme) and stdout is not identical to `committed`, reject the whole run
+   with `InvalidOutput` before any signing key is derived (no signatures are returned for any
+   scheme). This is the same charge and refund path as the previous ECDSA length failure.
 4. Unseal the module's stored `SS'` locally (no vetKD), mix `signing_nonce` and each scheme via
    BLAKE3-KDF, derive the scheme key pair locally, sign the raw stdout for each scheme in request
    order, and drop the secrets. A guest that traps, exits non-zero, writes too much, or fails the
-   ECDSA precommit check is rejected before `SS'` is unsealed. Return the raw stdout and the
+   output / `committed` check is rejected before `SS'` is unsealed. Return the raw stdout and the
    signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
@@ -273,7 +275,8 @@ not match.
 Signatures carry no domain separation. The only separation between two signed messages is the key,
 bound to (VK, scheme, signing_nonce). Stdout is signed as is. ECDSA is rejected unless stdout is
 exactly 32 bytes and those bytes are the caller's `committed`. Non-ECDSA schemes may omit
-`committed` and then sign raw stdout of any length up to the existing limit.
+`committed` and then sign raw stdout of any length up to the existing limit; whenever `committed`
+is provided for any scheme, stdout must equal `committed` or the run fails with `InvalidOutput`.
 
 Shaping the signed bytes is the guest program's job: for a Bitcoin spend, the guest computes and
 writes the exact 32-byte sighash (with no trailing newline). Each module's hedged signing seed
