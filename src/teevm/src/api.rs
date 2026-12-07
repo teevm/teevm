@@ -37,9 +37,9 @@ impl SignatureScheme {
         SignatureScheme::Falcon_1024,
     ];
 
-    /// The `<scheme>` segment of the key derivation path `v0/<wasm_hash>/<scheme>`:
-    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key and
-    /// sealed secret, so changing it changes the module's keys.
+    /// The `<scheme>` label mixed into local signing-key derivation (`teevm/v0/signing-nonce`):
+    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key, so
+    /// changing it changes that scheme's keys for every module.
     pub fn path_segment(self) -> &'static str {
         match self {
             SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
@@ -59,20 +59,11 @@ pub struct DeployRequest {
     pub wasm_module: ByteBuf,
 }
 
-/// One signature scheme's public key for a deployed module.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct PublicKey {
-    pub scheme: SignatureScheme,
-    pub public_key: ByteBuf,
-}
-
-/// The module VK and a public key for every supported signature scheme.
+/// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
     /// BLAKE3 of the raw Wasm bytes.
     pub vk: ByteBuf,
-    /// Public keys in [`SignatureScheme::ALL`] order.
-    pub public_keys: Vec<PublicKey>,
 }
 
 pub type DeployResult = Result<DeployResponse, Error>;
@@ -80,9 +71,13 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
+    /// 32-byte nonce mixed into each scheme's signing-key derivation. Any other length is
+    /// rejected before a key is derived and is not charged. The same module, scheme, and nonce
+    /// always yield the same key. A different nonce yields a different key.
+    pub signing_nonce: ByteBuf,
     /// Signature schemes, in the order of the public keys to return. At least one is required.
-    /// An empty list is rejected before any key is read and is not charged. Each scheme may appear
-    /// only once; a repeat is rejected the same way.
+    /// An empty list is rejected before any key is derived and is not charged. Each scheme may
+    /// appear only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
 }
 
@@ -112,6 +107,8 @@ pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct RunRequest {
     pub vk: ByteBuf,
+    /// Prepare nonce: selects the HPKE input key. It is not a signing nonce and it is not the
+    /// guest PRNG seed.
     pub nonce: ByteBuf,
     /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
     /// with this caller's principal in the HPKE `info`.
@@ -120,6 +117,17 @@ pub struct RunRequest {
     /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
     /// only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
+    /// 32-byte nonce mixed into each scheme's signing-key derivation, the same nonce
+    /// `public_keys` uses. Any other length is rejected before the guest starts and is not
+    /// charged. It is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
+    pub signing_nonce: ByteBuf,
+    /// Optional expected stdout. Required and must be 32 bytes when `schemes` includes
+    /// [`SignatureScheme::Ecdsa_Secp256k1`]; for other schemes, if present, it may be up to the
+    /// stdout limit. A missing ECDSA value or an out-of-bounds length is rejected before the guest
+    /// starts and is not charged. It is not passed to the guest. Whenever `committed` is provided,
+    /// the guest's stdout must equal these exact bytes after the guest finishes or the run fails
+    /// with no signature, regardless of scheme.
+    pub committed: Option<ByteBuf>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -192,6 +200,7 @@ pub const PRICES: Prices = Prices {
 
 const _: () = assert!(PRICES.run_instruction_denominator > 0);
 const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == PRICES.run_base + 10 * DOLLAR);
+const _: () = assert!(PRICES.public_keys(MAX_RUN_INSTRUCTIONS) == 10 * DOLLAR);
 
 impl Prices {
     pub const fn deploy(&self, wasm_len: usize) -> u64 {
@@ -199,17 +208,37 @@ impl Prices {
         fit_u64(total)
     }
 
+    /// The instruction term `ceil(instructions * numerator / denominator)`, rounded up so a
+    /// fraction of a microcent is not free. `numerator * instructions` is computed in 128 bits.
+    pub const fn instruction_term(&self, instructions: u64) -> u64 {
+        let term = (self.run_instruction_numerator as u128 * instructions as u128)
+            .div_ceil(self.run_instruction_denominator as u128);
+        fit_u64(term)
+    }
+
     /// The base plus the instruction term, rounded up so a fraction of a microcent is not free.
     /// `numerator * instructions` is computed in 128 bits, then the price is returned as `u64`.
     pub const fn run(&self, instructions: u64) -> u64 {
-        let term = (self.run_instruction_numerator as u128 * instructions as u128)
-            .div_ceil(self.run_instruction_denominator as u128);
-        fit_u64(self.run_base as u128 + term)
+        fit_u64(self.run_base as u128 + self.instruction_term(instructions) as u128)
+    }
+
+    /// The `public_keys` price for `instructions`: the instruction term with a floor of
+    /// `public_key`.
+    pub const fn public_keys(&self, instructions: u64) -> u64 {
+        let term = self.instruction_term(instructions);
+        if term > self.public_key { term } else { self.public_key }
     }
 
     /// `run(instructions)` when that price fits in the ledger's `i64` balance, otherwise `None`.
     pub const fn reservation(&self, instructions: u64) -> Option<u64> {
         let cap = self.run(instructions);
+        if cap > i64::MAX as u64 { None } else { Some(cap) }
+    }
+
+    /// `public_keys(instructions)` when that price fits in the ledger's `i64` balance, otherwise
+    /// `None`.
+    pub const fn public_keys_reservation(&self, instructions: u64) -> Option<u64> {
+        let cap = self.public_keys(instructions);
         if cap > i64::MAX as u64 { None } else { Some(cap) }
     }
 }
@@ -307,6 +336,21 @@ mod tests {
             "$0.000250 per million instructions"
         );
         assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(1_010_000_000));
+        assert_eq!(prices.public_keys(0), cents(1), "public_keys floor applies at zero");
+        assert_eq!(
+            prices.public_keys(40_000_000),
+            cents(1),
+            "40M instructions equals the $0.01 floor"
+        );
+        assert_eq!(
+            prices.public_keys(40_000_001),
+            cents(1) + 1,
+            "above 40M instructions bills the instruction term"
+        );
+        assert_eq!(
+            prices.public_keys_reservation(MAX_RUN_INSTRUCTIONS),
+            Some(1_000_000_000)
+        );
     }
 
     #[test]

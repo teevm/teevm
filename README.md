@@ -13,13 +13,17 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 1. **Deploy** the program. `wasm_module` may be raw Wasm or gzipped (magic `0x1f 0x8b`, up to
    10 MiB decompressed). For gzipped input, teeVM charges `deploy_base` ($0.70) before
    decompressing and the remaining per-raw-byte fee after, then checks that the raw bytes are a
-   valid WASI command module, stores them raw, and creates a signing key for every supported
-   scheme. The raw module's BLAKE3 hash is its **VK**.
-   Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
-   in the order you name. Name at least one scheme. You can name several. An empty list is
-   rejected before any key is read, and that call is not charged. Each scheme may appear only
-   once. A repeat, or a scheme teeVM does not define, is rejected the same way. The call fails
-   if that module is not deployed.
+   valid WASI command module, runs vetKD once for the module to derive and seal its hedged signing
+   seed `SS'`, and stores both raw. Deploy returns only the raw module's BLAKE3 hash (its **VK**)
+   and no public keys.
+   `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
+   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
+   returns the public keys for that nonce only, in the order you name. The same module, scheme, and
+   nonce always yield the same key. A different nonce yields a different key. Any other nonce length
+   is rejected before a key is derived, and that call is not charged. Name at least one scheme. You
+   can name several. An empty list is rejected before any key is derived, and that call is not
+   charged. Each scheme may appear only once. A repeat, or a scheme teeVM does not define, is
+   rejected the same way. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early. The key does not depend on who called
@@ -40,9 +44,14 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    teeVM returns the raw stdout (`committed`) and one signature per scheme you named, directly over
    `committed`, in the same order. Name at least one scheme. An empty list is rejected before the
    program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
-   scheme teeVM does not define, is rejected the same way. If `Ecdsa_Secp256k1` is requested and
-   stdout is not exactly 32 bytes, the run fails as a whole with `InvalidOutput` before any key is
-   unsealed. BIP-340, Ed25519, and Falcon-1024 attest that the guest emitted `committed`. An ECDSA
+   scheme teeVM does not define, is rejected the same way. `run` takes the same 32-byte
+   `signing_nonce` as `public_keys` and signs with those keys. It is not the prepare nonce, and it
+   does not change the guest's random bytes.    When the schemes include `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed`. For
+   BIP-340, Ed25519, and Falcon-1024, `committed` is optional (up to the 1 MiB stdout limit); when
+   omitted, they sign raw stdout and attest that the guest emitted it. `committed` is not passed to
+   the guest, and whenever `committed` is provided (for any scheme), stdout must equal those exact
+   bytes or the run fails as a whole with `InvalidOutput` before any key is derived, on the same
+   charge and refund path as a wrong-length ECDSA output. An ECDSA
    signature is forgeable from the public key if the digest comes with the signature (such as
    `committed` from the run), because whoever supplies the signature can invent both the digest
    and the signature. Verify ECDSA only against a 32-byte digest fixed independently of, and
@@ -88,7 +97,7 @@ with no trailing newline.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects stdout that is not 32 bytes. |
+| ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request. |
 | BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
 | Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). A valid signature attests that the guest emitted those bytes. |
@@ -101,21 +110,24 @@ Falcon-1024, `verify` checks the signature against raw `committed`.
 
 ## Writing a guest
 
-- **The program is the policy.** A guest signs whatever it prints, under its own `(VK, scheme)`
-  key, to any caller who can feed it input.
+- **The program is the policy.** A guest signs whatever it prints, under the key for its VK, the
+  scheme, and the caller's `signing_nonce`, to any caller who can feed it input.
 - **Commit to every input.** The output must commit to every input the guest relies on, and policy
   checks (such as fee and destinations) must run on the data being hashed.
 - **Fix the sighash type in the program.** Never read the sighash type from input, or a caller can
   request `ANYONECANPAY|NONE`.
 - **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
-  on `VK = BLAKE3(wasm)`.
+  on `VK = BLAKE3(wasm)` and on the caller's `signing_nonce`.
 - **Use Taproot script path with a NUMS internal key.** Taproot key path is out of scope for v0;
   use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
   tapscript leaf.
 
-Signing keys are created when the module is deployed, then kept encrypted. The same module always
-signs with the same keys, and a different module can never sign with them. `run` does not create
-keys.
+Deploy derives and seals the module's hedged signing seed once via vetKD and returns only the VK.
+`public_keys` and `run` never call vetKD: they mix the stored seed locally with the 32-byte
+`signing_nonce` and scheme via BLAKE3-KDF and derive the scheme keys locally. The same module,
+scheme, and nonce always yield the same key, and a different nonce yields a different key. Keep
+that nonce with the public key. `run` signs with the keys for the nonce on that call. No method
+returns a key that is independent of the nonce.
 
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
@@ -156,21 +168,23 @@ $0.25, even when the balance is zero or negative, including an empty list. A cla
 something adds that fee back, and the credit is not reduced by it. A claim that credits
 anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
-either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
-`prepare`, and `public_keys` are charged after the request is checked and before the work. A
-`public_keys` call is one charge for the whole list. `run`
-charges the maximum run price before the guest starts, and after the guest
-returns credits back what that price did not use:
+either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy` and `prepare` are charged after the request is checked and before the
+work. Every `deploy` call is charged, including a repeat deploy of the same bytes (which validates
+and returns the same VK without calling vetKD again). `public_keys` reserves the maximum instruction
+price ($10.00) before deriving keys, then credits back down to the greater of the $0.01 floor
+(`public_key`) and the instruction term. `run` charges the maximum run price before the guest starts,
+and after signing finishes (or decryption / guest output checks fail) credits back what that price
+did not use:
 
 | Method | Price |
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` when the guest returns. The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation ($10.00 reservation, unused part credited back; fast schemes stay at the $0.01 floor while Falcon-1024 pays for its derivation instructions) |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` after key derivation and signing (or on decryption / guest output failure). The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
-only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
+only a new build can. A deploy, `public_keys`, or run price is a `u64` count of microcents. The product of the
 numerator and the instruction count is computed in 128 bits, then divided, before that `u64` is
 returned. The ledger still refuses an amount that does not fit in an `i64` when it converts `Nat`. The $0.25 pointless-claim fee is a constant in the same way. It is not part
 of `prices`, because teeVM does not charge it. teeVM does not read the balance before a charge.
@@ -184,8 +198,8 @@ module. The ledger accepts the debit when the balance after it is zero or above,
 decryption and the guest run, including when that balance is zero. It refuses the debit when the
 result would be negative: nothing is written, the input is not decrypted, the module is not
 loaded, and the run stops.
-If decryption fails or the guest returns, the unused part is credited back. If the call hits the
-instruction limit or traps during the guest, there is no credit. A request that fails its
+After signing completes (or if decryption or guest output checks fail), the unused part is credited
+back. If the call hits the instruction limit, traps, or fails before the refund, there is no credit. A request that fails its
 pre-charge checks (such as bad arguments or a missing module) is not
 charged. An input that does not decrypt is charged and the unused part of the reservation is
 refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that
@@ -253,8 +267,8 @@ After install, locally or on mainnet, the operator provisions S once. Generate i
 send the result to `provision`. Confirm the check value from `provision` and `hedge_status` with
 `scripts/hedge-provision verify`. Prefer `hedge_status` to re-sending S, since each re-send is
 another recorded ingress of S. Never put S in `icp.yaml`, environment variables, or CI. Rotating
-S requires a reinstall. Deploying the hedged build over an existing canister from a pre-hedge build
-is unsupported; reinstall, provision S, and redeploy modules. `./scripts/deploy.sh` refuses
+S requires a reinstall. Deploying this build over an existing pre-nonce or pre-hedge canister
+is unsupported; reinstall, provision S, and deploy modules. `./scripts/deploy.sh` refuses
 `--mode reinstall`, so that reinstall is a separate step. The steps are in
 [IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "Operator steps".
 

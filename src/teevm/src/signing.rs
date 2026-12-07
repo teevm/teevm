@@ -1,5 +1,5 @@
-//! Module-bound signing keys: derived from a 32-byte seed, a vetKey seed hedged with S, one per
-//! scheme.
+//! Module-bound signing keys: one hedged vetKey seed per module, mixed locally with
+//! `signing_nonce` and `scheme` to derive each scheme key pair.
 
 use std::fmt;
 
@@ -32,6 +32,7 @@ const BIP340_AUX_RAND: [u8; 32] = [0; 32];
 const FALCON_SIGNING_RNG_CONTEXT: &str = "teevm/v0/falcon-1024/signing-rng";
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
+const SIGNING_NONCE_DOMAIN: &str = "teevm/v0/signing-nonce";
 
 /// Exact message length required by [`SignatureScheme::Ecdsa_Secp256k1`] (a raw 32-byte prehash).
 pub const ECDSA_MESSAGE_LEN: usize = 32;
@@ -59,9 +60,9 @@ pub struct SigningKeyPair {
     pub secret_key: Zeroizing<Vec<u8>>,
 }
 
-/// The vetKD input for the key of `scheme` bound to the module `vk`.
-pub fn derivation_path(vk: &Vk, scheme: SignatureScheme) -> String {
-    format!("v0/{}/{}", hex::encode(vk), scheme.path_segment())
+/// The vetKD input and at-rest sealing path for the hedged signing seed of module `vk`.
+pub fn seed_path(vk: &Vk) -> String {
+    format!("v0/{}", hex::encode(vk))
 }
 
 /// ChaCha20 RNG whose state is wiped on drop.
@@ -136,6 +137,21 @@ pub fn hedge_seed(seed: &[u8; 32], hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new_derive_key(VETKEY_SEED_DOMAIN);
     hasher.update(seed);
     hasher.update(hedge);
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+/// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce || scheme.path_segment())`.
+///
+/// `SS'` is the module's hedged signing seed. Mixing `signing_nonce` and `scheme` here makes each
+/// scheme key depend on the caller-supplied nonce and separates the four schemes locally without
+/// per-call vetKD. The fixed 32-byte `seed` and `signing_nonce` precede the scheme name, so the
+/// concatenation is unambiguous. The same seed, scheme, and nonce always yield the same `SK`; a
+/// different scheme or nonce yields a different one.
+pub fn mix_signing_nonce(seed: &[u8; 32], scheme: SignatureScheme, signing_nonce: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
+    hasher.update(seed);
+    hasher.update(signing_nonce);
+    hasher.update(scheme.path_segment().as_bytes());
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
@@ -250,17 +266,23 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
     }
 }
 
-/// SHA-256 of each scheme's signature over `SHA-256(b"committed stdout")` with seed `[0x42; 32]`.
+/// SHA-256 of each scheme's signature over `SHA-256(b"committed stdout")`.
 ///
-/// Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature byte: Falcon signing
-/// uses floating point (native on x86_64 and emulated on wasm32), and these values must match on
-/// native and `wasm32-wasip1`. Falcon's value is for `DOMAIN_NONE`.
+/// The signing seed for each scheme is
+/// `BLAKE3-KDF("teevm/v0/signing-nonce", [0x42; 32] || [0x24; 32] || scheme)`: the fixed seed
+/// mixed locally with a fixed signing nonce and scheme, the same step a canister key takes after
+/// the vetKD hedge. Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature
+/// byte: Falcon signing uses floating point (native on x86_64 and emulated on wasm32), and these
+/// values must match on native and `wasm32-wasip1`. Falcon's value is for `DOMAIN_NONE`.
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
-    "9366f5b64683d551eb66ab00e4706f07d591e7d025adce13473d4dfac27f1ef0",
-    "7480dcb275b1840483efce540cea9c9f1add5d8ff0e3d15c88aaad46a049d7c4",
-    "bb6a4efec095cc466d5ddf6a3147e0a9dac74d638e99200fbcb8f3d3125bbfc8",
-    "26d6653be12e00d30964796226d3487d21ebe9198d162d6d86c925dcb9bf2bfe",
+    "02a6a665d4d36342520a67090813bbca4412c8b681fc907857420ab0be043e3a",
+    "811a754df7ed190461e738bdf7df4356ff9944bbacbbc3f407ddcd5f6dbbceba",
+    "04edc1a79f3bf9fb42e393c58fd2cea38f6dd46b3f673044078739ac5a49afdd",
+    "a0719cde0a3eb7f86a5bb9c424f7cbb1b9a2667031c9032d2a1030bd2ca4bcd5",
 ];
+
+/// The signing nonce mixed into [`deterministic_signing_fingerprints`].
+pub const FINGERPRINT_SIGNING_NONCE: [u8; 32] = [0x24; 32];
 
 /// Computes [`DETERMINISTIC_SIGNING_FINGERPRINTS`]. The wasm32 job calls this so it signs with
 /// the same function the canister uses.
@@ -268,7 +290,8 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
     const SEED: [u8; 32] = [0x42; 32];
     let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
     SignatureScheme::ALL.map(|scheme| {
-        let pair = derive(scheme, &SEED);
+        let mixed = mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE);
+        let pair = derive(scheme, &mixed);
         hex::encode(Sha256::digest(
             sign(scheme, &pair.secret_key, &message).expect("derived key signs"),
         ))
@@ -347,38 +370,64 @@ mod tests {
     ];
 
     #[test]
-    fn derivation_path_names_module_and_scheme() {
+    fn seed_path_names_module() {
         let vk = [0xab; 32];
-        assert_eq!(
-            derivation_path(&vk, SignatureScheme::Falcon_1024),
-            format!("v0/{}/falcon-1024", "ab".repeat(32))
-        );
-        assert_eq!(
-            derivation_path(&vk, SignatureScheme::Schnorr_Secp256k1),
-            format!("v0/{}/schnorr-secp256k1", "ab".repeat(32))
-        );
+        assert_eq!(seed_path(&vk), format!("v0/{}", "ab".repeat(32)));
     }
 
     #[test]
     fn key_derivation_is_stable() {
         let fingerprint = |scheme| {
-            let pair = derive(scheme, &SEED);
-            assert_eq!(pair.public_key, derive(scheme, &SEED).public_key);
-            assert_eq!(*pair.secret_key, *derive(scheme, &SEED).secret_key);
+            let mixed = mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE);
+            let pair = derive(scheme, &mixed);
+            assert_eq!(pair.public_key, derive(scheme, &mixed).public_key);
+            assert_eq!(*pair.secret_key, *derive(scheme, &mixed).secret_key);
             hex::encode(Sha256::digest(&pair.public_key))
         };
 
-        // Golden values, identical on x86_64 and wasm32: a change here means deployed modules
-        // would get new keys.
+        // Golden values, identical on x86_64 and wasm32. The seed is mixed with
+        // `FINGERPRINT_SIGNING_NONCE` and `scheme` before `derive`, the same step a canister key
+        // takes, so a change here means nonce-derived keys would move.
         assert_eq!(
             SignatureScheme::ALL.map(fingerprint),
             [
-                "a7cd281794db18484f240d9bdfc09221ab89eb7c15e3ca7ab67c3063cf6d7e37",
-                "53d2280d23b40240f82bcf5482961129093c1ada7bf940a8b318cca4dc315bea",
-                "3097e2dee2cb4a34b53840cdb705aed71067c36f68db0e0f559c3f3fa043315f",
-                "bddbb6bd195c1e9efa005a673e11c9050bc2b7d2fbf723955e8bcd1854f8a8aa",
+                "b90e5d89bef278e4cb9419ec6ed67369ad0c10c03dfa3fdbd5dc1d4a75728af1",
+                "8db8f46d9ffaf26196104e17a5e8a861cb307f2a19e441700930966807d48d64",
+                "db0052e48692c68d784c4959127ff8b56d4cc91e31e644020bb0684fedc794c2",
+                "dff967d0b33ac6af14d43ca6cab159ba7516971578e098b10053e56d41aadf5f",
             ]
         );
+    }
+
+    #[test]
+    fn signing_nonce_is_stable_and_separates_keys_and_schemes() {
+        let mixed_all = SignatureScheme::ALL.map(|scheme| mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE));
+        for (i, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+            let mixed = &mixed_all[i];
+            assert_eq!(**mixed, *mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE));
+            assert_ne!(**mixed, *mix_signing_nonce(&SEED, scheme, &[0x25; 32]));
+            assert_ne!(
+                **mixed,
+                *mix_signing_nonce(&[0x43; 32], scheme, &FINGERPRINT_SIGNING_NONCE)
+            );
+            assert_ne!(**mixed, SEED);
+            for (j, other_scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+                if i != j {
+                    assert_ne!(
+                        **mixed, *mixed_all[j],
+                        "{scheme:?} and {other_scheme:?} must get separate seeds"
+                    );
+                }
+            }
+            let key = derive(scheme, mixed).public_key;
+            let other = derive(scheme, &mix_signing_nonce(&SEED, scheme, &[0x25; 32])).public_key;
+            assert_ne!(key, other, "{scheme:?}");
+            assert_eq!(key, derive(scheme, mixed).public_key, "{scheme:?}");
+        }
+        // ECDSA and BIP-340 Schnorr both use secp256k1 and must not share a secret scalar.
+        let ecdsa = derive(SignatureScheme::Ecdsa_Secp256k1, &mixed_all[0]);
+        let schnorr = derive(SignatureScheme::Schnorr_Secp256k1, &mixed_all[1]);
+        assert_ne!(*ecdsa.secret_key, *schnorr.secret_key);
     }
 
     #[test]
@@ -430,7 +479,9 @@ mod tests {
 
         let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
         let pins = SignatureScheme::ALL.map(|scheme| {
-            let pair = derive(scheme, &hedged);
+            let mixed = mix_signing_nonce(&hedged, scheme, &FINGERPRINT_SIGNING_NONCE);
+            assert_ne!(*mixed, *hedged);
+            let pair = derive(scheme, &mixed);
             let signature = sign(scheme, &pair.secret_key, &message).unwrap();
             (
                 hex::encode(Sha256::digest(&pair.public_key)),
@@ -440,19 +491,19 @@ mod tests {
         assert_eq!(
             pins.each_ref().map(|(public_key, _)| public_key.as_str()),
             [
-                "c9ae8abfaa181821030fb5e198cef2a0bc2562a43b4d79c37f6452d88493db8e",
-                "4719449befce578d205dd30cc7ffbef14cb0eef1f04cd38ee2dbc1dadb0d6562",
-                "7155641b6ac2f0460eb5b8e1018f30dad5875a85874f7e88d1b9670a884c3d6d",
-                "295e9baf4e8ddec09eef41b8f0b3d75fb5c3f619e0e99b3eeee1ccaaac048b79",
+                "99b11742bc6956c6390f6516343d6d9be3377b49ccae5840f8c997a4047bc74e",
+                "5bf3ab67a8c287fe294d7c5dd6d206bd47bea9b05c9efae04da651e17cad72b9",
+                "86f0e6295292fbf0ab0b65d2308ea082b1a18312f8d8e9a1f5f1eb6bb7fa6615",
+                "dc4e494f3443fbac0837c82f72e1980cddee460aa3831a65f4c4aaf48e58aeb1",
             ]
         );
         assert_eq!(
             pins.each_ref().map(|(_, signature)| signature.as_str()),
             [
-                "3a071c0d8ba3df1ee7811f9d67f78a6d9c3cd23fcdce063d0df2192facee3aca",
-                "a0b40229e1bea5cfe8ccc25d73bc965cb7108c183562e579ebcd36155f950ae9",
-                "f207a8f7e6a0b6ea46590e71beddb1a819a10208013fbbd6b6700f0a0063e082",
-                "981a564523a5f71292519c98d3591c510b2b8d84aa97b58585593a3aad8e8d0f",
+                "152aade9e99ca41ae3f2e809771f4752d1fccb88de7589f3e0c00ac792c5f308",
+                "9a7e3a4e9cc8091281f4f3a34c197955cd88a8c3749b1b951419734715f39cf3",
+                "35e1b7377121d6d19f30853c41d14c7ce1a7e08888f294a79e836ad4cdb17589",
+                "64a3cd0390ad03641a0591799e39549d06f77af936dbaf1ff10ebb77ee4e282a",
             ]
         );
     }

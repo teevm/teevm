@@ -106,7 +106,7 @@ impl DecryptionKey {
         )
     }
 
-    /// Encrypts a signing secret for stable memory, bound to its derivation path.
+    /// Encrypts a secret for stable memory, bound to its derivation path.
     ///
     /// AES-256-GCM-SIV with a nonce derived from the path: each path only ever seals the same
     /// deterministic secret, and GCM-SIV stays safe even if a nonce repeats.

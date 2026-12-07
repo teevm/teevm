@@ -13,18 +13,27 @@ it.
 | Key | vetKD context | vetKD input | vetKey → 32 bytes |
 | --- | --- | --- | --- |
 | `DK₀`, for the canister decryption key | `teevm:decryption-key` | `v0` | `derive_symmetric_key("teevm/v0/decryption-key")` |
-| `SS₀`, for the signing seed per module and scheme | `teevm:signing-key` | `v0/<VK hex>/<scheme>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
+| `SS₀`, for the module signing seed (derived once at `deploy`) | `teevm:signing-key` | `v0/<VK hex>` | `derive_symmetric_key("teevm/v0/signing-seed")` |
 
 teeVM then combines each value with the operator's 32-byte hedge secret S:
 
 - `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)` is the canister decryption key
   (`RawDecryptionKey::hedge`).
-- `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)` is the signing seed
-  (`signing::hedge_seed`).
+- `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)` is the module's hedged signing seed
+  (`signing::hedge_seed`), derived once at `deploy` and stored sealed under `DK'`.
+- `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)` is the seed each scheme
+  key pair is derived from locally (`signing::mix_signing_nonce`) in `public_keys` and `run`.
+  `signing_nonce` is the 32-byte field on `public_keys` and `run`. It is not the prepare nonce and
+  it is not the guest PRNG seed.
 
-Both halves are 32 bytes, so the concatenation is unambiguous. Each step reuses its vetKey's domain
-string as the BLAKE3 context, so the hedge adds no labels. The input keys, the at-rest key, and the
-guest seed derive from `DK'` as before, and every key pair comes from `SS'`.
+In `DK'` and `SS'`, both halves are 32 bytes, so the concatenation is unambiguous. In `SK`, the
+fixed 32-byte `SS'` and 32-byte `signing_nonce` precede `<scheme>`, so the concatenation is also
+unambiguous. The hedge reuses its vetKey's domain string as the BLAKE3 context, so the hedge adds
+no labels. The local nonce mix uses `teevm/v0/signing-nonce` and separates the four schemes locally
+without per-call vetKD. The input keys, at-rest key, and guest seed derive from `DK'` as before.
+Every scheme key pair comes from `SK`, so the same module, scheme, and nonce always yield the same
+key, and a different nonce yields a different key. `deploy` returns only `vk` and no public keys,
+and no method returns a nonce-independent public key.
 
 The combiner treats BLAKE3's `derive_key` under a fixed context as a dual PRF of its two halves. A
 dual PRF is a PRF when keyed by either half ([Bellare and Lysyanskaya, ePrint 2015/1198](https://eprint.iacr.org/2015/1198)).
@@ -42,18 +51,18 @@ is secret and uniform. That is heuristic. BLAKE3's compression function is not i
 | `Ed25519` | `ed25519` |
 | `Falcon_1024` | `falcon-1024` |
 
-The path is bound into the key and into its sealed secret, so renaming a variant changes that
+The scheme string is bound into the local `SK` derivation, so renaming a variant changes that
 scheme's keys for every module.
 
-Each 32-byte signing seed `SS'` becomes a key pair:
+Each 32-byte derived seed `SK` becomes a key pair locally:
 
 - **ECDSA and Schnorr (BIP-340):** the seed, read big-endian, is the secp256k1 secret scalar. If it is zero
   or at least the group order (probability about 2⁻¹²⁸), it is rehashed as
   BLAKE3-KDF(`"teevm/v0/secp256k1-scalar"`, scalar) until valid. BLAKE3-KDF(context, key material)
-  is BLAKE3's `derive_key` mode. The two schemes use different paths, so they get different
-  scalars.
+  is BLAKE3's `derive_key` mode. The two schemes pass different scheme strings into
+  `mix_signing_nonce`, so they get independent scalars.
 - **Ed25519:** the seed is the RFC 8032 secret key.
-- **Falcon-1024:** fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
+- **Falcon-1024:** local fn-dsa key generation, with a ChaCha20 RNG seeded by the seed.
 
 The canister decrypts vetKeys itself. The transport key is seeded from `raw_rand`, and the result
 is checked against `vetkd_public_key` (`decrypt_and_verify`). The subnet's replicas know
@@ -68,42 +77,42 @@ keys.
 ### When keys are fetched
 
 `init` cannot make inter-canister calls, so `init` and `post_upgrade` schedule a zero-delay timer
-that fetches `DK₀`. While S is unset, they also schedule a timer that draws the provisioning key
-(see [Provisioning S](#provisioning-s)). Once S is set, timers never draw a provisioning key.
-`deploy`, `prepare`, `public_keys`, and `run` read the hedge record first. With S unset, they
-return `NotReady` before any charge and start no fetch. With
-S set, a call that arrives before the timer runs starts the fetch itself. A call that arrives while
-a fetch is in flight gets `NotReady` and should retry. A failed fetch resets the state, so the next
-call retries it. A `DK₀` fetched before S arrives waits on the heap. Once both are held, teeVM
-computes `DK'` and drops `DK₀`. `DK'` lives in a `thread_local` and is
-zeroized on drop. It stays on the heap for the life of the process, including while the guest
-runs. It derives every HPKE input key and encrypts the stored signing secrets. Signing keys are
-not derived from it. Each comes from its own vetKD result and S, and this key only seals it for
-stable memory. A leak of this key, with no code execution, exposes the private inputs of any (VK, nonce)
-whose ciphertext the attacker has seen, and the signing secrets of any module whose sealed blob
-is also readable. The running module's blob is on the heap during the run. Code execution inside
-the canister can read stable memory, request any vetKD derivation for this canister, and call the
-ledger as teeVM. Unsealing signing keys only after the guest commits keeps plaintext secrets out
-of memory during the run. That helps against a partial or windowed leak. It does not protect
-against a guest escape. The structural fix is a guest canister that holds no keys
-(https://github.com/teevm/teevm/issues/27, not part of this build). [DESIGN.md](DESIGN.md) states
-the same limit.
+that fetches `DK₀` (retrying with backoff on failure). While S is unset, they also schedule a timer
+that draws the provisioning key (see [Provisioning S](#provisioning-s)). Once S is set, timers
+never draw a provisioning key. `deploy`, `prepare`, `public_keys`, and `run` read the hedge record
+first. With S unset, they return `NotReady` before any charge and start no fetch. With S set,
+`deploy` and `prepare` start the `DK₀` fetch if it is missing; `public_keys` and `run` never call
+vetKD, `raw_rand`, or `vetkd_public_key` and return `NotReady` until `DK'` is held. A call that
+arrives while a fetch is in flight gets `NotReady` and should retry. A failed fetch resets the
+state, so the timer (or `deploy`/`prepare`) retries it. A `DK₀` fetched before S arrives waits on
+the heap. Once both are held, teeVM computes `DK'` and drops `DK₀`. `DK'` lives in a `thread_local`
+and is zeroized on drop. It stays on the heap for the life of the process, including while the
+guest runs. It derives every HPKE input key and encrypts each module's hedged signing seed `SS'`
+at rest. Signing seeds are not derived from `DK'`: each comes from its own vetKD result and S, and
+`DK'` only seals it for stable memory. A leak of `DK'`, with no code execution, exposes the private
+inputs of any (VK, nonce) whose ciphertext the attacker has seen, and the signing seed of any
+module whose sealed blob is also readable. The running module's blob is on the heap during the run.
+Code execution inside the canister can read stable memory, request any vetKD derivation for this
+canister, and call the ledger as teeVM. Unsealing a module's signing seed only after the guest
+commits keeps plaintext signing secrets out of memory during the run. That helps against a partial
+or windowed leak. It does not protect against a guest escape. The structural fix is a guest
+canister that holds no keys (https://github.com/teevm/teevm/issues/27, not part of this build).
+[DESIGN.md](DESIGN.md) states the same limit.
 
-`deploy` derives a signing key for every scheme before it returns. Two concurrent deploys of a
-new module may both derive those keys. Derivation is deterministic, so they get the same keys, and
-the first write wins. `run` signs with the stored key and does not derive one.
-
-An older canister stored a slot only when `run` first asked for that scheme, so a module can
-upgrade with empty slots. `post_upgrade` schedules a timer that reads one module at a time,
-derives any missing keys, records that module's VK in stable memory, and then schedules the next
-module. A stored key is left unchanged. If a fetch fails, the next attempt waits, doubling from
-one second up to 64 seconds. Until the pass finishes, `run` and `public_keys` return `NotReady`
-for a requested scheme whose slot is empty. On a canister whose S is still unset, `provision`
-starts the pass.
+`deploy` calls vetKD once per new module (`v0/<VK hex>`), hedges `SS₀` with S into `SS'`, and
+stores `SS'` sealed under `DK'` (`BLAKE3-KDF("teevm/v0/at-rest", DK')`, AES-256-GCM-SIV with path
+`v0/<VK hex>` as nonce input and AAD). Two concurrent deploys of a new module may both derive that
+seed; derivation is deterministic, so they write the same sealed seed. Redeploying a module that
+is already stored still charges the deploy fee and validates the bytes, then returns the same VK
+without calling vetKD again. `public_keys` and `run` never call
+vetKD, `raw_rand`, or `vetkd_public_key`: they unseal `SS'` locally, apply
+`BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`, and derive each requested
+scheme key pair locally (including Falcon-1024 keygen).
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
 `post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
-It rejects a different name, which would make every stored signing key impossible to decrypt.
+It rejects a different name, which would make every stored sealed signing seed impossible to
+decrypt.
 
 ### Provisioning S
 
@@ -177,11 +186,10 @@ keys.
 
 ### Installing and upgrading
 
-The hedged build is deployed by a fresh install (or reinstall), followed by `provision`, then
-redeploying modules. Upgrading a pre-hedge canister in place is unsupported. An upgrade of a
-canister that already holds S keeps S and continues normally; its backfill may still fill empty
-slots and reseal keys under `DK'` when the public key is unchanged (`insert_or_reseal_signing_key`
-never replaces a stored key pair with a different public key).
+This build is deployed by a fresh install (or reinstall), followed by `provision`, then deploying
+modules. Upgrading an older pre-nonce or pre-hedge canister in place is unsupported. Subsequent
+upgrades of a canister running this build keep S and every deployed module with its sealed signing
+seed.
 
 ### Operator steps
 
@@ -237,14 +245,14 @@ and P-384 secret keys zeroize themselves on drop. `hpke` 0.15.2 does not wipe it
 during `open`. The plaintext `Vec` it returns is moved into `Zeroizing` and wiped on drop. The
 library's own intermediates are not.
 
-**Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
-The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
-deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
-nonce reuse. Binding to the path stops a stored key from being moved to another module or
-scheme. On a canister that holds S, the upgrade timer re-derives every
-stored key that no longer unseals from vetKD and reseals it, which costs one vetKD call per stored
-key. The key pair stays the same, and a slot never takes a different public key. Until then,
-`run` returns `NotReady` for that key.
+**At-rest sealing of `SS'`.** `deploy` seals each module's 32-byte hedged signing seed `SS'` with
+AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", DK')`, with `SHA-256("v0/<VK hex>")[..12]`
+as the nonce and `"v0/<VK hex>"` as AAD, and stores the 48-byte ciphertext in
+`ModuleV0.sealed_signing_seed`. Derived scheme keys are never stored. `public_keys` and `run`
+unseal `SS'` locally, derive `SK` for `(signing_nonce, scheme)` via BLAKE3-KDF, generate the scheme
+key pair locally, use it, and drop the secret immediately (with no await while secrets are live).
+`run` unseals `SS'` only after the guest has committed stdout and the output / `committed` check has
+passed.
 
 ## Deterministic signing
 
@@ -254,16 +262,16 @@ cannot silently diverge.
 
 | Scheme | What is signed | Encoding |
 | --- | --- | --- |
-| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout.len() == 32` | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
+| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed` | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
 | `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = 32 zero bytes | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
 | `Falcon_1024` | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | 1793-byte public key; 1280-byte signature |
 
 Every scheme signs the guest's raw stdout directly, with no wrapper or domain tag. The only domain
-separation between signed messages is the per-`(VK, scheme)` key. For ECDSA, `sign_prehash` and
+separation between signed messages is the per-`(VK, scheme, signing_nonce)` key. For ECDSA, `sign_prehash` and
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
-and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before any signing key is
-unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
+and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
+derived (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
 truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). The signature is
 forgeable from the public key if the verifier checks it against a digest supplied alongside the
 signature (such as `committed` from the run), because whoever supplies the signature can invent
@@ -273,8 +281,10 @@ signature — a digest the verifier computes itself, such as a Bitcoin BIP-143 s
 transaction or an EVM Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero
 bytes, which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S)
 without the private key and without running the guest.
-A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys
-sealed. BIP-340
+A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
+Non-ECDSA schemes may omit `committed` and then sign raw stdout; whenever `committed` is provided
+for any scheme, `Committed::from_ran` rejects a stdout that does not equal `committed` with
+`InvalidOutput` before unsealing `SS'`. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
@@ -344,17 +354,21 @@ The linker defines all 46 functions, so any accepted module also links.
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
 **Instruction limit.** Wasmi does not meter fuel. A guest runs until it returns or the subnet
-rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read
-immediately after `_start` returns and before the signatures. That counter is the instructions
-since the start of the current message execution. The upfront charge is an await, so the execution
-that decrypts the input, loads, and runs the guest starts when that reply arrives, and the counter
-has been reset. It does not include earlier awaits, and it does not include signing. Decrypting the
-private input and loading the module are in that execution, so both are in the count. If decryption
-fails, the counter is read immediately and the unused part of the reservation is credited back.
+rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read once
+after key derivation and signing finish (or immediately when decryption or guest output checks
+fail). That counter is the instructions since the start of the current message execution. The
+upfront charge is an await, so the execution that decrypts the input, loads and runs the guest,
+derives the signing keys, and signs starts when that reply arrives, and the counter has been reset.
+It does not include earlier awaits; decrypting the private input, loading the module, running the
+guest, deriving the signing keys, and signing are all in that single execution and in the count. If
+decryption or guest output checks fail, the counter is read before returning the error (without
+unsealing the signing seed) and the unused part of the reservation is credited back.
 
 The instruction term is $0.000250 per megacycle: 25,000 microcents per 1,000,000 instructions,
-`ceil(instructions × 25,000 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
-count: it happens after the counter is read.
+`ceil(instructions × 25,000 / 1,000,000)`. `run` adds it to the $0.10 run base, with key derivation
+and signing included in the single instruction refund; `public_keys` reserves the 40-billion-instruction
+term ($10.00) and refunds down to the greater of the $0.01 `public_key` floor and the instruction
+term from its own `performance_counter(0)` read after key derivation.
 
 ## Billing
 
@@ -367,8 +381,8 @@ refused with `Unauthorized`, because everyone shares the anonymous principal.
 holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
 not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
-MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's instructions can cost a part
-of a microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
+MB is 50; per-byte prices move in steps of $0.01 per MB. Only the instruction term (`run` and
+`public_keys`) can cost a part of a microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
 a [purchase](#buying-credits), or once a pointless claim debits it. Only a controller of the ledger
 can grant, any positive amount to any principal except the anonymous one.
 
@@ -379,8 +393,8 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | $0.01 |
-| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents, from `performance_counter(0)` after key derivation ($10.00 reservation, credited down) |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after key derivation and signing |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
@@ -394,7 +408,7 @@ microcents. The shipped ratio is 25,000/1,000,000, so that is
 `run_base + ceil(instructions × 25,000 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
 microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
 so a fraction of a microcent is not free. One million instructions costs 25,000 microcents,
-$0.000250. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
+$0.000250. `numerator * instructions` is computed in 128 bits, and `deploy`, `public_keys`, and `run` return the
 price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
 amount does not fit in a 64-bit balance.
 
@@ -409,11 +423,13 @@ this fits in an `i64`. If a build's reservation would not, `run` returns `Billin
 not charge or start the guest. If the counted price is above the reservation, nothing is credited
 back; the caller keeps the reservation rather than being charged again.
 
-**When a call is charged.** Raw `deploy`, `prepare`, and `public_keys` make one ledger call,
+**When a call is charged.** Raw `deploy` and `prepare` make one ledger call,
 `charge`; gzipped `deploy` charges `deploy_base` before decompression and the remaining raw-byte
 fee after (skipping the second call when the decompressed length is 0).
-`public_keys` makes that one call for the whole list. Naming several schemes costs the same
-$0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
+`public_keys` reserves the 40-billion-instruction term ($10.00) with `charge` before deriving keys
+and credits back the unused part down to a floor of `PRICES.public_key` ($0.01), so fast schemes
+under 40 million instructions cost $0.01 while Falcon-1024 pays for its derivation instructions. An
+empty list, a repeated scheme, and an unknown scheme are refused before it.
 teeVM does not read the balance before that call. The ledger takes that amount
 only when the balance after it is zero or above. A result below zero is `InvalidArgument` (`the
 balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
@@ -423,10 +439,12 @@ A run does not read the balance. `charge` is the only gate, and teeVM calls it b
 the input and loading the module. Decryption and the guest run only if that call succeeds,
 including when the balance after it is zero. A
 result below zero leaves the balance unchanged, neither decryption nor module load runs, and teeVM returns
-`BillingFailed` with the ledger's reason. After decryption fails or the guest returns it calls `credit_unused` for the unused
+`BillingFailed` with the ledger's reason. After decryption fails, guest output checks fail, or
+signing completes, it calls `credit_unused` once for the unused
 part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
-A decrypt failure or a guest that returns is then credited down to the instructions it actually had.
+A `public_keys` call, a decrypt failure, a failed guest output check, or a finished run is then
+credited down to the instructions it actually used.
 
 None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
 balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
@@ -435,9 +453,9 @@ separate check. A later call is refused the same way until new credits cover its
 is the same for granted and bought credits. A purchase is at least $10. Overlapping runs are each
 charged the reservation when each one still fits.
 
-**Who can read a balance.** A run's charge follows the instructions the call had executed when the
-guest returned, and a guest that branches or loops on its private input uses a count that depends
-on it. A public balance would let anyone who watched an account learn that. So `balance_of` answers
+**Who can read a balance.** A run's charge follows the instructions the call executed (including
+decryption, the guest, key derivation, and signing), and a guest that branches or loops on its
+private input uses a count that depends on it. A public balance would let anyone who watched an account learn that. So `balance_of` answers
 only the account itself, a controller of the ledger, and teeVM; anyone else gets `Unauthorized`,
 even for an account that does not exist. The caller who pays for a run still sees its charge, so a
 guest that must hide input-dependent work from that caller has to execute the same instructions
@@ -447,22 +465,25 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, storing it raw, and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
+| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, deriving and sealing `SS'` once via vetKD if absent, and storing the raw module. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same module (raw or gzipped, which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
+| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` (no vetKD), in the requested order, reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and credited down once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A failure before the refund keeps the reservation |
 
-`deploy` charges before it validates, because validation is the work the fee pays for. A module that
-validates is charged that once, not again.
+`deploy` charges before it validates, because validation is the work the fee pays for. Every
+`deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
+vetKD).
 
-The reservation is credited down when decryption fails or when the guest returns and the counter
-can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, or a
-wrong-length ECDSA output (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
-hits the instruction limit, traps, or panics during the
-guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
-also stands, and the run still returns its result. A debit is committed on the ledger as soon as
-that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `deploy` derives
-keys also stays charged. It is the one failure after that charge that the caller does not cause.
+For `run`, the reservation is credited down once when decryption fails, when guest output checks
+fail, or after key derivation and signing complete; for `public_keys`, it is credited down once
+after key derivation completes. A bad ciphertext, a Wasm trap, a non-zero exit, output that does
+not fit, a wrong-length ECDSA output, or a stdout that does not match a provided `committed`
+(`InvalidOutput`) is charged for the base fee plus the instructions used. If the message hits the
+instruction limit, traps, panics, or fails with `InvalidModule` or an internal unseal/signing error
+before the refund, the credit never runs and the reservation stands. If `credit_unused` itself
+fails, the reservation also stands, and the call still returns its result. A debit is committed on
+the ledger as soon as that call replies, so a later trap in teeVM cannot undo it. Neither
+`public_keys` nor `run` calls vetKD; signing uses the sealed seed already stored for the module.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
 every message it receives. A caller without credits can make teeVM pay for those, but for no key
@@ -481,7 +502,7 @@ always known. A rejected call committed no debit, and teeVM returns `BillingFail
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
 the same call; for a gzipped `deploy`, if the second charge for the remaining raw-byte fee fails,
 `deploy_base` stays charged. A run debits the reservation before the guest. If that debit fails, the guest does
-not start and teeVM returns `BillingFailed`. A credit that fails after the guest leaves the
+not start and teeVM returns `BillingFailed`. A credit that fails after signing (or after key derivation in `public_keys`) leaves the
 reservation charged and still returns the result.
 
 ## Buying credits
@@ -681,23 +702,20 @@ transfer succeeded.
 
 ## Storage
 
-The `ic-stable-structures` memory manager holds four structures:
+The `ic-stable-structures` memory manager holds three structures (memory 2 is unused):
 
 - **Memory 0** (`MODULES`) is a `StableBTreeMap<[u8; 32], DeployedModule>`.
 - **Memory 1** (`CONFIG`) is a `Cell<Config>`: the vetKD key name. A config an earlier canister
   wrote may also hold prices; decoding ignores them.
-- **Memory 2** (`BACKFILL`) is a `Cell<BackfillCursor>` that holds the last module VK the upgrade
-  backfill examined, or none.
 - **Memory 3** (`HEDGE`) is a `Cell<StoredHedgeRecord>`, bounded at 33 bytes. One tag byte says
   which record it is: `0` for unset, or `1` followed by the 32 bytes of S. It changes at most once
   per install. Controllers can read S, and so can anyone allowed to read the canister's snapshots,
   because snapshots include stable memory. The hedge does not protect against controllers, who can
   also upgrade the code.
 
-Memories 0 to 2 hold CBOR (ciborium with serde) in externally tagged form:
-`{"V0": {"wasm": <bytes>, "signing_keys": {"ed25519": {"public_key": <bytes>, "sealed_secret":
-<bytes>}, …}}}`. Binary fields are CBOR byte strings. Missing key slots decode as empty, so adding
-slots stays compatible. Deploying an existing VK keeps the stored entry and its keys.
+Memories 0 and 1 hold CBOR (ciborium with serde) in externally tagged form:
+`{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}`. Binary fields are CBOR byte strings.
+Deploying an existing VK keeps the stored entry and its sealed seed.
 
 ## Candid
 
@@ -720,8 +738,8 @@ does.
   Falcon keys are derived from them in the canister, as described above. ICP's threshold
   ECDSA/Schnorr APIs never expose secrets, but they cover only three of the four schemes.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
-on `test_key_1` at the time of writing. That is one call per install or upgrade, plus one per
-scheme when a module is first deployed or when an upgrade fills a slot that was empty.
+on `test_key_1` at the time of writing. That is one call per install or upgrade (for `DK₀`), plus
+one call per module when first deployed. `public_keys` and `run` make no vetKD calls.
 - **HPKE PQ hybrid is a draft.** `hpke` 0.15.2 and `ml-kem` are not independently audited and
   implement draft hybrid KEM specifications (`draft-irtf-cfrg-hybrid-kems`,
   `draft-irtf-cfrg-concrete-hybrid-kems`, `draft-ietf-hpke-pq`). `hpke` is pinned to `=0.15.2` so
@@ -738,9 +756,12 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   rejecting trailing non-gzip bytes); gzipped input charges `deploy_base` before
   streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`), then charges the remaining
   raw-byte fee before validating, hashing, and storing the raw Wasm.
-  The 40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
-  `run` charges the reservation and runs the guest in that call's callback, then signs after
-  crediting back the unused part. Each of those message executions has its own 40 billion limit.
+  The 40 billion instruction limit bounds the single message execution after `charge`, and it is
+  what instruction-billed calls are measured with. In `run`, decryption, module load, guest
+  execution, key derivation, and signing all share the one 40 billion instruction budget in the
+  `charge` callback, followed by a single `credit_unused` refund afterward. In `public_keys`, key
+  derivation runs under one 40 billion instruction budget in the `charge` callback, followed by
+  `credit_unused` crediting back down to `max($0.01, instruction term)`.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken
   at $1.00, and the Ethereum RPC endpoint is trusted. `payment_config` returns its URL, which may
@@ -781,13 +802,17 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, an older ledger that keeps the whole
   reservation because it cannot credit it back, and a run whose debit fails returning no
-  result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
-  module in the requested order, for a missing module, an empty list rejected before any key is
-  read and not charged, a repeated scheme rejected before any key is read and not charged, an
+  result. The other tests cover deploy returning only the VK, `public_keys` for a nonce in the
+  requested order, for a missing module, a bad nonce length rejected before any key is derived and
+  not charged, an empty list rejected before any key is derived and not charged, a repeated scheme
+  rejected before any key is derived and not charged, an
   unknown scheme rejected the same way `run` rejects one, `prepare` before deploy, runs with all
-  four schemes over raw stdout where each signature verifies with the key from
-  deploy, the ECDSA 32-byte output length rule (rejected before unseal with `InvalidOutput`,
-  charged and refunded, while BIP-340, Ed25519, and Falcon sign those payloads), one run that signs
+  four schemes over raw stdout where each signature verifies with `public_keys` for that nonce and
+  not for another, `committed` precommit enforcement (missing or non-32-byte ECDSA `committed`
+  rejected uncharged, a stdout that does not equal a provided `committed` rejected before derivation
+  with `InvalidOutput` for every scheme, charged and refunded, a matching `committed` succeeds, and
+  `committed` is not stdin, argv, or the guest seed, while BIP-340, Ed25519, and Falcon still run
+  with `committed` omitted), one run that signs
   several schemes, an empty list rejected before the guest starts and
   not charged, a repeated scheme rejected before the guest starts and not charged, an unknown
   scheme rejected before the guest starts, decryption failures,

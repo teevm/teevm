@@ -60,7 +60,7 @@ critical-section = "1.2.0"
 bitcoin = "0.32.102"
 bitcoinconsensus = "0.106.0"
 candid_parser = "0.4.2"
-# `x25519` is test-only, to seal inputs to the pre-upgrade legacy canister wasm in upgrade tests.
+# `x25519` is test-only, for the old-format ciphertext rejection test.
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha", "x25519"] }
 # `arithmetic` only. `precomputed-tables` stays on the wasm target, so native tests
 # take the no-table path.
