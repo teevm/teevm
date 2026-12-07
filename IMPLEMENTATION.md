@@ -354,17 +354,21 @@ The linker defines all 46 functions, so any accepted module also links.
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
 **Instruction limit.** Wasmi does not meter fuel. A guest runs until it returns or the subnet
-rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read
-immediately after `_start` returns and before the signatures. That counter is the instructions
-since the start of the current message execution. The upfront charge is an await, so the execution
-that decrypts the input, loads, and runs the guest starts when that reply arrives, and the counter
-has been reset. It does not include earlier awaits, and it does not include signing. Decrypting the
-private input and loading the module are in that execution, so both are in the count. If decryption
-fails, the counter is read immediately and the unused part of the reservation is credited back.
+rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read once
+after key derivation and signing finish (or immediately when decryption or guest output checks
+fail). That counter is the instructions since the start of the current message execution. The
+upfront charge is an await, so the execution that decrypts the input, loads and runs the guest,
+derives the signing keys, and signs starts when that reply arrives, and the counter has been reset.
+It does not include earlier awaits; decrypting the private input, loading the module, running the
+guest, deriving the signing keys, and signing are all in that single execution and in the count. If
+decryption or guest output checks fail, the counter is read before returning the error (without
+unsealing the signing seed) and the unused part of the reservation is credited back.
 
 The instruction term is $0.000250 per megacycle: 25,000 microcents per 1,000,000 instructions,
-`ceil(instructions × 25,000 / 1,000,000)`. It is added to the $0.10 run base. Signing is not in the
-count: it happens after the counter is read.
+`ceil(instructions × 25,000 / 1,000,000)`. `run` adds it to the $0.10 run base, with key derivation
+and signing included in the single instruction refund; `public_keys` reserves the 40-billion-instruction
+term ($10.00) and refunds down to the greater of the $0.01 `public_key` floor and the instruction
+term from its own `performance_counter(0)` read after key derivation.
 
 ## Billing
 
@@ -377,8 +381,8 @@ refused with `Unauthorized`, because everyone shares the anonymous principal.
 holds about $92 billion. A grant, purchase, or charge whose amount, or the balance after it, does
 not fit is refused with `InvalidArgument`.
 Every price is a whole number of microcents. $1.00 per MB is 100 microcents per byte and $0.50 per
-MB is 50; per-byte prices move in steps of $0.01 per MB. Only a run's instructions can cost a part
-of a microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
+MB is 50; per-byte prices move in steps of $0.01 per MB. Only the instruction term (`run` and
+`public_keys`) can cost a part of a microcent, and that part is rounded up. An account exists once it receives credits, from a grant or
 a [purchase](#buying-credits), or once a pointless claim debits it. Only a controller of the ledger
 can grant, any positive amount to any principal except the anonymous one.
 
@@ -404,7 +408,7 @@ microcents. The shipped ratio is 25,000/1,000,000, so that is
 `run_base + ceil(instructions × 25,000 / 1,000,000)`. `run_base` stays $0.10 (10,000,000
 microcents). The numerator and denominator are fields of `prices`. The instruction term rounds up,
 so a fraction of a microcent is not free. One million instructions costs 25,000 microcents,
-$0.000250. `numerator * instructions` is computed in 128 bits, and `deploy` and `run` return the
+$0.000250. `numerator * instructions` is computed in 128 bits, and `deploy`, `public_keys`, and `run` return the
 price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
 amount does not fit in a 64-bit balance.
 
@@ -439,7 +443,8 @@ result below zero leaves the balance unchanged, neither decryption nor module lo
 signing completes, it calls `credit_unused` once for the unused
 part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
-A decrypt failure or a finished run is then credited down to the instructions it actually had.
+A `public_keys` call, a decrypt failure, a failed guest output check, or a finished run is then
+credited down to the instructions it actually used.
 
 None of the four paid methods reads `balance_of` before it charges. `charge` is refused when the
 balance after it would be below zero, so overlapping calls cannot drive it negative: the one that
@@ -448,9 +453,9 @@ separate check. A later call is refused the same way until new credits cover its
 is the same for granted and bought credits. A purchase is at least $10. Overlapping runs are each
 charged the reservation when each one still fits.
 
-**Who can read a balance.** A run's charge follows the instructions the call had executed when the
-guest returned, and a guest that branches or loops on its private input uses a count that depends
-on it. A public balance would let anyone who watched an account learn that. So `balance_of` answers
+**Who can read a balance.** A run's charge follows the instructions the call executed (including
+decryption, the guest, key derivation, and signing), and a guest that branches or loops on its
+private input uses a count that depends on it. A public balance would let anyone who watched an account learn that. So `balance_of` answers
 only the account itself, a controller of the ledger, and teeVM; anyone else gets `Unauthorized`,
 even for an account that does not exist. The caller who pays for a run still sees its charge, so a
 guest that must hide input-dependent work from that caller has to execute the same instructions
@@ -469,14 +474,16 @@ teeVM checks what costs it little first:
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
 vetKD).
 
-The reservation is credited down when decryption fails or when the guest returns and the counter
-can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, a
-wrong-length ECDSA output, or a stdout that does not match a provided `committed` (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
-hits the instruction limit, traps, or panics during the
-guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
-also stands, and the run still returns its result. A debit is committed on the ledger as soon as
-that call replies, so a later trap in teeVM cannot undo it. Neither `public_keys` nor `run` calls
-vetKD; signing uses the sealed seed already stored for the module.
+For `run`, the reservation is credited down once when decryption fails, when guest output checks
+fail, or after key derivation and signing complete; for `public_keys`, it is credited down once
+after key derivation completes. A bad ciphertext, a Wasm trap, a non-zero exit, output that does
+not fit, a wrong-length ECDSA output, or a stdout that does not match a provided `committed`
+(`InvalidOutput`) is charged for the base fee plus the instructions used. If the message hits the
+instruction limit, traps, panics, or fails with `InvalidModule` or an internal unseal/signing error
+before the refund, the credit never runs and the reservation stands. If `credit_unused` itself
+fails, the reservation also stands, and the call still returns its result. A debit is committed on
+the ledger as soon as that call replies, so a later trap in teeVM cannot undo it. Neither
+`public_keys` nor `run` calls vetKD; signing uses the sealed seed already stored for the module.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
 every message it receives. A caller without credits can make teeVM pay for those, but for no key
@@ -495,7 +502,7 @@ always known. A rejected call committed no debit, and teeVM returns `BillingFail
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
 the same call; for a gzipped `deploy`, if the second charge for the remaining raw-byte fee fails,
 `deploy_base` stays charged. A run debits the reservation before the guest. If that debit fails, the guest does
-not start and teeVM returns `BillingFailed`. A credit that fails after the guest leaves the
+not start and teeVM returns `BillingFailed`. A credit that fails after signing (or after key derivation in `public_keys`) leaves the
 reservation charged and still returns the result.
 
 ## Buying credits
@@ -749,9 +756,12 @@ one call per module when first deployed. `public_keys` and `run` make no vetKD c
   rejecting trailing non-gzip bytes); gzipped input charges `deploy_base` before
   streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`), then charges the remaining
   raw-byte fee before validating, hashing, and storing the raw Wasm.
-  The 40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
-  `run` charges the reservation and runs the guest in that call's callback, then signs after
-  crediting back the unused part. Each of those message executions has its own 40 billion limit.
+  The 40 billion instruction limit bounds the single message execution after `charge`, and it is
+  what instruction-billed calls are measured with. In `run`, decryption, module load, guest
+  execution, key derivation, and signing all share the one 40 billion instruction budget in the
+  `charge` callback, followed by a single `credit_unused` refund afterward. In `public_keys`, key
+  derivation runs under one 40 billion instruction budget in the `charge` callback, followed by
+  `credit_unused` crediting back down to `max($0.01, instruction term)`.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken
   at $1.00, and the Ethereum RPC endpoint is trusted. `payment_config` returns its URL, which may

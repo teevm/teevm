@@ -184,7 +184,7 @@ did not use:
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` after key derivation and signing (or on decryption / guest output failure). The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
-only a new build can. A deploy or run price is a `u64` count of microcents. The product of the
+only a new build can. A deploy, `public_keys`, or run price is a `u64` count of microcents. The product of the
 numerator and the instruction count is computed in 128 bits, then divided, before that `u64` is
 returned. The ledger still refuses an amount that does not fit in an `i64` when it converts `Nat`. The $0.25 pointless-claim fee is a constant in the same way. It is not part
 of `prices`, because teeVM does not charge it. teeVM does not read the balance before a charge.
@@ -198,8 +198,8 @@ module. The ledger accepts the debit when the balance after it is zero or above,
 decryption and the guest run, including when that balance is zero. It refuses the debit when the
 result would be negative: nothing is written, the input is not decrypted, the module is not
 loaded, and the run stops.
-If decryption fails or the guest returns, the unused part is credited back. If the call hits the
-instruction limit or traps during the guest, there is no credit. A request that fails its
+After signing completes (or if decryption or guest output checks fail), the unused part is credited
+back. If the call hits the instruction limit, traps, or fails before the refund, there is no credit. A request that fails its
 pre-charge checks (such as bad arguments or a missing module) is not
 charged. An input that does not decrypt is charged and the unused part of the reservation is
 refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that

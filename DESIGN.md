@@ -26,8 +26,8 @@ on Ethereum.
 
 Non-goals for this iteration: other payment assets, a price oracle, refunds and automatic sweeps of
 purchased tokens, removing modules, filesystem or network access for guests, and zero-knowledge
-proofs. A run does credit back the unused part of its reservation; that is not a refund of a
-purchase.
+proofs. `public_keys` and `run` credit back the unused part of their reservations; that is not a
+refund of a purchase.
 
 ## Parts
 
@@ -51,11 +51,14 @@ purchase.
   methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
   Only controllers can call them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
-  canister. Raw `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks
-  the balance and debits it together; a gzipped `deploy` debits `deploy_base` before decompression
-  and the remaining raw-byte fee after. `run` debits the maximum run price before compiling the module,
-  and after the guest returns credits back whatever that price did not use. That debit is refused
-  when it would leave the balance below zero: nothing is written and the guest does not start.
+  canister. Raw `deploy` and `prepare` are charged in one ledger call that checks the balance and
+  debits it together; a gzipped `deploy` debits `deploy_base` before decompression and the
+  remaining raw-byte fee after. `public_keys` debits a $10.00 reservation before deriving keys and
+  credits back down to the greater of $0.01 and the instruction term. `run` debits the maximum run
+  price before decrypting and compiling the module, and after key derivation and signing (or after
+  decryption or guest output checks fail) credits back whatever that price did not use. That debit
+  is refused when it would leave the balance below zero: nothing is written and the work does not
+  start.
   Anonymous callers and
   callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
@@ -151,9 +154,11 @@ vetKD master key (subnet)
 No paid method reads the caller's balance. `charge` is the only gate: before the work for
 `deploy`, `prepare`, and `public_keys`, and before decrypting and compiling for `run`. Every `charge`
 is refused when it would leave the balance below zero, and then nothing is written. A charge that
-leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price is
-the base plus the instructions the call has executed when the guest returns, and the charge taken
-first is the most that count can be. The difference is credited back.
+leaves zero still proceeds. A pointless claim can still leave the balance below zero. A run's price
+is the base plus the instructions the call has executed through decryption, guest execution, key
+derivation, and signing; the charge taken first is the most that count can be, and the difference
+is credited back. `public_keys` likewise reserves the maximum instruction price ($10.00) and
+credits back down to the greater of $0.01 and the instruction term.
 IMPLEMENTATION.md lists what is checked before the charge.
 
 **deploy(wasm) → VK.** `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For raw Wasm,
@@ -183,10 +188,14 @@ charged. An empty list is `InvalidArgument` (`schemes must name at least one`) b
 key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
 is repeated`, where `<path>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
 `falcon-1024`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
-return an error. Then charge $0.01 once, unseal `SS'` locally, mix `signing_nonce` and each scheme
-via BLAKE3-KDF, generate each requested public key locally (no vetKD), and return the public keys
-in request order. The secrets are dropped. The price is the call: several schemes cost the same as
-one.
+return an error. Then reserve the maximum instruction price ($10.00, the instruction term at 40
+billion instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
+BLAKE3-KDF, generate each requested public key locally (no vetKD), drop the secrets, read
+`performance_counter(0)`, credit back the unused part of the reservation down to the greater of
+$0.01 (`public_key`) and the instruction term, and return the public keys in request order. Fast
+schemes under 40 million instructions land at the $0.01 floor (several fast schemes together still
+cost $0.01), while Falcon-1024 pays its instruction term. If the call traps or fails before the
+refund, the reservation stands.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
 the 1665-byte public key. If no module is stored under the VK, return an error that still carries
@@ -223,23 +232,23 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    it is still live. Charge the maximum run price before
    decrypting the private input or compiling the module. The price is $10.10, the $0.10 base plus the
    instruction term for 40 billion instructions, which is the most `performance_counter(0)` can
-   show after the guest. There is no separate balance check and no separate $5 minimum. The charge
+   show for that message execution. There is no separate balance check and no separate $5 minimum. The charge
    is `charge`: the ledger
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not decrypt the input
    or compile the module.
    The charge is an await, so that counter then counts the execution that decrypts the input,
-   loads, and runs the guest.
-   `deploy` and `run` return that price as a `u64`. The product of the numerator and the instruction
+   loads and runs the guest, derives the signing keys, and signs.
+   `deploy`, `public_keys`, and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
    again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
    guest unless the charge succeeds.
    After the charge succeeds, open the ciphertext once for this caller. Charging before decrypting
    stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
-   the charge await and the guest context is dropped before the `credit_unused` await, no
-   plaintext lives across any await (an await checkpoints the Wasm heap, including live
-   `Zeroizing` buffers). The P-384 basepoint table is built once per Wasm instance.
+   the charge await and the guest context and signing secrets are dropped before the `credit_unused`
+   await, no plaintext or signing secret lives across any await (an await checkpoints the Wasm heap,
+   including live `Zeroizing` buffers). The P-384 basepoint table is built once per Wasm instance.
    On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
    first `prepare` after install and 107,327,423 for the first `prepare` after an upgrade.
    The first decrypt after an upgrade costs 160,497,327. A later `prepare` costs 28,360,829 to
@@ -252,23 +261,24 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
    writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
    dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
-   private input on stdin and `argv = ["guest"]`. The subnet instruction limit bounds the guest. If
-   the guest returns, read `performance_counter(0)` and credit back the reservation above
-   the price of that count. A credit that fails leaves the reservation charged, and the run still
-   returns its result. If the guest hits the instruction limit or the message traps or panics, that
-   read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
-   oversized output, an ECDSA length mismatch, or a stdout that does not match a provided
-   `committed` fails the run after the count is read, and the caller pays for the instructions
-   used.
-3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, or if `committed`
-   was provided (for any scheme) and stdout is not identical to `committed`, reject the whole run
-   with `InvalidOutput` before any signing key is derived (no signatures are returned for any
-   scheme). This is the same charge and refund path as the previous ECDSA length failure.
-4. Unseal the module's stored `SS'` locally (no vetKD), mix `signing_nonce` and each scheme via
-   BLAKE3-KDF, derive the scheme key pair locally, sign the raw stdout for each scheme in request
-   order, and drop the secrets. A guest that traps, exits non-zero, writes too much, or fails the
-   output / `committed` check is rejected before `SS'` is unsealed. Return the raw stdout and the
-   signatures.
+   private input on stdin and `argv = ["guest"]`. The subnet instruction limit bounds this execution.
+   If loading the module fails (`InvalidModule`), or if the call hits the instruction limit, traps,
+   or panics, the counter read never happens, so there is no credit and the reservation stands.
+3. Check the guest's exit status, output size, and `committed`: if the guest trapped or exited
+   non-zero (`GuestFailed`), wrote more than 1 MiB (`OutputTooLarge`), included `Ecdsa_Secp256k1`
+   with stdout not equal to 32 bytes, or provided `committed` (for any scheme) that does not equal
+   stdout (`InvalidOutput`), reject the whole run before `SS'` is unsealed (no signing key is
+   derived and no signatures are returned for any scheme), read `performance_counter(0)`, credit
+   back the reservation above the price of that count, and return the error; the caller pays the
+   base fee plus the instructions used.
+4. Otherwise, in the same message execution, unseal the module's stored `SS'` locally (no vetKD),
+   mix `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, sign the
+   raw stdout for each scheme in request order, and drop the secrets. An internal unseal or signing
+   failure returns before the refund and keeps the reservation. After signing finishes, read
+   `performance_counter(0)` once and credit back the reservation above the price of that count so
+   decryption, module load, guest execution, key derivation, and signing are all billed in the single
+   instruction refund. A credit that fails leaves the reservation charged, and the run still returns
+   its result. Return the raw stdout and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
@@ -365,7 +375,8 @@ Mainnet creation places teeVM and the ledger on the public confidential subnet
 That choice applies when a canister is created. A canister that already exists stays on its subnet.
 
 The ledger's controllers can create credits, which buy work but no access to inputs or keys. Whoever
-pays for a run learns how many instructions the call had executed when the guest returned, so a
+pays for a run learns how many instructions the call executed (including decryption, guest
+execution, key derivation, and signing), so a
 guest whose running time depends on its private input reveals that much to the payer. Only the
 account, the ledger's controllers, and teeVM
 can read a balance. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to
@@ -405,7 +416,8 @@ is. Falcon-1024 is post-quantum.
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
 compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
-message is limited to 40 billion instructions, which bounds guest
-work and is what a run's price is measured in. vetKD calls cost cycles. FN-DSA is not yet a final
+message is limited to 40 billion instructions, which bounds the execution after `charge`
+(decryption, guest work, key derivation, and signing for `run`; key derivation for `public_keys`)
+and is what instruction-billed calls are measured in. vetKD calls cost cycles. FN-DSA is not yet a final
 standard. IMPLEMENTATION.md has the
 details.
