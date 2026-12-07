@@ -36,8 +36,9 @@ pub struct ModuleV0 {
     pub signing_keys: SigningKeys,
 }
 
-/// Signing keys derived for one module. `deploy` fills every slot, and a slot's key pair never
-/// changes; an upgrade may reseal its secret under the current at-rest key.
+/// Signing keys an older canister stored for one module. This build does not read or write them:
+/// signing keys are derived from the caller's `signing_nonce` and are not stored. The field stays
+/// so a module written by an older canister still decodes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SigningKeys {
@@ -48,22 +49,7 @@ pub struct SigningKeys {
 }
 
 impl SigningKeys {
-    pub fn get(&self, scheme: SignatureScheme) -> Option<&SealedSigningKey> {
-        match scheme {
-            SignatureScheme::Ecdsa_Secp256k1 => self.ecdsa_secp256k1.as_ref(),
-            SignatureScheme::Schnorr_Secp256k1 => self.schnorr_secp256k1.as_ref(),
-            SignatureScheme::Ed25519 => self.ed25519.as_ref(),
-            SignatureScheme::Falcon_1024 => self.falcon_1024.as_ref(),
-        }
-    }
-
-    pub fn insert_if_absent(&mut self, scheme: SignatureScheme, key: SealedSigningKey) {
-        let slot = self.slot_mut(scheme);
-        if slot.is_none() {
-            *slot = Some(key);
-        }
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     fn slot_mut(&mut self, scheme: SignatureScheme) -> &mut Option<SealedSigningKey> {
         match scheme {
             SignatureScheme::Ecdsa_Secp256k1 => &mut self.ecdsa_secp256k1,
@@ -91,6 +77,7 @@ pub struct Config {
 
 /// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct BackfillCursor {
     pub last_vk: Option<Vk>,
 }
@@ -230,6 +217,8 @@ thread_local! {
         Cell::init(MEMORY_MANAGER.with_borrow(|m| m.get(CONFIG_MEMORY)), Config::default()),
     );
 
+    // Memory id 2 stays reserved. This build does not fill signing-key slots.
+    #[allow(dead_code)]
     static BACKFILL: RefCell<Cell<BackfillCursor, Memory>> = RefCell::new(Cell::init(
         MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
         BackfillCursor::default(),
@@ -270,15 +259,18 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn backfill_cursor() -> Option<Vk> {
     BACKFILL.with_borrow(|cell| cell.get().last_vk)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_backfill_cursor(last_vk: Option<Vk>) {
     BACKFILL.with_borrow_mut(|cell| cell.set(BackfillCursor { last_vk }));
 }
 
 /// Module VKs strictly after `after`, in order, at most `limit`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn module_vks_after(after: Option<Vk>, limit: usize) -> Vec<Vk> {
     MODULES.with_borrow(|modules| {
         let range = match after {
@@ -303,16 +295,19 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
 }
 
 /// Stores a signing key for `vk` unless one is already stored for `scheme`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_signing_key_if_absent(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
     write_signing_key(vk, scheme, key, |_, _| false);
 }
 
 /// Stores a signing key for `vk` in an empty slot, or over a stored key with the same public key
 /// to reseal that key pair. A different key pair is never replaced.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_or_reseal_signing_key(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
     write_signing_key(vk, scheme, key, |stored, key| stored.public_key == key.public_key);
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_signing_key(
     vk: &Vk,
     scheme: SignatureScheme,

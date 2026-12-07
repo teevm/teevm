@@ -53,6 +53,8 @@ const SECRET: &[u8] = b"correct horse battery staple";
 
 /// The operator's hedge secret S that [`TeeVm::install`] provisions.
 const TEST_HEDGE_SECRET: [u8; 32] = [0x11; 32];
+/// Default signing nonce for tests that do not compare two nonces. It is not the prepare nonce.
+const SIGNING_NONCE: [u8; 32] = [0x51; 32];
 /// `BLAKE3-KDF("teevm/v0/hedge-check", TEST_HEDGE_SECRET)`, pinned in the hedge spec.
 const TEST_HEDGE_CHECK: &str = "9d5eafac1c55ca76d5e2bdf178d9d57be3e678c18dce73367b4a0cb326ee6d4e";
 const OTHER_HEDGE_SECRET: [u8; 32] = [0x22; 32];
@@ -74,6 +76,19 @@ const CAT: &str = r#"(module
                     (i32.store (i32.const 4) (local.get $n))
                     (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
                     (br $copy))))))"#;
+
+/// A WASI command that prints `argv`, which is `guest` and a trailing NUL.
+const ARGV: &str = r#"(module
+    (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "args_get" (func $get (param i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start")
+        (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+        (if (call $get (i32.const 8) (i32.const 64)) (then unreachable))
+        (i32.store (i32.const 16) (i32.const 64))
+        (i32.store (i32.const 20) (i32.load (i32.const 4)))
+        (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))))"#;
 
 /// A WASI command that prints stdin (up to 256 bytes) XORed with as many `random_get` bytes.
 const XOR_PAD: &str = r#"(module
@@ -471,9 +486,12 @@ impl TeeVm {
             nonce: bytes(&nonce),
             encrypted_input: bytes(&[0; 64]),
             schemes: SignatureScheme::ALL.to_vec(),
+            signing_nonce: bytes(&SIGNING_NONCE),
+            committed: Some(bytes(&[0x44; 32])),
         };
         let public_keys = PublicKeyRequest {
             vk: bytes(vk),
+            signing_nonce: bytes(&SIGNING_NONCE),
             schemes: SignatureScheme::ALL.to_vec(),
         };
         let balance = self.credits(self.user);
@@ -508,22 +526,6 @@ impl TeeVm {
         assert_eq!(self.credits(self.user), balance, "a refused call is not charged");
     }
 
-    fn wait_for_signing_keys(&self, vk: &[u8; 32]) {
-        for _ in 0..400 {
-            match self.public_keys(vk, &SignatureScheme::ALL) {
-                Ok(_) => return,
-                Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {}
-                Err(error) => panic!("public_keys failed while keys were filling: {error:?}"),
-            }
-            // A failed fetch waits at least one second before the next batch.
-            self.pic.advance_time(Duration::from_secs(1));
-            for _ in 0..20 {
-                self.pic.tick();
-            }
-        }
-        panic!("signing keys were not filled after upgrade");
-    }
-
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
         self.deploy_as(self.user, wasm)
     }
@@ -538,12 +540,23 @@ impl TeeVm {
     }
 
     fn public_keys(&self, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
-        self.public_keys_as(self.user, vk, schemes)
+        self.public_keys_for(self.user, vk, &SIGNING_NONCE, schemes)
     }
 
     fn public_keys_as(&self, sender: Principal, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
+        self.public_keys_for(sender, vk, &SIGNING_NONCE, schemes)
+    }
+
+    fn public_keys_for(
+        &self,
+        sender: Principal,
+        vk: &[u8],
+        signing_nonce: &[u8],
+        schemes: &[SignatureScheme],
+    ) -> PublicKeyResult {
         let request = PublicKeyRequest {
             vk: bytes(vk),
+            signing_nonce: bytes(signing_nonce),
             schemes: schemes.to_vec(),
         };
         update_candid_as::<_, (PublicKeyResult,)>(&self.pic, self.id, sender, "public_keys", (request,))
@@ -593,6 +606,42 @@ impl TeeVm {
         self.prove_with(vk, nonce, private_input, &[scheme])
     }
 
+    /// Signs `scheme`. When it is ECDSA, `digest` is the precommit and must be what the guest prints.
+    fn prove_digest(
+        &self,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        scheme: SignatureScheme,
+        digest: &[u8],
+    ) -> RunResult {
+        if scheme == SignatureScheme::Ecdsa_Secp256k1 {
+            self.prove_precommit(vk, nonce, private_input, scheme, digest)
+        } else {
+            self.prove(vk, nonce, private_input, scheme)
+        }
+    }
+
+    /// Like [`Self::prove`], and precommits `committed` (required for ECDSA).
+    fn prove_precommit(
+        &self,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        scheme: SignatureScheme,
+        committed: &[u8],
+    ) -> RunResult {
+        self.run(self.sealed_signing(
+            self.user,
+            vk,
+            nonce,
+            private_input,
+            &[scheme],
+            &SIGNING_NONCE,
+            Some(committed),
+        ))
+    }
+
     fn prove_with(
         &self,
         vk: &[u8; 32],
@@ -600,7 +649,18 @@ impl TeeVm {
         private_input: &[u8],
         schemes: &[SignatureScheme],
     ) -> RunResult {
-        self.run(self.sealed_request_with(vk, nonce, private_input, schemes))
+        self.prove_with_precommit(vk, nonce, private_input, schemes, None)
+    }
+
+    fn prove_with_precommit(
+        &self,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        schemes: &[SignatureScheme],
+        committed: Option<&[u8]>,
+    ) -> RunResult {
+        self.run(self.sealed_signing(self.user, vk, nonce, private_input, schemes, &SIGNING_NONCE, committed))
     }
 
     fn sealed_request(
@@ -644,12 +704,27 @@ impl TeeVm {
         private_input: &[u8],
         schemes: &[SignatureScheme],
     ) -> RunRequest {
+        self.sealed_signing(sender, vk, nonce, private_input, schemes, &SIGNING_NONCE, None)
+    }
+
+    fn sealed_signing(
+        &self,
+        sender: Principal,
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        private_input: &[u8],
+        schemes: &[SignatureScheme],
+        signing_nonce: &[u8; 32],
+        committed: Option<&[u8]>,
+    ) -> RunRequest {
         let PrepareResponse { encryption_key } = self.prepare(vk, nonce).expect("the module is deployed");
         RunRequest {
             vk: bytes(vk),
             nonce: bytes(nonce),
             encrypted_input: bytes(&seal(&encryption_key, vk, nonce, &sender, private_input)),
             schemes: schemes.to_vec(),
+            signing_nonce: bytes(signing_nonce),
+            committed: committed.map(|committed| bytes(committed)),
         }
     }
 }
@@ -708,17 +783,12 @@ fn deployed_vk(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
     vk_of(&teevm.deploy(wasm).unwrap())
 }
 
-fn scheme_key<'a>(response: &'a DeployResponse, scheme: SignatureScheme) -> &'a [u8] {
-    response
-        .public_keys
-        .iter()
-        .find(|key| key.scheme == scheme)
-        .unwrap_or_else(|| panic!("deploy did not return {scheme:?}"))
-        .public_key
-        .as_slice()
+fn scheme_key(teevm: &TeeVm, vk: &[u8], scheme: SignatureScheme) -> ByteBuf {
+    teevm.public_key(vk, scheme).expect("public key")
 }
 
-fn assert_signed(scheme: SignatureScheme, public_key: &[u8], response: &RunResponse) {
+fn assert_signed(scheme: SignatureScheme, public_key: impl AsRef<[u8]>, response: &RunResponse) {
+    let public_key = public_key.as_ref();
     let [signature] = response.signatures.as_slice() else {
         panic!(
             "{scheme:?} should return one signature, got {}",
@@ -799,7 +869,7 @@ fn legacy_prove(
 }
 
 #[test]
-fn deploy_returns_the_vk_and_every_public_key() {
+fn deploy_returns_the_vk_and_no_public_keys() {
     let teevm = TeeVm::install();
     let guest = sha256_guest();
     let absent = [0xab; 32];
@@ -814,16 +884,10 @@ fn deploy_returns_the_vk_and_every_public_key() {
     assert_eq!(vk, module_hash(&guest));
     assert_eq!(teevm.deploy(&guest).unwrap(), deployed);
 
-    let lengths = [33, 32, 32, 1793];
-    assert_eq!(deployed.public_keys.len(), SignatureScheme::ALL.len());
-    for (key, (scheme, length)) in deployed
-        .public_keys
-        .iter()
-        .zip(SignatureScheme::ALL.into_iter().zip(lengths))
-    {
-        assert_eq!(key.scheme, scheme);
-        assert_eq!(key.public_key.len(), length, "{scheme:?}");
-        assert_eq!(teevm.public_key(&vk, scheme).unwrap(), key.public_key);
+    for scheme in SignatureScheme::ALL {
+        let key = teevm.public_key(&vk, scheme).unwrap();
+        assert_eq!(key.len(), expected_public_key_len(scheme), "{scheme:?}");
+        assert_eq!(teevm.public_key(&vk, scheme).unwrap(), key, "{scheme:?} is stable");
     }
 
     assert!(matches!(teevm.deploy(b"not wasm"), Err(Error::InvalidModule(_))));
@@ -833,6 +897,172 @@ fn deploy_returns_the_vk_and_every_public_key() {
     assert!(matches!(teevm.deploy(&not_wasi), Err(Error::InvalidModule(_))));
     let not_a_command = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
     assert!(matches!(teevm.deploy(&not_a_command), Err(Error::InvalidModule(_))));
+}
+
+#[test]
+fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
+    let nonce_a = [0x61; 32];
+    let nonce_b = [0x62; 32];
+    let scheme = SignatureScheme::Ed25519;
+
+    let short_nonce = RunRequest {
+        signing_nonce: bytes(&[0x11; 31]),
+        ..teevm.sealed_request(&vk, &[1; 32], SECRET, scheme)
+    };
+    let missing_commit = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[2; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        None,
+    );
+    let bad_commit = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[3; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        Some(&[0x11; 31]),
+    );
+    // `prepare` inside the builders is charged. The rejected calls themselves are not.
+    let balance = teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        teevm.public_keys_for(teevm.user, &vk, &[0x11; 31], &[scheme]),
+        Err(Error::InvalidArgument(
+            "signing_nonce must be 32 bytes, got 31".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(short_nonce),
+        Err(Error::InvalidArgument(
+            "signing_nonce must be 32 bytes, got 31".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(missing_commit),
+        Err(Error::InvalidArgument(
+            "committed is required for ecdsa-secp256k1".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(bad_commit),
+        Err(Error::InvalidArgument("committed must be 32 bytes, got 31".to_string()))
+    );
+    assert_eq!(teevm.credits(teevm.user), Some(balance), "bad requests are not charged");
+
+    let keys_a = teevm
+        .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
+        .unwrap();
+    assert_eq!(
+        teevm.public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL),
+        Ok(keys_a.clone())
+    );
+    let keys_b = teevm
+        .public_keys_for(teevm.user, &vk, &nonce_b, &SignatureScheme::ALL)
+        .unwrap();
+    assert_ne!(keys_a, keys_b);
+    for (left, right) in keys_a.iter().zip(&keys_b) {
+        assert_ne!(left, right);
+    }
+
+    let signed = teevm
+        .run(teevm.sealed_signing(teevm.user, &vk, &[4; 32], SECRET, &[scheme], &nonce_a, None))
+        .unwrap();
+    assert!(signing::verify(
+        scheme,
+        &keys_a[2],
+        &signed.committed,
+        &signed.signatures[0]
+    ));
+    assert!(!signing::verify(
+        scheme,
+        &keys_b[2],
+        &signed.committed,
+        &signed.signatures[0]
+    ));
+
+    let before = teevm.credits(teevm.user).unwrap();
+    let mismatch = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[5; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        Some(&[0x11; 32]),
+    );
+    assert!(matches!(teevm.run(mismatch), Err(Error::InvalidOutput(_))));
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    assert!(
+        paid > cents(10) && paid < run_cap(),
+        "mismatch is charged and refunded ({paid})"
+    );
+
+    let matched = teevm
+        .run(teevm.sealed_signing(
+            teevm.user,
+            &vk,
+            &[6; 32],
+            SECRET,
+            &[SignatureScheme::Ecdsa_Secp256k1],
+            &nonce_a,
+            Some(&digest),
+        ))
+        .unwrap();
+    assert_eq!(matched.committed.as_slice(), digest.as_slice());
+    assert!(signing::verify(
+        SignatureScheme::Ecdsa_Secp256k1,
+        &keys_a[0],
+        &matched.committed,
+        &matched.signatures[0]
+    ));
+    assert!(!signing::verify(
+        SignatureScheme::Ecdsa_Secp256k1,
+        &keys_b[0],
+        &matched.committed,
+        &matched.signatures[0]
+    ));
+
+    // `committed` is not stdin, argv, or the guest seed. The prepare nonce is unchanged.
+    let xor = deployed_vk(&teevm, &wat::parse_str(XOR_PAD).unwrap());
+    let omitted = teevm
+        .run(teevm.sealed_signing(teevm.user, &xor, &[7; 32], SECRET, &[scheme], &nonce_a, None))
+        .unwrap();
+    let with_commit = teevm
+        .run(teevm.sealed_signing(
+            teevm.user,
+            &xor,
+            &[7; 32],
+            SECRET,
+            &[scheme],
+            &nonce_a,
+            Some(&[0x99; 32]),
+        ))
+        .unwrap();
+    assert_eq!(with_commit.committed, omitted.committed);
+    assert_eq!(with_commit.signatures, omitted.signatures);
+    assert_ne!(omitted.committed.as_slice(), SECRET);
+
+    let other_signing_nonce = teevm
+        .run(teevm.sealed_signing(teevm.user, &xor, &[7; 32], SECRET, &[scheme], &nonce_b, None))
+        .unwrap();
+    assert_eq!(
+        other_signing_nonce.committed, omitted.committed,
+        "the signing nonce is not the guest PRNG"
+    );
+    assert_ne!(other_signing_nonce.signatures, omitted.signatures);
+
+    let argv = deployed_vk(&teevm, &wat::parse_str(ARGV).unwrap());
+    let args = teevm
+        .run(teevm.sealed_signing(teevm.user, &argv, &[8; 32], b"", &[scheme], &nonce_a, Some(&digest)))
+        .unwrap();
+    assert_eq!(args.committed.as_slice(), b"guest\0");
 }
 
 #[test]
@@ -867,6 +1097,8 @@ fn prepare_before_deploy_returns_the_error_and_the_key() {
             nonce: bytes(&nonce),
             encrypted_input: bytes(&sealed_early),
             schemes: vec![SignatureScheme::Ed25519],
+            signing_nonce: bytes(&SIGNING_NONCE),
+            committed: None,
         })
         .unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
@@ -889,16 +1121,28 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
     let digest = Sha256::digest(SECRET);
 
     for scheme in SignatureScheme::ALL {
-        let public_key = scheme_key(&deployed, scheme);
-        let response = teevm.prove(&vk, &[3; 32], SECRET, scheme).unwrap();
+        let public_key = scheme_key(&teevm, &vk, scheme);
+        let response = if scheme == SignatureScheme::Ecdsa_Secp256k1 {
+            teevm
+                .prove_precommit(&vk, &[3; 32], SECRET, scheme, digest.as_slice())
+                .unwrap()
+        } else {
+            teevm.prove(&vk, &[3; 32], SECRET, scheme).unwrap()
+        };
         assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(scheme, public_key, &response);
+        assert_signed(scheme, &public_key, &response);
 
-        // The nonce only selects the HPKE key, so a different nonce signs the same bytes.
-        let again = teevm.prove(&vk, &[4; 32], SECRET, scheme).unwrap();
+        // The prepare nonce only selects the HPKE key, so a different one signs the same bytes.
+        let again = if scheme == SignatureScheme::Ecdsa_Secp256k1 {
+            teevm
+                .prove_precommit(&vk, &[4; 32], SECRET, scheme, digest.as_slice())
+                .unwrap()
+        } else {
+            teevm.prove(&vk, &[4; 32], SECRET, scheme).unwrap()
+        };
         assert_eq!(again.committed, response.committed);
         assert_eq!(again.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, public_key, &again);
+        assert_signed(scheme, &public_key, &again);
     }
 }
 
@@ -914,11 +1158,14 @@ struct UnknownRunRequest {
     nonce: ByteBuf,
     encrypted_input: ByteBuf,
     schemes: Vec<UnknownScheme>,
+    signing_nonce: ByteBuf,
+    committed: Option<ByteBuf>,
 }
 
 #[derive(CandidType)]
 struct UnknownPublicKeyRequest {
     vk: ByteBuf,
+    signing_nonce: ByteBuf,
     schemes: Vec<UnknownScheme>,
 }
 
@@ -935,12 +1182,19 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         SignatureScheme::Ecdsa_Secp256k1,
     ];
 
-    let response = teevm.prove_with(&vk, &[51; 32], SECRET, &schemes).unwrap();
+    let response = teevm
+        .prove_with_precommit(&vk, &[51; 32], SECRET, &schemes, Some(digest.as_slice()))
+        .unwrap();
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
     for (scheme, signature) in schemes.iter().zip(&response.signatures) {
         assert!(
-            signing::verify(*scheme, scheme_key(&deployed, *scheme), &response.committed, signature),
+            signing::verify(
+                *scheme,
+                scheme_key(&teevm, &vk, *scheme).as_slice(),
+                &response.committed,
+                signature
+            ),
             "{scheme:?}"
         );
     }
@@ -962,6 +1216,8 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
             nonce: bytes(&[55; 32]),
             encrypted_input: ByteBuf::from(vec![]),
             schemes: vec![],
+            signing_nonce: bytes(&SIGNING_NONCE),
+            committed: None,
         }),
         Err(Error::InvalidArgument("schemes must name at least one".to_string())),
         "an empty list is rejected before the module is loaded"
@@ -991,6 +1247,8 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         nonce: bytes(&[54; 32]),
         encrypted_input: ByteBuf::from(vec![]),
         schemes: vec![UnknownScheme::NotAScheme],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
     };
     let reply = teevm
         .pic
@@ -1023,7 +1281,11 @@ fn public_keys_follow_the_requested_schemes() {
     assert_eq!(before - teevm.credits(teevm.user).unwrap(), cents(1));
     assert_eq!(keys.len(), schemes.len());
     for (scheme, key) in schemes.iter().zip(&keys) {
-        assert_eq!(key.as_slice(), scheme_key(&deployed, *scheme), "{scheme:?}");
+        assert_eq!(
+            key.as_slice(),
+            scheme_key(&teevm, &vk, *scheme).as_slice(),
+            "{scheme:?}"
+        );
     }
 
     let balance = teevm.credits(teevm.user).unwrap();
@@ -1064,6 +1326,7 @@ fn public_keys_follow_the_requested_schemes() {
     let balance = teevm.credits(teevm.user).unwrap();
     let unknown = UnknownPublicKeyRequest {
         vk: bytes(&vk),
+        signing_nonce: bytes(&SIGNING_NONCE),
         schemes: vec![UnknownScheme::NotAScheme],
     };
     let reply = teevm
@@ -1120,6 +1383,8 @@ fn run_rejects_bad_inputs() {
         nonce: bytes(nonce),
         encrypted_input: sealed.clone(),
         schemes: vec![scheme],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
     };
     assert_eq!(teevm.run(request(&vk, &[6; 32])), Err(Error::DecryptionFailed));
     assert_eq!(teevm.run(request(&[9; 32], &nonce)), Err(Error::ModuleNotFound));
@@ -1136,9 +1401,12 @@ fn keys_are_bound_to_the_module() {
     let echoed = teevm.prove(&vk_of(&cat), &[7; 32], SECRET, scheme).unwrap();
 
     assert_eq!(echoed.committed.as_slice(), SECRET);
-    assert_signed(scheme, scheme_key(&cat, scheme), &echoed);
-    assert_signed(scheme, scheme_key(&sha256, scheme), &hashed);
-    assert_ne!(scheme_key(&cat, scheme), scheme_key(&sha256, scheme));
+    assert_signed(scheme, scheme_key(&teevm, &vk_of(&cat), scheme), &echoed);
+    assert_signed(scheme, scheme_key(&teevm, &vk_of(&sha256), scheme), &hashed);
+    assert_ne!(
+        scheme_key(&teevm, &vk_of(&cat), scheme),
+        scheme_key(&teevm, &vk_of(&sha256), scheme)
+    );
 }
 
 #[test]
@@ -1210,7 +1478,9 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
     let nonce = [9; 32];
-    let before = SignatureScheme::ALL.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap());
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
+    let before_keys = SignatureScheme::ALL.map(|scheme| teevm.public_key(&vk, scheme).unwrap());
+    let before = SignatureScheme::ALL.map(|scheme| teevm.prove_digest(&vk, &nonce, SECRET, scheme, &digest).unwrap());
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
 
     for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
@@ -1225,17 +1495,13 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
 
     assert_eq!(teevm.prepare(&vk, &nonce).unwrap(), encryption_key);
     assert_eq!(teevm.deploy(&sha256_guest()), Ok(deployed.clone()));
-    for scheme in SignatureScheme::ALL {
-        assert_eq!(
-            teevm.public_key(&vk, scheme).unwrap().as_slice(),
-            scheme_key(&deployed, scheme),
-            "{scheme:?} key changed"
-        );
+    for (scheme, key) in SignatureScheme::ALL.into_iter().zip(before_keys) {
+        assert_eq!(teevm.public_key(&vk, scheme).unwrap(), key, "{scheme:?} key changed");
     }
     for (scheme, before) in SignatureScheme::ALL.into_iter().zip(before) {
-        let after = teevm.prove(&vk, &nonce, SECRET, scheme).unwrap();
+        let after = teevm.prove_digest(&vk, &nonce, SECRET, scheme, &digest).unwrap();
         assert_eq!(after.signatures, before.signatures, "{scheme:?}");
-        assert_signed(scheme, scheme_key(&deployed, scheme), &after);
+        assert_signed(scheme, scheme_key(&teevm, &vk, scheme), &after);
     }
 
     let other_key = InitArgs {
@@ -1245,7 +1511,7 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
 }
 
 #[test]
-fn upgrade_fills_signing_keys_when_none_were_stored() {
+fn upgrade_from_a_canister_without_stored_keys_derives_nonce_keys() {
     let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
     let sha256 = legacy_deploy(&teevm, &sha256_guest());
     let cat = legacy_deploy(&teevm, &wat::parse_str(CAT).unwrap());
@@ -1259,16 +1525,18 @@ fn upgrade_fills_signing_keys_when_none_were_stored() {
         "no key is served before S is set"
     );
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
-    teevm.wait_for_signing_keys(&sha256);
-    teevm.wait_for_signing_keys(&cat);
 
     let payload32 = [0x42u8; 32];
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
     let mut filled = Vec::new();
-    for (vk, input) in [(sha256, SECRET), (cat, payload32.as_slice())] {
+    for (vk, input, stdout) in [
+        (sha256, SECRET, digest.as_slice()),
+        (cat, payload32.as_slice(), payload32.as_slice()),
+    ] {
         let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
         for (scheme, public_key) in SignatureScheme::ALL.into_iter().zip(&public_keys) {
             assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
-            let response = teevm.prove(&vk, &[21; 32], input, scheme).unwrap();
+            let response = teevm.prove_digest(&vk, &[21; 32], input, scheme, stdout).unwrap();
             assert_signed(scheme, public_key, &response);
         }
         filled.push(public_keys);
@@ -1279,21 +1547,20 @@ fn upgrade_fills_signing_keys_when_none_were_stored() {
             .unwrap()
             .committed
             .as_slice(),
-        Sha256::digest(SECRET).as_slice()
+        digest.as_slice()
     );
 
-    // The filled keys depend on S: a fresh install with the same S deploys the same keys.
+    // The same S and signing nonce reproduce the keys on a fresh install. Deploy returns no keys.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     teevm.provision_and_wait(&TEST_HEDGE_SECRET);
     for (wasm, filled) in [sha256_guest(), wat::parse_str(CAT).unwrap()].iter().zip(filled) {
-        let deployed = teevm.deploy(wasm).unwrap();
-        let deployed: Vec<ByteBuf> = deployed.public_keys.into_iter().map(|key| key.public_key).collect();
-        assert_eq!(deployed, filled);
+        let vk = deployed_vk(&teevm, wasm);
+        assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap(), filled);
     }
 }
 
 #[test]
-fn upgrade_fills_only_the_missing_signing_keys() {
+fn upgrade_does_not_serve_a_legacy_stored_public_key() {
     let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
     let vk = legacy_deploy(&teevm, &sha256_guest());
     let nonce = [22; 32];
@@ -1310,17 +1577,17 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
         .unwrap();
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
-    teevm.wait_for_signing_keys(&vk);
 
-    // The already-stored slot keeps its public key; backfill never replaces a different key pair.
-    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
-    assert!(matches!(
-        teevm.prove(&vk, &nonce, SECRET, kept),
-        Err(Error::KeyDerivationFailed(_))
-    ));
+    let derived = teevm.public_key(&vk, kept).unwrap();
+    assert_ne!(derived, before.public_key, "a stored legacy key is not served");
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
+    let response = teevm.prove_digest(&vk, &nonce, SECRET, kept, &digest).unwrap();
+    assert_signed(kept, &derived, &response);
+    assert!(
+        !signing::verify(kept, &before.public_key, &response.committed, &response.signatures[0]),
+        "the legacy public key does not verify the nonce-derived signature"
+    );
 
-    // Only the empty slots were filled, with hedged signing keys that sign and verify.
-    let mut filled_keys = Vec::new();
     for scheme in SignatureScheme::ALL {
         if scheme == kept {
             continue;
@@ -1328,30 +1595,9 @@ fn upgrade_fills_only_the_missing_signing_keys() {
         let public_key = teevm.public_key(&vk, scheme).unwrap();
         assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
         assert_ne!(public_key, before.public_key);
-        let response = teevm.prove(&vk, &[23; 32], SECRET, scheme).unwrap();
-        assert_eq!(response.committed, before.committed);
+        let response = teevm.prove_digest(&vk, &[23; 32], SECRET, scheme, &digest).unwrap();
+        assert_eq!(response.committed.as_slice(), digest.as_slice());
         assert_signed(scheme, &public_key, &response);
-        filled_keys.push((scheme, public_key));
-    }
-
-    // A module deployed after S is set keeps all four hedged keys across a subsequent upgrade.
-    let hedged_module = teevm.deploy(&wat::parse_str(CAT).unwrap()).unwrap();
-    let hedged_vk = vk_of(&hedged_module);
-    teevm
-        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
-        .unwrap();
-    teevm.wait_until_ready();
-    teevm.wait_for_signing_keys(&vk);
-    assert_eq!(teevm.public_key(&vk, kept).unwrap(), before.public_key);
-    for (scheme, public_key) in &filled_keys {
-        assert_eq!(teevm.public_key(&vk, *scheme).unwrap(), *public_key, "{scheme:?}");
-    }
-    for scheme in SignatureScheme::ALL {
-        assert_eq!(
-            teevm.public_key(&hedged_vk, scheme).unwrap().as_slice(),
-            scheme_key(&hedged_module, scheme),
-            "{scheme:?}"
-        );
     }
 }
 
@@ -1371,11 +1617,11 @@ fn nothing_is_served_or_charged_while_dk0_is_missing() {
 
     teevm.wait_until_ready();
     let balance = teevm.credits(teevm.user).unwrap();
-    let deployed = teevm.deploy(&guest).unwrap();
+    let _deployed = teevm.deploy(&guest).unwrap();
     let response = teevm.prove(&vk, &[0x71; 32], SECRET, SignatureScheme::Ed25519).unwrap();
     assert_signed(
         SignatureScheme::Ed25519,
-        scheme_key(&deployed, SignatureScheme::Ed25519),
+        scheme_key(&teevm, &vk, SignatureScheme::Ed25519),
         &response,
     );
     let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
@@ -1627,9 +1873,10 @@ fn s_is_write_once() {
 
     assert_eq!(teevm.prepare(&vk, &nonce), Ok(encryption_key));
     assert_eq!(teevm.deploy(&sha256_guest()), Ok(deployed.clone()));
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
     for scheme in SignatureScheme::ALL {
-        let response = teevm.prove(&vk, &nonce, SECRET, scheme).unwrap();
-        assert_signed(scheme, scheme_key(&deployed, scheme), &response);
+        let response = teevm.prove_digest(&vk, &nonce, SECRET, scheme, &digest).unwrap();
+        assert_signed(scheme, scheme_key(&teevm, &vk, scheme), &response);
     }
 }
 
@@ -1638,13 +1885,19 @@ fn a_reinstall_with_the_same_s_reproduces_every_key() {
     let teevm = TeeVm::install();
     let guest = sha256_guest();
     let nonce = [0x75; 32];
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
     let keys = |teevm: &TeeVm| {
         let deployed = teevm.deploy(&guest).unwrap();
         let vk = vk_of(&deployed);
         let encryption_key = teevm.prepare(&vk, &nonce).unwrap().encryption_key;
-        let signatures =
-            SignatureScheme::ALL.map(|scheme| teevm.prove(&vk, &nonce, SECRET, scheme).unwrap().signatures);
-        (deployed, encryption_key, signatures)
+        let public_keys = SignatureScheme::ALL.map(|scheme| teevm.public_key(&vk, scheme).unwrap());
+        let signatures = SignatureScheme::ALL.map(|scheme| {
+            teevm
+                .prove_digest(&vk, &nonce, SECRET, scheme, &digest)
+                .unwrap()
+                .signatures
+        });
+        (encryption_key, public_keys, signatures)
     };
     let first = keys(&teevm);
 
@@ -1656,14 +1909,10 @@ fn a_reinstall_with_the_same_s_reproduces_every_key() {
     let other = teevm.provision_and_wait(&OTHER_HEDGE_SECRET);
     assert_eq!(other.state, HedgeState::Ready);
     assert_ne!(other.check_value, test_secret_ready().check_value);
-    let (deployed, encryption_key, _) = keys(&teevm);
-    assert_ne!(encryption_key, first.1);
-    for scheme in SignatureScheme::ALL {
-        assert_ne!(
-            scheme_key(&deployed, scheme),
-            scheme_key(&first.0, scheme),
-            "{scheme:?}"
-        );
+    let (encryption_key, public_keys, _) = keys(&teevm);
+    assert_ne!(encryption_key, first.0);
+    for (scheme, (left, right)) in SignatureScheme::ALL.into_iter().zip(public_keys.iter().zip(&first.1)) {
+        assert_ne!(left, right, "{scheme:?}");
     }
 }
 
@@ -1836,6 +2085,8 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
             SECRET,
         )),
         schemes: vec![SignatureScheme::Ed25519],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
     };
     assert_eq!(teevm.run(request), Err(Error::DecryptionFailed));
     let count = recorded_run_instructions(&teevm);
@@ -1926,6 +2177,8 @@ fn each_paid_method_charges_its_price() {
         nonce: bytes(&nonce),
         encrypted_input: bytes(&seal(&encryption_key, &vk, &nonce, &alice, private_input)),
         schemes: vec![scheme],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
     };
     assert_eq!(
         teevm.run_as(alice, request(SECRET)).unwrap().committed.as_slice(),
@@ -2275,6 +2528,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     );
     let bad_ecdsa_len = RunRequest {
         schemes: vec![SignatureScheme::Ecdsa_Secp256k1],
+        committed: Some(bytes(&[0x11; 32])),
         ..request(&cat)
     };
     assert!(matches!(
@@ -2520,6 +2774,8 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         nonce: bytes(&nonce),
         encrypted_input: bytes(b"not a valid ciphertext"),
         schemes: vec![SignatureScheme::Ed25519],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
     };
 
     // Charge runs before decrypt: a caller below the reservation gets BillingFailed, not
@@ -2614,6 +2870,8 @@ fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
             nonce: bytes(&nonce),
             encrypted_input: bytes(&encrypted_input),
             schemes: vec![SignatureScheme::Ed25519],
+            signing_nonce: bytes(&SIGNING_NONCE),
+            committed: None,
         };
         assert_eq!(teevm.run_as(alice, request), Err(Error::DecryptionFailed), "{label}");
         assert_logged(&teevm, "run loading", false);
@@ -2639,7 +2897,15 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         let base_nonce = 0x80u8 + (i as u8) * 10;
 
         // ECDSA alone is rejected with InvalidOutput, charged for instructions used, and refunded.
-        let req = teevm.sealed_request(&vk, &[base_nonce; 32], payload, SignatureScheme::Ecdsa_Secp256k1);
+        let req = teevm.sealed_signing(
+            teevm.user,
+            &vk,
+            &[base_nonce; 32],
+            payload,
+            &[SignatureScheme::Ecdsa_Secp256k1],
+            &SIGNING_NONCE,
+            Some(&[0x11; 32]),
+        );
         let before = teevm.credits(teevm.user).unwrap();
         assert!(
             matches!(teevm.run(req), Err(Error::InvalidOutput(_))),
@@ -2652,7 +2918,8 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
 
         // A mixed list including ECDSA fails as a whole with InvalidOutput, charged and refunded.
-        let mixed = teevm.sealed_request_with(
+        let mixed = teevm.sealed_signing(
+            teevm.user,
             &vk,
             &[base_nonce + 1; 32],
             payload,
@@ -2662,6 +2929,8 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
                 SignatureScheme::Ecdsa_Secp256k1,
                 SignatureScheme::Falcon_1024,
             ],
+            &SIGNING_NONCE,
+            Some(&[0x11; 32]),
         );
         let before = teevm.credits(teevm.user).unwrap();
         assert!(
@@ -2687,29 +2956,29 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
                 .prove(&vk, &[base_nonce + 2 + j as u8; 32], payload, scheme)
                 .unwrap();
             assert_eq!(response.committed.as_slice(), *payload);
-            assert_signed(scheme, scheme_key(&deployed, scheme), &response);
+            assert_signed(scheme, scheme_key(&teevm, &vk, scheme), &response);
         }
     }
 
     // A 32-byte stdout succeeds for ECDSA alone and for a mixed list including ECDSA.
     let valid32 = [0x5au8; 32];
     let single = teevm
-        .prove(&vk, &[0xb0; 32], &valid32, SignatureScheme::Ecdsa_Secp256k1)
+        .prove_precommit(&vk, &[0xb0; 32], &valid32, SignatureScheme::Ecdsa_Secp256k1, &valid32)
         .unwrap();
     assert_eq!(single.committed.as_slice(), valid32.as_slice());
     assert_signed(
         SignatureScheme::Ecdsa_Secp256k1,
-        scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+        scheme_key(&teevm, &vk, SignatureScheme::Ecdsa_Secp256k1),
         &single,
     );
 
     let all = teevm
-        .prove_with(&vk, &[0xb1; 32], &valid32, &SignatureScheme::ALL)
+        .prove_with_precommit(&vk, &[0xb1; 32], &valid32, &SignatureScheme::ALL, Some(&valid32))
         .unwrap();
     assert_eq!(all.committed.as_slice(), valid32.as_slice());
     for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&all.signatures) {
         assert!(
-            signing::verify(scheme, scheme_key(&deployed, scheme), &valid32, sig),
+            signing::verify(scheme, scheme_key(&teevm, &vk, scheme).as_slice(), &valid32, sig),
             "{scheme:?}"
         );
     }
@@ -2801,13 +3070,20 @@ fn btc_sighash_vectors_through_guest() {
         let expected = "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670";
 
         let stdin = encode_bip143_input(&tx_bytes, 1, amount, &script_code, 1);
+        let expected_bytes = hex::decode(expected).unwrap();
         let resp = teevm
-            .prove(&vk, &[0xc0; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .prove_precommit(
+                &vk,
+                &[0xc0; 32],
+                &stdin,
+                SignatureScheme::Ecdsa_Secp256k1,
+                &expected_bytes,
+            )
             .unwrap();
         assert_eq!(hex::encode(&resp.committed), expected);
         assert_signed(
             SignatureScheme::Ecdsa_Secp256k1,
-            scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+            scheme_key(&teevm, &vk, SignatureScheme::Ecdsa_Secp256k1),
             &resp,
         );
 
@@ -2846,13 +3122,20 @@ fn btc_sighash_vectors_through_guest() {
         for (script_hex, expected, nonce_tag) in cases {
             let script_code = hex::decode(script_hex).unwrap();
             let stdin = encode_bip143_input(&tx_bytes, 1, amount, &script_code, 3);
+            let expected_bytes = hex::decode(expected).unwrap();
             let resp = teevm
-                .prove(&vk, &[nonce_tag; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+                .prove_precommit(
+                    &vk,
+                    &[nonce_tag; 32],
+                    &stdin,
+                    SignatureScheme::Ecdsa_Secp256k1,
+                    &expected_bytes,
+                )
                 .unwrap();
             assert_eq!(hex::encode(&resp.committed), expected);
             assert_signed(
                 SignatureScheme::Ecdsa_Secp256k1,
-                scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1),
+                scheme_key(&teevm, &vk, SignatureScheme::Ecdsa_Secp256k1),
                 &resp,
             );
 
@@ -2985,7 +3268,7 @@ fn btc_sighash_vectors_through_guest() {
             assert_eq!(hex::encode(&resp.committed), expected, "BIP-341 vector {i}");
             assert_signed(
                 SignatureScheme::Schnorr_Secp256k1,
-                scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1),
+                scheme_key(&teevm, &vk, SignatureScheme::Schnorr_Secp256k1),
                 &resp,
             );
 
@@ -3116,7 +3399,7 @@ fn btc_sighash_vectors_through_guest() {
             assert_eq!(resp.committed.len(), 32);
             assert_signed(
                 SignatureScheme::Schnorr_Secp256k1,
-                scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1),
+                scheme_key(&teevm, &vk, SignatureScheme::Schnorr_Secp256k1),
                 &resp,
             );
 
@@ -3171,14 +3454,14 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
     let vk = vk_of(&deployed);
     let secp = secp256k1::Secp256k1::verification_only();
 
-    let ecdsa_pk_bytes = scheme_key(&deployed, SignatureScheme::Ecdsa_Secp256k1);
-    let bip340_pk_bytes = scheme_key(&deployed, SignatureScheme::Schnorr_Secp256k1);
+    let ecdsa_pk_bytes = scheme_key(&teevm, &vk, SignatureScheme::Ecdsa_Secp256k1);
+    let bip340_pk_bytes = scheme_key(&teevm, &vk, SignatureScheme::Schnorr_Secp256k1);
     assert_eq!(ecdsa_pk_bytes.len(), 33);
     assert_eq!(bip340_pk_bytes.len(), 32);
 
     // 1. P2WPKH end-to-end spend (ECDSA secp256k1).
     {
-        let pubkey_hash = hash160::Hash::hash(ecdsa_pk_bytes);
+        let pubkey_hash = hash160::Hash::hash(&ecdsa_pk_bytes);
         let mut spk_bytes = vec![0x00, 0x14];
         spk_bytes.extend_from_slice(pubkey_hash.as_byte_array());
         let spk = ScriptBuf::from_bytes(spk_bytes);
@@ -3209,8 +3492,17 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         let unsigned_bytes = serialize(&tx);
 
         let stdin = encode_bip143_input(&unsigned_bytes, 0, spent_amount, script_code.as_bytes(), 1);
+        let sighash = SighashCache::new(&tx)
+            .p2wpkh_signature_hash(0, &spk, Amount::from_sat(spent_amount), EcdsaSighashType::All)
+            .unwrap();
         let resp = teevm
-            .prove(&vk, &[0xe0; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .prove_precommit(
+                &vk,
+                &[0xe0; 32],
+                &stdin,
+                SignatureScheme::Ecdsa_Secp256k1,
+                sighash.as_byte_array(),
+            )
             .unwrap();
         assert_eq!(resp.committed.len(), 32);
 
@@ -3218,7 +3510,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         let mut der_sig = compact_sig.serialize_der().to_vec();
         der_sig.push(EcdsaSighashType::All as u8);
         tx.input[0].witness.push(der_sig);
-        tx.input[0].witness.push(ecdsa_pk_bytes);
+        tx.input[0].witness.push(&ecdsa_pk_bytes);
 
         let signed_bytes = serialize(&tx);
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &signed_bytes, None, 0)
@@ -3235,7 +3527,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
 
     // 2. P2WSH end-to-end spend (`<P> OP_CHECKSIG`, ECDSA secp256k1).
     {
-        let secp_pk = SecpPublicKey::from_slice(ecdsa_pk_bytes).unwrap();
+        let secp_pk = SecpPublicKey::from_slice(&ecdsa_pk_bytes).unwrap();
         let witness_script = ScriptBuilder::new()
             .push_slice(secp_pk.serialize())
             .push_opcode(OP_CHECKSIG)
@@ -3263,8 +3555,22 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         let unsigned_bytes = serialize(&tx);
 
         let stdin = encode_bip143_input(&unsigned_bytes, 0, spent_amount, witness_script.as_bytes(), 1);
+        let sighash = SighashCache::new(&tx)
+            .p2wsh_signature_hash(
+                0,
+                &witness_script,
+                Amount::from_sat(spent_amount),
+                EcdsaSighashType::All,
+            )
+            .unwrap();
         let resp = teevm
-            .prove(&vk, &[0xe1; 32], &stdin, SignatureScheme::Ecdsa_Secp256k1)
+            .prove_precommit(
+                &vk,
+                &[0xe1; 32],
+                &stdin,
+                SignatureScheme::Ecdsa_Secp256k1,
+                sighash.as_byte_array(),
+            )
             .unwrap();
         assert_eq!(resp.committed.len(), 32);
 
@@ -3294,7 +3600,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             &hex::decode("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0").unwrap(),
         )
         .unwrap();
-        let leaf_xonly = XOnlyPublicKey::from_slice(bip340_pk_bytes).unwrap();
+        let leaf_xonly = XOnlyPublicKey::from_slice(&bip340_pk_bytes).unwrap();
         let leaf_script = ScriptBuilder::new()
             .push_slice(leaf_xonly.serialize())
             .push_opcode(OP_CHECKSIG)

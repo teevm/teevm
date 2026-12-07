@@ -81,15 +81,16 @@ vetKD master key (subnet)
 ├─ vetKey("teevm:decryption-key", "v0")  ──▶  DK₀
 │     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
 │           ├─ input key pair for (VK, nonce)       prepare / run
-│           ├─ at-rest key                          encrypts signing keys in stable memory
 │           └─ guest randomness seed for (VK, private input)
 └─ vetKey("teevm:signing-key", "v0/<VK hex>/<scheme>")  ──▶  SS₀
-      └─ SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)  ──▶  one signing key per module and scheme
+      └─ SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)
+            └─ SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce)
+                  ──▶  one signing key per module, scheme, and signing nonce
 ```
 
 - **S, the hedge secret.** `DK₀` and `SS₀` are the 32-byte values teeVM takes from each vetKey.
-  teeVM combines each with S, so every key depends on both vetKD and S. Nothing below `DK'` and
-  `SS'` changes. The operator chooses S, and it is not drawn from `raw_rand`. While S is unset,
+  teeVM combines each with S, so every key depends on both vetKD and S. The signing key then
+  mixes the caller's `signing_nonce` into `SS'`. Nothing else below `DK'` and `SS'` changes. The operator chooses S, and it is not drawn from `raw_rand`. While S is unset,
   `init` and `post_upgrade` schedule a timer to draw an ephemeral provisioning key pair. The key
   pair lives on the heap only, is never written to stable memory, and the key pair that opened S
   is dropped when `provision` succeeds. After S is set, a later controller call to
@@ -103,7 +104,7 @@ vetKD master key (subnet)
   reinstall.
 - **Readiness.** teeVM is ready only when it holds both `DK₀` and S. Until then, `deploy`,
   `prepare`, `public_keys`, and `run` return `NotReady` before any charge. `public_keys` is gated
-  too, so it never serves a stored key before S is set. Deploy the hedged build by a fresh install
+  too, so it never derives a signing key before S is set. Deploy the hedged build by a fresh install
   (or reinstall), then provision S, then deploy modules; upgrading a pre-hedge canister in place is
   unsupported. IMPLEMENTATION.md has the details.
 - The **canister decryption key** `DK'` combines `DK₀`, which is fetched from vetKD right after
@@ -111,11 +112,11 @@ vetKD master key (subnet)
   memory. vetKD returns the same `DK₀` for the same canister every time and S stays in stable
   memory, so an upgrade loses nothing. The decryption key is cached on the
   heap for the life of the process, including while the guest runs. It derives every HPKE input
-  key and encrypts the stored signing secrets. Signing keys are not derived from it. Each comes
-  from its own vetKD result and S, and this key only seals it for stable memory. So a leak of this key,
-  with no code execution, exposes: (a) the private inputs of any (VK, nonce) whose ciphertext the
-  attacker has seen, past or future; and (b) the signing secrets of any module whose sealed blob
-  is also readable. The running module's blob is on the heap during the run. Code execution
+  key. Signing keys are not derived from it. Each comes from its own vetKD result, S, and the
+  caller's `signing_nonce`, and the secret is dropped at the end of the call. It is not written to
+  stable memory. So a leak of this key, with no code execution, exposes the private inputs of any
+  (VK, nonce) whose ciphertext the attacker has seen, past or future. It does not by itself yield a
+  signing key. The running module's blob is on the heap during the run. Code execution
   inside the canister gets everything: it can read stable memory, request any vetKD derivation
   for this canister, and call the ledger as teeVM. Unsealing signing keys only after the guest
   commits keeps plaintext secrets out of memory during the run, which helps against partial or
@@ -127,10 +128,12 @@ vetKD master key (subnet)
   `v0/<wasm_hash>/<scheme>`. `<scheme>` is the `SignatureScheme` variant name in
   lowercase with `-` for `_`: `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `falcon-1024`. vetKD only produces BLS-based key material, so the canister turns each vetKey
-  into a seed `SS₀`, combines it with S into `SS'`, and generates the scheme's key pair from
-  `SS'`. `deploy` derives every scheme's
-  key, stores the secret encrypted under the decryption key, and stores the public key in the
-  clear. `run` signs with that stored key.
+  into a seed `SS₀`, combines it with S into `SS'`, then mixes the caller's 32-byte
+  `signing_nonce`: `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce)`. The scheme's
+  key pair is generated from `SK`. `deploy` does not derive or return signing keys. `public_keys`
+  and `run` derive the key for the nonce in the request, use it, and drop it. The same module,
+  scheme, and nonce always yield the same key. A different nonce yields a different key. No method
+  returns a nonce-independent public key.
 - **Input keys** are post-quantum hybrid HPKE (`MLKEM1024-P384`) key pairs derived from the
   decryption key, the VK, and the nonce. They do not depend on the caller, and they are never
   stored. `prepare` returns the 1665-byte public half, and `run` recomputes the private half,
@@ -147,26 +150,28 @@ the base plus the instructions the call has executed when the guest returns, and
 first is the most that count can be. The difference is credited back.
 IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
+**deploy(wasm) → VK.** Charge the deploy price, then validate that the bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
 `memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
-BLAKE3 and store it under the hash. Derive a signing key for every scheme and return the VK
-with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
-once.
+BLAKE3 and store it under the hash. Deploy does not derive or return signing keys. Deploying the
+same bytes again returns the same VK, and is charged once.
 
-**public_keys(VK, schemes) → public keys.**
+**public_keys(VK, signing_nonce, schemes) → public keys.**
 
-`schemes` is a list of at least one scheme. The public keys in the result follow it: one stored
-public key per entry. Each scheme may appear only once.
+`signing_nonce` is 32 bytes. Any other length is `InvalidArgument` (`signing_nonce must be 32
+bytes, got <n>`) before a key is derived, and the caller is not charged. `schemes` is a list of
+at least one scheme. The public keys in the result follow it: one key for that nonce per entry.
+Each scheme may appear only once. The same module, scheme, and nonce always yield the same key.
+A different nonce yields a different key.
 
 A scheme this build does not define fails while the request is decoded, and the caller is not
 charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
-key is read, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
+key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
 is repeated`, where `<path>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`falcon-1024`) before any signing key is read, and the caller is not charged. Otherwise load the
-module. If no module is stored under the VK, return an error. If an upgrade is still filling a
-requested slot an older canister left empty, return `NotReady`. Then charge $0.01 once and return
-the keys in request order. The price is the call: several schemes cost the same as one.
+`falcon-1024`) before any signing key is derived, and the caller is not charged. Otherwise load the
+module. If no module is stored under the VK, return an error. Then charge $0.01 once, derive each
+requested key from vetKD, S, and `signing_nonce`, and return the public keys in request order.
+The secrets are dropped. The price is the call: several schemes cost the same as one.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
 the 1665-byte public key. If no module is stored under the VK, return an error that still carries
@@ -177,7 +182,7 @@ immediate caller of `run`. A shared proxy or wallet canister is that caller for 
 it, so those users can submit each other's ciphertexts. Seal to the principal that actually calls
 `run`.
 
-**run(VK, nonce, encrypted input, schemes) → output, signatures.**
+**run(VK, nonce, encrypted input, schemes, signing_nonce, committed?) → output, signatures.**
 
 `schemes` is a list of at least one scheme. The signatures in the result follow it: one signature
 per entry, over the guest's raw stdout. Each scheme may appear only once.
@@ -187,9 +192,15 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    at least one`) before the guest starts, and the caller is not charged. A repeated scheme is
    `InvalidArgument` (`scheme <path> is repeated`) before the guest starts, and the caller is not
    charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
-   is `InvalidArgument`, and it is not charged either.
-   Otherwise load the module. A requested signing-key slot that is missing returns `NotReady` or
-   `KeyDerivationFailed` and does not start the guest. The secret stays sealed.
+   is `InvalidArgument`, and it is not charged either. `signing_nonce` must be 32 bytes
+   (`signing_nonce must be 32 bytes, got <n>`); any other length is `InvalidArgument` before the
+   guest starts and is not charged. It is not the prepare nonce and it is not the guest PRNG seed.
+   `committed` is optional. If it is present it must be exactly 32 bytes (`committed must be 32
+   bytes, got <n>`), or the call is `InvalidArgument` before the guest starts and is not charged.
+   It is required when `schemes` includes `Ecdsa_Secp256k1` (`committed is required for
+   ecdsa-secp256k1`); a missing value is `InvalidArgument` before the guest starts and is not
+   charged. `committed` is not passed to the guest: not stdin, not argv, and not the guest seed.
+   Otherwise load the module. A missing module does not start the guest.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -230,16 +241,17 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    the price of that count. A credit that fails leaves the reservation charged, and the run still
    returns its result. If the guest hits the instruction limit or the message traps or panics, that
    read never happens, so there is no credit. A decryption failure, a non-zero exit, a Wasm trap,
-   oversized output, or an ECDSA length mismatch fails the run after the count is read, and the
-   caller pays for the instructions used.
-3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, reject the whole
-   run with `InvalidOutput` before any signing key is unsealed (no signatures are returned for any
-   scheme).
-4. Unseal each requested signing key, sign the raw stdout for each scheme in request order, and
-   drop the secrets. A guest that traps, exits non-zero, writes too much, or fails the ECDSA
-   32-byte check is rejected before any signing key is unsealed. A stored secret that does not
-   unseal or a signing failure fails here, after the guest and after the charge, and returns no
-   signatures. Return the raw stdout and the signatures.
+   oversized output, or an ECDSA output that is not the precommit fails the run after the count is
+   read, and the caller pays for the instructions used.
+3. If the request includes `Ecdsa_Secp256k1` and stdout is not exactly 32 bytes, or those 32 bytes
+   are not identical to `committed`, reject the whole run with `InvalidOutput` before any signing
+   key is derived (no signatures are returned for any scheme). This is the same charge and refund
+   path as the previous ECDSA length failure.
+4. Derive each requested signing key from vetKD, S, and `signing_nonce`, sign the raw stdout for
+   each scheme in request order, and drop the secrets before the next derivation. A guest that
+   traps, exits non-zero, writes too much, or fails the ECDSA precommit check is rejected before
+   any signing key is derived. A vetKD or signing failure fails here, after the guest and after
+   the charge, and returns no signatures. Return the raw stdout and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
@@ -251,23 +263,26 @@ not match.
 ## Signatures
 
 Signatures carry no domain separation. The only separation between two signed messages is the key,
-bound to (VK, scheme). Stdout is signed as is, except that ECDSA is rejected unless stdout is
-exactly 32 bytes.
+bound to (VK, scheme, signing_nonce). Stdout is signed as is. ECDSA is rejected unless stdout is
+exactly 32 bytes and those bytes are the caller's `committed`. Non-ECDSA schemes may omit
+`committed` and then sign raw stdout of any length up to the existing limit.
 
 Shaping the signed bytes is the guest program's job: for a Bitcoin spend, the guest computes and
-writes the exact 32-byte sighash (with no trailing newline). The per-(VK, scheme) vetKD key
-derivation is unchanged (`v0/<VK hex>/<scheme>`).
+writes the exact 32-byte sighash (with no trailing newline). The per-(VK, scheme) vetKD path is
+unchanged (`v0/<VK hex>/<scheme>`). The caller's `signing_nonce` is mixed in after the hedge.
 
 What each scheme does with raw `stdout`:
 
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
-| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout.len() == 32` | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
+| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed` | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
 | Falcon-1024 | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | FN-DSA raw (`HASH_ID_RAW`) with empty context (`DOMAIN_NONE`). |
 
-Key derivation paths stay `v0/...`, so keys are unchanged. Because `Ecdsa_Secp256k1` signs raw
+The vetKD path stays `v0/<VK hex>/<scheme>`, and the hedge label stays `teevm/v0/signing-seed`.
+The signing key also mixes `signing_nonce` under `teevm/v0/signing-nonce`, so a key is not fixed
+for the module and scheme alone. Because `Ecdsa_Secp256k1` signs raw
 32-byte prehashes with no extra hash, the signature is forgeable from the public key if the
 verifier checks it against a digest supplied alongside the signature (such as `committed` from the
 run): whoever supplies the signature can invent both the digest and the signature (`R = aG + bQ`,

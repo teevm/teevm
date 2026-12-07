@@ -56,20 +56,11 @@ pub struct DeployRequest {
     pub wasm_module: ByteBuf,
 }
 
-/// One signature scheme's public key for a deployed module.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct PublicKey {
-    pub scheme: SignatureScheme,
-    pub public_key: ByteBuf,
-}
-
-/// The module VK and a public key for every supported signature scheme.
+/// The module VK. Deploy installs the module and does not derive or return signing keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
     /// BLAKE3 of the Wasm bytes.
     pub vk: ByteBuf,
-    /// Public keys in [`SignatureScheme::ALL`] order.
-    pub public_keys: Vec<PublicKey>,
 }
 
 pub type DeployResult = Result<DeployResponse, Error>;
@@ -77,9 +68,13 @@ pub type DeployResult = Result<DeployResponse, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
+    /// 32-byte nonce mixed into each scheme's signing-key derivation. Any other length is
+    /// rejected before a key is derived and is not charged. The same module, scheme, and nonce
+    /// always yield the same key. A different nonce yields a different key.
+    pub signing_nonce: ByteBuf,
     /// Signature schemes, in the order of the public keys to return. At least one is required.
-    /// An empty list is rejected before any key is read and is not charged. Each scheme may appear
-    /// only once; a repeat is rejected the same way.
+    /// An empty list is rejected before any key is derived and is not charged. Each scheme may
+    /// appear only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
 }
 
@@ -109,6 +104,8 @@ pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct RunRequest {
     pub vk: ByteBuf,
+    /// Prepare nonce: selects the HPKE input key. It is not a signing nonce and it is not the
+    /// guest PRNG seed.
     pub nonce: ByteBuf,
     /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
     /// with this caller's principal in the HPKE `info`.
@@ -117,6 +114,15 @@ pub struct RunRequest {
     /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
     /// only once; a repeat is rejected the same way.
     pub schemes: Vec<SignatureScheme>,
+    /// 32-byte nonce mixed into each scheme's signing-key derivation, the same nonce
+    /// `public_keys` uses. Any other length is rejected before the guest starts and is not
+    /// charged. It is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
+    pub signing_nonce: ByteBuf,
+    /// Required when `schemes` includes [`SignatureScheme::Ecdsa_Secp256k1`]. If present it must
+    /// be exactly 32 bytes; any other length is rejected before the guest starts and is not
+    /// charged. It is not passed to the guest. After the guest finishes, an ECDSA run's stdout
+    /// must be these exact bytes or the run fails with no signature.
+    pub committed: Option<ByteBuf>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]

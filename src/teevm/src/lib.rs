@@ -11,12 +11,10 @@ pub mod signing;
 mod store;
 mod vetkd;
 
-use std::{
-    cell::{Cell, RefCell},
-    future::Future,
-    rc::Rc,
-    time::Duration,
-};
+use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
+
+#[cfg(test)]
+use std::cell::Cell;
 
 // getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
@@ -50,13 +48,13 @@ use crate::{
     api::{
         DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
         MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKey, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse,
-        RunResult, SignatureScheme,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
+        SignatureScheme,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedSigningKey, SigningKeys, Vk},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, Vk},
 };
 
 /// The module VK: BLAKE3 of the Wasm bytes.
@@ -82,12 +80,7 @@ thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
-    /// Set while an upgrade is still filling signing-key slots an older canister left empty or
-    /// sealed under an earlier at-rest key.
-    static SIGNING_KEYS_PENDING: Cell<bool> = const { Cell::new(false) };
-    static SIGNING_KEY_BACKFILL_SCHEDULED: Cell<bool> = const { Cell::new(false) };
-    static BACKFILL_FAILURES: Cell<u32> = const { Cell::new(0) };
-    /// Counts `unseal_signing_key` calls so a test can see that a failed guest never unseals.
+    /// Counts signing-key derivations so a test can see that a failed guest never derives one.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
 }
@@ -96,10 +89,6 @@ thread_local! {
 fn note_unseal() {
     UNSEAL_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 }
-
-/// One module per timer callback. Its stable record includes the Wasm bytes, so scanning many
-/// complete modules in one message can hit the instruction limit before a later empty slot.
-const BACKFILL_BATCH: usize = 1;
 
 /// Resets an interrupted fetch so a later call can retry.
 struct FetchGuard;
@@ -134,7 +123,6 @@ fn hedge_already_set_error() -> Error {
 /// What a call that derives, serves, or opens keys needs: `DK'` and S.
 struct ReadyKeys {
     decryption_key: Rc<DecryptionKey>,
-    hedge_secret: Zeroizing<[u8; 32]>,
 }
 
 /// `DK'` and S. Returns `NotReady` before any charge until both `DK₀` and S are held.
@@ -147,10 +135,7 @@ async fn ready_keys() -> Result<ReadyKeys, Error> {
         fetch_decryption_key().await?;
     }
     let decryption_key = hedge_decryption_key(&hedge_secret).ok_or(Error::NotReady)?;
-    Ok(ReadyKeys {
-        decryption_key,
-        hedge_secret,
-    })
+    Ok(ReadyKeys { decryption_key })
 }
 
 /// `DK'` once `DK₀` is fetched. The first call mixes in S and drops `DK₀`.
@@ -237,29 +222,14 @@ fn post_upgrade(args: Option<InitArgs>) {
         && args.vetkd_key_name != config.vetkd_key_name
     {
         ic_cdk::trap(format!(
-            "vetkd_key_name is fixed at install (`{}`); changing it would orphan every sealed signing key",
+            "vetkd_key_name is fixed at install (`{}`); changing it would change every key derived from vetKD",
             config.vetkd_key_name
         ));
     }
     schedule_decryption_key_fetch();
-    restart_signing_key_backfill();
-    match store::hedge_record() {
-        HedgeRecord::Unset => {
-            // `provision` starts the backfill once S is set.
-            schedule_provisioning_key_fetch();
-        }
-        HedgeRecord::Provisioned(_) => {
-            schedule_signing_key_backfill(Duration::ZERO);
-        }
+    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+        schedule_provisioning_key_fetch();
     }
-}
-
-/// vetKD cannot be called from `post_upgrade`. The backfill timer fills slots an older canister
-/// left empty and reseals keys the current at-rest key cannot open. It starts at the first module,
-/// because a pass the previous build left unfinished checked keys by that build's rules.
-fn restart_signing_key_backfill() {
-    store::set_backfill_cursor(None);
-    SIGNING_KEYS_PENDING.with(|pending| pending.set(true));
 }
 
 /// The hedge methods are the operator's: controllers only, never the anonymous principal.
@@ -346,10 +316,6 @@ fn accept_hedge_secret(canister_id: &[u8], sealed: &[u8]) -> ProvisionResult {
             store::set_hedge_secret(*secret);
             PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Missing);
             hedge_decryption_key(&secret);
-            if signing_keys_pending() {
-                BACKFILL_FAILURES.with(|failures| failures.set(0));
-                schedule_signing_key_backfill(Duration::ZERO);
-            }
             Ok(ready_hedge_status(&secret))
         }
     }
@@ -410,54 +376,50 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::caller()?;
     let wasm = request.wasm_module.into_vec();
     // The decryption key is fetched for free. Validation is the work the price pays for, so an
-    // invalid module stays charged, and a module that validates is charged this once.
-    let keys = ready_keys().await?;
+    // invalid module stays charged, and a module that validates is charged this once. Deploy
+    // installs the module. It does not derive or return signing keys.
+    ready_keys().await?;
     billing::charge(caller, PRICES.deploy(wasm.len())).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let vk = module_hash(&wasm);
-    if let Some(response) = stored_deploy_response(&vk) {
+    let response = DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    };
+    if store::contains_module(&vk) {
         return Ok(response);
     }
-    let mut signing_keys = stored_signing_keys(&vk).unwrap_or_default();
-    for scheme in SignatureScheme::ALL {
-        if signing_keys.get(scheme).is_some() {
-            continue;
-        }
-        signing_keys.insert_if_absent(scheme, derive_sealed_signing_key(&keys, &vk, scheme).await?);
-    }
-
-    let inserted = store::insert_module_if_absent(
+    store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
             wasm,
-            signing_keys: signing_keys.clone(),
+            signing_keys: Default::default(),
         }),
     );
-    // A module deployed before its keys existed keeps its Wasm. Fill only the empty slots.
-    if !inserted {
-        for scheme in SignatureScheme::ALL {
-            if let Some(key) = signing_keys.get(scheme).cloned() {
-                store::insert_signing_key_if_absent(&vk, scheme, key);
-            }
-        }
-    }
-
-    stored_deploy_response(&vk).ok_or_else(|| Error::KeyDerivationFailed("signing keys were not stored".to_string()))
+    Ok(response)
 }
 
 #[update]
 async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     // A scheme this build does not define fails while the argument is decoded, before this
-    // function runs, so no signing key is read and the caller is not charged.
+    // function runs, so no signing key is derived and the caller is not charged.
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
+    let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
     schemes_argument(&request.schemes)?;
-    // Stored keys are served only once S is set.
+    // Keys are served only once S is set. The hedged seed is never returned on its own.
+    // Drop S before the charge await. Derivation reads it again after vetKD returns.
     ready_keys().await?;
-    let stored = stored_signing_keys(&vk).ok_or(Error::ModuleNotFound)?;
-    let public_keys = public_keys_in_request_order(&stored, &request.schemes)?;
+    if !store::contains_module(&vk) {
+        return Err(Error::ModuleNotFound);
+    }
 
     billing::charge(caller, PRICES.public_key).await?;
+    let mut public_keys = Vec::with_capacity(request.schemes.len());
+    for scheme in request.schemes {
+        // Drop the secret before the next vetKD await. Only the public key leaves this iteration.
+        let pair = derive_signing_keypair(&vk, scheme, &signing_nonce).await?;
+        public_keys.push(ByteBuf::from(pair.public_key));
+    }
     Ok(public_keys)
 }
 
@@ -499,7 +461,9 @@ async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
+    let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
     schemes_argument(&request.schemes)?;
+    let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
     if !signatures_fit(&request.schemes) {
         return Err(Error::InvalidArgument(
             "signatures do not fit in the response".to_string(),
@@ -508,7 +472,6 @@ async fn run(request: RunRequest) -> RunResult {
     let key = ready_keys().await?.decryption_key;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    require_requested_keys(&module.signing_keys, &request.schemes)?;
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -520,14 +483,15 @@ async fn run(request: RunRequest) -> RunResult {
         refund_unused(caller, cap).await;
         return Err(Error::DecryptionFailed);
     };
+    // The prepare nonce and `committed` are not inputs. The guest seed follows the module and the
+    // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = key.guest_random_seed(&vk, &private_input);
     ic_cdk::println!("run loading");
+    let schemes = request.schemes;
     sealed_sign::finish_run(
-        &key,
-        &vk,
         &module.wasm,
-        &module.signing_keys,
-        &request.schemes,
+        &schemes,
+        precommitted,
         GuestInput {
             stdin: private_input,
             random_seed,
@@ -536,8 +500,31 @@ async fn run(request: RunRequest) -> RunResult {
             refund_unused(caller, cap).await;
             Ok(ran)
         },
+        |scheme| {
+            let vk = vk;
+            let signing_nonce = signing_nonce;
+            async move { signing_secret(&vk, scheme, &signing_nonce).await }
+        },
     )
     .await
+}
+
+/// `committed`, when the caller sent one, must be 32 bytes. ECDSA requires it.
+///
+/// A missing or wrong-length value is `InvalidArgument` and is not charged. The guest's stdout is
+/// checked against these bytes later, after the guest returns.
+fn parse_committed(committed: Option<&ByteBuf>, schemes: &[SignatureScheme]) -> Result<Option<[u8; 32]>, Error> {
+    match committed {
+        Some(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| Error::InvalidArgument(format!("committed must be 32 bytes, got {}", bytes.len()))),
+        None if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) => Err(Error::InvalidArgument(
+            "committed is required for ecdsa-secp256k1".to_string(),
+        )),
+        None => Ok(None),
+    }
 }
 
 async fn refund_unused(caller: Principal, cap: u64) {
@@ -555,17 +542,13 @@ async fn refund_unused(caller: Principal, cap: u64) {
     }
 }
 
-/// Guest commit, and the only path that unseals signing keys.
+/// Guest commit, and the only path that derives a signing key.
 ///
-/// [`Committed`] is private. Nothing outside this module can construct it, and
-/// [`unseal_signing_key`] requires one, so an unseal written into `run` before the guest does not
-/// compile. The constructor runs only after `guest::run` returns and the output checks pass.
-/// `require_requested_keys` stays in `run`, before the charge, and is not called again here.
+/// [`Committed`] is private. The constructor runs only after `guest::run` returns and the output
+/// checks pass, and `derive` is called only with a `Committed`. A signing key written into `run`
+/// before the guest does not compile.
 mod sealed_sign {
-    use super::{
-        ByteBuf, DecryptionKey, Error, Future, GuestInput, RunResponse, SignatureScheme, SigningKeys, Vk, guest,
-        require_signing_key, scheme_slot, signatures_in_request_order, signing, signing_keys_pending,
-    };
+    use super::{ByteBuf, Error, Future, GuestInput, RunResponse, SignatureScheme, guest, signing};
     use zeroize::Zeroizing;
 
     /// Stdout the guest committed, after it passes the output checks for the requested schemes.
@@ -574,122 +557,134 @@ mod sealed_sign {
     }
 
     impl Committed {
-        /// Fails when the guest trapped, exited non-zero, wrote too much, or produced an output
-        /// whose length ECDSA rejects. Does not unseal.
-        fn from_ran(ran: guest::Ran, schemes: &[SignatureScheme]) -> Result<Self, Error> {
+        /// Fails when the guest trapped, exited non-zero, wrote too much, or an ECDSA stdout is
+        /// not the precommitted 32 bytes. Does not derive a signing key.
+        fn from_ran(
+            ran: guest::Ran,
+            schemes: &[SignatureScheme],
+            precommitted: Option<&[u8; 32]>,
+        ) -> Result<Self, Error> {
             let stdout = ran.stdout.map_err(|error| match error {
                 guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
                 guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
                 guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
             })?;
-            if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) && stdout.len() != signing::ECDSA_MESSAGE_LEN {
-                return Err(Error::InvalidOutput(format!(
-                    "ecdsa-secp256k1 requires a {}-byte output, got {}",
-                    signing::ECDSA_MESSAGE_LEN,
-                    stdout.len()
-                )));
+            if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
+                let Some(expected) = precommitted else {
+                    return Err(Error::InvalidOutput("ecdsa-secp256k1 requires committed".to_string()));
+                };
+                if stdout.len() != signing::ECDSA_MESSAGE_LEN {
+                    return Err(Error::InvalidOutput(format!(
+                        "ecdsa-secp256k1 requires a {}-byte output, got {}",
+                        signing::ECDSA_MESSAGE_LEN,
+                        stdout.len()
+                    )));
+                }
+                if stdout.as_slice() != expected {
+                    return Err(Error::InvalidOutput(
+                        "ecdsa-secp256k1 output does not match committed".to_string(),
+                    ));
+                }
             }
             Ok(Self { stdout })
         }
     }
 
-    /// Runs the guest, lets `between` run (the credit await), then unseals.
+    /// Runs the guest, lets `between` run (the credit await), then derives signing keys.
     ///
-    /// A trap, a non-zero exit, oversized output, or a wrong-length ECDSA output returns with the
-    /// keys still sealed. Opened secrets are dropped, and zeroized, before the response is built.
-    pub(super) async fn finish_run<F, Fut>(
-        key: &DecryptionKey,
-        vk: &Vk,
+    /// A trap, a non-zero exit, oversized output, or an ECDSA stdout that is not the precommitted
+    /// bytes returns before `derive` is called. Each secret is dropped before the next derivation.
+    pub(super) async fn finish_run<F, Fut, D, DFut>(
         wasm: &[u8],
-        keys: &SigningKeys,
         schemes: &[SignatureScheme],
+        precommitted: Option<[u8; 32]>,
         input: GuestInput,
         between: F,
+        derive: D,
     ) -> Result<RunResponse, Error>
     where
         F: FnOnce(guest::Ran) -> Fut,
         Fut: Future<Output = Result<guest::Ran, Error>>,
+        D: Fn(SignatureScheme) -> DFut,
+        DFut: Future<Output = Result<Zeroizing<Vec<u8>>, Error>>,
     {
         #[cfg(test)]
-        let sealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
+        let derived = super::UNSEAL_COUNT.with(std::cell::Cell::get);
         let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
         #[cfg(test)]
         assert_eq!(
             super::UNSEAL_COUNT.with(std::cell::Cell::get),
-            sealed,
-            "signing keys stay sealed while the guest runs"
+            derived,
+            "signing keys stay underived while the guest runs"
         );
         let ran = between(ran).await?;
-        sign(key, vk, keys, schemes, Committed::from_ran(ran, schemes)?)
+        let committed = Committed::from_ran(ran, schemes, precommitted.as_ref())?;
+        sign(schemes, committed, derive).await
     }
 
-    fn sign(
-        key: &DecryptionKey,
-        vk: &Vk,
-        keys: &SigningKeys,
-        schemes: &[SignatureScheme],
-        committed: Committed,
-    ) -> Result<RunResponse, Error> {
-        let signatures = {
-            let signing_keys = open_requested_keys(key, vk, keys, schemes, &committed)?;
-            signatures_in_request_order(schemes, |scheme| {
-                let secret = signing_keys[scheme_slot(scheme)].as_ref().ok_or_else(|| {
-                    Error::KeyDerivationFailed(format!("no {} signing key was opened", scheme.path_segment()))
-                })?;
-                signing::sign(scheme, secret, &committed.stdout).map_err(|error| match error {
+    async fn sign<D, DFut>(schemes: &[SignatureScheme], committed: Committed, derive: D) -> Result<RunResponse, Error>
+    where
+        D: Fn(SignatureScheme) -> DFut,
+        DFut: Future<Output = Result<Zeroizing<Vec<u8>>, Error>>,
+    {
+        let mut signatures = Vec::with_capacity(schemes.len());
+        for scheme in schemes.iter().copied() {
+            let signature = {
+                let secret = derive(scheme).await?;
+                let signature = signing::sign(scheme, &secret, &committed.stdout).map_err(|error| match error {
                     signing::SignError::InvalidOutput(reason) => Error::InvalidOutput(reason),
                     signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
-                })
-            })?
-        };
+                })?;
+                drop(secret);
+                signature
+            };
+            signatures.push(ByteBuf::from(signature));
+        }
 
         Ok(RunResponse {
             committed: ByteBuf::from(committed.stdout),
             signatures,
         })
     }
+}
 
-    /// Unseals each requested key. `committed` is the proof the guest already committed.
-    fn open_requested_keys(
-        key: &DecryptionKey,
-        vk: &Vk,
-        keys: &SigningKeys,
-        schemes: &[SignatureScheme],
-        committed: &Committed,
-    ) -> Result<[Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()], Error> {
-        let mut opened: [Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()] = Default::default();
-        for scheme in schemes.iter().copied() {
-            let slot = scheme_slot(scheme);
-            if opened[slot].is_none() {
-                opened[slot] = Some(unseal_signing_key(key, vk, keys, scheme, committed)?);
-            }
-        }
-        Ok(opened)
-    }
+/// The scheme key for `(vk, scheme, signing_nonce)`.
+///
+/// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`, then
+/// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce)`. The secret is dropped by
+/// the caller. It is not stored, and no nonce-independent public key is returned.
+async fn derive_signing_keypair(
+    vk: &Vk,
+    scheme: SignatureScheme,
+    signing_nonce: &[u8; 32],
+) -> Result<signing::SigningKeyPair, Error> {
+    let path = signing::derivation_path(vk, scheme);
+    let key_name = store::config().vetkd_key_name;
+    let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
+        .await
+        .map_err(Error::KeyDerivationFailed)?;
+    // Read S only after vetKD returns, so it is not live across that await.
+    let HedgeRecord::Provisioned(hedge) = store::hedge_record() else {
+        return Err(Error::NotReady);
+    };
+    let seed = signing::seed_from_vetkey(&vetkey, &hedge);
+    let mixed = signing::mix_signing_nonce(&seed, signing_nonce);
+    Ok(signing::derive(scheme, &mixed))
+}
 
-    fn unseal_signing_key(
-        key: &DecryptionKey,
-        vk: &Vk,
-        keys: &SigningKeys,
-        scheme: SignatureScheme,
-        _committed: &Committed,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        #[cfg(test)]
-        super::note_unseal();
-        let stored = require_signing_key(keys, scheme)?;
-        let path = signing::derivation_path(vk, scheme);
-        key.unseal(&path, &stored.sealed_secret).ok_or_else(|| {
-            if signing_keys_pending() {
-                Error::NotReady
-            } else {
-                Error::KeyDerivationFailed(format!("stored {} key does not unseal", scheme.path_segment()))
-            }
-        })
-    }
+/// The secret half of [`derive_signing_keypair`]. Dropped by the caller before the next await.
+async fn signing_secret(
+    vk: &Vk,
+    scheme: SignatureScheme,
+    signing_nonce: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    Ok(derive_signing_keypair(vk, scheme, signing_nonce).await?.secret_key)
 }
 
 /// One signature per requested scheme, in request order. The caller has already rejected an empty
-/// list and a repeat.
+/// list and a repeat. Production signs inside `sealed_sign`; this helper is what the unit test
+/// checks.
+#[cfg_attr(not(test), allow(dead_code))]
 fn signatures_in_request_order(
     schemes: &[SignatureScheme],
     mut sign_scheme: impl FnMut(SignatureScheme) -> Result<Vec<u8>, Error>,
@@ -699,17 +694,6 @@ fn signatures_in_request_order(
         signatures.push(ByteBuf::from(sign_scheme(scheme)?));
     }
     Ok(signatures)
-}
-
-/// One public key per requested scheme, in request order. The caller has already rejected an empty
-/// list and a repeat.
-fn public_keys_in_request_order(keys: &SigningKeys, schemes: &[SignatureScheme]) -> Result<Vec<ByteBuf>, Error> {
-    let mut public_keys = Vec::with_capacity(schemes.len());
-    for scheme in schemes.iter().copied() {
-        let stored = require_signing_key(keys, scheme)?;
-        public_keys.push(ByteBuf::from(stored.public_key.clone()));
-    }
-    Ok(public_keys)
 }
 
 /// `InvalidArgument` when `schemes` is empty or names one scheme twice.
@@ -754,14 +738,6 @@ fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
     total <= RESPONSE_LIMIT
 }
 
-/// Rejects a requested scheme whose slot is empty. Does not unseal the secret.
-fn require_requested_keys(keys: &SigningKeys, schemes: &[SignatureScheme]) -> Result<(), Error> {
-    for scheme in schemes.iter().copied() {
-        require_signing_key(keys, scheme)?;
-    }
-    Ok(())
-}
-
 fn scheme_slot(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => 0,
@@ -769,148 +745,6 @@ fn scheme_slot(scheme: SignatureScheme) -> usize {
         SignatureScheme::Ed25519 => 2,
         SignatureScheme::Falcon_1024 => 3,
     }
-}
-
-fn missing_signing_key(scheme: SignatureScheme) -> Error {
-    Error::KeyDerivationFailed(format!("no {} signing key is stored", scheme.path_segment()))
-}
-
-fn signing_keys_pending() -> bool {
-    SIGNING_KEYS_PENDING.with(Cell::get)
-}
-
-fn require_signing_key(keys: &SigningKeys, scheme: SignatureScheme) -> Result<&SealedSigningKey, Error> {
-    match keys.get(scheme) {
-        Some(key) => Ok(key),
-        None if signing_keys_pending() => Err(Error::NotReady),
-        None => Err(missing_signing_key(scheme)),
-    }
-}
-
-/// Delay after `failures` unsuccessful attempts: 1s, 2s, 4s, … capped at 64s.
-fn backfill_retry_delay(failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(6);
-    Duration::from_secs(1).saturating_mul(1_u32 << shift)
-}
-
-/// Derives signing keys that are missing or do not unseal for the next batch of modules.
-///
-/// `post_upgrade` only schedules this. A second timer does not start while one is queued.
-/// The stable cursor is written before the next batch is scheduled, so a later batch continues
-/// after the modules this one finished.
-fn schedule_signing_key_backfill(delay: Duration) {
-    let start = SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| {
-        if scheduled.get() {
-            false
-        } else {
-            scheduled.set(true);
-            true
-        }
-    });
-    if !start {
-        return;
-    }
-    ic_cdk_timers::set_timer(delay, async {
-        let result = fill_missing_signing_key_batch().await;
-        SIGNING_KEY_BACKFILL_SCHEDULED.with(|scheduled| scheduled.set(false));
-        match result {
-            Ok(more) => {
-                BACKFILL_FAILURES.with(|failures| failures.set(0));
-                if more {
-                    schedule_signing_key_backfill(Duration::ZERO);
-                } else {
-                    SIGNING_KEYS_PENDING.with(|pending| pending.set(false));
-                }
-            }
-            Err(error) => {
-                if !matches!(error, Error::NotReady) {
-                    ic_cdk::println!("teevm: filling signing keys failed: {error:?}");
-                }
-                let delay = BACKFILL_FAILURES.with(|failures| {
-                    let next = failures.get().saturating_add(1);
-                    failures.set(next);
-                    backfill_retry_delay(next)
-                });
-                schedule_signing_key_backfill(delay);
-            }
-        }
-    });
-}
-
-/// Fills empty slots and reseals keys that do not unseal in at most [`BACKFILL_BATCH`] modules,
-/// and records the last one examined. Returns whether another batch remains.
-async fn fill_missing_signing_key_batch() -> Result<bool, Error> {
-    let keys = ready_keys().await?;
-    let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
-    if vks.is_empty() {
-        store::set_backfill_cursor(None);
-        return Ok(false);
-    }
-
-    for vk in vks {
-        if let Some(stored_keys) = stored_signing_keys(&vk) {
-            for scheme in SignatureScheme::ALL {
-                let opens = stored_keys.get(scheme).is_some_and(|stored| {
-                    keys.decryption_key
-                        .unseal(&signing::derivation_path(&vk, scheme), &stored.sealed_secret)
-                        .is_some()
-                });
-                if opens {
-                    continue;
-                }
-                let sealed = derive_sealed_signing_key(&keys, &vk, scheme).await?;
-                store::insert_or_reseal_signing_key(&vk, scheme, sealed);
-            }
-        }
-        store::set_backfill_cursor(Some(vk));
-    }
-
-    let more = store::module_vks_after(store::backfill_cursor(), 1).len() == 1;
-    if !more {
-        store::set_backfill_cursor(None);
-    }
-    Ok(more)
-}
-
-fn stored_signing_keys(vk: &Vk) -> Option<SigningKeys> {
-    let DeployedModule::V0(module) = store::get_module(vk)?;
-    Some(module.signing_keys)
-}
-
-fn stored_deploy_response(vk: &Vk) -> Option<DeployResponse> {
-    let keys = stored_signing_keys(vk)?;
-    let public_keys = SignatureScheme::ALL
-        .into_iter()
-        .map(|scheme| {
-            let stored = keys.get(scheme)?;
-            Some(PublicKey {
-                scheme,
-                public_key: ByteBuf::from(stored.public_key.clone()),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(DeployResponse {
-        vk: ByteBuf::from(vk.to_vec()),
-        public_keys,
-    })
-}
-
-/// Derives the module's key for `scheme` from its vetKey and S. The caller stores it.
-async fn derive_sealed_signing_key(
-    keys: &ReadyKeys,
-    vk: &Vk,
-    scheme: SignatureScheme,
-) -> Result<SealedSigningKey, Error> {
-    let path = signing::derivation_path(vk, scheme);
-    let key_name = store::config().vetkd_key_name;
-    let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
-        .await
-        .map_err(Error::KeyDerivationFailed)?;
-    let pair = signing::derive(scheme, &signing::seed_from_vetkey(&vetkey, &keys.hedge_secret));
-    Ok(SealedSigningKey {
-        public_key: pair.public_key,
-        sealed_secret: keys.decryption_key.seal(&path, &pair.secret_key),
-    })
 }
 
 ic_cdk::export_candid!();
@@ -938,20 +772,9 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_guest_does_not_unseal_signing_keys() {
-        let key = secrets::DecryptionKey::from_bytes([9; 32]);
-        let vk = [4; 32];
+    fn a_failed_guest_does_not_derive_signing_keys() {
         let scheme = SignatureScheme::Ed25519;
         let pair = signing::derive(scheme, &[5; 32]);
-        let path = signing::derivation_path(&vk, scheme);
-        let mut stored = store::SigningKeys::default();
-        stored.insert_if_absent(
-            scheme,
-            store::SealedSigningKey {
-                public_key: pair.public_key.clone(),
-                sealed_secret: key.seal(&path, &pair.secret_key),
-            },
-        );
         let schemes = [scheme];
         let trap =
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
@@ -980,18 +803,23 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
+        let secret = pair.secret_key.clone();
         let drive = |wasm: &[u8]| {
+            let secret = secret.clone();
             ready(super::sealed_sign::finish_run(
-                &key,
-                &vk,
                 wasm,
-                &stored,
                 &schemes,
+                None,
                 guest::GuestInput {
                     stdin: Zeroizing::new(Vec::new()),
                     random_seed: [0; 32],
                 },
                 |ran| async move { Ok(ran) },
+                move |_| {
+                    super::note_unseal();
+                    let secret = secret.clone();
+                    async move { Ok(secret) }
+                },
             ))
         };
 
@@ -1005,7 +833,7 @@ mod tests {
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
             0,
-            "a guest that does not commit never unseals"
+            "a guest that does not commit never derives a signing key"
         );
 
         let response = drive(&ok).unwrap();
@@ -1020,22 +848,14 @@ mod tests {
     }
 
     #[test]
-    fn ecdsa_length_rule_rejects_before_unseal_and_allows_other_schemes() {
-        let key = secrets::DecryptionKey::from_bytes([9; 32]);
-        let vk = [4; 32];
-        let mut stored = store::SigningKeys::default();
+    fn ecdsa_precommit_rejects_before_derivation_and_allows_other_schemes() {
         let mut public_keys: [Vec<u8>; SignatureScheme::ALL.len()] = Default::default();
+        let mut secrets: [Option<Zeroizing<Vec<u8>>>; SignatureScheme::ALL.len()] = Default::default();
         for scheme in SignatureScheme::ALL {
             let pair = signing::derive(scheme, &[5; 32]);
-            let path = signing::derivation_path(&vk, scheme);
-            public_keys[super::scheme_slot(scheme)] = pair.public_key.clone();
-            stored.insert_if_absent(
-                scheme,
-                store::SealedSigningKey {
-                    public_key: pair.public_key,
-                    sealed_secret: key.seal(&path, &pair.secret_key),
-                },
-            );
+            let slot = super::scheme_slot(scheme);
+            public_keys[slot] = pair.public_key;
+            secrets[slot] = Some(pair.secret_key);
         }
 
         let cat = wat::parse_str(
@@ -1058,18 +878,22 @@ mod tests {
         )
         .unwrap();
 
-        let drive = |payload: &[u8], schemes: &[SignatureScheme]| {
+        let drive = |payload: &[u8], schemes: &[SignatureScheme], precommitted: Option<[u8; 32]>| {
+            let secrets = secrets.clone();
             ready(super::sealed_sign::finish_run(
-                &key,
-                &vk,
                 &cat,
-                &stored,
                 schemes,
+                precommitted,
                 guest::GuestInput {
                     stdin: Zeroizing::new(payload.to_vec()),
                     random_seed: [0; 32],
                 },
                 |ran| async move { Ok(ran) },
+                move |scheme| {
+                    super::note_unseal();
+                    let secret = secrets[super::scheme_slot(scheme)].clone().unwrap();
+                    async move { Ok(secret) }
+                },
             ))
         };
 
@@ -1079,7 +903,7 @@ mod tests {
             // ECDSA alone fails before unseal.
             assert!(
                 matches!(
-                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1]),
+                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1], Some([0x11; 32])),
                     Err(Error::InvalidOutput(_))
                 ),
                 "payload len {}",
@@ -1095,7 +919,8 @@ mod tests {
                             SignatureScheme::Schnorr_Secp256k1,
                             SignatureScheme::Ecdsa_Secp256k1,
                             SignatureScheme::Falcon_1024,
-                        ]
+                        ],
+                        Some([0x11; 32]),
                     ),
                     Err(Error::InvalidOutput(_))
                 ),
@@ -1106,17 +931,17 @@ mod tests {
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
             0,
-            "wrong-length ECDSA outputs must never unseal any key"
+            "wrong-length ECDSA outputs must never derive a signing key"
         );
 
-        // Non-ECDSA schemes sign those exact payloads.
+        // Non-ECDSA schemes sign those exact payloads, with committed omitted.
         for payload in bad_payloads {
             for scheme in [
                 SignatureScheme::Schnorr_Secp256k1,
                 SignatureScheme::Ed25519,
                 SignatureScheme::Falcon_1024,
             ] {
-                let response = drive(payload, &[scheme]).unwrap();
+                let response = drive(payload, &[scheme], None).unwrap();
                 assert_eq!(response.committed.as_slice(), payload);
                 assert!(signing::verify(
                     scheme,
@@ -1127,10 +952,18 @@ mod tests {
             }
         }
 
-        // Valid 32-byte output succeeds for ECDSA alone and for a mixed list including ECDSA.
-        super::UNSEAL_COUNT.with(|count| count.set(0));
+        // A 32-byte stdout that is not the precommit fails with no signature and no derivation.
         let valid = [0x33u8; 32];
-        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1]).unwrap();
+        let derived = super::UNSEAL_COUNT.with(Cell::get);
+        assert!(matches!(
+            drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some([0x44; 32])),
+            Err(Error::InvalidOutput(_))
+        ));
+        assert_eq!(super::UNSEAL_COUNT.with(Cell::get), derived);
+
+        // Valid 32-byte output that matches committed succeeds for ECDSA alone and for a mixed list.
+        super::UNSEAL_COUNT.with(|count| count.set(0));
+        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some(valid)).unwrap();
         assert_eq!(single.committed.as_slice(), valid.as_slice());
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         assert!(signing::verify(
@@ -1140,7 +973,7 @@ mod tests {
             &single.signatures[0]
         ));
 
-        let mixed = drive(&valid, &SignatureScheme::ALL).unwrap();
+        let mixed = drive(&valid, &SignatureScheme::ALL, Some(valid)).unwrap();
         assert_eq!(mixed.committed.as_slice(), valid.as_slice());
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
@@ -1180,12 +1013,17 @@ mod tests {
         let request = candid_type_body(&service, "RunRequest");
         let response = candid_type_body(&service, "RunResponse");
         assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
+        assert!(request.contains("signing_nonce : blob"), "{request}");
+        assert!(request.contains("committed : opt blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
         assert!(!request.contains("public_input"), "{request}");
         assert!(response.contains("signatures : vec blob"), "{response}");
         assert!(response.contains("committed"), "{response}");
         assert!(!response.contains("public_key"), "{response}");
         assert!(!response.contains("signature :"), "{response}");
+        let deploy = candid_type_body(&service, "DeployResponse");
+        assert!(deploy.contains("vk : blob"), "{deploy}");
+        assert!(!deploy.contains("public_key"), "{deploy}");
     }
 
     fn candid_type_body<'a>(service: &'a str, name: &str) -> &'a str {
@@ -1231,32 +1069,30 @@ mod tests {
     }
 
     #[test]
-    fn public_keys_follow_the_requested_schemes() {
-        let mut stored = super::store::SigningKeys::default();
-        for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
-            stored.insert_if_absent(
-                scheme,
-                super::store::SealedSigningKey {
-                    public_key: vec![index as u8; 4],
-                    sealed_secret: vec![0xff],
-                },
-            );
-        }
-        let schemes = [
-            SignatureScheme::Ed25519,
-            SignatureScheme::Schnorr_Secp256k1,
-            SignatureScheme::Ecdsa_Secp256k1,
-            SignatureScheme::Falcon_1024,
-        ];
-        let public_keys = super::public_keys_in_request_order(&stored, &schemes).unwrap();
-        assert_eq!(public_keys.len(), schemes.len());
-        for (scheme, key) in schemes.into_iter().zip(&public_keys) {
+    fn committed_is_required_for_ecdsa_and_must_be_32_bytes() {
+        let ecdsa = [SignatureScheme::Ecdsa_Secp256k1];
+        let ed25519 = [SignatureScheme::Ed25519];
+        assert_eq!(
+            super::parse_committed(None, &ed25519),
+            Ok(None),
+            "a non-ECDSA run may omit committed"
+        );
+        assert_eq!(
+            super::parse_committed(None, &ecdsa),
+            Err(Error::InvalidArgument(
+                "committed is required for ecdsa-secp256k1".to_string()
+            ))
+        );
+        let short = ByteBuf::from(vec![1; 31]);
+        let long = ByteBuf::from(vec![1; 33]);
+        for (bytes, len) in [(&short, 31), (&long, 33)] {
             assert_eq!(
-                key.as_slice(),
-                stored.get(scheme).unwrap().public_key.as_slice(),
-                "{scheme:?}"
+                super::parse_committed(Some(bytes), &ed25519),
+                Err(Error::InvalidArgument(format!("committed must be 32 bytes, got {len}")))
             );
         }
+        let exact = ByteBuf::from(vec![0x7a; 32]);
+        assert_eq!(super::parse_committed(Some(&exact), &ecdsa).unwrap(), Some([0x7a; 32]));
     }
 
     #[test]
@@ -1264,6 +1100,7 @@ mod tests {
         let service = __export_service();
         let request = candid_type_body(&service, "PublicKeyRequest");
         assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
+        assert!(request.contains("signing_nonce : blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
         let method = service
             .lines()
@@ -1371,17 +1208,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn backfill_retry_delay_doubles_and_caps() {
-        use std::time::Duration;
-
-        assert_eq!(super::backfill_retry_delay(1), Duration::from_secs(1));
-        assert_eq!(super::backfill_retry_delay(2), Duration::from_secs(2));
-        assert_eq!(super::backfill_retry_delay(3), Duration::from_secs(4));
-        assert_eq!(super::backfill_retry_delay(7), Duration::from_secs(64));
-        assert_eq!(super::backfill_retry_delay(20), Duration::from_secs(64));
-    }
-
     const S: [u8; 32] = [0x11; 32];
     const CANISTER_ID: [u8; 10] = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01];
 
@@ -1423,7 +1249,6 @@ mod tests {
 
         DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
         let keys = ready(ready_keys()).unwrap();
-        assert_eq!(*keys.hedge_secret, S);
         assert_eq!(seal_probe(&keys.decryption_key), seal_probe(&raw_key().hedge(&S)));
         assert_ne!(
             seal_probe(&keys.decryption_key),

@@ -10,13 +10,15 @@ that an output came from that module, without ever seeing the private input.
 
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
-1. **Deploy** the program. teeVM checks that it is a valid WASI command module, stores it, and
-   creates a signing key for every supported scheme. The module's BLAKE3 hash is its **VK**.
-   Deploy returns the VK and each scheme's public key. `public_keys` returns those keys again,
-   in the order you name. Name at least one scheme. You can name several. An empty list is
-   rejected before any key is read, and that call is not charged. Each scheme may appear only
-   once. A repeat, or a scheme teeVM does not define, is rejected the same way. The call fails
-   if that module is not deployed.
+1. **Deploy** the program. teeVM checks that it is a valid WASI command module and stores it.
+   Deploy does not derive or return signing keys. The module's BLAKE3 hash is its **VK**.
+   `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, and returns
+   the public keys for that nonce only, in the order you name. The same module, scheme, and nonce
+   always yield the same key. A different nonce yields a different key. Any other nonce length is
+   rejected before a key is derived, and that call is not charged. Name at least one scheme. You
+   can name several. An empty list is rejected before any key is derived, and that call is not
+   charged. Each scheme may appear only once. A repeat, or a scheme teeVM does not define, is
+   rejected the same way. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early. The key does not depend on who called
@@ -37,9 +39,14 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    teeVM returns the raw stdout (`committed`) and one signature per scheme you named, directly over
    `committed`, in the same order. Name at least one scheme. An empty list is rejected before the
    program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
-   scheme teeVM does not define, is rejected the same way. If `Ecdsa_Secp256k1` is requested and
-   stdout is not exactly 32 bytes, the run fails as a whole with `InvalidOutput` before any key is
-   unsealed. BIP-340, Ed25519, and Falcon-1024 attest that the guest emitted `committed`. An ECDSA
+   scheme teeVM does not define, is rejected the same way. `run` takes the same 32-byte
+   `signing_nonce` as `public_keys` and signs with those keys. It is not the prepare nonce, and it
+   does not change the guest's random bytes. When the schemes include `Ecdsa_Secp256k1`, `run`
+   also requires a 32-byte `committed`. That field is not passed to the guest. If stdout is not
+   exactly those bytes, the run fails as a whole with `InvalidOutput` before any key is derived,
+   on the same charge and refund path as a wrong-length ECDSA output. BIP-340, Ed25519, and
+   Falcon-1024 may omit `committed` and then sign raw stdout. They attest that the guest emitted
+   that stdout. An ECDSA
    signature is forgeable from the public key if the digest comes with the signature (such as
    `committed` from the run), because whoever supplies the signature can invent both the digest
    and the signature. Verify ECDSA only against a 32-byte digest fixed independently of, and
@@ -85,7 +92,7 @@ with no trailing newline.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects stdout that is not 32 bytes. |
+| ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request. |
 | BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
 | Falcon-1024 | Raw `committed` of any length, empty FN-DSA context (`DOMAIN_NONE`). A valid signature attests that the guest emitted those bytes. |

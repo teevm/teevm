@@ -19,12 +19,18 @@ teeVM then combines each value with the operator's 32-byte hedge secret S:
 
 - `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)` is the canister decryption key
   (`RawDecryptionKey::hedge`).
-- `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)` is the signing seed
+- `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)` is the hedged signing seed
   (`signing::hedge_seed`).
+- `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce)` is the seed the scheme key is
+  generated from (`signing::mix_signing_nonce`). `signing_nonce` is the 32-byte field on
+  `public_keys` and `run`. It is not the prepare nonce and it is not the guest PRNG seed.
 
-Both halves are 32 bytes, so the concatenation is unambiguous. Each step reuses its vetKey's domain
-string as the BLAKE3 context, so the hedge adds no labels. The input keys, the at-rest key, and the
-guest seed derive from `DK'` as before, and every key pair comes from `SS'`.
+Both halves of each concatenation are 32 bytes, so the concatenation is unambiguous. The hedge
+reuses its vetKey's domain string as the BLAKE3 context, so the hedge adds no labels. The nonce mix
+uses the new label `teevm/v0/signing-nonce`. The input keys and the guest seed derive from `DK'`
+as before. Every scheme key pair comes from `SK`, so the same module, scheme, and nonce always
+yield the same key, and a different nonce yields a different key. Deploy does not derive a signing
+key, and no method returns a nonce-independent public key.
 
 The combiner treats BLAKE3's `derive_key` under a fixed context as a dual PRF of its two halves. A
 dual PRF is a PRF when keyed by either half ([Bellare and Lysyanskaya, ePrint 2015/1198](https://eprint.iacr.org/2015/1198)).
@@ -237,14 +243,12 @@ and P-384 secret keys zeroize themselves on drop. `hpke` 0.15.2 does not wipe it
 during `open`. The plaintext `Vec` it returns is moved into `Zeroizing` and wiped on drop. The
 library's own intermediates are not.
 
-**Signing keys at rest.** AES-256-GCM-SIV under `BLAKE3-KDF("teevm/v0/at-rest", decryption key)`.
-The nonce is the first 12 bytes of SHA-256(path), and the path is the associated data. A
-deterministic nonce is safe here: each path only ever seals one fixed secret, and GCM-SIV resists
-nonce reuse. Binding to the path stops a stored key from being moved to another module or
-scheme. On a canister that holds S, the upgrade timer re-derives every
-stored key that no longer unseals from vetKD and reseals it, which costs one vetKD call per stored
-key. The key pair stays the same, and a slot never takes a different public key. Until then,
-`run` returns `NotReady` for that key.
+**Signing keys are not stored.** `public_keys` and `run` derive `SK` for the request's
+`signing_nonce`, use the key, and drop the secret before the next vetKD await. `run` derives only
+after the guest has committed stdout and the ECDSA precommit check has passed. An older canister
+may still have sealed signing keys in a module record. This build does not read them and does not
+fill empty slots, so a nonce-independent public key is never returned. The stable-memory field
+stays so those records still decode.
 
 ## Deterministic signing
 
@@ -254,16 +258,16 @@ cannot silently diverge.
 
 | Scheme | What is signed | Encoding |
 | --- | --- | --- |
-| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout.len() == 32` | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
+| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed` | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
 | `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = 32 zero bytes | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
 | `Falcon_1024` | raw `stdout` of any length, empty FN-DSA context (`DOMAIN_NONE`) | 1793-byte public key; 1280-byte signature |
 
 Every scheme signs the guest's raw stdout directly, with no wrapper or domain tag. The only domain
-separation between signed messages is the per-`(VK, scheme)` key. For ECDSA, `sign_prehash` and
+separation between signed messages is the per-`(VK, scheme, signing_nonce)` key. For ECDSA, `sign_prehash` and
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
-and `Committed::from_ran` rejects any stdout whose length is not 32 bytes before any signing key is
-unsealed (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
+and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
+derived (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
 truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). The signature is
 forgeable from the public key if the verifier checks it against a digest supplied alongside the
 signature (such as `committed` from the run), because whoever supplies the signature can invent
@@ -273,8 +277,8 @@ signature — a digest the verifier computes itself, such as a Bitcoin BIP-143 s
 transaction or an EVM Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero
 bytes, which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S)
 without the private key and without running the guest.
-A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and leaves all keys
-sealed. BIP-340
+A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
+Non-ECDSA schemes may omit `committed` and then sign raw stdout. BIP-340
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
@@ -445,22 +449,24 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
+| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, then storing it. Deploy does not derive signing keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling | the public keys in the requested order |
-| `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
+| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed | the public keys for that nonce, in the requested order |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, a `committed` that is present and not 32 bytes, and ECDSA without `committed`), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. A module that
 validates is charged that once, not again.
 
 The reservation is credited down when decryption fails or when the guest returns and the counter
 can be read. A bad ciphertext, a Wasm trap, a non-zero exit, output that does not fit, or a
-wrong-length ECDSA output (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
+ECDSA output that is not the 32-byte `committed` (`InvalidOutput`) is charged for the base fee plus the instructions used. If the message
 hits the instruction limit, traps, or panics during the
 guest, the credit never runs and the reservation stands. If `credit_unused` itself fails, the reservation
 also stands, and the run still returns its result. A debit is committed on the ledger as soon as
-that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `deploy` derives
-keys also stays charged. It is the one failure after that charge that the caller does not cause.
+that call replies, so a later trap in teeVM cannot undo it. A vetKD failure while `public_keys`
+or `run` derives a signing key also stays charged. On `run` that failure is after the guest, on the
+same refund path as an ECDSA `InvalidOutput`: the caller pays the base fee plus the instructions
+used, and no signature is returned.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
 every message it receives. A caller without credits can make teeVM pay for those, but for no key
@@ -774,13 +780,16 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, an older ledger that keeps the whole
   reservation because it cannot credit it back, and a run whose debit fails returning no
-  result. The other tests cover deploy returning a public key per scheme, `public_keys` for a stored
-  module in the requested order, for a missing module, an empty list rejected before any key is
-  read and not charged, a repeated scheme rejected before any key is read and not charged, an
+  result. The other tests cover deploy returning only the VK, `public_keys` for a nonce in the
+  requested order, for a missing module, a bad nonce length rejected before any key is derived and
+  not charged, an empty list rejected before any key is derived and not charged, a repeated scheme
+  rejected before any key is derived and not charged, an
   unknown scheme rejected the same way `run` rejects one, `prepare` before deploy, runs with all
-  four schemes over raw stdout where each signature verifies with the key from
-  deploy, the ECDSA 32-byte output length rule (rejected before unseal with `InvalidOutput`,
-  charged and refunded, while BIP-340, Ed25519, and Falcon sign those payloads), one run that signs
+  four schemes over raw stdout where each signature verifies with `public_keys` for that nonce and
+  not for another, the ECDSA precommit (missing `committed` rejected uncharged, a stdout that is
+  not `committed` rejected before derivation with `InvalidOutput`, charged and refunded, a matching
+  `committed` succeeds, and `committed` is not stdin, argv, or the guest seed, while BIP-340,
+  Ed25519, and Falcon still run with `committed` omitted), one run that signs
   several schemes, an empty list rejected before the guest starts and
   not charged, a repeated scheme rejected before the guest starts and not charged, an unknown
   scheme rejected before the guest starts, decryption failures,
