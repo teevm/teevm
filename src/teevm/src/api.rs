@@ -37,9 +37,9 @@ impl SignatureScheme {
         SignatureScheme::Falcon_1024,
     ];
 
-    /// The `<scheme>` segment of the key derivation path `v0/<wasm_hash>/<scheme>`:
-    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key and
-    /// sealed secret, so changing it changes the module's keys.
+    /// The `<scheme>` label mixed into local signing-key derivation (`teevm/v0/signing-nonce`):
+    /// the variant name in lowercase, with `-` for `_`. It is bound into every derived key, so
+    /// changing it changes that scheme's keys for every module.
     pub fn path_segment(self) -> &'static str {
         match self {
             SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
@@ -56,7 +56,7 @@ pub struct DeployRequest {
     pub wasm_module: ByteBuf,
 }
 
-/// The module VK. Deploy installs the module and does not derive or return signing keys.
+/// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
     /// BLAKE3 of the Wasm bytes.

@@ -17,7 +17,6 @@ use crate::{envelope, store::Vk};
 
 const VETKEY_DOMAIN: &str = "teevm/v0/decryption-key";
 const PREPARE_CONTEXT: &str = "teevm/v0/prepare";
-#[cfg_attr(not(test), allow(dead_code))]
 const AT_REST_CONTEXT: &str = "teevm/v0/at-rest";
 const GUEST_RANDOM_CONTEXT: &str = "teevm/v0/guest-random";
 
@@ -109,9 +108,6 @@ impl DecryptionKey {
 
     /// Encrypts a secret for stable memory, bound to its derivation path.
     ///
-    /// Signing keys are no longer stored. Tests still check this cipher.
-    #[cfg_attr(not(test), allow(dead_code))]
-    ///
     /// AES-256-GCM-SIV with a nonce derived from the path: each path only ever seals the same
     /// deterministic secret, and GCM-SIV stays safe even if a nonce repeats.
     pub fn seal(&self, path: &str, secret: &[u8]) -> Vec<u8> {
@@ -126,7 +122,6 @@ impl DecryptionKey {
             .expect("AES-GCM-SIV encryption of a short secret cannot fail")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn unseal(&self, path: &str, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         self.at_rest_cipher()
             .decrypt(
@@ -140,13 +135,11 @@ impl DecryptionKey {
             .map(Zeroizing::new)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn at_rest_cipher(&self) -> Aes256GcmSiv {
         Aes256GcmSiv::new_from_slice(self.derive(AT_REST_CONTEXT, &[]).as_slice()).expect("32-byte AES-256 key")
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn path_nonce(path: &str) -> Nonce {
     let digest = Sha256::digest(path.as_bytes());
     Nonce::try_from(&digest[..12]).expect("SHA-256 is longer than an AES-GCM-SIV nonce")

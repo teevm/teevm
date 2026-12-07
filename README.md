@@ -10,12 +10,14 @@ that an output came from that module, without ever seeing the private input.
 
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
-1. **Deploy** the program. teeVM checks that it is a valid WASI command module and stores it.
-   Deploy does not derive or return signing keys. The module's BLAKE3 hash is its **VK**.
-   `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, and returns
-   the public keys for that nonce only, in the order you name. The same module, scheme, and nonce
-   always yield the same key. A different nonce yields a different key. Any other nonce length is
-   rejected before a key is derived, and that call is not charged. Name at least one scheme. You
+1. **Deploy** the program. teeVM checks that it is a valid WASI command module, runs vetKD once
+   for the module to derive and seal its hedged signing seed `SS'`, and stores both. Deploy returns
+   only the module's BLAKE3 hash (its **VK**) and no public keys.
+   `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
+   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
+   returns the public keys for that nonce only, in the order you name. The same module, scheme, and
+   nonce always yield the same key. A different nonce yields a different key. Any other nonce length
+   is rejected before a key is derived, and that call is not charged. Name at least one scheme. You
    can name several. An empty list is rejected before any key is derived, and that call is not
    charged. Each scheme may appear only once. A repeat, or a scheme teeVM does not define, is
    rejected the same way. The call fails if that module is not deployed.
@@ -117,11 +119,12 @@ Falcon-1024, `verify` checks the signature against raw `committed`.
   use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
   tapscript leaf.
 
-Deploy does not create signing keys. `public_keys` and `run` derive them from the module, the
-scheme, and the 32-byte `signing_nonce` you send. The same module, scheme, and nonce always yield
-the same key, and a different nonce yields a different key. Keep that nonce with the public key.
-`run` signs with the keys for the nonce on that call. It does not return a key that is independent
-of the nonce.
+Deploy derives and seals the module's hedged signing seed once via vetKD and returns only the VK.
+`public_keys` and `run` never call vetKD: they mix the stored seed locally with the 32-byte
+`signing_nonce` and scheme via BLAKE3-KDF and derive the scheme keys locally. The same module,
+scheme, and nonce always yield the same key, and a different nonce yields a different key. Keep
+that nonce with the public key. `run` signs with the keys for the nonce on that call. No method
+returns a key that is independent of the nonce.
 
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 

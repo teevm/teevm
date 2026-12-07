@@ -1,4 +1,4 @@
-//! Stable memory: the source of truth for deployed modules, sealed signing keys, and the hedge
+//! Stable memory: the source of truth for deployed modules, sealed signing seeds, and the hedge
 //! secret S.
 
 use std::{borrow::Cow, cell::RefCell, fmt, ops::Bound as RangeBound};
@@ -9,9 +9,8 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_bytes::ByteBuf;
 use zeroize::{Zeroize, ZeroizeOnDrop};
-
-use crate::api::SignatureScheme;
 
 /// BLAKE3 hash of a deployed Wasm module.
 pub type Vk = [u8; 32];
@@ -34,11 +33,14 @@ pub struct ModuleV0 {
     pub wasm: Vec<u8>,
     #[serde(default)]
     pub signing_keys: SigningKeys,
+    /// The module's hedged signing seed `SS'` sealed under `DK'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_signing_seed: Option<ByteBuf>,
 }
 
 /// Signing keys an older canister stored for one module. This build does not read or write them:
-/// signing keys are derived from the caller's `signing_nonce` and are not stored. The field stays
-/// so a module written by an older canister still decodes.
+/// scheme keys are derived locally from `sealed_signing_seed` and the caller's `signing_nonce`.
+/// The field stays so a module written by an older canister still decodes.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct SigningKeys {
@@ -46,18 +48,6 @@ pub struct SigningKeys {
     pub schnorr_secp256k1: Option<SealedSigningKey>,
     pub ed25519: Option<SealedSigningKey>,
     pub falcon_1024: Option<SealedSigningKey>,
-}
-
-impl SigningKeys {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn slot_mut(&mut self, scheme: SignatureScheme) -> &mut Option<SealedSigningKey> {
-        match scheme {
-            SignatureScheme::Ecdsa_Secp256k1 => &mut self.ecdsa_secp256k1,
-            SignatureScheme::Schnorr_Secp256k1 => &mut self.schnorr_secp256k1,
-            SignatureScheme::Ed25519 => &mut self.ed25519,
-            SignatureScheme::Falcon_1024 => &mut self.falcon_1024,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -77,7 +67,6 @@ pub struct Config {
 
 /// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct BackfillCursor {
     pub last_vk: Option<Vk>,
 }
@@ -217,8 +206,6 @@ thread_local! {
         Cell::init(MEMORY_MANAGER.with_borrow(|m| m.get(CONFIG_MEMORY)), Config::default()),
     );
 
-    // Memory id 2 stays reserved. This build does not fill signing-key slots.
-    #[allow(dead_code)]
     static BACKFILL: RefCell<Cell<BackfillCursor, Memory>> = RefCell::new(Cell::init(
         MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
         BackfillCursor::default(),
@@ -259,18 +246,15 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn backfill_cursor() -> Option<Vk> {
     BACKFILL.with_borrow(|cell| cell.get().last_vk)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn set_backfill_cursor(last_vk: Option<Vk>) {
     BACKFILL.with_borrow_mut(|cell| cell.set(BackfillCursor { last_vk }));
 }
 
 /// Module VKs strictly after `after`, in order, at most `limit`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn module_vks_after(after: Option<Vk>, limit: usize) -> Vec<Vk> {
     MODULES.with_borrow(|modules| {
         let range = match after {
@@ -281,7 +265,7 @@ pub fn module_vks_after(after: Option<Vk>, limit: usize) -> Vec<Vk> {
     })
 }
 
-/// Stores `module` under `vk` unless a module is already stored there, keeping its signing keys.
+/// Stores `module` under `vk` unless a module is already stored there, keeping its stored fields.
 /// Returns whether this call stored `module`.
 pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     MODULES.with_borrow_mut(|modules| {
@@ -294,37 +278,18 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     })
 }
 
-/// Stores a signing key for `vk` unless one is already stored for `scheme`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn insert_signing_key_if_absent(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
-    write_signing_key(vk, scheme, key, |_, _| false);
-}
-
-/// Stores a signing key for `vk` in an empty slot, or over a stored key with the same public key
-/// to reseal that key pair. A different key pair is never replaced.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn insert_or_reseal_signing_key(vk: &Vk, scheme: SignatureScheme, key: SealedSigningKey) {
-    write_signing_key(vk, scheme, key, |stored, key| stored.public_key == key.public_key);
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn write_signing_key(
-    vk: &Vk,
-    scheme: SignatureScheme,
-    key: SealedSigningKey,
-    replaces: impl FnOnce(&SealedSigningKey, &SealedSigningKey) -> bool,
-) {
+/// Stores or updates the sealed hedged signing seed for an already-deployed module.
+pub fn set_signing_seed(vk: &Vk, sealed_seed: Vec<u8>) {
     MODULES.with_borrow_mut(|modules| {
         let Some(mut module) = modules.get(vk) else {
             return;
         };
-        let slot = match &mut module {
-            DeployedModule::V0(module) => module.signing_keys.slot_mut(scheme),
-        };
-        if slot.as_ref().is_none_or(|stored| replaces(stored, &key)) {
-            *slot = Some(key);
-            modules.insert(*vk, module);
+        match &mut module {
+            DeployedModule::V0(module) => {
+                module.sealed_signing_seed = Some(ByteBuf::from(sealed_seed));
+            }
         }
+        modules.insert(*vk, module);
     });
 }
 
@@ -348,6 +313,7 @@ mod tests {
                 falcon_1024: Some(sealed(9)),
                 ..SigningKeys::default()
             },
+            sealed_signing_seed: Some(ByteBuf::from(vec![0x5a; 48])),
         });
 
         let bytes = module.to_bytes().into_owned();
@@ -360,6 +326,7 @@ mod tests {
         let module = DeployedModule::V0(ModuleV0 {
             wasm: vec![0xaa, 0xbb],
             signing_keys: SigningKeys::default(),
+            sealed_signing_seed: Some(ByteBuf::from(vec![0xcc, 0xdd])),
         });
         let value: ciborium::Value = ciborium::from_reader(module.to_bytes().as_ref()).unwrap();
 
@@ -367,12 +334,44 @@ mod tests {
         assert_eq!(outer.len(), 1);
         assert_eq!(outer[0].0.as_text(), Some("V0"));
         let fields = outer[0].1.as_map().unwrap();
-        let wasm = fields
-            .iter()
-            .find(|(k, _)| k.as_text() == Some("wasm"))
-            .map(|(_, v)| v)
-            .unwrap();
-        assert_eq!(wasm.as_bytes().map(Vec::as_slice), Some(&[0xaa, 0xbb][..]));
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(name))
+                .map(|(_, v)| v)
+                .unwrap()
+        };
+        assert_eq!(field("wasm").as_bytes().map(Vec::as_slice), Some(&[0xaa, 0xbb][..]));
+        assert_eq!(
+            field("sealed_signing_seed").as_bytes().map(Vec::as_slice),
+            Some(&[0xcc, 0xdd][..])
+        );
+    }
+
+    #[test]
+    fn legacy_module_without_sealed_signing_seed_decodes_as_none() {
+        #[derive(Serialize)]
+        enum LegacyDeployedModule {
+            V0(LegacyModuleV0),
+        }
+        #[derive(Serialize)]
+        struct LegacyModuleV0 {
+            #[serde(with = "serde_bytes")]
+            wasm: Vec<u8>,
+            signing_keys: SigningKeys,
+        }
+        let legacy = LegacyDeployedModule::V0(LegacyModuleV0 {
+            wasm: vec![1, 2, 3],
+            signing_keys: SigningKeys {
+                ed25519: Some(sealed(5)),
+                ..SigningKeys::default()
+            },
+        });
+        let decoded: DeployedModule = from_cbor(&to_cbor(&legacy));
+        let DeployedModule::V0(module) = decoded;
+        assert_eq!(module.wasm, vec![1, 2, 3]);
+        assert_eq!(module.signing_keys.ed25519, Some(sealed(5)));
+        assert_eq!(module.sealed_signing_seed, None);
     }
 
     #[test]
@@ -417,56 +416,33 @@ mod tests {
     }
 
     #[test]
-    fn signing_key_is_written_once() {
+    fn signing_seed_is_stored_and_updated() {
         let vk = [3u8; 32];
-        insert_module_if_absent(
+        assert!(insert_module_if_absent(
             vk,
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![1, 2, 3],
                 signing_keys: SigningKeys::default(),
+                sealed_signing_seed: None,
             }),
-        );
-
-        insert_signing_key_if_absent(&vk, SignatureScheme::Ed25519, sealed(1));
-        insert_signing_key_if_absent(&vk, SignatureScheme::Ed25519, sealed(2));
-        insert_module_if_absent(
+        ));
+        assert!(!insert_module_if_absent(
             vk,
             DeployedModule::V0(ModuleV0 {
-                wasm: vec![1, 2, 3],
+                wasm: vec![9, 9, 9],
                 signing_keys: SigningKeys::default(),
+                sealed_signing_seed: Some(ByteBuf::from(vec![9; 48])),
             }),
-        );
+        ));
 
+        set_signing_seed(&vk, vec![0x11; 48]);
         let DeployedModule::V0(module) = get_module(&vk).unwrap();
-        assert_eq!(module.signing_keys.ed25519, Some(sealed(1)));
-        assert_eq!(module.signing_keys.ecdsa_secp256k1, None);
-    }
+        assert_eq!(module.wasm, vec![1, 2, 3]);
+        assert_eq!(module.sealed_signing_seed, Some(ByteBuf::from(vec![0x11; 48])));
 
-    #[test]
-    fn reseal_replaces_only_the_same_key_pair() {
-        let vk = [4u8; 32];
-        insert_module_if_absent(
-            vk,
-            DeployedModule::V0(ModuleV0 {
-                wasm: vec![4],
-                signing_keys: SigningKeys::default(),
-            }),
-        );
-        let stored = || {
-            let DeployedModule::V0(module) = get_module(&vk).unwrap();
-            module.signing_keys.ed25519
-        };
-        let resealed = SealedSigningKey {
-            sealed_secret: vec![0x55; 48],
-            ..sealed(1)
-        };
-
-        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, sealed(1));
-        assert_eq!(stored(), Some(sealed(1)));
-        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, resealed.clone());
-        assert_eq!(stored(), Some(resealed.clone()));
-        insert_or_reseal_signing_key(&vk, SignatureScheme::Ed25519, sealed(2));
-        assert_eq!(stored(), Some(resealed));
+        set_signing_seed(&vk, vec![0x22; 48]);
+        let DeployedModule::V0(module) = get_module(&vk).unwrap();
+        assert_eq!(module.sealed_signing_seed, Some(ByteBuf::from(vec![0x22; 48])));
     }
 
     #[test]
@@ -520,6 +496,7 @@ mod tests {
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![1],
                 signing_keys: SigningKeys::default(),
+                sealed_signing_seed: None,
             })
         };
         let first = [0xB1; 32];

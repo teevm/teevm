@@ -3,7 +3,7 @@ type DeployRequest = record {
   wasm_module : blob;
 };
 type DeployResponse = record {
-  // BLAKE3 of the Wasm bytes. Deploy installs the module and does not derive or return signing keys.
+  // BLAKE3 of the Wasm bytes. Deploy derives and seals the module's signing seed once and returns no public keys.
   vk : blob;
 };
 type PublicKeyRequest = record {

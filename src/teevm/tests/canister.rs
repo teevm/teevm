@@ -526,6 +526,22 @@ impl TeeVm {
         assert_eq!(self.credits(self.user), balance, "a refused call is not charged");
     }
 
+    /// Waits until the post-upgrade backfill timer has derived and sealed the signing seed for `vk`.
+    fn wait_for_signing_seeds(&self, vk: &[u8; 32]) {
+        for _ in 0..400 {
+            match self.public_keys(vk, &SignatureScheme::ALL) {
+                Ok(_) => return,
+                Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {}
+                Err(error) => panic!("public_keys failed while signing seeds were filling: {error:?}"),
+            }
+            self.pic.advance_time(Duration::from_secs(1));
+            for _ in 0..20 {
+                self.pic.tick();
+            }
+        }
+        panic!("signing seed was not filled after upgrade");
+    }
+
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
         self.deploy_as(self.user, wasm)
     }
@@ -707,6 +723,7 @@ impl TeeVm {
         self.sealed_signing(sender, vk, nonce, private_input, schemes, &SIGNING_NONCE, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sealed_signing(
         &self,
         sender: Principal,
@@ -724,7 +741,7 @@ impl TeeVm {
             encrypted_input: bytes(&seal(&encryption_key, vk, nonce, &sender, private_input)),
             schemes: schemes.to_vec(),
             signing_nonce: bytes(signing_nonce),
-            committed: committed.map(|committed| bytes(committed)),
+            committed: committed.map(bytes),
         }
     }
 }
@@ -1063,6 +1080,68 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         .run(teevm.sealed_signing(teevm.user, &argv, &[8; 32], b"", &[scheme], &nonce_a, Some(&digest)))
         .unwrap();
     assert_eq!(args.committed.as_slice(), b"guest\0");
+}
+
+#[test]
+fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
+    // PocketIC charges 10B cycles per `vetkd_derive_key` call on `test_key_1`.
+    const ONE_VETKD_CALL_CYCLES: u128 = 10_000_000_000;
+
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let digest: [u8; 32] = Sha256::digest(SECRET).into();
+    let nonce_a = [0x71; 32];
+    let nonce_b = [0x72; 32];
+
+    let before_first_deploy = teevm.pic.cycle_balance(teevm.id);
+    let vk = vk_of(&teevm.deploy(&guest).unwrap());
+    let first_deploy_cycles = before_first_deploy - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_deploy_cycles),
+        "first deploy calls vetKD exactly once (spent {first_deploy_cycles} cycles)"
+    );
+
+    let before_redeploy = teevm.pic.cycle_balance(teevm.id);
+    assert_eq!(vk_of(&teevm.deploy(&guest).unwrap()), vk);
+    let redeploy_cycles = before_redeploy - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        redeploy_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "redeploying an existing module does not call vetKD (spent {redeploy_cycles} cycles)"
+    );
+
+    let before_public_keys = teevm.pic.cycle_balance(teevm.id);
+    let keys_a = teevm
+        .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
+        .unwrap();
+    let keys_b = teevm
+        .public_keys_for(teevm.user, &vk, &nonce_b, &SignatureScheme::ALL)
+        .unwrap();
+    let public_keys_cycles = before_public_keys - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        public_keys_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "public_keys for all schemes across two nonces must not call vetKD (spent {public_keys_cycles} cycles)"
+    );
+    assert_ne!(keys_a, keys_b);
+
+    let request = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[9; 32],
+        SECRET,
+        &SignatureScheme::ALL,
+        &nonce_a,
+        Some(&digest),
+    );
+    let before_run = teevm.pic.cycle_balance(teevm.id);
+    let response = teevm.run(request).unwrap();
+    let run_cycles = before_run - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        run_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "run for all schemes must not call vetKD (spent {run_cycles} cycles)"
+    );
+    for ((scheme, key), sig) in SignatureScheme::ALL.into_iter().zip(&keys_a).zip(&response.signatures) {
+        assert!(signing::verify(scheme, key, &response.committed, sig), "{scheme:?}");
+    }
 }
 
 #[test]
@@ -1525,6 +1604,8 @@ fn upgrade_from_a_canister_without_stored_keys_derives_nonce_keys() {
         "no key is served before S is set"
     );
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    teevm.wait_for_signing_seeds(&sha256);
+    teevm.wait_for_signing_seeds(&cat);
 
     let payload32 = [0x42u8; 32];
     let digest: [u8; 32] = Sha256::digest(SECRET).into();
@@ -1577,6 +1658,7 @@ fn upgrade_does_not_serve_a_legacy_stored_public_key() {
         .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
         .unwrap();
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    teevm.wait_for_signing_seeds(&vk);
 
     let derived = teevm.public_key(&vk, kept).unwrap();
     assert_ne!(derived, before.public_key, "a stored legacy key is not served");
@@ -1779,7 +1861,7 @@ fn a_bad_sealed_secret_is_rejected_and_s_stays_unset() {
     let response = teevm.prove(&vk, &[0x73; 32], SECRET, SignatureScheme::Ed25519).unwrap();
     assert_signed(
         SignatureScheme::Ed25519,
-        &teevm.public_key(&vk, SignatureScheme::Ed25519).unwrap(),
+        teevm.public_key(&vk, SignatureScheme::Ed25519).unwrap(),
         &response,
     );
 }
@@ -2049,7 +2131,7 @@ fn a_ciphertext_does_not_open_for_another_principal() {
     let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, scheme);
     let first = teevm.run_as(alice, request.clone()).unwrap();
     assert_eq!(first.committed.as_slice(), Sha256::digest(SECRET).as_slice());
-    assert_signed(scheme, &teevm.public_key(&vk, scheme).unwrap(), &first);
+    assert_signed(scheme, teevm.public_key(&vk, scheme).unwrap(), &first);
 
     let bob_before = teevm.credits(bob).unwrap();
     assert_eq!(teevm.run_as(bob, request.clone()), Err(Error::DecryptionFailed));
