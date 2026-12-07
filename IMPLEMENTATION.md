@@ -377,7 +377,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 
 | Method | Price |
 | --- | --- |
-| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of Wasm, prorated per byte |
+| `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | $0.01 |
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after the guest |
@@ -409,7 +409,9 @@ this fits in an `i64`. If a build's reservation would not, `run` returns `Billin
 not charge or start the guest. If the counted price is above the reservation, nothing is credited
 back; the caller keeps the reservation rather than being charged again.
 
-**When a call is charged.** `deploy`, `prepare`, and `public_keys` make one ledger call, `charge`.
+**When a call is charged.** Raw `deploy`, `prepare`, and `public_keys` make one ledger call,
+`charge`; gzipped `deploy` charges `deploy_base` before decompression and the remaining raw-byte
+fee after (skipping the second call when the decompressed length is 0).
 `public_keys` makes that one call for the whole list. Naming several schemes costs the same
 $0.01. An empty list, a repeated scheme, and an unknown scheme are refused before it.
 teeVM does not read the balance before that call. The ledger takes that amount
@@ -445,7 +447,7 @@ teeVM checks what costs it little first:
 
 | Method | Refused for free, before the charge | Paid for |
 | --- | --- | --- |
-| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | validating the module, then storing it and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a charge that would leave the balance below zero, are refused and nothing is debited |
+| `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, storing it raw, and deriving its keys, or returning the stored keys. An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling | the public keys in the requested order |
 | `run` | anonymous caller, bad arguments, an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a requested key slot still filling, a reservation that does not fit in a 64-bit balance | decrypting the private input and running the guest, reserved with `charge` before decryption and module load and credited down after decryption fails or the guest returns, and one signature per requested scheme. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A module that fails before `_start` returns keeps the reservation |
@@ -477,7 +479,8 @@ only controllers can change them. If either one is missing or wrong, paid calls 
 **When the ledger call fails.** teeVM calls the ledger with an unbounded wait, so the outcome is
 always known. A rejected call committed no debit, and teeVM returns `BillingFailed` without doing the
 work. A debit is committed as soon as the ledger replies, so it stands even if teeVM traps later in
-the same call. A run debits the reservation before the guest. If that debit fails, the guest does
+the same call; for a gzipped `deploy`, if the second charge for the remaining raw-byte fee fails,
+`deploy_base` stays charged. A run debits the reservation before the guest. If that debit fails, the guest does
 not start and teeVM returns `BillingFailed`. A credit that fails after the guest leaves the
 reservation charged and still returns the result.
 
@@ -730,8 +733,12 @@ scheme when a module is first deployed or when an upgrade fills a slot that was 
   `teevm::signing::verify`. Upgrading fn-dsa needs a migration plan for stored Falcon keys, and
   the golden tests flag any change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
-- **Message limits.** The 2 MiB ingress limit bounds module size and private-input size. The
-  40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
+- **Message limits.** The 2 MiB ingress limit bounds private-input size and compressed `deploy`
+  payloads. `deploy` accepts raw Wasm or RFC 1952 gzip (magic `0x1f 0x8b`, single or multi-member,
+  rejecting trailing non-gzip bytes); gzipped input charges `deploy_base` before
+  streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`), then charges the remaining
+  raw-byte fee before validating, hashing, and storing the raw Wasm.
+  The 40 billion instruction limit bounds guest work, and it is what a run's price is measured with.
   `run` charges the reservation and runs the guest in that call's callback, then signs after
   crediting back the unused part. Each of those message executions has its own 40 billion limit.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws

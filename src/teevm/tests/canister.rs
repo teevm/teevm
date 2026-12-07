@@ -3,7 +3,7 @@
 //! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
 //! everything.
 
-use std::{ops::Neg, path::PathBuf, time::Duration};
+use std::{io::Write, ops::Neg, path::PathBuf, time::Duration};
 
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -20,6 +20,7 @@ use bitcoin::{
 };
 use bitcoinconsensus::Utxo;
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
+use flate2::{Compression, write::GzEncoder};
 use hpke::{
     Deserializable, HpkeError, Kem as _, OpModeS, Serializable,
     aead::ChaCha20Poly1305,
@@ -38,6 +39,7 @@ use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
+    MAX_DECOMPRESSED_WASM_BYTES,
     api::{
         DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
         MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
@@ -3419,5 +3421,243 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_newline), Some(&utxos), 0).is_err(),
             "BIP-340 signature over `sighash || \\n` must be rejected by libbitcoinconsensus"
         );
+    }
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x71);
+    let raw = sha256_guest();
+    let gzipped = gzip_bytes(&raw);
+    assert!(
+        gzipped.len() < raw.len(),
+        "compressed {} should be smaller than raw {}",
+        gzipped.len(),
+        raw.len()
+    );
+    let raw_price = i128::from(PRICES.deploy(raw.len()));
+    let cat_raw = wat::parse_str(CAT).unwrap();
+    let cat_gzipped = gzip_bytes(&cat_raw);
+    let cat_price = i128::from(PRICES.deploy(cat_raw.len()));
+    teevm
+        .grant(alice, u64::try_from(4 * raw_price + 2 * cat_price).unwrap())
+        .unwrap();
+
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    let from_gzip = teevm.deploy_as(alice, &gzipped).unwrap();
+    assert_eq!(charged(), raw_price, "gzipped deploy charges per raw byte");
+    let vk = vk_of(&from_gzip);
+    assert_eq!(vk, module_hash(&raw));
+    assert_ne!(vk, module_hash(&gzipped));
+
+    let from_raw = teevm.deploy_as(alice, &raw).unwrap();
+    assert_eq!(from_raw, from_gzip);
+    assert_eq!(charged(), raw_price);
+
+    let mid = raw.len() / 2;
+    let mut multi = gzip_bytes(&raw[..mid]);
+    multi.extend_from_slice(&gzip_bytes(&raw[mid..]));
+    assert_eq!(teevm.deploy_as(alice, &multi).unwrap(), from_gzip);
+    assert_eq!(charged(), raw_price);
+
+    let expected_digest = Sha256::digest(SECRET);
+    let run_response = teevm
+        .prove_with(&vk, &[0x71; 32], SECRET, &SignatureScheme::ALL)
+        .unwrap();
+    assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
+    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&run_response.signatures) {
+        assert!(signing::verify(
+            scheme,
+            scheme_key(&from_gzip, scheme),
+            &run_response.committed,
+            sig
+        ));
+    }
+
+    let cat_from_raw = teevm.deploy_as(alice, &cat_raw).unwrap();
+    assert_eq!(charged(), cat_price);
+    let cat_vk = vk_of(&cat_from_raw);
+    assert_eq!(cat_vk, module_hash(&cat_raw));
+    let before = teevm
+        .prove(&cat_vk, &[0x72; 32], SECRET, SignatureScheme::Ed25519)
+        .unwrap();
+
+    let cat_from_gzip = teevm.deploy_as(alice, &cat_gzipped).unwrap();
+    assert_eq!(cat_from_gzip, cat_from_raw);
+    assert_eq!(charged(), cat_price);
+    let after = teevm
+        .prove(&cat_vk, &[0x72; 32], SECRET, SignatureScheme::Ed25519)
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x72);
+    let stranger = principal(0x74);
+    let broke = principal(0x75);
+    let partial = principal(0x76);
+    let raw = sha256_guest();
+    let valid = gzip_bytes(&raw);
+    let bad_wasm = b"not wasm";
+    let base_fee = i128::from(PRICES.deploy_base);
+    let bad_wasm_fee = i128::from(PRICES.deploy(bad_wasm.len()));
+
+    let mut corrupt_body = valid.clone();
+    corrupt_body[12] ^= 0xff;
+
+    let mut corrupt_crc = valid.clone();
+    let len = corrupt_crc.len();
+    corrupt_crc[len - 8] ^= 0xff;
+
+    let mut trailing_byte = valid.clone();
+    trailing_byte.push(0x00);
+
+    let over_cap = gzip_bytes(&vec![0u8; MAX_DECOMPRESSED_WASM_BYTES + 1]);
+    let one_mib_zeros = gzip_bytes(&vec![0u8; 1024 * 1024]);
+    let mut big_bomb = Vec::new();
+    for _ in 0..32 {
+        big_bomb.extend_from_slice(&one_mib_zeros);
+    }
+    assert!(over_cap.len() < 64 * 1024);
+    assert!(big_bomb.len() < 64 * 1024);
+
+    assert_eq!(teevm.deploy_as(stranger, &big_bomb), Err(Error::NoCreditAccount));
+
+    teevm.grant(broke, PRICES.prepare).unwrap();
+    let _ = teevm.prepare_as(broke, &[0x75; 32], &[0x75; 32]);
+    assert_eq!(teevm.credits(broke), Some(0));
+    assert_eq!(teevm.deploy_as(broke, &big_bomb), Err(uncovered()));
+    assert_eq!(teevm.credits(broke), Some(0));
+
+    let short_balance = PRICES.deploy(raw.len()) - 1;
+    teevm.grant(partial, short_balance).unwrap();
+    assert_eq!(teevm.deploy_as(partial, &valid), Err(uncovered()));
+    assert_eq!(
+        teevm.credits(partial),
+        Some(i128::from(short_balance - PRICES.deploy_base))
+    );
+    assert_eq!(
+        teevm.public_key(&module_hash(&raw), SignatureScheme::Ed25519),
+        Err(Error::ModuleNotFound)
+    );
+
+    let cases = [
+        ("magic only", vec![0x1f, 0x8b]),
+        ("truncated", valid[..valid.len() - 4].to_vec()),
+        ("corrupt body", corrupt_body),
+        ("corrupt crc", corrupt_crc),
+        ("trailing byte", trailing_byte),
+        ("over cap", over_cap),
+        ("32 MiB bomb", big_bomb),
+        ("empty gzip", gzip_bytes(b"")),
+    ];
+    let total_grant =
+        base_fee * i128::try_from(cases.len()).unwrap() + bad_wasm_fee + i128::from(PRICES.deploy(raw.len()));
+    teevm.grant(alice, u64::try_from(total_grant).unwrap()).unwrap();
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    for (label, payload) in cases {
+        let result = teevm.deploy_as(alice, &payload);
+        assert!(matches!(result, Err(Error::InvalidModule(_))), "{label}: {result:?}");
+        assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
+    }
+
+    let gzipped_junk = gzip_bytes(bad_wasm);
+    assert!(matches!(
+        teevm.deploy_as(alice, &gzipped_junk),
+        Err(Error::InvalidModule(_))
+    ));
+    assert_eq!(charged(), bad_wasm_fee);
+    assert_eq!(
+        teevm.public_key(&module_hash(bad_wasm), SignatureScheme::Ed25519),
+        Err(Error::ModuleNotFound)
+    );
+
+    let deployed = teevm.deploy_as(alice, &valid).unwrap();
+    assert_eq!(vk_of(&deployed), module_hash(&raw));
+    assert_eq!(charged(), i128::from(PRICES.deploy(raw.len())));
+    assert_eq!(teevm.credits(alice), Some(0));
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn append_custom_section(wasm: &mut Vec<u8>, name: &str, payload: &[u8]) {
+    let mut name_len = Vec::new();
+    push_uleb128(&mut name_len, name.len());
+    let section_len = name_len.len() + name.len() + payload.len();
+    wasm.push(0x00);
+    push_uleb128(wasm, section_len);
+    wasm.extend_from_slice(&name_len);
+    wasm.extend_from_slice(name.as_bytes());
+    wasm.extend_from_slice(payload);
+}
+
+#[test]
+fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x73);
+    let ingress_limit = 2 * 1024 * 1024;
+    let mut raw = sha256_guest();
+    append_custom_section(&mut raw, "pad", &vec![0u8; ingress_limit + 256 * 1024]);
+    let gzipped = gzip_bytes(&raw);
+    assert!(raw.len() > ingress_limit, "raw {} must exceed 2 MiB", raw.len());
+    assert!(raw.len() <= MAX_DECOMPRESSED_WASM_BYTES);
+    assert!(
+        gzipped.len() < ingress_limit,
+        "gzipped {} must fit under 2 MiB ingress",
+        gzipped.len()
+    );
+
+    let raw_price = PRICES.deploy(raw.len());
+    teevm.grant(alice, raw_price).unwrap();
+
+    let deployed = teevm.deploy_as(alice, &gzipped).unwrap();
+    assert_eq!(teevm.credits(alice), Some(0));
+    let vk = vk_of(&deployed);
+    assert_eq!(vk, module_hash(&raw));
+    assert_ne!(vk, module_hash(&gzipped));
+
+    let expected_digest = Sha256::digest(SECRET);
+    let run_response = teevm
+        .prove_with(&vk, &[0x73; 32], SECRET, &SignatureScheme::ALL)
+        .unwrap();
+    assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
+    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&run_response.signatures) {
+        assert!(signing::verify(
+            scheme,
+            scheme_key(&deployed, scheme),
+            &run_response.committed,
+            sig
+        ));
     }
 }

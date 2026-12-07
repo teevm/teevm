@@ -51,8 +51,9 @@ purchase.
   methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
   Only controllers can call them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
-  canister. `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks the
-  balance and debits it together. `run` debits the maximum run price before compiling the module,
+  canister. Raw `deploy`, `prepare`, and `public_keys` are charged in one ledger call that checks
+  the balance and debits it together; a gzipped `deploy` debits `deploy_base` before decompression
+  and the remaining raw-byte fee after. `run` debits the maximum run price before compiling the module,
   and after the guest returns credits back whatever that price did not use. That debit is refused
   when it would leave the balance below zero: nothing is written and the guest does not start.
   Anonymous callers and
@@ -147,12 +148,17 @@ the base plus the instructions the call has executed when the guest returns, and
 first is the most that count can be. The difference is credited back.
 IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK, public keys.** Charge the deploy price, then validate that the bytes are a WASI
+**deploy(wasm) → VK, public keys.** `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For raw
+Wasm, charge the deploy price once; for gzipped input, charge `deploy_base` ($0.70) before
+streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`) and then charge the remaining
+raw-byte fee. Corrupt, truncated, trailing-garbage, or oversized gzip returns `InvalidModule` with
+`deploy_base` kept charged, and an insufficient balance for the second charge returns
+`BillingFailed` with `deploy_base` kept charged. Then validate that the raw bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
-`memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
-BLAKE3 and store it under the hash. Derive a signing key for every scheme and return the VK
-with each public key. Deploying the same bytes again returns the same VK and keys, and is charged
-once.
+`memory` exports. An invalid module stays charged and is not stored. Hash a valid raw module with
+BLAKE3 and store it raw under the hash. Derive a signing key for every scheme and return the VK
+with each public key. Deploying the same module again (raw or gzipped) returns the same VK and
+keys, and pays the same raw-byte total.
 
 **public_keys(VK, schemes) → public keys.**
 
@@ -371,7 +377,8 @@ is. Falcon-1024 is post-quantum.
 ## Limits
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
-module and input size. A single message is limited to 40 billion instructions, which bounds guest
+compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
+message is limited to 40 billion instructions, which bounds guest
 work and is what a run's price is measured in. vetKD calls cost cycles. FN-DSA is not yet a final
 standard. IMPLEMENTATION.md has the
 details.
