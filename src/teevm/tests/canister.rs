@@ -19,7 +19,7 @@ use bitcoin::{
     transaction::Version,
 };
 use bitcoinconsensus::Utxo;
-use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
+use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use hpke::{
     Deserializable, HpkeError, Kem as _, OpModeS, Serializable,
     aead::ChaCha20Poly1305,
@@ -32,7 +32,7 @@ use p384::{
 };
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
-    query_candid_as, update_candid, update_candid_as,
+    query_candid_as, update_candid_as,
 };
 use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
@@ -159,11 +159,6 @@ fn canister_wasm() -> Vec<u8> {
     artifact("TEEVM_WASM", "wasm32-unknown-unknown/release/teevm.wasm")
 }
 
-/// The canister from before signing keys were created at deploy (`4b260aa`).
-fn legacy_canister_wasm() -> Vec<u8> {
-    artifact("TEEVM_LEGACY_WASM", "wasm32-unknown-unknown/release/teevm-legacy.wasm")
-}
-
 fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
@@ -279,13 +274,6 @@ impl TeeVm {
 
     fn install_unprovisioned() -> Self {
         Self::install_with_unprovisioned(canister_wasm(), ledger_wasm())
-    }
-
-    /// A build without the hedge, such as `4b260aa`, is ready once its decryption key arrives.
-    fn install_wasm_legacy(wasm: Vec<u8>) -> Self {
-        let teevm = Self::install_with_unprovisioned(wasm, ledger_wasm());
-        teevm.wait_until_ready();
-        teevm
     }
 
     /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
@@ -526,22 +514,6 @@ impl TeeVm {
         assert_eq!(self.credits(self.user), balance, "a refused call is not charged");
     }
 
-    /// Waits until the post-upgrade backfill timer has derived and sealed the signing seed for `vk`.
-    fn wait_for_signing_seeds(&self, vk: &[u8; 32]) {
-        for _ in 0..400 {
-            match self.public_keys(vk, &SignatureScheme::ALL) {
-                Ok(_) => return,
-                Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_)) => {}
-                Err(error) => panic!("public_keys failed while signing seeds were filling: {error:?}"),
-            }
-            self.pic.advance_time(Duration::from_secs(1));
-            for _ in 0..20 {
-                self.pic.tick();
-            }
-        }
-        panic!("signing seed was not filled after upgrade");
-    }
-
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
         self.deploy_as(self.user, wasm)
     }
@@ -770,7 +742,7 @@ fn seal(encryption_key: &[u8], vk: &[u8; 32], nonce: &[u8; 32], caller: &Princip
 }
 
 /// Pre-caller-binding HPKE `info` (`"teevm/v0/private-input" || vk || nonce`), parameterized by
-/// KEM so both the current `MlKem1024P384` rejection test and the legacy `4b260aa` X25519 upgrade
+/// KEM so the current `MlKem1024P384` caller-binding test and the old-format X25519 rejection
 /// test share one helper.
 fn seal_without_caller<K: hpke::Kem>(
     encryption_key: &[u8],
@@ -826,63 +798,6 @@ fn expected_public_key_len(scheme: SignatureScheme) -> usize {
         SignatureScheme::Ed25519 => 32,
         SignatureScheme::Falcon_1024 => 1793,
     }
-}
-
-/// `deploy` on the previous canister returns the VK and stores no signing keys.
-fn legacy_deploy(teevm: &TeeVm, wasm: &[u8]) -> [u8; 32] {
-    let request = DeployRequest {
-        wasm_module: bytes(wasm),
-    };
-    let vk = update_candid::<_, (Result<ByteBuf, Error>,)>(&teevm.pic, teevm.id, "deploy", (request,))
-        .unwrap()
-        .0
-        .expect("legacy deploy");
-    vk.as_slice().try_into().expect("vk is 32 bytes")
-}
-
-/// `run` on the previous canister takes one scheme in a field still named `algorithm`, and
-/// returns that signature with the public key. The field name is the old Candid label, so an
-/// upgrade test can call that canister.
-#[derive(CandidType, Deserialize, Clone, Debug)]
-struct LegacyRunRequest {
-    vk: ByteBuf,
-    nonce: ByteBuf,
-    encrypted_input: ByteBuf,
-    public_input: Option<String>,
-    algorithm: SignatureScheme,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug)]
-struct LegacyRunResponse {
-    committed: ByteBuf,
-    signature: ByteBuf,
-    public_key: ByteBuf,
-}
-
-fn legacy_prove(
-    teevm: &TeeVm,
-    vk: &[u8; 32],
-    nonce: &[u8; 32],
-    private_input: &[u8],
-    scheme: SignatureScheme,
-) -> LegacyRunResponse {
-    let PrepareResponse { encryption_key } = teevm.prepare(vk, nonce).expect("the module is deployed");
-    let request = LegacyRunRequest {
-        vk: bytes(vk),
-        nonce: bytes(nonce),
-        encrypted_input: bytes(&seal_without_caller::<X25519HkdfSha256>(
-            &encryption_key,
-            vk,
-            nonce,
-            private_input,
-        )),
-        public_input: None,
-        algorithm: scheme,
-    };
-    update_candid::<_, (Result<LegacyRunResponse, Error>,)>(&teevm.pic, teevm.id, "run", (request,))
-        .unwrap()
-        .0
-        .expect("legacy run")
 }
 
 #[test]
@@ -1102,11 +1017,17 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     );
 
     let before_redeploy = teevm.pic.cycle_balance(teevm.id);
+    let credits_before_redeploy = teevm.credits(teevm.user).unwrap();
     assert_eq!(vk_of(&teevm.deploy(&guest).unwrap()), vk);
     let redeploy_cycles = before_redeploy - teevm.pic.cycle_balance(teevm.id);
     assert!(
         redeploy_cycles < ONE_VETKD_CALL_CYCLES / 10,
         "redeploying an existing module does not call vetKD (spent {redeploy_cycles} cycles)"
+    );
+    assert_eq!(
+        credits_before_redeploy - teevm.credits(teevm.user).unwrap(),
+        i128::from(PRICES.deploy(guest.len())),
+        "a repeat deploy is still charged the deploy fee"
     );
 
     let before_public_keys = teevm.pic.cycle_balance(teevm.id);
@@ -1587,100 +1508,6 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
         vetkd_key_name: "key_1".to_string(),
     };
     assert!(teevm.upgrade(encode_one(other_key).unwrap()).is_err());
-}
-
-#[test]
-fn upgrade_from_a_canister_without_stored_keys_derives_nonce_keys() {
-    let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
-    let sha256 = legacy_deploy(&teevm, &sha256_guest());
-    let cat = legacy_deploy(&teevm, &wat::parse_str(CAT).unwrap());
-
-    teevm
-        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
-        .unwrap();
-    assert_eq!(
-        teevm.public_keys(&sha256, &SignatureScheme::ALL),
-        Err(Error::NotReady),
-        "no key is served before S is set"
-    );
-    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
-    teevm.wait_for_signing_seeds(&sha256);
-    teevm.wait_for_signing_seeds(&cat);
-
-    let payload32 = [0x42u8; 32];
-    let digest: [u8; 32] = Sha256::digest(SECRET).into();
-    let mut filled = Vec::new();
-    for (vk, input, stdout) in [
-        (sha256, SECRET, digest.as_slice()),
-        (cat, payload32.as_slice(), payload32.as_slice()),
-    ] {
-        let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
-        for (scheme, public_key) in SignatureScheme::ALL.into_iter().zip(&public_keys) {
-            assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
-            let response = teevm.prove_digest(&vk, &[21; 32], input, scheme, stdout).unwrap();
-            assert_signed(scheme, public_key, &response);
-        }
-        filled.push(public_keys);
-    }
-    assert_eq!(
-        teevm
-            .prove(&sha256, &[21; 32], SECRET, SignatureScheme::Ed25519)
-            .unwrap()
-            .committed
-            .as_slice(),
-        digest.as_slice()
-    );
-
-    // The same S and signing nonce reproduce the keys on a fresh install. Deploy returns no keys.
-    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
-    teevm.provision_and_wait(&TEST_HEDGE_SECRET);
-    for (wasm, filled) in [sha256_guest(), wat::parse_str(CAT).unwrap()].iter().zip(filled) {
-        let vk = deployed_vk(&teevm, wasm);
-        assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap(), filled);
-    }
-}
-
-#[test]
-fn upgrade_does_not_serve_a_legacy_stored_public_key() {
-    let teevm = TeeVm::install_wasm_legacy(legacy_canister_wasm());
-    let vk = legacy_deploy(&teevm, &sha256_guest());
-    let nonce = [22; 32];
-    let kept = SignatureScheme::Ed25519;
-    let before = legacy_prove(&teevm, &vk, &nonce, SECRET, kept);
-    assert!(signing::verify(
-        kept,
-        &before.public_key,
-        &before.committed,
-        &before.signature
-    ));
-
-    teevm
-        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
-        .unwrap();
-    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
-    teevm.wait_for_signing_seeds(&vk);
-
-    let derived = teevm.public_key(&vk, kept).unwrap();
-    assert_ne!(derived, before.public_key, "a stored legacy key is not served");
-    let digest: [u8; 32] = Sha256::digest(SECRET).into();
-    let response = teevm.prove_digest(&vk, &nonce, SECRET, kept, &digest).unwrap();
-    assert_signed(kept, &derived, &response);
-    assert!(
-        !signing::verify(kept, &before.public_key, &response.committed, &response.signatures[0]),
-        "the legacy public key does not verify the nonce-derived signature"
-    );
-
-    for scheme in SignatureScheme::ALL {
-        if scheme == kept {
-            continue;
-        }
-        let public_key = teevm.public_key(&vk, scheme).unwrap();
-        assert_eq!(public_key.len(), expected_public_key_len(scheme), "{scheme:?}");
-        assert_ne!(public_key, before.public_key);
-        let response = teevm.prove_digest(&vk, &[23; 32], SECRET, scheme, &digest).unwrap();
-        assert_eq!(response.committed.as_slice(), digest.as_slice());
-        assert_signed(scheme, &public_key, &response);
-    }
 }
 
 #[test]

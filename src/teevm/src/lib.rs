@@ -78,18 +78,12 @@ enum ProvisioningKeyState {
     Ready(Box<EphemeralProvisioningKey>),
 }
 
-/// Number of modules examined per upgrade backfill timer firing.
-const BACKFILL_BATCH: usize = 1;
-
 thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
     static DECRYPTION_KEY_FETCH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
-    static SIGNING_SEEDS_PENDING: Cell<bool> = const { Cell::new(false) };
-    static SIGNING_SEED_BACKFILL_SCHEDULED: Cell<bool> = const { Cell::new(false) };
-    static BACKFILL_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -147,8 +141,8 @@ fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
 }
 
 /// `DK'`. Returns `NotReady` before any charge until both `DK₀` and S are held.
-/// Used by `deploy`, `prepare`, and the upgrade backfill timer; `public_keys` and `run` use
-/// [`held_decryption_key`] instead so they never call vetKD.
+/// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead so
+/// they never call vetKD.
 async fn ready_keys() -> Result<ReadyKeys, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
@@ -284,110 +278,8 @@ fn post_upgrade(args: Option<InitArgs>) {
         ));
     }
     schedule_decryption_key_fetch(Duration::ZERO);
-    restart_signing_seed_backfill();
-    match store::hedge_record() {
-        HedgeRecord::Unset => {
-            // `provision` starts the backfill once S is set.
-            schedule_provisioning_key_fetch();
-        }
-        HedgeRecord::Provisioned(_) => {
-            schedule_signing_seed_backfill(Duration::ZERO);
-        }
-    }
-}
-
-/// vetKD cannot be called from `post_upgrade`. The backfill timer derives and seals the per-module
-/// signing seed for modules an older canister stored without one (or whose seed does not unseal
-/// under the current `DK'`).
-fn restart_signing_seed_backfill() {
-    store::set_backfill_cursor(None);
-    SIGNING_SEEDS_PENDING.with(|pending| pending.set(true));
-}
-
-fn signing_seeds_pending() -> bool {
-    SIGNING_SEEDS_PENDING.with(Cell::get)
-}
-
-fn schedule_signing_seed_backfill(delay: Duration) {
-    let start = SIGNING_SEED_BACKFILL_SCHEDULED.with(|scheduled| {
-        if scheduled.get() {
-            false
-        } else {
-            scheduled.set(true);
-            true
-        }
-    });
-    if !start {
-        return;
-    }
-    ic_cdk_timers::set_timer(delay, async {
-        let result = fill_missing_signing_seed_batch().await;
-        SIGNING_SEED_BACKFILL_SCHEDULED.with(|scheduled| scheduled.set(false));
-        match result {
-            Ok(more) => {
-                BACKFILL_FAILURES.with(|failures| failures.set(0));
-                if more {
-                    schedule_signing_seed_backfill(Duration::ZERO);
-                } else {
-                    SIGNING_SEEDS_PENDING.with(|pending| pending.set(false));
-                }
-            }
-            Err(error) => {
-                if !matches!(error, Error::NotReady) {
-                    ic_cdk::println!("teevm: filling signing seeds failed: {error:?}");
-                }
-                let delay = BACKFILL_FAILURES.with(|failures| {
-                    let next = failures.get().saturating_add(1);
-                    failures.set(next);
-                    retry_delay(next)
-                });
-                schedule_signing_seed_backfill(delay);
-            }
-        }
-    });
-}
-
-async fn fill_missing_signing_seed_batch() -> Result<bool, Error> {
-    let keys = ready_keys().await?;
-    let vks = store::module_vks_after(store::backfill_cursor(), BACKFILL_BATCH);
-    if vks.is_empty() {
-        store::set_backfill_cursor(None);
-        return Ok(false);
-    }
-
-    for vk in vks {
-        if !has_usable_signing_seed(&vk, &keys.decryption_key) {
-            let sealed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
-            store::set_signing_seed(&vk, sealed);
-        }
-        store::set_backfill_cursor(Some(vk));
-    }
-
-    let more = store::module_vks_after(store::backfill_cursor(), 1).len() == 1;
-    if !more {
-        store::set_backfill_cursor(None);
-    }
-    Ok(more)
-}
-
-fn has_usable_signing_seed(vk: &Vk, key: &DecryptionKey) -> bool {
-    let Some(DeployedModule::V0(module)) = store::get_module(vk) else {
-        return false;
-    };
-    let Some(sealed) = module.sealed_signing_seed.as_deref() else {
-        return false;
-    };
-    key.unseal(&signing::seed_path(vk), sealed)
-        .is_some_and(|seed| seed.len() == 32)
-}
-
-fn require_signing_seed(module: &ModuleV0) -> Result<&[u8], Error> {
-    match module.sealed_signing_seed.as_deref() {
-        Some(seed) => Ok(seed),
-        None if signing_seeds_pending() => Err(Error::NotReady),
-        None => Err(Error::KeyDerivationFailed(
-            "no signing seed is stored for this module".to_string(),
-        )),
+    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+        schedule_provisioning_key_fetch();
     }
 }
 
@@ -492,10 +384,6 @@ fn accept_hedge_secret(canister_id: &[u8], sealed: &[u8]) -> ProvisionResult {
             store::set_hedge_secret(*secret);
             PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Missing);
             hedge_decryption_key(&secret);
-            if signing_seeds_pending() {
-                BACKFILL_FAILURES.with(|failures| failures.set(0));
-                schedule_signing_seed_backfill(Duration::ZERO);
-            }
             Ok(ready_hedge_status(&secret))
         }
     }
@@ -555,9 +443,10 @@ fn prices() -> Prices {
 async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::caller()?;
     let wasm = request.wasm_module.into_vec();
-    // The decryption key is fetched for free. Validation is the work the price pays for, so an
-    // invalid module stays charged, and a module that validates is charged this once. Deploy
-    // derives and seals the module's hedged signing seed once via vetKD and returns only `vk`.
+    // The decryption key is fetched for free. Every deploy call pays for validation, so an invalid
+    // module stays charged, and a repeat deploy of the same bytes pays again while skipping vetKD.
+    // The first deploy of a module derives and seals its hedged signing seed once via vetKD and
+    // returns only `vk`.
     let keys = ready_keys().await?;
     billing::charge(caller, PRICES.deploy(wasm.len())).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
@@ -565,21 +454,17 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     let response = DeployResponse {
         vk: ByteBuf::from(vk.to_vec()),
     };
-    if has_usable_signing_seed(&vk, &keys.decryption_key) {
+    if store::contains_module(&vk) {
         return Ok(response);
     }
-    let sealed_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
-    let inserted = store::insert_module_if_absent(
+    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
+    store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
             wasm,
-            signing_keys: Default::default(),
-            sealed_signing_seed: Some(ByteBuf::from(sealed_seed.clone())),
+            sealed_signing_seed,
         }),
     );
-    if !inserted {
-        store::set_signing_seed(&vk, sealed_seed);
-    }
     Ok(response)
 }
 
@@ -593,10 +478,9 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     schemes_argument(&request.schemes)?;
     let key = held_decryption_key()?;
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let sealed_seed = require_signing_seed(&module)?;
 
     billing::charge(caller, PRICES.public_key).await?;
-    sealed_sign::public_keys(&key, &vk, sealed_seed, &signing_nonce, &request.schemes)
+    sealed_sign::public_keys(&key, &vk, &module.sealed_signing_seed, &signing_nonce, &request.schemes)
 }
 
 #[update]
@@ -648,7 +532,6 @@ async fn run(request: RunRequest) -> RunResult {
     let key = held_decryption_key()?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
-    let sealed_seed = require_signing_seed(&module)?;
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -679,7 +562,7 @@ async fn run(request: RunRequest) -> RunResult {
         },
         &key,
         &vk,
-        sealed_seed,
+        &module.sealed_signing_seed,
         &signing_nonce,
     )
     .await

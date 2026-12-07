@@ -165,9 +165,10 @@ $0.25, even when the balance is zero or negative, including an empty list. A cla
 something adds that fee back, and the credit is not reduced by it. A claim that credits
 anything is not charged, even when some of its hashes add nothing, and the
 credit is not reduced by the fee. An anonymous caller is refused and not charged. Each base unit of
-either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`,
-`prepare`, and `public_keys` are charged after the request is checked and before the work. A
-`public_keys` call is one charge for the whole list. `run`
+either token is a microdollar and buys exactly 100 microcents, and each deposit is credited once. teeVM charges each call once. `deploy`, `prepare`, and `public_keys` are charged after the request is checked and before the
+work. Every `deploy` call is charged, including a repeat deploy of the same bytes (which validates
+and returns the same VK without calling vetKD again). A `public_keys` call is one charge for the
+whole list. `run`
 charges the maximum run price before the guest starts, and after the guest
 returns credits back what that price did not use:
 
@@ -262,8 +263,8 @@ After install, locally or on mainnet, the operator provisions S once. Generate i
 send the result to `provision`. Confirm the check value from `provision` and `hedge_status` with
 `scripts/hedge-provision verify`. Prefer `hedge_status` to re-sending S, since each re-send is
 another recorded ingress of S. Never put S in `icp.yaml`, environment variables, or CI. Rotating
-S requires a reinstall. Deploying the hedged build over an existing canister from a pre-hedge build
-is unsupported; reinstall, provision S, and redeploy modules. `./scripts/deploy.sh` refuses
+S requires a reinstall. Deploying this build over an existing pre-nonce or pre-hedge canister
+is unsupported; reinstall, provision S, and deploy modules. `./scripts/deploy.sh` refuses
 `--mode reinstall`, so that reinstall is a separate step. The steps are in
 [IMPLEMENTATION.md](IMPLEMENTATION.md), in the section "Operator steps".
 

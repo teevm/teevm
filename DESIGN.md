@@ -107,9 +107,9 @@ vetKD master key (subnet)
   reinstall.
 - **Readiness.** teeVM is ready only when it holds both `DK₀` and S. Until then, `deploy`,
   `prepare`, `public_keys`, and `run` return `NotReady` before any charge. `public_keys` is gated
-  too, so it never derives a signing key before S is set. Deploy the hedged build by a fresh install
-  (or reinstall), then provision S, then deploy modules; upgrading a pre-hedge canister in place is
-  unsupported. IMPLEMENTATION.md has the details.
+  too, so it never derives a signing key before S is set. Deploy this build by a fresh install (or
+  reinstall), then provision S, then deploy modules; upgrading an older pre-nonce or pre-hedge
+  canister in place is unsupported. IMPLEMENTATION.md has the details.
 - The **canister decryption key** `DK'` combines `DK₀`, which is fetched from vetKD right after
   install or upgrade, with S. It is held only in memory. It is never logged or written to stable
   memory. vetKD returns the same `DK₀` for the same canister every time and S stays in stable
@@ -158,10 +158,10 @@ IMPLEMENTATION.md lists what is checked before the charge.
 **deploy(wasm) → VK.** Charge the deploy price, then validate that the bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
 `memory` exports. An invalid module stays charged and is not stored. Hash a valid module with
-BLAKE3. If the module is new (or has no usable signing seed yet), call vetKD once for the module,
-hedge the seed with S into `SS'`, seal `SS'` under `DK'`, and store the module and sealed seed
-under the hash. Deploy returns only the VK and no public keys. Deploying the same bytes again
-returns the same VK without calling vetKD again, and is charged once.
+BLAKE3. If the module is new, call vetKD once for the module, hedge the seed with S into `SS'`,
+seal `SS'` under `DK'`, and store the module and sealed seed under the hash. Deploy returns only
+the VK and no public keys. Every `deploy` call is charged; deploying the same bytes again validates
+them and returns the same VK without calling vetKD again.
 
 **public_keys(VK, signing_nonce, schemes) → public keys.**
 
@@ -175,8 +175,7 @@ A scheme this build does not define fails while the request is decoded, and the 
 charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
 key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <path>
 is repeated`, where `<path>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`falcon-1024`) before any signing key is derived, and the caller is not charged. Otherwise load the
-module and check that its sealed signing seed is present. If no module is stored under the VK,
+`falcon-1024`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
 return an error. Then charge $0.01 once, unseal `SS'` locally, mix `signing_nonce` and each scheme
 via BLAKE3-KDF, generate each requested public key locally (no vetKD), and return the public keys
 in request order. The secrets are dropped. The price is the call: several schemes cost the same as
@@ -329,10 +328,8 @@ too.
 Stable memory holds these structures:
 
 - **Modules:** a map from VK to a versioned enum, encoded as CBOR. Today the only variant is
-  `V0`: the Wasm bytes, the module's sealed hedged signing seed `SS'`, and a legacy `signing_keys`
-  field kept only so records from older canisters still decode (never read or served). `deploy`
-  derives and stores `sealed_signing_seed` once per module. An upgrade backfills missing seeds for
-  modules stored by an older canister.
+  `V0`: the Wasm bytes and the module's sealed hedged signing seed `SS'`. `deploy` derives and
+  stores `sealed_signing_seed` once per module.
 - **Config:** the vetKD key name chosen at install.
 - **Hedge record:** memory 3, written once per install. It is unset or holds S. Only a reinstall
   clears the record.

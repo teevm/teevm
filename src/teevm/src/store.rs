@@ -1,7 +1,7 @@
 //! Stable memory: the source of truth for deployed modules, sealed signing seeds, and the hedge
 //! secret S.
 
-use std::{borrow::Cow, cell::RefCell, fmt, ops::Bound as RangeBound};
+use std::{borrow::Cow, cell::RefCell, fmt};
 
 use ic_stable_structures::{
     Cell, DefaultMemoryImpl, StableBTreeMap, Storable,
@@ -9,7 +9,6 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_bytes::ByteBuf;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// BLAKE3 hash of a deployed Wasm module.
@@ -19,7 +18,7 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
-const BACKFILL_MEMORY: MemoryId = MemoryId::new(2);
+// Memory 2 is unused.
 const HEDGE_MEMORY: MemoryId = MemoryId::new(3);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -31,44 +30,15 @@ pub enum DeployedModule {
 pub struct ModuleV0 {
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
-    #[serde(default)]
-    pub signing_keys: SigningKeys,
     /// The module's hedged signing seed `SS'` sealed under `DK'`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_signing_seed: Option<ByteBuf>,
-}
-
-/// Signing keys an older canister stored for one module. This build does not read or write them:
-/// scheme keys are derived locally from `sealed_signing_seed` and the caller's `signing_nonce`.
-/// The field stays so a module written by an older canister still decodes.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-#[serde(default)]
-pub struct SigningKeys {
-    pub ecdsa_secp256k1: Option<SealedSigningKey>,
-    pub schnorr_secp256k1: Option<SealedSigningKey>,
-    pub ed25519: Option<SealedSigningKey>,
-    pub falcon_1024: Option<SealedSigningKey>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SealedSigningKey {
     #[serde(with = "serde_bytes")]
-    pub public_key: Vec<u8>,
-    /// The secret key encrypted under the canister decryption key.
-    #[serde(with = "serde_bytes")]
-    pub sealed_secret: Vec<u8>,
+    pub sealed_signing_seed: Vec<u8>,
 }
 
 /// A config an earlier canister wrote may also hold prices. Decoding ignores them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
-}
-
-/// How far the upgrade backfill has read. `None` means the next batch starts at the first module.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct BackfillCursor {
-    pub last_vk: Option<Vk>,
 }
 
 fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
@@ -103,7 +73,6 @@ macro_rules! cbor_storable {
 
 cbor_storable!(DeployedModule);
 cbor_storable!(Config);
-cbor_storable!(BackfillCursor);
 
 /// The operator's hedge secret S. It is write-once per install.
 #[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -206,11 +175,6 @@ thread_local! {
         Cell::init(MEMORY_MANAGER.with_borrow(|m| m.get(CONFIG_MEMORY)), Config::default()),
     );
 
-    static BACKFILL: RefCell<Cell<BackfillCursor, Memory>> = RefCell::new(Cell::init(
-        MEMORY_MANAGER.with_borrow(|m| m.get(BACKFILL_MEMORY)),
-        BackfillCursor::default(),
-    ));
-
     static HEDGE: RefCell<Cell<StoredHedgeRecord, Memory>> = RefCell::new(Cell::init(
         MEMORY_MANAGER.with_borrow(|m| m.get(HEDGE_MEMORY)),
         StoredHedgeRecord::default(),
@@ -246,25 +210,6 @@ pub fn contains_module(vk: &Vk) -> bool {
     MODULES.with_borrow(|modules| modules.contains_key(vk))
 }
 
-pub fn backfill_cursor() -> Option<Vk> {
-    BACKFILL.with_borrow(|cell| cell.get().last_vk)
-}
-
-pub fn set_backfill_cursor(last_vk: Option<Vk>) {
-    BACKFILL.with_borrow_mut(|cell| cell.set(BackfillCursor { last_vk }));
-}
-
-/// Module VKs strictly after `after`, in order, at most `limit`.
-pub fn module_vks_after(after: Option<Vk>, limit: usize) -> Vec<Vk> {
-    MODULES.with_borrow(|modules| {
-        let range = match after {
-            Some(vk) => (RangeBound::Excluded(vk), RangeBound::Unbounded),
-            None => (RangeBound::Unbounded, RangeBound::Unbounded),
-        };
-        modules.keys_range(range).take(limit).collect()
-    })
-}
-
 /// Stores `module` under `vk` unless a module is already stored there, keeping its stored fields.
 /// Returns whether this call stored `module`.
 pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
@@ -278,42 +223,15 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     })
 }
 
-/// Stores or updates the sealed hedged signing seed for an already-deployed module.
-pub fn set_signing_seed(vk: &Vk, sealed_seed: Vec<u8>) {
-    MODULES.with_borrow_mut(|modules| {
-        let Some(mut module) = modules.get(vk) else {
-            return;
-        };
-        match &mut module {
-            DeployedModule::V0(module) => {
-                module.sealed_signing_seed = Some(ByteBuf::from(sealed_seed));
-            }
-        }
-        modules.insert(*vk, module);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sealed(tag: u8) -> SealedSigningKey {
-        SealedSigningKey {
-            public_key: vec![tag; 33],
-            sealed_secret: vec![tag ^ 0xff; 48],
-        }
-    }
 
     #[test]
     fn deployed_module_cbor_roundtrip() {
         let module = DeployedModule::V0(ModuleV0 {
             wasm: b"\0asm\x01\0\0\0".to_vec(),
-            signing_keys: SigningKeys {
-                ed25519: Some(sealed(7)),
-                falcon_1024: Some(sealed(9)),
-                ..SigningKeys::default()
-            },
-            sealed_signing_seed: Some(ByteBuf::from(vec![0x5a; 48])),
+            sealed_signing_seed: vec![0x5a; 48],
         });
 
         let bytes = module.to_bytes().into_owned();
@@ -325,8 +243,7 @@ mod tests {
     fn cbor_layout_is_a_tagged_enum_with_byte_strings() {
         let module = DeployedModule::V0(ModuleV0 {
             wasm: vec![0xaa, 0xbb],
-            signing_keys: SigningKeys::default(),
-            sealed_signing_seed: Some(ByteBuf::from(vec![0xcc, 0xdd])),
+            sealed_signing_seed: vec![0xcc, 0xdd],
         });
         let value: ciborium::Value = ciborium::from_reader(module.to_bytes().as_ref()).unwrap();
 
@@ -346,32 +263,6 @@ mod tests {
             field("sealed_signing_seed").as_bytes().map(Vec::as_slice),
             Some(&[0xcc, 0xdd][..])
         );
-    }
-
-    #[test]
-    fn legacy_module_without_sealed_signing_seed_decodes_as_none() {
-        #[derive(Serialize)]
-        enum LegacyDeployedModule {
-            V0(LegacyModuleV0),
-        }
-        #[derive(Serialize)]
-        struct LegacyModuleV0 {
-            #[serde(with = "serde_bytes")]
-            wasm: Vec<u8>,
-            signing_keys: SigningKeys,
-        }
-        let legacy = LegacyDeployedModule::V0(LegacyModuleV0 {
-            wasm: vec![1, 2, 3],
-            signing_keys: SigningKeys {
-                ed25519: Some(sealed(5)),
-                ..SigningKeys::default()
-            },
-        });
-        let decoded: DeployedModule = from_cbor(&to_cbor(&legacy));
-        let DeployedModule::V0(module) = decoded;
-        assert_eq!(module.wasm, vec![1, 2, 3]);
-        assert_eq!(module.signing_keys.ed25519, Some(sealed(5)));
-        assert_eq!(module.sealed_signing_seed, None);
     }
 
     #[test]
@@ -403,46 +294,26 @@ mod tests {
     }
 
     #[test]
-    fn signing_keys_tolerate_missing_fields() {
-        #[derive(Serialize)]
-        struct OnlyEd25519 {
-            ed25519: Option<SealedSigningKey>,
-        }
-        let keys: SigningKeys = from_cbor(&to_cbor(&OnlyEd25519 {
-            ed25519: Some(sealed(1)),
-        }));
-        assert_eq!(keys.ed25519, Some(sealed(1)));
-        assert_eq!(keys.falcon_1024, None);
-    }
-
-    #[test]
-    fn signing_seed_is_stored_and_updated() {
+    fn insert_module_if_absent_keeps_existing_module() {
         let vk = [3u8; 32];
         assert!(insert_module_if_absent(
             vk,
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![1, 2, 3],
-                signing_keys: SigningKeys::default(),
-                sealed_signing_seed: None,
+                sealed_signing_seed: vec![0x11; 48],
             }),
         ));
         assert!(!insert_module_if_absent(
             vk,
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![9, 9, 9],
-                signing_keys: SigningKeys::default(),
-                sealed_signing_seed: Some(ByteBuf::from(vec![9; 48])),
+                sealed_signing_seed: vec![0x99; 48],
             }),
         ));
 
-        set_signing_seed(&vk, vec![0x11; 48]);
         let DeployedModule::V0(module) = get_module(&vk).unwrap();
         assert_eq!(module.wasm, vec![1, 2, 3]);
-        assert_eq!(module.sealed_signing_seed, Some(ByteBuf::from(vec![0x11; 48])));
-
-        set_signing_seed(&vk, vec![0x22; 48]);
-        let DeployedModule::V0(module) = get_module(&vk).unwrap();
-        assert_eq!(module.sealed_signing_seed, Some(ByteBuf::from(vec![0x22; 48])));
+        assert_eq!(module.sealed_signing_seed, vec![0x11; 48]);
     }
 
     #[test]
@@ -488,40 +359,5 @@ mod tests {
         assert_eq!(hedge_record(), HedgeRecord::Unset);
         set_hedge_secret([0x11; 32]);
         assert_eq!(hedge_record(), HedgeRecord::Provisioned([0x11; 32]));
-    }
-
-    #[test]
-    fn backfill_cursor_skips_modules_already_examined() {
-        let stored = || {
-            DeployedModule::V0(ModuleV0 {
-                wasm: vec![1],
-                signing_keys: SigningKeys::default(),
-                sealed_signing_seed: None,
-            })
-        };
-        let first = [0xB1; 32];
-        let second = [0xB2; 32];
-        let third = [0xB3; 32];
-        for vk in [second, first, third] {
-            insert_module_if_absent(vk, stored());
-        }
-
-        let wanted = [first, second, third];
-        let mine = |after, limit| {
-            module_vks_after(after, limit)
-                .into_iter()
-                .filter(|vk| wanted.contains(vk))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(mine(None, 1000), vec![first, second, third]);
-        let next = module_vks_after(Some(first), 1);
-        assert_eq!(next.len(), 1);
-        assert!(next[0] > first);
-
-        set_backfill_cursor(Some(first));
-        assert_eq!(backfill_cursor(), Some(first));
-        assert_eq!(mine(backfill_cursor(), 1000), vec![second, third]);
-        set_backfill_cursor(None);
-        assert_eq!(backfill_cursor(), None);
     }
 }
