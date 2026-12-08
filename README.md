@@ -58,16 +58,12 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed` that is not all zeros. For
    BIP-340, Ed25519, and `fn-dsa-1024-v0-4-0`, `committed` is optional (up to the 1 MiB stdout
    limit); when omitted, they sign raw stdout and attest that the guest emitted it. `committed` is
-   not passed to the guest,
-   and whenever `committed` is provided (for any scheme), stdout must equal those exact bytes or
-   the run fails as a whole with `InvalidOutput` before any key is derived, on the same charge and
-   refund path as a wrong-length ECDSA output. An ECDSA
-   signature is forgeable from the public key if the digest comes with the signature (such as
-   `committed` from the run), because whoever supplies the signature can invent both the digest
-   and the signature. Verify ECDSA only against a 32-byte digest fixed independently of, and
-   before, whoever supplies the signature — a digest the verifier computes itself, such as a
-   Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest. Even then, 32 zero bytes
-   can be signed from the public key alone.
+   not passed to the guest, and whenever `committed` is provided (for any scheme), stdout must
+   equal those exact bytes or the run fails as a whole with `InvalidOutput` before any key is
+   derived, on the same charge and refund path as a wrong-length ECDSA output. An ECDSA signature
+   attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`,
+   a 32-byte digest the verifier computed in advance from the data it is validating (for example, a
+   Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves.
 
    The same principal can submit a ciphertext again and gets the same stdout and the same
    signatures. teeVM does not remember nonces. A different principal cannot open that ciphertext.
@@ -96,28 +92,21 @@ BIP-340 and Ed25519 sign the guest's raw `stdout` (`committed`) with no wrapper 
 tag. `fn-dsa-1024-v0-4-0` signs that same stdout under the context `teevm/v0/stdout`.
 The per-`(VK, scheme, signing_nonce)` key separates the elliptic-curve schemes. `signing_nonce` is
 a public label that anyone can use; a valid signature attests that the guest emitted those bytes,
-not who asked for the run. ECDSA secp256k1 also signs a 32-byte stdout as a raw
-prehash. That signature is forgeable from the public key if the verifier checks it against a
-digest supplied alongside the signature (such as `committed` from the run), because whoever
-supplies the signature can invent both the digest and the signature (`R = aG + bQ`,
-`r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`). `signing::verify` accepts that pair.
-The digest must be fixed independently of, and before, whoever supplies the signature — a digest
-the verifier computes itself, such as the 32-byte sighash from a Bitcoin transaction or an EVM
-Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero bytes, which can be signed
-from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). The guest writes that digest
-with no trailing newline.
+not who asked for the run. ECDSA secp256k1 signs a 32-byte stdout as a raw prehash. An ECDSA
+signature attests that teeVM ran the guest (identified by its VK) and that its output equals
+`committed`, a 32-byte digest the verifier computed in advance from the data it is validating
+(for example, a Bitcoin sighash). Verifiers must check the signature against a digest they
+computed themselves. The guest writes that digest with no trailing newline.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request, and it rejects an all-zero `committed` before signing. |
+| ECDSA secp256k1 | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request, and it rejects an all-zero `committed` before signing. |
 | BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
 | `fn-dsa-1024-v0-4-0` | Raw `committed` of any length, context `teevm/v0/stdout`, fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length, `teevm/v0/stdout`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. A valid signature attests that the guest emitted those bytes. |
 
-`teevm::signing::verify` on the ECDSA branch checks a 32-byte digest you pass in. Pass only a
-digest the verifier computes itself — fixed independently of, and before, whoever supplies the
-signature, such as the sighash from the transaction or a Keccak-256 / EIP-712 digest — not
-`committed` from the run. Those bytes stay bound, except 32 zero bytes. For BIP-340 and Ed25519,
+`teevm::signing::verify` on the ECDSA branch checks a 32-byte digest you pass in. Verifiers must
+check the signature against a digest they computed themselves. For BIP-340 and Ed25519,
 `verify` checks the signature against raw `committed`. For `fn-dsa-1024-v0-4-0`, `verify`
 uses the context `teevm/v0/stdout`.
 
@@ -177,9 +166,10 @@ Every call is charged to your identity in USD credits. Anonymous calls are refus
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) reads a secret on stdin and writes
 its 32-byte SHA-256 digest to stdout. A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature attests that
 the guest emitted that digest, which is knowledge of a preimage without revealing it. An ECDSA
-signature binds that digest only when the verifier fixes the digest independently of, and before,
-whoever supplies the signature, except when the digest is 32 zero bytes. It does not bind a digest
-supplied alongside the signature, because the forger invents both the digest and the signature.
+signature attests that teeVM ran the guest (identified by its VK) and that its output equals
+`committed`, a 32-byte digest the verifier computed in advance from the data it is validating
+(for example, a Bitcoin sighash). Verifiers must check the signature against a digest they
+computed themselves.
 
 > **Warning: never lock coins to `guests/sha256-preimage`'s keys.** It is a universal Bitcoin
 > signer for its own keys: any caller can feed `SHA-256(BIP-143 preimage)` to produce a BIP-143
@@ -260,10 +250,10 @@ environments. On an ordinary subnet, a node operator could read them. Mainnet cr
 teeVM and the ledger on the public confidential subnet
 `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. You also trust the canister
 code. A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature attests that this code produced this output.
-An ECDSA signature binds a 32-byte digest only when the verifier fixes those bytes independently
-of, and before, whoever supplies the signature (such as a Bitcoin sighash from the transaction or
-a Keccak-256 / EIP-712 digest), except 32 zero bytes; if the digest comes with the signature, it
-is forgeable from the public key.
+An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output
+equals `committed`, a 32-byte digest the verifier computed in advance from the data it is
+validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest
+they computed themselves.
 None of these is a mathematical proof of execution.
 
 Every key also depends on S, a 32-byte hedge secret that the operator generates offline and

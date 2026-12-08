@@ -519,24 +519,11 @@ pub fn deterministic_attestation_fingerprint() -> String {
 /// Verifies a signature produced by [`sign`]. Intended for clients and tests.
 ///
 /// For [`SignatureScheme::Ecdsa_Secp256k1`], this verifies against a raw 32-byte prehash with no
-/// extra SHA-256. The signature is forgeable from the public key if `message` is supplied
-/// alongside the signature (such as `committed` from the run), because whoever supplies the
-/// signature can invent both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`,
-/// `s = r / b mod n`, `z = a * s mod n`), and this function accepts that pair. Pass only a digest
-/// fixed independently of, and before, whoever supplies the signature — a digest the verifier
-/// computes itself, such as a Bitcoin BIP-143 sighash from the transaction or an EVM Keccak-256 /
-/// EIP-712 digest. Those bytes stay bound, except for 32 zero bytes, which can be signed from the
-/// public key alone (`r = x(Q) mod n`, `s = r`, then low-S); this function accepts that too.
+/// extra SHA-256. Verifiers must check against a digest they computed themselves.
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
-            // WARNING: raw-prehash ECDSA accepts a public-key forgery if `message` comes with the
-            // signature: whoever supplies the signature can invent both the digest and the
-            // signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`).
-            // The digest must be fixed independently of, and before, whoever supplies the
-            // signature (e.g. a computed sighash or Keccak-256 / EIP-712 digest); even then, 32
-            // zero bytes can be signed from the public key alone (`r = x(Q) mod n`, `s = r`,
-            // then low-S).
+            // Verifiers must check against a digest they computed themselves.
             if message.len() != ECDSA_MESSAGE_LEN {
                 return false;
             }

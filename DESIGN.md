@@ -6,14 +6,10 @@ Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed2551
 `fn-dsa-1024-v0-4-0` attest that module M, given some private input, printed output O,
 and anyone can check them against
 M's public key, including directly on Bitcoin for Taproot script-path spends. An ECDSA signature
-is forgeable from the public key if the verifier checks it against a digest supplied alongside the
-signature (such as `committed` from the run), because whoever supplies the signature can invent
-both the digest and the signature (`R = aG + bQ`, `r = x(R) mod n`, `s = r / b mod n`,
-`z = a * s mod n`). The bytes must be fixed independently of, and before, whoever supplies the
-signature — a digest the verifier computes itself, such as the 32-byte sighash from a Bitcoin
-transaction or a Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero bytes,
-which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S). That is
-how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature
+attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`,
+a 32-byte digest the verifier computed in advance from the data it is validating (for example, a
+Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves.
+That is how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature
 must be:
 
 - **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
@@ -259,12 +255,12 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    `committed` is optional except when `schemes` includes `Ecdsa_Secp256k1`, which requires it
    (`committed is required for ecdsa-secp256k1`), requires it to be exactly 32 bytes
    (`committed must be 32 bytes for ecdsa-secp256k1, got <n>`), and rejects 32 zero bytes
-   (`committed must not be 32 zero bytes for ecdsa-secp256k1`) because that prehash is forgeable
-   from the public key. For other schemes, if `committed` is present it may be up to the 1 MiB
-   stdout limit (`committed must be at most 1048576 bytes, got <n>`), including 32 zero bytes.
-   A missing ECDSA value, an invalid length, or an all-zero ECDSA digest is `InvalidArgument`
-   before the guest starts and is not charged. `committed` is not passed to the guest: not stdin, not argv, and not the
-   guest seed. Otherwise load the module. A missing module does not start the guest.
+   (`committed must not be 32 zero bytes for ecdsa-secp256k1`). For other schemes, if `committed`
+   is present it may be up to the 1 MiB stdout limit (`committed must be at most 1048576 bytes,
+   got <n>`), including 32 zero bytes. A missing ECDSA value, an invalid length, or an all-zero
+   ECDSA digest is `InvalidArgument` before the guest starts and is not charged. `committed` is
+   not passed to the guest: not stdin, not argv, and not the guest seed. Otherwise load the module.
+   A missing module does not start the guest.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
    for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
@@ -348,23 +344,18 @@ What each scheme does with raw `stdout`:
 
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
-| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. An all-zero `committed` is `InvalidArgument` before the guest starts | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
+| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. An all-zero `committed` is `InvalidArgument` before the guest starts | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
 | `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
 
 The module vetKD path is `v0/<VK hex>`, and the hedge label stays `teevm/v0/signing-seed`.
 `public_keys` and `run` mix `signing_nonce` and the scheme name locally under
-`teevm/v0/signing-nonce`, so a key is never fixed for the module and scheme alone. Because `Ecdsa_Secp256k1` signs raw
-32-byte prehashes with no extra hash, the signature is forgeable from the public key if the
-verifier checks it against a digest supplied alongside the signature (such as `committed` from the
-run): whoever supplies the signature can invent both the digest and the signature (`R = aG + bQ`,
-`r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`), and `signing::verify` accepts that pair.
-The bytes must be fixed independently of, and before, whoever supplies the signature — a digest
-the verifier computes itself, such as the 32-byte sighash from a Bitcoin transaction or an EVM
-Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero bytes, which can be signed
-from the public key alone (`r = x(Q) mod n`, `s = r`, then low-S); `signing::verify` accepts that
-too.
+`teevm/v0/signing-nonce`, so a key is never fixed for the module and scheme alone. An ECDSA
+signature attests that teeVM ran the guest (identified by its VK) and that its output equals
+`committed`, a 32-byte digest the verifier computed in advance from the data it is validating
+(for example, a Bitcoin sighash). Verifiers must check the signature against a digest they
+computed themselves.
 
 ### Guest rules
 
