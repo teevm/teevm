@@ -1,7 +1,7 @@
 //! Module-bound signing keys: one hedged vetKey seed per module, mixed locally with
 //! `signing_nonce` and `scheme` to derive each scheme key pair.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
@@ -314,42 +314,36 @@ pub fn certified_attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
 ///
 /// ```text
 /// vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count)
-///   || for each returned key in request order:
+///   || for each (scheme, key) in ascending UTF-8 byte order of `scheme_id`:
 ///        u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes
 /// ```
 ///
 /// `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`).
-/// `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. Returns `None` if
-/// `schemes.len() != keys.len()`, if `canister_id.len() > u8::MAX`, if `keys.len() > u8::MAX`, if
-/// any scheme id exceeds `u8::MAX` bytes, or if any key exceeds `u16::MAX` bytes.
+/// `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. Because [`SignatureScheme`] orders
+/// by `id()` in ascending UTF-8 byte order (`ecdsa-secp256k1` < `ed25519` < `fn-dsa-1024-v0-4-0`
+/// < `schnorr-secp256k1`), iterating `keys` directly emits entries in canonical order. Returns
+/// `None` if `canister_id.len() > u8::MAX`, if `keys.len() > u8::MAX`, if any scheme id exceeds
+/// `u8::MAX` bytes, or if any key exceeds `u16::MAX` bytes.
 pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
     vk: &Vk,
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
-    schemes: &[SignatureScheme],
-    keys: &[K],
+    keys: &BTreeMap<SignatureScheme, K>,
 ) -> Option<Vec<u8>> {
-    if schemes.len() != keys.len() {
-        return None;
-    }
     let canister_id_len = u8::try_from(canister_id.len()).ok()?;
     let key_count = u8::try_from(keys.len()).ok()?;
-    let entries_len = schemes
-        .iter()
-        .copied()
-        .zip(keys)
-        .try_fold(0usize, |acc, (scheme, key)| {
-            let scheme_len = u8::try_from(scheme.id().len()).ok()?;
-            let key_len = u16::try_from(key.as_ref().len()).ok()?;
-            acc.checked_add(1 + usize::from(scheme_len) + 2 + usize::from(key_len))
-        })?;
+    let entries_len = keys.iter().try_fold(0usize, |acc, (&scheme, key)| {
+        let scheme_len = u8::try_from(scheme.id().len()).ok()?;
+        let key_len = u16::try_from(key.as_ref().len()).ok()?;
+        acc.checked_add(1 + usize::from(scheme_len) + 2 + usize::from(key_len))
+    })?;
     let mut msg = Vec::with_capacity(32 + 32 + 1 + canister_id.len() + 1 + entries_len);
     msg.extend_from_slice(vk);
     msg.extend_from_slice(signing_nonce);
     msg.push(canister_id_len);
     msg.extend_from_slice(canister_id);
     msg.push(key_count);
-    for (scheme, key) in schemes.iter().copied().zip(keys) {
+    for (&scheme, key) in keys {
         let scheme_id = scheme.id().as_bytes();
         let scheme_len = u8::try_from(scheme_id.len()).ok()?;
         let key = key.as_ref();
@@ -383,34 +377,31 @@ pub fn verify_public_keys_attestation_message(attestation_key: &[u8], message: &
     verify_fn_dsa_with_domain(attestation_key, &FN_DSA_PUBLIC_KEYS_DOMAIN, message, attestation)
 }
 
-/// Verifies a `public_keys` attestation signature for `(vk, signing_nonce, canister_id, schemes,
-/// keys)` against the pinned canister `attestation_key` returned by `attestation_key()`.
+/// Verifies a `public_keys` attestation signature for `(vk, signing_nonce, canister_id, keys)`
+/// against the pinned canister `attestation_key` returned by `attestation_key()`.
 ///
-/// Verifiers must supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes`
-/// list rather than accepting them from an untrusted response. Returns `false` if `schemes` is
-/// empty, if `schemes.len() != keys.len()`, or if any key's length does not match
+/// Verifiers must supply their own expected `canister_id`, `vk`, and `signing_nonce` rather than
+/// accepting them from an untrusted response, and verify that `keys` contains the schemes they
+/// expect. Returns `false` if `keys` is empty or if any key's length does not match
 /// [`public_key_len`] for its `scheme_id`.
 pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     attestation_key: &[u8],
     vk: &Vk,
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
-    schemes: &[SignatureScheme],
-    keys: &[K],
+    keys: &BTreeMap<SignatureScheme, K>,
     attestation: &[u8],
 ) -> bool {
-    if schemes.is_empty() || schemes.len() != keys.len() {
+    if keys.is_empty() {
         return false;
     }
-    if schemes
+    if keys
         .iter()
-        .copied()
-        .zip(keys)
-        .any(|(scheme, key)| key.as_ref().len() != public_key_len(scheme))
+        .any(|(&scheme, key)| key.as_ref().len() != public_key_len(scheme))
     {
         return false;
     }
-    let Some(message) = public_keys_attestation_message(vk, signing_nonce, canister_id, schemes, keys) else {
+    let Some(message) = public_keys_attestation_message(vk, signing_nonce, canister_id, keys) else {
         return false;
     };
     verify_public_keys_attestation_message(attestation_key, &message, attestation)
@@ -490,9 +481,10 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 }
 
 /// SHA-256 of the Falcon-1024 `public_keys` attestation signature for a fixed seed, hedge, VK,
-/// signing nonce, canister principal, and all four schemes. Must match on native and `wasm32-wasip1`.
+/// signing nonce, canister principal, and all four schemes in ascending `scheme_id` UTF-8 byte
+/// order. Must match on native and `wasm32-wasip1`.
 pub const DETERMINISTIC_ATTESTATION_FINGERPRINT: &str =
-    "6290494be57b080d1488970a5755731a1bd5930c207c18726948a9281461b77a";
+    "f9ac913cd681d89bb89d3f6cfe0e7fecb2f176129a255689284ee8c434e7360b";
 
 /// Computes [`DETERMINISTIC_ATTESTATION_FINGERPRINT`]. The wasm32 job calls this so attestation
 /// signing determinism is verified across x86_64 and wasm32.
@@ -503,28 +495,21 @@ pub fn deterministic_attestation_fingerprint() -> String {
     const CANISTER_ID: [u8; 10] = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01];
     let att_seed = hedge_seed(&SEED, &HEDGE);
     let att_pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &att_seed);
-    let keys: Vec<Vec<u8>> = SignatureScheme::ALL
+    let keys: BTreeMap<SignatureScheme, Vec<u8>> = SignatureScheme::ALL
         .into_iter()
         .map(|scheme| {
             let mixed = mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE);
-            derive(scheme, &mixed).public_key
+            (scheme, derive(scheme, &mixed).public_key)
         })
         .collect();
-    let message = public_keys_attestation_message(
-        &VK,
-        &FINGERPRINT_SIGNING_NONCE,
-        &CANISTER_ID,
-        &SignatureScheme::ALL,
-        &keys,
-    )
-    .expect("four schemes fit");
+    let message = public_keys_attestation_message(&VK, &FINGERPRINT_SIGNING_NONCE, &CANISTER_ID, &keys)
+        .expect("four schemes fit");
     let signature = sign_public_keys_attestation(&att_pair.secret_key, &message).expect("attestation signs");
     assert!(verify_public_keys_attestation(
         &att_pair.public_key,
         &VK,
         &FINGERPRINT_SIGNING_NONCE,
         &CANISTER_ID,
-        &SignatureScheme::ALL,
         &keys,
         &signature,
     ));
@@ -1253,42 +1238,45 @@ mod tests {
         let vk = [0x12u8; 32];
         let nonce = [0x34u8; 32];
         let canister_id = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01];
-        let schemes = [SignatureScheme::Ed25519, SignatureScheme::Fn_Dsa_1024_V0_4_0];
-        let keys = [vec![0xaa; 32], vec![0xbb; 1793]];
+        let ecdsa_key = vec![0x99; 33];
+        let ed_key = vec![0xaa; 32];
+        let falcon_key = vec![0xbb; 1793];
+        let schnorr_key = vec![0xcc; 32];
+        let keys = BTreeMap::from([
+            (SignatureScheme::Schnorr_Secp256k1, schnorr_key.clone()),
+            (SignatureScheme::Fn_Dsa_1024_V0_4_0, falcon_key.clone()),
+            (SignatureScheme::Ed25519, ed_key.clone()),
+            (SignatureScheme::Ecdsa_Secp256k1, ecdsa_key.clone()),
+        ]);
 
-        let encoded = public_keys_attestation_message(&vk, &nonce, &canister_id, &schemes, &keys).unwrap();
+        let encoded = public_keys_attestation_message(&vk, &nonce, &canister_id, &keys).unwrap();
         let mut expected = Vec::new();
         expected.extend_from_slice(&vk);
         expected.extend_from_slice(&nonce);
         expected.push(10u8);
         expected.extend_from_slice(&canister_id);
-        expected.push(2u8);
-        expected.push(7u8);
-        expected.extend_from_slice(b"ed25519");
-        expected.extend_from_slice(&32u16.to_be_bytes());
-        expected.extend_from_slice(&keys[0]);
-        expected.push(18u8);
-        expected.extend_from_slice(b"fn-dsa-1024-v0-4-0");
-        expected.extend_from_slice(&1793u16.to_be_bytes());
-        expected.extend_from_slice(&keys[1]);
+        expected.push(4u8);
+        for (scheme_id, key) in [
+            (b"ecdsa-secp256k1".as_slice(), ecdsa_key.as_slice()),
+            (b"ed25519".as_slice(), ed_key.as_slice()),
+            (b"fn-dsa-1024-v0-4-0".as_slice(), falcon_key.as_slice()),
+            (b"schnorr-secp256k1".as_slice(), schnorr_key.as_slice()),
+        ] {
+            expected.push(u8::try_from(scheme_id.len()).unwrap());
+            expected.extend_from_slice(scheme_id);
+            expected.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
+            expected.extend_from_slice(key);
+        }
         assert_eq!(encoded, expected);
 
-        // Mismatched lengths or oversized fields are rejected cleanly.
-        assert_eq!(
-            public_keys_attestation_message(&vk, &nonce, &canister_id, &schemes, &keys[..1]),
-            None
-        );
-        assert_eq!(
-            public_keys_attestation_message(&vk, &nonce, &[0u8; 256], &schemes, &keys),
-            None
-        );
+        // Oversized fields are rejected cleanly.
+        assert_eq!(public_keys_attestation_message(&vk, &nonce, &[0u8; 256], &keys), None);
         assert_eq!(
             public_keys_attestation_message(
                 &vk,
                 &nonce,
                 &canister_id,
-                &[SignatureScheme::Ed25519],
-                &[vec![0u8; 65_536]],
+                &BTreeMap::from([(SignatureScheme::Ed25519, vec![0u8; 65_536])]),
             ),
             None
         );
@@ -1301,17 +1289,21 @@ mod tests {
         let vk = [0xab; 32];
         let nonce = [0xcd; 32];
         let canister_id = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01];
-        let schemes = [
+        let keys: BTreeMap<SignatureScheme, Vec<u8>> = [
             SignatureScheme::Ed25519,
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ecdsa_Secp256k1,
-        ];
-        let keys: Vec<Vec<u8>> = schemes
-            .iter()
-            .map(|&scheme| derive(scheme, &mix_signing_nonce(&SEED, scheme, &nonce)).public_key)
-            .collect();
+        ]
+        .into_iter()
+        .map(|scheme| {
+            (
+                scheme,
+                derive(scheme, &mix_signing_nonce(&SEED, scheme, &nonce)).public_key,
+            )
+        })
+        .collect();
 
-        let message = public_keys_attestation_message(&vk, &nonce, &canister_id, &schemes, &keys).unwrap();
+        let message = public_keys_attestation_message(&vk, &nonce, &canister_id, &keys).unwrap();
         let attestation = sign_public_keys_attestation(&att_pair.secret_key, &message).unwrap();
         assert_eq!(attestation.len(), 1280);
         assert_eq!(attestation[0], 0x3A);
@@ -1323,7 +1315,6 @@ mod tests {
             &vk,
             &nonce,
             &canister_id,
-            &schemes,
             &keys,
             &attestation
         ));
@@ -1337,7 +1328,6 @@ mod tests {
             &vk,
             &nonce,
             &canister_id,
-            &schemes,
             &keys,
             &attestation
         ));
@@ -1350,7 +1340,6 @@ mod tests {
             &vk,
             &nonce,
             &other_canister,
-            &schemes,
             &keys,
             &attestation
         ));
@@ -1359,7 +1348,6 @@ mod tests {
             &vk,
             &nonce,
             &canister_id[..9],
-            &schemes,
             &keys,
             &attestation
         ));
@@ -1375,29 +1363,28 @@ mod tests {
             );
         }
 
-        // Changing scheme order fails verification (both keeping keys paired and keeping key order).
-        let swapped_schemes = [
-            SignatureScheme::Schnorr_Secp256k1,
-            SignatureScheme::Ed25519,
-            SignatureScheme::Ecdsa_Secp256k1,
-        ];
-        let swapped_keys = [keys[1].clone(), keys[0].clone(), keys[2].clone()];
+        // Swapping keys between two 32-byte schemes or dropping a scheme fails verification.
+        let mut swapped_keys = keys.clone();
+        let ed = swapped_keys[&SignatureScheme::Ed25519].clone();
+        let schnorr = swapped_keys[&SignatureScheme::Schnorr_Secp256k1].clone();
+        swapped_keys.insert(SignatureScheme::Ed25519, schnorr);
+        swapped_keys.insert(SignatureScheme::Schnorr_Secp256k1, ed);
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
             &nonce,
             &canister_id,
-            &swapped_schemes,
             &swapped_keys,
             &attestation
         ));
+        let mut subset_keys = keys.clone();
+        subset_keys.remove(&SignatureScheme::Ecdsa_Secp256k1);
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
             &nonce,
             &canister_id,
-            &swapped_schemes,
-            &keys,
+            &subset_keys,
             &attestation
         ));
 
@@ -1409,21 +1396,20 @@ mod tests {
             &vk,
             &nonce,
             &canister_id,
-            &schemes,
             &keys,
             &bad_sig
         ));
 
         // L3: `verify_public_keys_attestation` rejects wrong key lengths for a scheme and an empty
-        // scheme list, even if a signature over those raw encoded bytes is cryptographically valid.
+        // map, even if a signature over those raw encoded bytes is cryptographically valid.
         for (scheme, bad_len) in [
             (SignatureScheme::Ecdsa_Secp256k1, 32usize),
             (SignatureScheme::Schnorr_Secp256k1, 33),
             (SignatureScheme::Ed25519, 31),
             (SignatureScheme::Fn_Dsa_1024_V0_4_0, 1792),
         ] {
-            let bad_keys = [vec![0x55; bad_len]];
-            let bad_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &[scheme], &bad_keys).unwrap();
+            let bad_keys = BTreeMap::from([(scheme, vec![0x55; bad_len])]);
+            let bad_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &bad_keys).unwrap();
             let valid_raw_sig = sign_public_keys_attestation(&att_pair.secret_key, &bad_msg).unwrap();
             assert!(verify_public_keys_attestation_message(
                 &att_pair.public_key,
@@ -1436,22 +1422,21 @@ mod tests {
                     &vk,
                     &nonce,
                     &canister_id,
-                    &[scheme],
                     &bad_keys,
                     &valid_raw_sig
                 ),
                 "{scheme:?} with {bad_len}-byte key must be rejected by verify_public_keys_attestation"
             );
         }
-        let empty_msg = public_keys_attestation_message::<Vec<u8>>(&vk, &nonce, &canister_id, &[], &[]).unwrap();
+        let empty_keys: BTreeMap<SignatureScheme, Vec<u8>> = BTreeMap::new();
+        let empty_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &empty_keys).unwrap();
         let empty_sig = sign_public_keys_attestation(&att_pair.secret_key, &empty_msg).unwrap();
-        assert!(!verify_public_keys_attestation::<Vec<u8>>(
+        assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
             &nonce,
             &canister_id,
-            &[],
-            &[],
+            &empty_keys,
             &empty_sig
         ));
 

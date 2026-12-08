@@ -16,16 +16,18 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    valid WASI command module, runs vetKD once for the module to derive and seal its hedged signing
    seed `SS'`, and stores both raw. Deploy returns only the raw module's BLAKE3 hash (its **VK**)
    and no public keys.
-   `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
+   `public_keys` takes that VK, a 32-byte `signing_nonce`, and a set of schemes
+   (`BTreeSet<SignatureScheme>`, Candid `vec SignatureScheme`), mixes
    `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
-   returns `{ keys, attestation }`: the public keys for that nonce in the order you name, together
-   with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation signature from the canister's
-   pinned attestation key (`attestation_key()`). The same module, scheme, and nonce always yield
-   the same key. A different nonce yields a different key.
+   returns `{ keys, attestation }`: a map from each requested scheme to its public key for that
+   nonce (`BTreeMap<SignatureScheme, ByteBuf>`, Candid `vec record { SignatureScheme; blob }`),
+   together with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation signature from the
+   canister's pinned attestation key (`attestation_key()`). The same module, scheme, and nonce
+   always yield the same key. A different nonce yields a different key.
    Any other nonce length is rejected before a key is derived, and that call is not charged. Name
-   at least one scheme. You can name several. An empty list is rejected before any key is derived,
-   and that call is not charged. Each scheme may appear only once. A repeat, or a scheme teeVM does
-   not define, is rejected the same way. The call fails if that module is not deployed.
+   at least one scheme. You can name several; wire order does not matter and repeated wire entries
+   deduplicate. An empty set or a scheme teeVM does not define is rejected before any key is
+   derived, and that call is not charged. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early. The key does not depend on who called
@@ -43,10 +45,12 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    | stdout | becomes the **committed output**, signed directly |
    | every clock | always 0; time never advances |
 
-   teeVM returns the raw stdout (`committed`) and one signature per scheme you named, directly over
-   `committed`, in the same order. Name at least one scheme. An empty list is rejected before the
-   program starts, and that call is not charged. Each scheme may appear only once. A repeat, or a
-   scheme teeVM does not define, is rejected the same way. `run` takes the same 32-byte
+   teeVM returns the raw stdout (`committed`) and a map (`signatures`) from each requested scheme to
+   its signature directly over `committed` (`BTreeMap<SignatureScheme, ByteBuf>`, Candid
+   `vec record { SignatureScheme; blob }`). `schemes` is a set (`BTreeSet<SignatureScheme>`); wire
+   order does not matter and repeated wire entries deduplicate. Name at least one scheme. An empty
+   set or a scheme teeVM does not define is rejected before the program starts, and that call is not
+   charged. `run` takes the same 32-byte
    `signing_nonce` as `public_keys` and signs with those keys. It is not the prepare nonce, and it
    does not change the guest's random bytes. `signing_nonce` is a public label that anyone can use;
    not binding it to the caller is intentional, because a signature under a nonce-derived key
@@ -132,16 +136,18 @@ that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`, distinct fr
 
 ```text
 vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
-  || for each returned key in request order: u8(len(scheme_id)) || scheme_id || u16be(key_len) || key_bytes
+  || for each (scheme, key) in ascending UTF-8 byte order of scheme_id:
+       u8(len(scheme_id)) || scheme_id || u16be(key_len) || key_bytes
 ```
 
 where `vk` is `BLAKE3(decompressed wasm)`, `canister_id` is `Principal::as_slice()`, and
-`scheme_id` is the UTF-8 official scheme string (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`,
-or `fn-dsa-1024-v0-4-0`). The statement is deterministic (no timestamp or epoch). Verifiers supply
-their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes` list, verify each key's
-length matches its scheme, and re-check `module_hash` (and the controller set) on each
-release — because the attestation key identifies canister + `S`, not code, and survives upgrades.
-Rust clients call `teevm::signing::verify_public_keys_attestation`. See
+`scheme_id` is the UTF-8 official scheme string (`ecdsa-secp256k1`, `ed25519`,
+`fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`, which is also the canonical map order). The statement
+is deterministic (no timestamp or epoch) and independent of Candid request wire order. Verifiers
+supply their own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
+schemes they expect and that each key's length matches its scheme, and re-check `module_hash` (and
+the controller set) on each release — because the attestation key identifies canister + `S`, not
+code, and survives upgrades. Rust clients call `teevm::signing::verify_public_keys_attestation`. See
 [IMPLEMENTATION.md](IMPLEMENTATION.md) for the full encoding, verification steps, and threat model.
 
 ## Writing a guest

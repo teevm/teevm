@@ -231,10 +231,11 @@ keys.
 This build is deployed by a fresh install (or reinstall), followed by `provision`, then deploying
 modules. Upgrading an older pre-nonce, pre-hedge, or pre-attestation canister in place is
 unsupported (`post_upgrade` enforces `Config.stable_format_version == STABLE_FORMAT_VERSION`).
-Note the breaking Candid interface change: `public_keys` now returns `variant { Ok :
-PublicKeyResponse; Err : Error }` (holding `keys` and `attestation`) instead of `variant { Ok : vec
-blob; Err : Error }`. Subsequent upgrades of a canister running this build keep S, the attestation
-key, and every deployed module with its sealed signing seed.
+Note the breaking Candid interface change: `public_keys` returns `variant { Ok : PublicKeyResponse;
+Err : Error }` (with `keys : vec record { SignatureScheme; blob }` and `attestation : blob`) and
+`run` returns `RunResponse` with `signatures : vec record { SignatureScheme; blob }`. Subsequent
+upgrades of a canister running this build keep S, the attestation key, and every deployed module
+with its sealed signing seed.
 
 ### Operator steps
 
@@ -334,7 +335,7 @@ signature — a digest the verifier computes itself, such as a Bitcoin BIP-143 s
 transaction or an EVM Keccak-256 / EIP-712 digest. Those bytes stay bound, except for 32 zero
 bytes, which can be signed from the public key alone (`r = x(Q) mod n` and `s = r`, then low-S)
 without the private key and without running the guest.
-A mixed scheme list containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
+A mixed scheme set containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
 Non-ECDSA schemes may omit `committed` and then sign raw stdout; whenever `committed` is provided
 for any scheme, `Committed::from_ran` rejects a stdout that does not equal `committed` with
 `InvalidOutput` before unsealing `SS'`. BIP-340
@@ -392,11 +393,12 @@ wasmtime.
 
 ### `public_keys` attestation
 
-`public_keys(vk, signing_nonce, schemes)` returns a `PublicKeyResponse` record holding `keys` (the
-nonce-scoped public keys in request order) and `attestation`, a 1280-byte Falcon-1024
-(`fn-dsa 0.4.0`, degree 1024, `HASH_ID_RAW`) signature from the canister-wide attestation key
-returned by `attestation_key()`. This lets a verifier pin one canister public key and check
-offline that teeVM derived those nonce-scoped keys for `(vk, signing_nonce, schemes)`.
+`public_keys(vk, signing_nonce, schemes)` returns a `PublicKeyResponse` record holding `keys` (a
+`BTreeMap<SignatureScheme, ByteBuf>` from each requested scheme to its nonce-scoped public key,
+encoded in Candid as `vec record { SignatureScheme; blob }`) and `attestation`, a 1280-byte
+Falcon-1024 (`fn-dsa 0.4.0`, degree 1024, `HASH_ID_RAW`) signature from the canister-wide
+attestation key returned by `attestation_key()`. This lets a verifier pin one canister public key
+and check offline that teeVM derived those nonce-scoped keys for `(vk, signing_nonce, canister_id)`.
 
 **Domain separation.** Attestations use the 20-byte FN-DSA domain context `teevm/v0/public-keys`
 (`FN_DSA_PUBLIC_KEYS_CONTEXT`), distinct from the 15-byte stdout context `teevm/v0/stdout`
@@ -420,7 +422,7 @@ vk (32 bytes)
 || u8(len(canister_id))
 || canister_id (Principal::as_slice(), up to 29 bytes)
 || u8(key_count)
-|| for each returned key in request order:
+|| for each (scheme, key) in ascending UTF-8 byte order of scheme_id:
      u8(len(scheme_id)) || scheme_id (UTF-8 bytes) || u16be(key_len) || key_bytes
 ```
 
@@ -431,18 +433,25 @@ vk (32 bytes)
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
 - `key_count` is `keys.len()` as a single byte (`1..=4`).
 - `scheme_id` is the UTF-8 bytes of the scheme's official string (`SignatureScheme::id`:
-  `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `fn-dsa-1024-v0-4-0`), prefixed by its
+  `ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`), prefixed by its
   1-byte length `u8(len(scheme_id))`.
 - `key_len` is `key_bytes.len()` as a 2-byte big-endian unsigned integer, matching
-  `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`).
-- `key_bytes` are the exact bytes of each public key in request order.
+  `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`, `ed25519`: `32`,
+  `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`).
+- `key_bytes` are the exact bytes of each public key.
+- **Canonical map ordering:** map entries are encoded in ascending UTF-8 (ASCII) lexicographic byte
+  order of `scheme_id`: `ecdsa-secp256k1` < `ed25519` < `fn-dsa-1024-v0-4-0` < `schnorr-secp256k1`.
+  `SignatureScheme`'s `Ord` uses the same `scheme.id()` ordering, so `BTreeSet<SignatureScheme>`,
+  `BTreeMap<SignatureScheme, ByteBuf>`, Candid map serialization, and the attestation wire encoding
+  all share one language-independent order that does not depend on Rust variant declaration order.
 
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
-single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, scheme order,
-`key_len`, or any `key_bytes` changes `message` and invalidates the signature. The attested
-statement is deterministic (it carries no timestamp, key id, or epoch): identical `(vk,
-signing_nonce, canister_id, schemes)` under the same `S` always yield the same keys and the same
-attestation.
+single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, `key_len`, or
+any `key_bytes` (including swapping keys between two schemes or dropping a scheme) changes
+`message` and invalidates the signature. The attested statement is deterministic (it carries no
+timestamp, key id, or epoch): identical `(vk, signing_nonce, canister_id, schemes)` under the same
+`S` always yield the same keys map and the same attestation regardless of Candid request wire order
+or repeated wire entries.
 
 **How to verify offline.**
 
@@ -461,19 +470,21 @@ attestation.
      certified IC state (`/canister/<canister_id>/module_hash` and `/canister/<canister_id>/controllers`).
    Re-check `module_hash` and the controller set on every release, and re-fetch and re-verify the
    pinned verifying key after any `S` rotation.
-2. Supply your own expected `(vk, signing_nonce, canister_id, schemes)` (never accept `schemes` or
-   `vk` solely from an untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
-   - check `!schemes.is_empty()` and `keys.len() == schemes.len()`,
-   - check each key's length against `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`),
-   - build `message` using the exact byte layout above, and
+2. Supply your own expected `(vk, signing_nonce, canister_id)` (never accept `vk` solely from an
+   untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
+   - check `!keys.is_empty()` and verify `keys` contains every scheme you expect,
+   - check each key's length against `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`,
+     `ed25519`: `32`, `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`),
+   - sort entries by ascending UTF-8 byte order of `scheme_id` and build `message` using the exact
+     byte layout above, and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
      `DomainContext(b"teevm/v0/public-keys")` against the pinned key.
    Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, which
-   enforces the non-empty list and per-scheme key-length checks before verifying the signature.
+   enforces the non-empty map and per-scheme key-length checks before verifying the signature.
 3. Verify guest stdout signatures from `run` against the attested nonce-scoped keys in `keys`.
 
 **Trust assumption.** A valid attestation proves that the canister holding the attestation key
-returned those nonce-scoped keys for `(vk, signing_nonce, canister_id, schemes)`. It is not a
+returned those nonce-scoped keys for `(vk, signing_nonce, canister_id)`. It is not a
 cryptographic proof of execution and is only as good as:
 
 - the canister code running on teeVM,
@@ -519,9 +530,8 @@ The linker defines all 46 functions, so any accepted module also links.
   context is dropped. The copy written into Wasmi linear memory is not wiped, and Wasmi does not
   zero that memory when the store is dropped.
 - **stdout:** collected as the committed output, up to 1 MiB, which leaves room under the 2 MiB
-  response limit for the signatures returned with it. Larger output fails with `OutputTooLarge`.
-  A list of schemes whose signatures cannot sit beside that full stdout is `InvalidArgument`
-  and does not start the guest.
+  response limit for the signature map returned with it (a compile-time assertion checks that all
+  defined schemes fit beside a full 1 MiB stdout). Larger output fails with `OutputTooLarge`.
 - **stderr:** accepted and discarded.
 - **Clocks:** all four preview 1 clocks (realtime, monotonic, process CPU time, and thread CPU
   time) read 0 and never advance, and `clock_res_get` reports 1 ns. The guest never sees
@@ -632,8 +642,8 @@ fee after (skipping the second call when the decompressed length is 0).
 and signing the Falcon-1024 attestation, then credits back the unused part down to a floor of
 `PRICES.public_key` ($0.01). Because the Falcon-1024 attestation signature takes ~128M instructions
 on release wasm32, every call bills its instruction term above the $0.01 floor (~$0.033 for EC/Ed25519
-schemes, ~$0.14 when `Fn_Dsa_1024_V0_4_0` keygen is included). An empty list, a repeated scheme,
-and an unknown scheme are refused before it.
+schemes, ~$0.14 when `Fn_Dsa_1024_V0_4_0` keygen is included). An empty scheme set and an unknown
+scheme are refused before it.
 teeVM does not read the balance before that call. The ledger takes that amount
 only when the balance after it is zero or above. A result below zero is `InvalidArgument` (`the
 balance would be below zero`) and the balance is unchanged. A pointless claim may also debit a
@@ -671,8 +681,8 @@ teeVM checks what costs it little first:
 | --- | --- | --- |
 | `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, deriving and sealing `SS'` once via vetKD if absent, and storing the raw module. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same module (raw or gzipped, which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
-| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme list, a repeated scheme, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` in request order and signing the Falcon-1024 attestation locally from the stored sealed attestation key (no vetKD), reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
-| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme list, a repeated scheme, an unknown scheme, a signature list that does not fit in the response, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and credited down once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A failure before the refund keeps the reservation |
+| `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` into a `BTreeMap` keyed by scheme and signing the Falcon-1024 attestation locally from the stored sealed attestation key (no vetKD), reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and credited down once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A failure before the refund keeps the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. Every
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
@@ -1017,10 +1027,11 @@ module when first deployed. `attestation_key` (a query), `public_keys`, and `run
   run, prices that stay the compiled constants across an upgrade, with no method that changes them,
   calls that do nothing when the ledger cannot charge, an older ledger that keeps the whole
   reservation because it cannot credit it back, and a run whose debit fails returning no
-  result. The other tests cover deploy returning only the VK, `public_keys` for a nonce in the
-  requested order, for a missing module, a bad nonce length rejected before any key is derived and
-  not charged, an empty list rejected before any key is derived and not charged, a repeated scheme
-  rejected before any key is derived and not charged, an
+  result. The other tests cover deploy returning only the VK, `public_keys` returning a scheme-keyed
+  map for a nonce, for a missing module, a bad nonce length rejected before any key is derived and
+  not charged, an empty scheme set rejected before any key is derived and not charged, wire order
+  and repeated wire schemes collapsing to one set (returning identical `BTreeMap` responses and
+  attestations in ascending `scheme_id` byte order), an
   unknown scheme rejected the same way `run` rejects one, `prepare` before deploy, runs with all
   four schemes over raw stdout where each signature verifies with `public_keys` for that nonce and
   not for another, `committed` precommit enforcement (missing or non-32-byte ECDSA `committed`
@@ -1028,8 +1039,8 @@ module when first deployed. `attestation_key` (a query), `public_keys`, and `run
   with `InvalidOutput` for every scheme, charged and refunded, a matching `committed` succeeds, and
   `committed` is not stdin, argv, or the guest seed, while BIP-340, Ed25519, and fn-dsa still run
   with `committed` omitted), one run that signs
-  several schemes, an empty list rejected before the guest starts and
-  not charged, a repeated scheme rejected before the guest starts and not charged, an unknown
+  several schemes, an empty scheme set rejected before the guest starts and
+  not charged, an unknown
   scheme rejected before the guest starts, decryption failures,
   BIP-143 and BIP-341/342 sighash vectors through a WASI guest cross-checked against `rust-bitcoin`,
   end-to-end Bitcoin P2WPKH, P2WSH, and Taproot script-path spends verified with
@@ -1052,9 +1063,10 @@ module when first deployed. `attestation_key` (a query), `public_keys`, and `run
   with no extra vetKD call, shared ingress+timer vetKD failure backoff on `ready_keys`, re-certified
   across upgrades, reproduced on same-S reinstall, and changed when S rotates on reinstall),
   `public_keys`
-  attestation verification against the exact wire encoding (rejecting any single-byte change to
-  `vk`, `signing_nonce`, `canister_id`, scheme order, `scheme_id`, returned key, key length, or
-  signature), cross-domain isolation proving a stdout signature never verifies as a `public_keys`
+  attestation verification against the exact wire encoding (ordering map entries by ascending UTF-8
+  byte order of `scheme_id`, returning identical attestations for any Candid wire order of the same
+  scheme set, and rejecting any single-byte change to `vk`, `signing_nonce`, `canister_id`,
+  `scheme_id`, returned key, swapped keys, missing schemes, key length, or signature), cross-domain isolation proving a stdout signature never verifies as a `public_keys`
   attestation or vice versa, incompatible `stable_format_version` rejection in `post_upgrade`, and
   gzipped deploys proving `vk` remains `BLAKE3(decompressed wasm)` in both `deploy` and the signed
   `public_keys` attestation.

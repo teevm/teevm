@@ -3,7 +3,13 @@
 //! They need the canister, ledger, and guest builds; `scripts/test.sh` builds them and runs
 //! everything.
 
-use std::{io::Write, ops::Neg, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    ops::Neg,
+    path::PathBuf,
+    time::Duration,
+};
 
 use bitcoin::{
     Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
@@ -19,7 +25,7 @@ use bitcoin::{
     transaction::Version,
 };
 use bitcoinconsensus::Utxo;
-use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args, encode_one};
+use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use flate2::{Compression, write::GzEncoder};
 use fn_dsa::{DOMAIN_NONE, DomainContext, HASH_ID_RAW, VerifyingKey as _, VerifyingKey1024};
 use hpke::{
@@ -487,14 +493,14 @@ impl TeeVm {
             vk: bytes(vk),
             nonce: bytes(&nonce),
             encrypted_input: bytes(&[0; 64]),
-            schemes: SignatureScheme::ALL.to_vec(),
+            schemes: BTreeSet::from(SignatureScheme::ALL),
             signing_nonce: bytes(&SIGNING_NONCE),
             committed: Some(bytes(&[0x44; 32])),
         };
         let public_keys = PublicKeyRequest {
             vk: bytes(vk),
             signing_nonce: bytes(&SIGNING_NONCE),
-            schemes: SignatureScheme::ALL.to_vec(),
+            schemes: BTreeSet::from(SignatureScheme::ALL),
         };
         let balance = self.credits(self.user);
         let [deploy, prepare, run, public_keys] = self.in_one_round(
@@ -579,7 +585,7 @@ impl TeeVm {
         let request = PublicKeyRequest {
             vk: bytes(vk),
             signing_nonce: bytes(signing_nonce),
-            schemes: schemes.to_vec(),
+            schemes: schemes.iter().copied().collect(),
         };
         update_candid_as::<_, (PublicKeyResult,)>(&self.pic, self.id, sender, "public_keys", (request,))
             .unwrap()
@@ -591,9 +597,12 @@ impl TeeVm {
     }
 
     fn public_key_as(&self, sender: Principal, vk: &[u8], scheme: SignatureScheme) -> Result<ByteBuf, Error> {
-        self.public_keys_as(sender, vk, &[scheme]).map(|response| {
-            let [key] = <[ByteBuf; 1]>::try_from(response.keys).expect("one scheme returns one public key");
-            key
+        self.public_keys_as(sender, vk, &[scheme]).map(|mut response| {
+            assert_eq!(response.keys.len(), 1, "one scheme returns one public key");
+            response
+                .keys
+                .remove(&scheme)
+                .expect("one scheme returns its own public key")
         })
     }
 
@@ -745,7 +754,7 @@ impl TeeVm {
             vk: bytes(vk),
             nonce: bytes(nonce),
             encrypted_input: bytes(&seal(&encryption_key, vk, nonce, &sender, private_input)),
-            schemes: schemes.to_vec(),
+            schemes: schemes.iter().copied().collect(),
             signing_nonce: bytes(signing_nonce),
             committed: committed.map(bytes),
         }
@@ -812,12 +821,16 @@ fn scheme_key(teevm: &TeeVm, vk: &[u8], scheme: SignatureScheme) -> ByteBuf {
 
 fn assert_signed(scheme: SignatureScheme, public_key: impl AsRef<[u8]>, response: &RunResponse) {
     let public_key = public_key.as_ref();
-    let [signature] = response.signatures.as_slice() else {
-        panic!(
-            "{scheme:?} should return one signature, got {}",
-            response.signatures.len()
-        );
-    };
+    assert_eq!(
+        response.signatures.len(),
+        1,
+        "{scheme:?} should return one signature, got {}",
+        response.signatures.len()
+    );
+    let signature = response
+        .signatures
+        .get(&scheme)
+        .unwrap_or_else(|| panic!("{scheme:?} missing from signatures map"));
     assert!(!signature.is_empty(), "{scheme:?} signature is empty");
     assert!(
         signing::verify(scheme, public_key, &response.committed, signature),
@@ -937,7 +950,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &vk,
         &nonce_a,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_a.keys,
         &resp_a.attestation,
     ));
@@ -949,15 +961,14 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &vk,
         &nonce_b,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_b.keys,
         &resp_b.attestation,
     ));
     let keys_a = &resp_a.keys;
     let keys_b = &resp_b.keys;
     assert_ne!(keys_a, keys_b);
-    for (left, right) in keys_a.iter().zip(keys_b) {
-        assert_ne!(left, right);
+    for check_scheme in SignatureScheme::ALL {
+        assert_ne!(keys_a[&check_scheme], keys_b[&check_scheme], "{check_scheme:?}");
     }
 
     let signed = teevm
@@ -965,15 +976,15 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         .unwrap();
     assert!(signing::verify(
         scheme,
-        &keys_a[2],
+        &keys_a[&scheme],
         &signed.committed,
-        &signed.signatures[0]
+        &signed.signatures[&scheme]
     ));
     assert!(!signing::verify(
         scheme,
-        &keys_b[2],
+        &keys_b[&scheme],
         &signed.committed,
-        &signed.signatures[0]
+        &signed.signatures[&scheme]
     ));
 
     for check_scheme in SignatureScheme::ALL {
@@ -1012,15 +1023,15 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     assert_eq!(matched.committed.as_slice(), digest.as_slice());
     assert!(signing::verify(
         SignatureScheme::Ecdsa_Secp256k1,
-        &keys_a[0],
+        &keys_a[&SignatureScheme::Ecdsa_Secp256k1],
         &matched.committed,
-        &matched.signatures[0]
+        &matched.signatures[&SignatureScheme::Ecdsa_Secp256k1]
     ));
     assert!(!signing::verify(
         SignatureScheme::Ecdsa_Secp256k1,
-        &keys_b[0],
+        &keys_b[&SignatureScheme::Ecdsa_Secp256k1],
         &matched.committed,
-        &matched.signatures[0]
+        &matched.signatures[&SignatureScheme::Ecdsa_Secp256k1]
     ));
 
     // `committed` is not stdin, argv, or the guest seed. The prepare nonce is unchanged.
@@ -1142,7 +1153,6 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         &vk,
         &nonce_a,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_a.keys,
         &resp_a.attestation,
     ));
@@ -1151,7 +1161,6 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         &vk,
         &nonce_b,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_b.keys,
         &resp_b.attestation,
     ));
@@ -1172,12 +1181,17 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         run_cycles < ONE_VETKD_CALL_CYCLES / 10,
         "run for all schemes must not call vetKD (spent {run_cycles} cycles)"
     );
-    for ((scheme, key), sig) in SignatureScheme::ALL
-        .into_iter()
-        .zip(&resp_a.keys)
-        .zip(&response.signatures)
-    {
-        assert!(signing::verify(scheme, key, &response.committed, sig), "{scheme:?}");
+    assert_eq!(response.signatures.len(), SignatureScheme::ALL.len());
+    for scheme in SignatureScheme::ALL {
+        assert!(
+            signing::verify(
+                scheme,
+                &resp_a.keys[&scheme],
+                &response.committed,
+                &response.signatures[&scheme]
+            ),
+            "{scheme:?}"
+        );
     }
 }
 
@@ -1212,7 +1226,7 @@ fn prepare_before_deploy_returns_the_error_and_the_key() {
             vk: bytes(&vk),
             nonce: bytes(&nonce),
             encrypted_input: bytes(&sealed_early),
-            schemes: vec![SignatureScheme::Ed25519],
+            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
             signing_nonce: bytes(&SIGNING_NONCE),
             committed: None,
         })
@@ -1285,6 +1299,26 @@ struct UnknownPublicKeyRequest {
     schemes: Vec<UnknownScheme>,
 }
 
+/// Raw Candid wire representation of `RunRequest`, allowing callers to supply arbitrary wire order
+/// or duplicate schemes to exercise `BTreeSet` deserialization across the canister boundary.
+#[derive(CandidType)]
+struct WireRunRequest {
+    vk: ByteBuf,
+    nonce: ByteBuf,
+    encrypted_input: ByteBuf,
+    schemes: Vec<SignatureScheme>,
+    signing_nonce: ByteBuf,
+    committed: Option<ByteBuf>,
+}
+
+/// Raw Candid wire representation of `PublicKeyRequest`.
+#[derive(CandidType)]
+struct WirePublicKeyRequest {
+    vk: ByteBuf,
+    signing_nonce: ByteBuf,
+    schemes: Vec<SignatureScheme>,
+}
+
 #[test]
 fn run_signs_each_requested_scheme_over_the_same_stdout() {
     let teevm = TeeVm::install();
@@ -1303,11 +1337,11 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
         .unwrap();
     assert_eq!(response.committed.as_slice(), digest.as_slice());
     assert_eq!(response.signatures.len(), schemes.len());
-    for (scheme, signature) in schemes.iter().zip(&response.signatures) {
+    for (&scheme, signature) in &response.signatures {
         assert!(
             signing::verify(
-                *scheme,
-                scheme_key(&teevm, &vk, *scheme).as_slice(),
+                scheme,
+                scheme_key(&teevm, &vk, scheme).as_slice(),
                 &response.committed,
                 signature
             ),
@@ -1324,39 +1358,24 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     assert_eq!(
         teevm.credits(teevm.user),
         Some(balance),
-        "an empty list does not start the guest and is not charged"
+        "an empty set does not start the guest and is not charged"
     );
     assert_eq!(
         teevm.run(RunRequest {
             vk: bytes(&[0xab; 32]),
             nonce: bytes(&[55; 32]),
             encrypted_input: ByteBuf::from(vec![]),
-            schemes: vec![],
+            schemes: BTreeSet::new(),
             signing_nonce: bytes(&SIGNING_NONCE),
             committed: None,
         }),
         Err(Error::InvalidArgument("schemes must name at least one".to_string())),
-        "an empty list is rejected before the module is loaded"
+        "an empty set is rejected before the module is loaded"
     );
     assert_eq!(
         teevm.credits(teevm.user),
         Some(balance),
-        "rejecting an empty list for a missing module is not charged"
-    );
-
-    let repeated = vec![SignatureScheme::Fn_Dsa_1024_V0_4_0; 4_000];
-    let request = teevm.sealed_request_with(&vk, &[53; 32], SECRET, &repeated);
-    let balance = teevm.credits(teevm.user).unwrap();
-    assert_eq!(
-        teevm.run(request),
-        Err(Error::InvalidArgument(
-            "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
-        ))
-    );
-    assert_eq!(
-        teevm.credits(teevm.user),
-        Some(balance),
-        "a repeated scheme does not start the guest"
+        "rejecting an empty set for a missing module is not charged"
     );
 
     let balance = teevm.credits(teevm.user).unwrap();
@@ -1383,7 +1402,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
 }
 
 #[test]
-fn public_keys_follow_the_requested_schemes() {
+fn public_keys_return_scheme_map_and_attestation() {
     let teevm = TeeVm::install();
     let deployed = teevm.deploy(&sha256_guest()).unwrap();
     let vk = vk_of(&deployed);
@@ -1408,17 +1427,12 @@ fn public_keys_follow_the_requested_schemes() {
         &vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &schemes,
         &keys,
         &attestation,
     ));
     assert_eq!(keys.len(), schemes.len());
-    for (scheme, key) in schemes.iter().zip(&keys) {
-        assert_eq!(
-            key.as_slice(),
-            scheme_key(&teevm, &vk, *scheme).as_slice(),
-            "{scheme:?}"
-        );
+    for (&scheme, key) in &keys {
+        assert_eq!(key.as_slice(), scheme_key(&teevm, &vk, scheme).as_slice(), "{scheme:?}");
     }
 
     let balance = teevm.credits(teevm.user).unwrap();
@@ -1429,33 +1443,12 @@ fn public_keys_follow_the_requested_schemes() {
     assert_eq!(
         teevm.credits(teevm.user),
         Some(balance),
-        "an empty list does not read a key and is not charged"
-    );
-
-    let balance = teevm.credits(teevm.user).unwrap();
-    assert_eq!(
-        teevm.public_keys(&vk, &[SignatureScheme::Ed25519; 4_000]),
-        Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
-    );
-    assert_eq!(
-        teevm.credits(teevm.user),
-        Some(balance),
-        "a repeated scheme does not read a key and is not charged"
-    );
-    assert_eq!(
-        teevm.public_keys(
-            &[0xab; 32],
-            &[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0],
-        ),
-        Err(Error::InvalidArgument(
-            "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
-        )),
-        "a repeated scheme is rejected before the module is loaded"
+        "an empty set does not read a key and is not charged"
     );
     assert_eq!(
         teevm.public_keys(&[0xab; 32], &[]),
         Err(Error::InvalidArgument("schemes must name at least one".to_string())),
-        "an empty list is rejected before the module is loaded"
+        "an empty set is rejected before the module is loaded"
     );
 
     let balance = teevm.credits(teevm.user).unwrap();
@@ -1478,29 +1471,144 @@ fn public_keys_follow_the_requested_schemes() {
     );
 }
 
+#[derive(CandidType, Deserialize)]
+struct WirePublicKeyResponse {
+    keys: Vec<(SignatureScheme, ByteBuf)>,
+    attestation: ByteBuf,
+}
+
+#[derive(CandidType, Deserialize)]
+struct WireRunResponse {
+    committed: ByteBuf,
+    signatures: Vec<(SignatureScheme, ByteBuf)>,
+}
+
 #[test]
-fn a_repeated_scheme_is_rejected_uncharged() {
+fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &sha256_guest());
-    let request = teevm.sealed_request_with(
-        &vk,
-        &[56; 32],
-        SECRET,
-        &[
+    let digest = Sha256::digest(SECRET);
+
+    let canonical_pk = teevm
+        .public_keys(&vk, &[SignatureScheme::Ed25519, SignatureScheme::Fn_Dsa_1024_V0_4_0])
+        .unwrap();
+    let reversed_and_dup_pk = WirePublicKeyRequest {
+        vk: bytes(&vk),
+        signing_nonce: bytes(&SIGNING_NONCE),
+        schemes: vec![
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
             SignatureScheme::Ed25519,
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             SignatureScheme::Ed25519,
         ],
-    );
-    let balance = teevm.credits(teevm.user).unwrap();
+    };
+    let pk_reply = teevm
+        .pic
+        .update_call(
+            teevm.id,
+            teevm.user,
+            "public_keys",
+            encode_one(reversed_and_dup_pk).unwrap(),
+        )
+        .unwrap();
+    let pk_result = decode_one::<PublicKeyResult>(&pk_reply).unwrap().unwrap();
     assert_eq!(
-        teevm.run(request),
-        Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
+        pk_result, canonical_pk,
+        "wire order and duplicates produce the exact same keys map and attestation"
     );
+
+    // 4,000 repeated entries on the wire collapse to one entry and derive once.
+    let single_ed_pk = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let many_dup_pk = teevm
+        .pic
+        .update_call(
+            teevm.id,
+            teevm.user,
+            "public_keys",
+            encode_one(WirePublicKeyRequest {
+                vk: bytes(&vk),
+                signing_nonce: bytes(&SIGNING_NONCE),
+                schemes: vec![SignatureScheme::Ed25519; 4_000],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(decode_one::<PublicKeyResult>(&many_dup_pk).unwrap(), Ok(single_ed_pk));
+
+    // All four schemes serialize on the Candid wire in ascending `scheme_id` UTF-8 byte order.
+    let all_pk_reply = teevm
+        .pic
+        .update_call(
+            teevm.id,
+            teevm.user,
+            "public_keys",
+            encode_one(WirePublicKeyRequest {
+                vk: bytes(&vk),
+                signing_nonce: bytes(&SIGNING_NONCE),
+                schemes: vec![
+                    SignatureScheme::Schnorr_Secp256k1,
+                    SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                    SignatureScheme::Ed25519,
+                    SignatureScheme::Ecdsa_Secp256k1,
+                ],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let wire_pk = decode_one::<Result<WirePublicKeyResponse, Error>>(&all_pk_reply)
+        .unwrap()
+        .unwrap();
+    let wire_pk_order: Vec<SignatureScheme> = wire_pk.keys.iter().map(|(scheme, _)| *scheme).collect();
     assert_eq!(
-        teevm.credits(teevm.user),
-        Some(balance),
-        "a repeated scheme is not charged"
+        wire_pk_order,
+        [
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            SignatureScheme::Schnorr_Secp256k1,
+        ]
+    );
+
+    let canonical_run = teevm
+        .prove_with_precommit(&vk, &[56; 32], SECRET, &SignatureScheme::ALL, Some(digest.as_slice()))
+        .unwrap();
+    let encryption_key = teevm.prepare(&vk, &[57; 32]).unwrap().encryption_key;
+    let encrypted_input = bytes(&seal(&encryption_key, &vk, &[57; 32], &teevm.user, SECRET));
+    let reversed_and_dup_run = WireRunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&[57; 32]),
+        encrypted_input,
+        schemes: vec![
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Schnorr_Secp256k1,
+        ],
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: Some(bytes(digest.as_slice())),
+    };
+    let run_reply = teevm
+        .pic
+        .update_call(teevm.id, teevm.user, "run", encode_one(reversed_and_dup_run).unwrap())
+        .unwrap();
+    let run_result = decode_one::<RunResult>(&run_reply).unwrap().unwrap();
+    assert_eq!(
+        run_result, canonical_run,
+        "wire order and duplicates produce the exact same signatures map"
+    );
+    let wire_run = decode_one::<Result<WireRunResponse, Error>>(&run_reply)
+        .unwrap()
+        .unwrap();
+    let wire_run_order: Vec<SignatureScheme> = wire_run.signatures.iter().map(|(scheme, _)| *scheme).collect();
+    assert_eq!(
+        wire_run_order,
+        [
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            SignatureScheme::Schnorr_Secp256k1,
+        ]
     );
 }
 
@@ -1517,7 +1625,7 @@ fn run_rejects_bad_inputs() {
         vk: bytes(vk),
         nonce: bytes(nonce),
         encrypted_input: sealed.clone(),
-        schemes: vec![scheme],
+        schemes: BTreeSet::from([scheme]),
         signing_nonce: bytes(&SIGNING_NONCE),
         committed: None,
     };
@@ -2128,7 +2236,7 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
             &nonce,
             SECRET,
         )),
-        schemes: vec![SignatureScheme::Ed25519],
+        schemes: BTreeSet::from([SignatureScheme::Ed25519]),
         signing_nonce: bytes(&SIGNING_NONCE),
         committed: None,
     };
@@ -2262,7 +2370,7 @@ fn each_paid_method_charges_its_price() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(&seal(&encryption_key, &vk, &nonce, &alice, private_input)),
-        schemes: vec![scheme],
+        schemes: BTreeSet::from([scheme]),
         signing_nonce: bytes(&SIGNING_NONCE),
         committed: None,
     };
@@ -2542,10 +2650,6 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
     assert_eq!(teevm.run_as(alice, missing), Err(Error::ModuleNotFound));
     assert_eq!(teevm.public_key_as(alice, &[9; 32], scheme), Err(Error::ModuleNotFound));
     assert_eq!(
-        teevm.public_keys_as(alice, &cat, &[scheme, scheme]),
-        Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
-    );
-    assert_eq!(
         teevm.public_keys_as(alice, &cat, &[]),
         Err(Error::InvalidArgument("schemes must name at least one".to_string()))
     );
@@ -2553,7 +2657,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         teevm.run_as(
             alice,
             RunRequest {
-                schemes: vec![],
+                schemes: BTreeSet::new(),
                 ..request(&cat)
             }
         ),
@@ -2613,7 +2717,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         "{decrypt_fail_paid}"
     );
     let bad_ecdsa_len = RunRequest {
-        schemes: vec![SignatureScheme::Ecdsa_Secp256k1],
+        schemes: BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]),
         committed: Some(bytes(&[0x11; 32])),
         ..request(&cat)
     };
@@ -2829,7 +2933,7 @@ fn run_bills_key_derivation_and_signing_instructions() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(&encrypted_input),
-        schemes: vec![scheme],
+        schemes: BTreeSet::from([scheme]),
         signing_nonce: bytes(&SIGNING_NONCE),
         committed: committed.map(bytes),
     };
@@ -2996,7 +3100,7 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         vk: bytes(&vk),
         nonce: bytes(&nonce),
         encrypted_input: bytes(b"not a valid ciphertext"),
-        schemes: vec![SignatureScheme::Ed25519],
+        schemes: BTreeSet::from([SignatureScheme::Ed25519]),
         signing_nonce: bytes(&SIGNING_NONCE),
         committed: None,
     };
@@ -3092,7 +3196,7 @@ fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
             vk: bytes(&vk),
             nonce: bytes(&nonce),
             encrypted_input: bytes(&encrypted_input),
-            schemes: vec![SignatureScheme::Ed25519],
+            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
             signing_nonce: bytes(&SIGNING_NONCE),
             committed: None,
         };
@@ -3199,7 +3303,8 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         .prove_with_precommit(&vk, &[0xb1; 32], &valid32, &SignatureScheme::ALL, Some(&valid32))
         .unwrap();
     assert_eq!(all.committed.as_slice(), valid32.as_slice());
-    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&all.signatures) {
+    assert_eq!(all.signatures.len(), SignatureScheme::ALL.len());
+    for (&scheme, sig) in &all.signatures {
         assert!(
             signing::verify(scheme, scheme_key(&teevm, &vk, scheme).as_slice(), &valid32, sig),
             "{scheme:?}"
@@ -3729,7 +3834,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             .unwrap();
         assert_eq!(resp.committed.len(), 32);
 
-        let compact_sig = SecpSignature::from_compact(&resp.signatures[0]).unwrap();
+        let compact_sig = SecpSignature::from_compact(&resp.signatures[&SignatureScheme::Ecdsa_Secp256k1]).unwrap();
         let mut der_sig = compact_sig.serialize_der().to_vec();
         der_sig.push(EcdsaSighashType::All as u8);
         tx.input[0].witness.push(der_sig);
@@ -3797,7 +3902,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             .unwrap();
         assert_eq!(resp.committed.len(), 32);
 
-        let compact_sig = SecpSignature::from_compact(&resp.signatures[0]).unwrap();
+        let compact_sig = SecpSignature::from_compact(&resp.signatures[&SignatureScheme::Ecdsa_Secp256k1]).unwrap();
         let mut der_sig = compact_sig.serialize_der().to_vec();
         der_sig.push(EcdsaSighashType::All as u8);
         tx.input[0].witness.push(der_sig);
@@ -3880,10 +3985,11 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             .prove(&vk, &[0xe2; 32], &stdin_default, SignatureScheme::Schnorr_Secp256k1)
             .unwrap();
         assert_eq!(resp_default.committed.len(), 32);
-        assert_eq!(resp_default.signatures[0].len(), 64);
+        let sig_default = &resp_default.signatures[&SignatureScheme::Schnorr_Secp256k1];
+        assert_eq!(sig_default.len(), 64);
 
         let mut tx_default = base_tx.clone();
-        tx_default.input[0].witness.push(resp_default.signatures[0].as_slice());
+        tx_default.input[0].witness.push(sig_default.as_slice());
         tx_default.input[0].witness.push(leaf_script.as_bytes());
         tx_default.input[0].witness.push(control_block.serialize());
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_default), Some(&utxos), 0)
@@ -3903,7 +4009,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         let resp_all = teevm
             .prove(&vk, &[0xe3; 32], &stdin_all, SignatureScheme::Schnorr_Secp256k1)
             .unwrap();
-        let mut sig65 = resp_all.signatures[0].to_vec();
+        let mut sig65 = resp_all.signatures[&SignatureScheme::Schnorr_Secp256k1].to_vec();
         sig65.push(TapSighashType::All as u8);
         let mut tx_all = base_tx.clone();
         tx_all.input[0].witness.push(sig65);
@@ -3941,7 +4047,9 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         assert_signed(SignatureScheme::Schnorr_Secp256k1, bip340_pk_bytes, &resp_newline);
 
         let mut tx_newline = base_tx.clone();
-        tx_newline.input[0].witness.push(resp_newline.signatures[0].as_slice());
+        tx_newline.input[0]
+            .witness
+            .push(resp_newline.signatures[&SignatureScheme::Schnorr_Secp256k1].as_slice());
         tx_newline.input[0].witness.push(leaf_script.as_bytes());
         tx_newline.input[0].witness.push(control_block.serialize());
         assert!(
@@ -4010,7 +4118,8 @@ fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
         )
         .unwrap();
     assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
-    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&run_response.signatures) {
+    assert_eq!(run_response.signatures.len(), SignatureScheme::ALL.len());
+    for (&scheme, sig) in &run_response.signatures {
         assert!(signing::verify(
             scheme,
             &scheme_key(&teevm, &vk, scheme),
@@ -4191,7 +4300,8 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
         )
         .unwrap();
     assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
-    for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&run_response.signatures) {
+    assert_eq!(run_response.signatures.len(), SignatureScheme::ALL.len());
+    for (&scheme, sig) in &run_response.signatures {
         assert!(signing::verify(
             scheme,
             &scheme_key(&teevm, &vk, scheme),
@@ -4203,27 +4313,34 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
 
 /// Independent offline encoder for the `public_keys` attestation message, matching the wire spec:
 /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes)...`
+/// with entries sorted by ascending UTF-8 byte order of `scheme_id`.
 fn encode_attestation_message_offline(
     vk: &[u8; 32],
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
-    schemes: &[SignatureScheme],
-    keys: &[ByteBuf],
+    keys: &BTreeMap<SignatureScheme, ByteBuf>,
 ) -> Vec<u8> {
-    assert_eq!(schemes.len(), keys.len());
+    let mut entries: Vec<(&[u8], &[u8])> = keys
+        .iter()
+        .map(|(scheme, key)| {
+            let scheme_id: &[u8] = match scheme {
+                SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
+                SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
+                SignatureScheme::Ed25519 => b"ed25519",
+                SignatureScheme::Fn_Dsa_1024_V0_4_0 => b"fn-dsa-1024-v0-4-0",
+            };
+            (scheme_id, key.as_slice())
+        })
+        .collect();
+    entries.sort_by_key(|(scheme_id, _)| *scheme_id);
+
     let mut msg = Vec::new();
     msg.extend_from_slice(vk);
     msg.extend_from_slice(signing_nonce);
     msg.push(u8::try_from(canister_id.len()).unwrap());
     msg.extend_from_slice(canister_id);
-    msg.push(u8::try_from(keys.len()).unwrap());
-    for (scheme, key) in schemes.iter().zip(keys) {
-        let scheme_id: &[u8] = match scheme {
-            SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
-            SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
-            SignatureScheme::Ed25519 => b"ed25519",
-            SignatureScheme::Fn_Dsa_1024_V0_4_0 => b"fn-dsa-1024-v0-4-0",
-        };
+    msg.push(u8::try_from(entries.len()).unwrap());
+    for (scheme_id, key) in entries {
         msg.push(u8::try_from(scheme_id.len()).unwrap());
         msg.extend_from_slice(scheme_id);
         msg.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
@@ -4398,7 +4515,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         &vk,
         &SIGNING_NONCE,
         fresh.id.as_slice(),
-        &[SignatureScheme::Ed25519],
         &resp.keys,
         &resp.attestation,
     ));
@@ -4414,30 +4530,61 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     let nonce = [0x42; 32];
     let canister_id = teevm.id.as_slice();
 
-    let order_a = [
+    let order_a = vec![
         SignatureScheme::Ed25519,
         SignatureScheme::Schnorr_Secp256k1,
         SignatureScheme::Ecdsa_Secp256k1,
         SignatureScheme::Fn_Dsa_1024_V0_4_0,
     ];
-    let order_b = [
+    let order_b = vec![
         SignatureScheme::Schnorr_Secp256k1,
         SignatureScheme::Ed25519,
         SignatureScheme::Ecdsa_Secp256k1,
         SignatureScheme::Fn_Dsa_1024_V0_4_0,
     ];
 
-    let resp_a = teevm.public_keys_for(teevm.user, &vk, &nonce, &order_a).unwrap();
-    let resp_b = teevm.public_keys_for(teevm.user, &vk, &nonce, &order_b).unwrap();
+    let wire_a = teevm
+        .pic
+        .update_call(
+            teevm.id,
+            teevm.user,
+            "public_keys",
+            encode_one(WirePublicKeyRequest {
+                vk: bytes(&vk),
+                signing_nonce: bytes(&nonce),
+                schemes: order_a,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let wire_b = teevm
+        .pic
+        .update_call(
+            teevm.id,
+            teevm.user,
+            "public_keys",
+            encode_one(WirePublicKeyRequest {
+                vk: bytes(&vk),
+                signing_nonce: bytes(&nonce),
+                schemes: order_b,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let resp_a = decode_one::<PublicKeyResult>(&wire_a).unwrap().unwrap();
+    let resp_b = decode_one::<PublicKeyResult>(&wire_b).unwrap().unwrap();
     assert_eq!(resp_a.attestation.len(), 1280);
     assert_eq!(resp_a.attestation[0], 0x3A);
-    assert_ne!(resp_a.attestation, resp_b.attestation);
+    assert_eq!(
+        resp_a, resp_b,
+        "different Candid wire orders for the same scheme set yield identical keys and attestation"
+    );
 
     // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
-    let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &order_a, &resp_a.keys);
+    let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &resp_a.keys);
     assert_eq!(
         Some(exact_msg.clone()),
-        signing::public_keys_attestation_message(&vk, &nonce, canister_id, &order_a, &resp_a.keys)
+        signing::public_keys_attestation_message(&vk, &nonce, canister_id, &resp_a.keys)
     );
     assert!(vrfy_key.verify(&resp_a.attestation, &att_domain, &HASH_ID_RAW, &exact_msg));
     assert!(signing::verify_public_keys_attestation(
@@ -4445,18 +4592,8 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         canister_id,
-        &order_a,
         &resp_a.keys,
         &resp_a.attestation,
-    ));
-    assert!(signing::verify_public_keys_attestation(
-        &att_key,
-        &vk,
-        &nonce,
-        canister_id,
-        &order_b,
-        &resp_b.keys,
-        &resp_b.attestation,
     ));
 
     // One-byte change to `vk` fails verification.
@@ -4469,7 +4606,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                 &bad_vk,
                 &nonce,
                 canister_id,
-                &order_a,
                 &resp_a.keys,
                 &resp_a.attestation,
             ),
@@ -4487,7 +4623,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                 &vk,
                 &bad_nonce,
                 canister_id,
-                &order_a,
                 &resp_a.keys,
                 &resp_a.attestation,
             ),
@@ -4501,7 +4636,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         teevm.ledger.as_slice(),
-        &order_a,
         &resp_a.keys,
         &resp_a.attestation,
     ));
@@ -4512,7 +4646,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         &flipped_canister,
-        &order_a,
         &resp_a.keys,
         &resp_a.attestation,
     ));
@@ -4521,43 +4654,46 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         &canister_id[..canister_id.len() - 1],
-        &order_a,
         &resp_a.keys,
         &resp_a.attestation,
     ));
 
-    // Scheme order change fails verification (both with keys reordered to match and without).
+    // Swapping keys between two 32-byte schemes or dropping a scheme fails verification.
+    let mut swapped_keys = resp_a.keys.clone();
+    let ed_key = swapped_keys[&SignatureScheme::Ed25519].clone();
+    let schnorr_key = swapped_keys[&SignatureScheme::Schnorr_Secp256k1].clone();
+    swapped_keys.insert(SignatureScheme::Ed25519, schnorr_key);
+    swapped_keys.insert(SignatureScheme::Schnorr_Secp256k1, ed_key);
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
         &nonce,
         canister_id,
-        &order_b,
-        &resp_b.keys,
+        &swapped_keys,
         &resp_a.attestation,
     ));
+    let mut subset_keys = resp_a.keys.clone();
+    subset_keys.remove(&SignatureScheme::Ed25519);
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
         &nonce,
         canister_id,
-        &order_b,
-        &resp_a.keys,
+        &subset_keys,
         &resp_a.attestation,
     ));
 
     // One-byte change to any returned key fails verification.
-    for (idx, scheme) in order_a.iter().enumerate() {
-        for pos in [0, resp_a.keys[idx].len() - 1] {
+    for (&scheme, key) in &resp_a.keys {
+        for pos in [0, key.len() - 1] {
             let mut bad_keys = resp_a.keys.clone();
-            bad_keys[idx][pos] ^= 0x01;
+            bad_keys.get_mut(&scheme).unwrap()[pos] ^= 0x01;
             assert!(
                 !signing::verify_public_keys_attestation(
                     &att_key,
                     &vk,
                     &nonce,
                     canister_id,
-                    &order_a,
                     &bad_keys,
                     &resp_a.attestation,
                 ),
@@ -4575,17 +4711,16 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         canister_id,
-        &[SignatureScheme::Ed25519],
         &single_ed.keys,
         &single_ed.attestation,
     ));
+    let ed_bytes = single_ed.keys[&SignatureScheme::Ed25519].clone();
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
         &nonce,
         canister_id,
-        &[SignatureScheme::Schnorr_Secp256k1],
-        &single_ed.keys,
+        &BTreeMap::from([(SignatureScheme::Schnorr_Secp256k1, ed_bytes.clone())]),
         &single_ed.attestation,
     ));
     // Wrong key length for scheme fails verification.
@@ -4594,8 +4729,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         canister_id,
-        &[SignatureScheme::Ecdsa_Secp256k1],
-        &single_ed.keys,
+        &BTreeMap::from([(SignatureScheme::Ecdsa_Secp256k1, ed_bytes)]),
         &single_ed.attestation,
     ));
 
@@ -4607,7 +4741,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &vk,
         &nonce,
         canister_id,
-        &order_a,
         &resp_a.keys,
         &bad_sig,
     ));
@@ -4624,10 +4757,9 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
     let pub_resp = teevm
         .public_keys_for(teevm.user, &vk, &signing_nonce, &schemes)
         .unwrap();
-    let module_falcon_pk = &pub_resp.keys[0];
+    let module_falcon_pk = &pub_resp.keys[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
     let att_msg =
-        signing::public_keys_attestation_message(&vk, &signing_nonce, teevm.id.as_slice(), &schemes, &pub_resp.keys)
-            .unwrap();
+        signing::public_keys_attestation_message(&vk, &signing_nonce, teevm.id.as_slice(), &pub_resp.keys).unwrap();
 
     // Have the CAT guest emit the exact attestation message bytes on stdout and sign with Falcon-1024.
     let run_resp = teevm
@@ -4642,7 +4774,7 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         ))
         .unwrap();
     assert_eq!(run_resp.committed.as_slice(), att_msg.as_slice());
-    let stdout_sig = &run_resp.signatures[0];
+    let stdout_sig = &run_resp.signatures[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
 
     // Each signature verifies only in its own domain and under its own key.
     assert!(signing::verify_public_keys_attestation_message(
@@ -4710,7 +4842,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_1.keys,
         &resp_1.attestation,
     ));
@@ -4770,7 +4901,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_2.keys,
         &resp_2.attestation,
     ));
@@ -4779,7 +4909,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_2.keys,
         &resp_2.attestation,
     ));
@@ -4788,7 +4917,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &resp_1.keys,
         &resp_1.attestation,
     ));
@@ -4813,7 +4941,6 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
         &raw_vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &from_gzip.keys,
         &from_gzip.attestation,
     ));
@@ -4822,7 +4949,6 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
         &gzipped_vk,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
-        &SignatureScheme::ALL,
         &from_gzip.keys,
         &from_gzip.attestation,
     ));

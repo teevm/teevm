@@ -14,21 +14,23 @@ type PublicKeyRequest = record {
   // other length is rejected before a key is derived and is not charged. The same module, scheme,
   // and nonce always yield the same key. A different nonce yields a different key.
   signing_nonce : blob;
-  // Signature schemes, in the order of the public keys to return. At least one is required.
-  // An empty list is rejected before any key is derived and is not charged. Each scheme may appear
-  // only once; a repeat is rejected the same way.
+  // Set of signature schemes to derive public keys for. At least one is required. An empty set is
+  // rejected before any key is derived and is not charged. Encoded in Candid as
+  // `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
   schemes : vec SignatureScheme;
 };
 type PublicKeyResponse = record {
-  // One public key per requested scheme, in request order.
-  keys : vec blob;
+  // Map from each requested scheme to its public key, ordered by ascending UTF-8 byte order of
+  // `scheme_id` (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`).
+  keys : vec record { SignatureScheme; blob };
   // 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
   // signature from the canister's attestation key (returned by `attestation_key`) over:
   // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
-  // in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is the UTF-8
-  // official scheme string (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-  // `fn-dsa-1024-v0-4-0`). Verifiers supply their own expected `canister_id`, `vk`,
-  // `signing_nonce`, and `schemes` list and check each key's length against its scheme.
+  // with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
+  // `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
+  // `Principal::as_slice()` and `scheme_id` is the UTF-8 official scheme string. Verifiers supply
+  // their own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
+  // expected schemes, and check each key's length against its scheme.
   //
   // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
   // and a same-S reinstall reproduces it, so a bad upgrade keeps the same pin. Pin the canister
@@ -116,9 +118,9 @@ type RunRequest = record {
   // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
   // with this caller's principal in the HPKE `info`.
   encrypted_input : blob;
-  // Signature schemes, in the order of the signatures to return. At least one is required.
-  // An empty list is rejected before the guest starts and is not charged. Each scheme may appear
-  // only once; a repeat is rejected the same way.
+  // Set of signature schemes to sign stdout with. At least one is required. An empty set is
+  // rejected before the guest starts and is not charged. Encoded in Candid as
+  // `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
   schemes : vec SignatureScheme;
   // 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
   // `public_keys` uses. Any caller may use any nonce; not binding it to the caller is intentional,
@@ -148,8 +150,10 @@ type Prices = record {
   run_instruction_denominator : nat64;
 };
 type RunResponse = record {
-  // One signature per requested scheme, over `committed`, in request order.
-  signatures : vec blob;
+  // Map from each requested scheme to its signature over `committed`, ordered by ascending UTF-8
+  // byte order of `scheme_id` (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`,
+  // `schnorr-secp256k1`).
+  signatures : vec record { SignatureScheme; blob };
   // The guest's raw stdout, which is the signed message.
   committed : blob;
 };
