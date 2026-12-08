@@ -851,11 +851,12 @@ async fn run(request: RunRequest) -> RunResult {
     .await
 }
 
-/// `committed` is optional except for ECDSA, which requires a 32-byte digest.
+/// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not all zeros.
 ///
-/// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, or a value larger than
-/// [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not charged. Whenever `committed` is
-/// provided, the guest's stdout must equal it after the guest returns, regardless of scheme.
+/// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, a 32-byte all-zero ECDSA
+/// `committed`, or a value larger than [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not
+/// charged. Whenever `committed` is provided, the guest's stdout must equal it after the guest
+/// returns, regardless of scheme.
 fn parse_committed<'a>(
     committed: Option<&'a ByteBuf>,
     schemes: &BTreeSet<SignatureScheme>,
@@ -868,6 +869,12 @@ fn parse_committed<'a>(
                     "committed must be {} bytes for ecdsa-secp256k1, got {}",
                     signing::ECDSA_MESSAGE_LEN,
                     bytes.len()
+                )));
+            }
+            if bytes.as_slice() == [0u8; signing::ECDSA_MESSAGE_LEN] {
+                return Err(Error::InvalidArgument(format!(
+                    "committed must not be {} zero bytes for ecdsa-secp256k1",
+                    signing::ECDSA_MESSAGE_LEN
                 )));
             }
             Ok(Some(bytes.as_slice()))
@@ -1540,7 +1547,7 @@ mod tests {
 
     #[test]
     fn ecdsa_rejects_an_all_zero_committed() {
-        let ecdsa = [SignatureScheme::Ecdsa_Secp256k1];
+        let ecdsa = BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]);
         let zeros = ByteBuf::from(vec![0; signing::ECDSA_MESSAGE_LEN]);
         let rejected = || {
             Err(Error::InvalidArgument(
@@ -1548,8 +1555,11 @@ mod tests {
             ))
         };
         assert_eq!(super::parse_committed(Some(&zeros), &ecdsa), rejected());
-        // A mixed list signs those bytes with ECDSA, so it is the same rejection.
-        assert_eq!(super::parse_committed(Some(&zeros), &SignatureScheme::ALL), rejected());
+        // A mixed set includes ECDSA, so it is the same rejection.
+        assert_eq!(
+            super::parse_committed(Some(&zeros), &BTreeSet::from(SignatureScheme::ALL)),
+            rejected()
+        );
         // Other schemes still accept 32 zero bytes.
         for scheme in [
             SignatureScheme::Schnorr_Secp256k1,
@@ -1557,7 +1567,7 @@ mod tests {
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
         ] {
             assert_eq!(
-                super::parse_committed(Some(&zeros), &[scheme]).unwrap(),
+                super::parse_committed(Some(&zeros), &BTreeSet::from([scheme])).unwrap(),
                 Some(zeros.as_slice()),
                 "{scheme:?}"
             );
