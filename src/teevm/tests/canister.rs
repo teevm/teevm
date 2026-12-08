@@ -279,9 +279,17 @@ impl TeeVm {
         Self::install_with_unprovisioned(canister_wasm(), ledger_wasm())
     }
 
+    fn install_unprovisioned_with_key_name(vetkd_key_name: &str) -> Self {
+        Self::install_with_unprovisioned_and_key_name(canister_wasm(), ledger_wasm(), vetkd_key_name)
+    }
+
     /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
     /// grants [`TeeVm::user`] $1,000. Sets no S and runs no round after the install.
     fn install_with_unprovisioned(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
+        Self::install_with_unprovisioned_and_key_name(wasm, ledger_module, KEY_NAME)
+    }
+
+    fn install_with_unprovisioned_and_key_name(wasm: Vec<u8>, ledger_module: Vec<u8>, vetkd_key_name: &str) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
@@ -303,9 +311,12 @@ impl TeeVm {
             .pic
             .install_canister(ledger, ledger_module, encode_args(()).unwrap(), Some(controller));
         teevm.grant(teevm.user, 1_000 * DOLLAR).unwrap();
+        let args = InitArgs {
+            vetkd_key_name: vetkd_key_name.to_string(),
+        };
         teevm
             .pic
-            .install_canister(id, wasm, encode_one(init_args()).unwrap(), Some(controller));
+            .install_canister(id, wasm, encode_one(args).unwrap(), Some(controller));
         teevm
     }
 
@@ -4646,4 +4657,89 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
     // Deploying the raw Wasm produces the exact same VK, keys, and attestation.
     assert_eq!(teevm.deploy(&raw).unwrap(), deployed);
     assert_eq!(teevm.public_keys(&raw_vk, &SignatureScheme::ALL), Ok(from_gzip));
+}
+
+#[test]
+fn anonymous_attestation_key_cannot_bypass_vetkd_backoff() {
+    let teevm = TeeVm::install_unprovisioned_with_key_name("nonexistent_vetkd_key");
+    let fetch_failure_count = || {
+        teevm
+            .pic
+            .fetch_canister_logs(teevm.id, teevm.controller)
+            .expect("canister logs")
+            .iter()
+            .filter(|record| String::from_utf8_lossy(&record.content).contains("fetching the decryption key failed"))
+            .count()
+    };
+
+    // Provision S; by the time provisioning finishes, the initial 0s DK₀ timer has already failed
+    // once and started the 1s backoff window.
+    teevm.provision_secret(&TEST_HEDGE_SECRET);
+    for _ in 0..10 {
+        if fetch_failure_count() >= 1 {
+            break;
+        }
+        teevm.pic.tick();
+    }
+    let initial_failures = fetch_failure_count();
+    assert_eq!(initial_failures, 1, "initial timer should fail once");
+
+    // Repeated anonymous `attestation_key` calls during the 1s backoff window must return NotReady
+    // immediately and must not trigger fresh vetKD calls.
+    let before_spam = teevm.pic.cycle_balance(teevm.id);
+    for _ in 0..10 {
+        assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
+    }
+    teevm.pic.advance_time(Duration::from_millis(500));
+    for _ in 0..5 {
+        assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
+    }
+    assert_eq!(
+        fetch_failure_count(),
+        initial_failures,
+        "no extra vetKD fetch during 1s backoff"
+    );
+    let spam_cycles = before_spam - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        spam_cycles < 500_000_000,
+        "15 backoff-paced anonymous attestation_key calls should be cheap (spent {spam_cycles} cycles)"
+    );
+
+    // Advancing past the 1s cooldown permits one retry, which doubles the cooldown to 2s.
+    teevm.pic.advance_time(Duration::from_millis(600));
+    let retry_1 = teevm.attestation_key_as(Principal::anonymous());
+    assert!(
+        matches!(retry_1, Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_))),
+        "{retry_1:?}"
+    );
+    let after_retry_1 = fetch_failure_count();
+    assert!(
+        after_retry_1 <= initial_failures + 1,
+        "at most one retry after 1s ({after_retry_1} vs {initial_failures})"
+    );
+
+    // During the 2s cooldown, anonymous calls again get NotReady with zero additional vetKD calls.
+    teevm.pic.advance_time(Duration::from_secs(1));
+    for _ in 0..5 {
+        assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
+    }
+    assert_eq!(fetch_failure_count(), after_retry_1, "no vetKD fetch during 2s backoff");
+
+    // Advancing past the 2s cooldown permits one retry (doubling cooldown to 4s), then 3s of spam stays blocked.
+    teevm.pic.advance_time(Duration::from_secs(2));
+    let retry_2 = teevm.attestation_key_as(Principal::anonymous());
+    assert!(
+        matches!(retry_2, Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_))),
+        "{retry_2:?}"
+    );
+    let after_retry_2 = fetch_failure_count();
+    assert!(
+        after_retry_2 <= after_retry_1 + 1,
+        "at most one retry after 2s ({after_retry_2} vs {after_retry_1})"
+    );
+    teevm.pic.advance_time(Duration::from_secs(3));
+    for _ in 0..5 {
+        assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
+    }
+    assert_eq!(fetch_failure_count(), after_retry_2, "no vetKD fetch during 4s backoff");
 }

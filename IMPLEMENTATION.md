@@ -92,12 +92,16 @@ keys.
 `init` cannot make inter-canister calls, so `init` and `post_upgrade` schedule a zero-delay timer
 that fetches `DK₀` (retrying with backoff on failure). While S is unset, they also schedule a timer
 that draws the provisioning key (see [Provisioning S](#provisioning-s)). Once S is set, timers
-never draw a provisioning key. `deploy`, `prepare`, `public_keys`, and `run` read the hedge record
-first. With S unset, they return `NotReady` before any charge and start no fetch. With S set,
-`deploy` and `prepare` start the `DK₀` fetch if it is missing; `public_keys` and `run` never call
-vetKD, `raw_rand`, or `vetkd_public_key` and return `NotReady` until `DK'` is held. A call that
-arrives while a fetch is in flight gets `NotReady` and should retry. A failed fetch resets the
-state, so the timer (or `deploy`/`prepare`) retries it. A `DK₀` fetched before S arrives waits on
+never draw a provisioning key. `attestation_key`, `deploy`, `prepare`, `public_keys`, and `run` read
+the hedge record first. With S unset, they return `NotReady` before any charge and start no fetch.
+With S set, `deploy`, `prepare`, and `attestation_key` (when no attestation key is stored yet) start
+the `DK₀` fetch if it is missing and no failure backoff cooldown is active; `public_keys` and `run`
+never call vetKD, `raw_rand`, or `vetkd_public_key` and return `NotReady` until `DK'` is held. A
+call that arrives while a fetch is in flight or during a post-failure backoff window (1s, 2s, 4s,
+…, capped at 64s, shared between the retry timer and ingress-triggered fetches) gets `NotReady`
+without issuing another vetKD call. A failed fetch resets the state and advances that shared
+backoff, so neither the timer nor uncharged ingress calls can spam vetKD retries. A `DK₀` fetched
+before S arrives waits on
 the heap. Once both are held, teeVM computes `DK'` and drops `DK₀`. `DK'` lives in a `thread_local`
 and is zeroized on drop. It stays on the heap for the life of the process, including while the
 guest runs. It derives every HPKE input key and encrypts each module's hedged signing seed `SS'`

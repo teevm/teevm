@@ -123,11 +123,27 @@ thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
     static DECRYPTION_KEY_FETCH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
+    /// Earliest IC timestamp (ns) when a retry may start after a failed decryption-key vetKD fetch.
+    static DECRYPTION_KEY_NEXT_FETCH_AT_NS: Cell<u64> = const { Cell::new(0) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
+    /// Synthetic clock for native unit tests where `ic0::time` is unavailable.
+    #[cfg(not(target_family = "wasm"))]
+    static TEST_TIME_NS: Cell<u64> = const { Cell::new(0) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+fn current_time_ns() -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        ic_cdk::api::time()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TEST_TIME_NS.with(Cell::get)
+    }
 }
 
 #[cfg(test)]
@@ -188,10 +204,10 @@ async fn ready_keys() -> Result<ReadyKeys, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
     }
-    if claim_decryption_key_fetch()
+    if claim_decryption_key_fetch(current_time_ns())
         && let Err(error) = fetch_decryption_key().await
     {
-        schedule_decryption_key_fetch_after_failure();
+        schedule_decryption_key_fetch_after_failure(current_time_ns());
         return Err(error);
     }
     let decryption_key = held_decryption_key()?;
@@ -222,8 +238,12 @@ fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
     })
 }
 
-/// Marks `DK₀` as fetching unless it is held or a fetch is already running.
-fn claim_decryption_key_fetch() -> bool {
+/// Marks `DK₀` as fetching unless it is held, a fetch is already running, or a previous failure's
+/// backoff cooldown has not elapsed yet.
+fn claim_decryption_key_fetch(now_ns: u64) -> bool {
+    if now_ns < DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get) {
+        return false;
+    }
     DECRYPTION_KEY.with_borrow_mut(|state| {
         let missing = matches!(state, DecryptionKeyState::Missing);
         if missing {
@@ -258,10 +278,11 @@ async fn fetch_decryption_key() -> Result<(), Error> {
     };
     DECRYPTION_KEY.with_borrow_mut(|state| *state = next);
     DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+    DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
     Ok(())
 }
 
-/// Delay after `failures` unsuccessful timer attempts: 1s, 2s, 4s, … capped at 64s.
+/// Delay after `failures` unsuccessful fetch attempts: 1s, 2s, 4s, … capped at 64s.
 fn retry_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     Duration::from_secs(1).saturating_mul(1_u32 << shift)
@@ -271,6 +292,7 @@ fn retry_delay(failures: u32) -> Duration {
 enum DecryptionKeyTimerStep {
     FetchNow,
     WaitForInFlight,
+    WaitForBackoff(Duration),
     AlreadyHeld,
 }
 
@@ -279,6 +301,7 @@ enum DecryptionKeyTimerOutcome {
     Fetched,
     Failed,
     InFlight,
+    Backoff(Duration),
     AlreadyHeld,
 }
 
@@ -287,12 +310,15 @@ fn decryption_key_held() -> bool {
         .with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. }))
 }
 
-fn record_decryption_key_fetch_failure() -> Duration {
-    DECRYPTION_KEY_FETCH_FAILURES.with(|failures| {
+fn record_decryption_key_fetch_failure(now_ns: u64) -> Duration {
+    let delay = DECRYPTION_KEY_FETCH_FAILURES.with(|failures| {
         let next = failures.get().saturating_add(1);
         failures.set(next);
         retry_delay(next)
-    })
+    });
+    let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(now_ns.saturating_add(delay_ns)));
+    delay
 }
 
 fn reserve_decryption_key_fetch_timer() -> bool {
@@ -309,41 +335,52 @@ fn reserve_decryption_key_fetch_timer() -> bool {
     })
 }
 
-fn begin_decryption_key_timer_step() -> DecryptionKeyTimerStep {
+fn begin_decryption_key_timer_step(now_ns: u64) -> DecryptionKeyTimerStep {
+    let next_at = DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get);
     DECRYPTION_KEY.with_borrow_mut(|state| match state {
         DecryptionKeyState::Missing => {
-            *state = DecryptionKeyState::Fetching;
-            DecryptionKeyTimerStep::FetchNow
+            if now_ns < next_at {
+                DecryptionKeyTimerStep::WaitForBackoff(Duration::from_nanos(next_at - now_ns))
+            } else {
+                *state = DecryptionKeyState::Fetching;
+                DecryptionKeyTimerStep::FetchNow
+            }
         }
         DecryptionKeyState::Fetching => DecryptionKeyTimerStep::WaitForInFlight,
         DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. } => DecryptionKeyTimerStep::AlreadyHeld,
     })
 }
 
-fn complete_decryption_key_timer_step(outcome: DecryptionKeyTimerOutcome) -> Option<Duration> {
+fn complete_decryption_key_timer_step(outcome: DecryptionKeyTimerOutcome, now_ns: u64) -> Option<Duration> {
     DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
     match outcome {
         DecryptionKeyTimerOutcome::Fetched | DecryptionKeyTimerOutcome::AlreadyHeld => {
             DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+            DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
             None
         }
-        DecryptionKeyTimerOutcome::Failed => Some(record_decryption_key_fetch_failure()),
+        DecryptionKeyTimerOutcome::Failed => Some(record_decryption_key_fetch_failure(now_ns)),
         DecryptionKeyTimerOutcome::InFlight => {
             let failures = DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get);
             Some(retry_delay(failures.max(1)))
         }
+        DecryptionKeyTimerOutcome::Backoff(remaining) => Some(remaining),
     }
 }
 
-fn decryption_key_retry_after_ingress_failure() -> Option<Duration> {
-    if DECRYPTION_KEY_FETCH_SCHEDULED.with(Cell::get) || decryption_key_held() {
+fn decryption_key_retry_after_ingress_failure(now_ns: u64) -> Option<Duration> {
+    if decryption_key_held() {
         return None;
     }
-    Some(record_decryption_key_fetch_failure())
+    let delay = record_decryption_key_fetch_failure(now_ns);
+    if DECRYPTION_KEY_FETCH_SCHEDULED.with(Cell::get) {
+        return None;
+    }
+    Some(delay)
 }
 
-fn schedule_decryption_key_fetch_after_failure() {
-    if let Some(delay) = decryption_key_retry_after_ingress_failure() {
+fn schedule_decryption_key_fetch_after_failure(now_ns: u64) {
+    if let Some(delay) = decryption_key_retry_after_ingress_failure(now_ns) {
         schedule_decryption_key_fetch(delay);
     }
 }
@@ -354,7 +391,7 @@ fn schedule_decryption_key_fetch(delay: Duration) {
         return;
     }
     ic_cdk_timers::set_timer(delay, async {
-        let outcome = match begin_decryption_key_timer_step() {
+        let outcome = match begin_decryption_key_timer_step(current_time_ns()) {
             DecryptionKeyTimerStep::FetchNow => match fetch_decryption_key().await {
                 Ok(()) => DecryptionKeyTimerOutcome::Fetched,
                 Err(error) => {
@@ -363,9 +400,10 @@ fn schedule_decryption_key_fetch(delay: Duration) {
                 }
             },
             DecryptionKeyTimerStep::WaitForInFlight => DecryptionKeyTimerOutcome::InFlight,
+            DecryptionKeyTimerStep::WaitForBackoff(remaining) => DecryptionKeyTimerOutcome::Backoff(remaining),
             DecryptionKeyTimerStep::AlreadyHeld => DecryptionKeyTimerOutcome::AlreadyHeld,
         };
-        if let Some(next_delay) = complete_decryption_key_timer_step(outcome) {
+        if let Some(next_delay) = complete_decryption_key_timer_step(outcome, current_time_ns()) {
             schedule_decryption_key_fetch(next_delay);
         }
     });
@@ -1802,71 +1840,131 @@ mod tests {
 
     #[test]
     fn decryption_key_fetch_retries_survive_failed_ingress_fetch() {
+        const SEC: u64 = 1_000_000_000;
+        let mut now = 100 * SEC;
         DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Missing);
         DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
         DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+        DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
 
         // Initial timer scheduled after init/post_upgrade; duplicate scheduling is suppressed.
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
-        // `prepare`/`deploy` starts fetching before the timer runs.
-        assert!(claim_decryption_key_fetch());
+        // `prepare`/`deploy`/`attestation_key` starts fetching before the timer runs.
+        assert!(claim_decryption_key_fetch(now));
         let ingress_guard = FetchGuard;
 
         // Timer fires while the ingress fetch is in flight: must reschedule instead of stopping.
         assert_eq!(
-            begin_decryption_key_timer_step(),
+            begin_decryption_key_timer_step(now),
             DecryptionKeyTimerStep::WaitForInFlight
         );
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::InFlight),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::InFlight, now),
             Some(Duration::from_secs(1))
         );
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
         // Ingress fetch fails; FetchGuard resets to Missing. Because the retry timer is already
-        // armed, the ingress error path does not stack a second timer.
+        // armed, the ingress error path does not stack a second timer, but it still records the
+        // failure and sets the 1s backoff cooldown.
         drop(ingress_guard);
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
-        assert_eq!(decryption_key_retry_after_ingress_failure(), None);
+        assert_eq!(decryption_key_retry_after_ingress_failure(now), None);
+        assert_eq!(DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get), 1);
 
-        // Rescheduled timer fires, sees Missing, claims the fetch, and backs off on failure.
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::FetchNow);
-        drop(FetchGuard);
+        // During the 1s cooldown, neither ingress nor an early timer can trigger another vetKD call.
+        assert!(!claim_decryption_key_fetch(now));
+        assert!(!claim_decryption_key_fetch(now + SEC - 1));
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed),
-            Some(Duration::from_secs(1))
+            begin_decryption_key_timer_step(now + 200_000_000),
+            DecryptionKeyTimerStep::WaitForBackoff(Duration::from_nanos(800_000_000))
+        );
+        assert_eq!(
+            complete_decryption_key_timer_step(
+                DecryptionKeyTimerOutcome::Backoff(Duration::from_nanos(800_000_000)),
+                now + 200_000_000,
+            ),
+            Some(Duration::from_nanos(800_000_000))
         );
         assert!(reserve_decryption_key_fetch_timer());
 
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::FetchNow);
+        // Once the 1s cooldown expires, the timer fires, claims the fetch, and backs off to 2s on failure.
+        now += SEC;
+        assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed, now),
             Some(Duration::from_secs(2))
         );
+        assert!(reserve_decryption_key_fetch_timer());
+        assert!(!claim_decryption_key_fetch(now + 2 * SEC - 1));
 
-        // If an ingress fetch fails while no timer is armed, background retries resume.
-        assert!(claim_decryption_key_fetch());
+        // After the 2s cooldown expires, another timer failure backs off to 4s.
+        now += 2 * SEC;
+        assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
         assert_eq!(
-            decryption_key_retry_after_ingress_failure(),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed, now),
             Some(Duration::from_secs(4))
         );
+
+        // If an ingress fetch fails after the 4s cooldown while no timer is armed, background
+        // retries resume at 8s and ingress is blocked until then.
+        assert!(!claim_decryption_key_fetch(now + 4 * SEC - 1));
+        now += 4 * SEC;
+        assert!(claim_decryption_key_fetch(now));
+        drop(FetchGuard);
+        assert_eq!(
+            decryption_key_retry_after_ingress_failure(now),
+            Some(Duration::from_secs(8))
+        );
+        assert!(!claim_decryption_key_fetch(now + 8 * SEC - 1));
         assert!(reserve_decryption_key_fetch_timer());
 
-        // Once the key is fetched, a pending timer stops cleanly and resets the failure counter.
+        // Once the key is fetched, a pending timer stops cleanly and resets failures and cooldown.
         DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::AlreadyHeld);
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::AlreadyHeld),
+            begin_decryption_key_timer_step(now),
+            DecryptionKeyTimerStep::AlreadyHeld
+        );
+        assert_eq!(
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::AlreadyHeld, now),
             None
         );
         assert_eq!(DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get), 0);
+        assert_eq!(DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get), 0);
         assert!(!reserve_decryption_key_fetch_timer());
-        assert_eq!(decryption_key_retry_after_ingress_failure(), None);
+        assert_eq!(decryption_key_retry_after_ingress_failure(now), None);
+    }
+
+    #[test]
+    fn ingress_decryption_key_fetch_respects_exponential_backoff() {
+        const SEC: u64 = 1_000_000_000;
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Missing);
+        DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
+        DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+        DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
+        store::set_hedge_secret(S);
+
+        let mut now = 10 * SEC;
+        for expected_delay_secs in [1u64, 2, 4, 8, 16, 32, 64, 64] {
+            assert!(claim_decryption_key_fetch(now), "delay {expected_delay_secs}s");
+            drop(FetchGuard);
+            assert_eq!(
+                decryption_key_retry_after_ingress_failure(now),
+                Some(Duration::from_secs(expected_delay_secs))
+            );
+            // Simulate timer not yet firing; ingress calls during cooldown get NotReady without fetching.
+            TEST_TIME_NS.with(|clock| clock.set(now + expected_delay_secs * SEC - 1));
+            assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady));
+            assert_eq!(ready(attestation_key()), Err(Error::NotReady));
+            assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
+
+            now += expected_delay_secs * SEC;
+        }
     }
 
     #[test]
