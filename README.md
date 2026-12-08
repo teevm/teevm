@@ -17,11 +17,11 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    seed `SS'`, and stores both raw. Deploy returns only the raw module's BLAKE3 hash (its **VK**)
    and no public keys.
    `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
-   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD once the
-   canister attestation key is stored), and returns `{ keys, attestation }`: the public keys for
-   that nonce in the order you name, together with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`)
-   attestation signature from the canister's pinned attestation key (`attestation_key()`). The same
-   module, scheme, and nonce always yield the same key. A different nonce yields a different key.
+   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
+   returns `{ keys, attestation }`: the public keys for that nonce in the order you name, together
+   with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation signature from the canister's
+   pinned attestation key (`attestation_key()`). The same module, scheme, and nonce always yield
+   the same key. A different nonce yields a different key.
    Any other nonce length is rejected before a key is derived, and that call is not charged. Name
    at least one scheme. You can name several. An empty list is rejected before any key is derived,
    and that call is not charged. Each scheme may appear only once. A repeat, or a scheme teeVM does

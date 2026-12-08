@@ -1089,16 +1089,16 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let att_key = teevm.attestation_key().unwrap();
     let first_att_key_cycles = before_att_key - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_att_key_cycles),
-        "first attestation_key call derives via vetKD exactly once (spent {first_att_key_cycles} cycles)"
+        first_att_key_cycles < ONE_VETKD_CALL_CYCLES / 2,
+        "first attestation_key derives locally from the existing vetKey without vetKD (spent {first_att_key_cycles} cycles)"
     );
 
     let before_second_att_key = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key().unwrap(), att_key);
     let second_att_key_cycles = before_second_att_key - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        second_att_key_cycles < ONE_VETKD_CALL_CYCLES / 10,
-        "subsequent attestation_key reads from stable memory without vetKD (spent {second_att_key_cycles} cycles)"
+        second_att_key_cycles < ONE_VETKD_CALL_CYCLES / 100,
+        "subsequent attestation_key reads from stable memory without keygen or vetKD (spent {second_att_key_cycles} cycles)"
     );
 
     let before_public_keys = teevm.pic.cycle_balance(teevm.id);
@@ -1111,7 +1111,7 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let public_keys_cycles = before_public_keys - teevm.pic.cycle_balance(teevm.id);
     assert!(
         public_keys_cycles < ONE_VETKD_CALL_CYCLES / 2,
-        "public_keys for all schemes across two nonces must not call vetKD once the attestation key is stored (spent {public_keys_cycles} cycles)"
+        "public_keys for all schemes across two nonces must not call vetKD (spent {public_keys_cycles} cycles)"
     );
     assert_ne!(resp_a.keys, resp_b.keys);
     assert!(signing::verify_public_keys_attestation(
@@ -4226,7 +4226,8 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     );
     teevm.wait_until_ready();
 
-    // First call lazily derives the attestation key via one vetKD call, uncharged.
+    // First call lazily derives the Falcon-1024 attestation key locally from the existing
+    // canister vetKey (no extra vetKD call) and is uncharged.
     let user_balance = teevm.credits(teevm.user);
     let before_first = teevm.pic.cycle_balance(teevm.id);
     let att_key = teevm.attestation_key_as(Principal::anonymous()).unwrap();
@@ -4234,38 +4235,44 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     assert_eq!(att_key.len(), 1793);
     assert_eq!(att_key[0], 0x0A);
     assert!(
-        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_cycles),
-        "first attestation_key derives lazily via vetKD once (spent {first_cycles} cycles)"
+        first_cycles > 300_000_000 && first_cycles < ONE_VETKD_CALL_CYCLES / 2,
+        "first attestation_key runs lazy Falcon-1024 keygen locally with no vetKD call (spent {first_cycles} cycles)"
     );
 
-    // Subsequent calls by any caller return the stored key without vetKD and without charge.
+    // Subsequent calls by any caller return the stored key without keygen, vetKD, or charge.
     let before_second = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key_as(teevm.user), Ok(att_key.clone()));
     assert_eq!(teevm.attestation_key_as(teevm.controller), Ok(att_key.clone()));
     assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Ok(att_key));
     let second_cycles = before_second - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        second_cycles < ONE_VETKD_CALL_CYCLES / 10,
-        "cached attestation_key does not call vetKD (spent {second_cycles} cycles)"
+        second_cycles < 100_000_000,
+        "cached attestation_key reads from stable memory without keygen or vetKD (spent {second_cycles} cycles)"
     );
     assert_eq!(teevm.credits(teevm.user), user_balance, "attestation_key is uncharged");
 
-    // Lazy derivation also works when `public_keys` is the first caller before `attestation_key`.
+    // Lazy derivation also works when `public_keys` is the first caller before `attestation_key`,
+    // making no vetKD call and not billing the one-time pre-charge keygen to the first caller.
     let fresh = TeeVm::install();
     let vk = deployed_vk(&fresh, &wat::parse_str(CAT).unwrap());
     let before_first_pk = fresh.pic.cycle_balance(fresh.id);
     let resp = fresh.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
     let first_pk_cycles = before_first_pk - fresh.pic.cycle_balance(fresh.id);
+    let first_pk_billed_instructions = recorded_instructions(&fresh, "public_keys");
     assert!(
-        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_pk_cycles),
-        "first public_keys lazily derives the attestation key once (spent {first_pk_cycles} cycles)"
+        first_pk_cycles > 400_000_000 && first_pk_cycles < ONE_VETKD_CALL_CYCLES / 2,
+        "first public_keys derives attestation key lazily with no vetKD call (spent {first_pk_cycles} cycles)"
+    );
+    assert!(
+        first_pk_billed_instructions < 200_000_000,
+        "first public_keys caller is not billed for one-time attestation keygen ({first_pk_billed_instructions})"
     );
 
     let before_getter = fresh.pic.cycle_balance(fresh.id);
     let pinned = fresh.attestation_key().unwrap();
     let getter_cycles = before_getter - fresh.pic.cycle_balance(fresh.id);
     assert!(
-        getter_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        getter_cycles < 100_000_000,
         "attestation_key reuses key derived by public_keys (spent {getter_cycles} cycles)"
     );
     assert!(signing::verify_public_keys_attestation(
@@ -4534,15 +4541,15 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &resp_1.attestation,
     ));
 
-    // Surviving canister upgrades keeps the attestation key in stable memory with no vetKD call.
+    // Surviving canister upgrades keeps the attestation key in stable memory with no keygen or vetKD call.
     for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
         teevm.upgrade_to(canister_wasm(), args).unwrap();
         teevm.wait_until_ready();
         let before_getter = teevm.pic.cycle_balance(teevm.id);
         assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
         assert!(
-            before_getter - teevm.pic.cycle_balance(teevm.id) < ONE_VETKD_CALL_CYCLES / 10,
-            "upgraded canister reads attestation_key from stable memory"
+            before_getter - teevm.pic.cycle_balance(teevm.id) < 100_000_000,
+            "upgraded canister reads attestation_key from stable memory without keygen or vetKD"
         );
         let before_pk = teevm.pic.cycle_balance(teevm.id);
         assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
@@ -4552,10 +4559,15 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         );
     }
 
-    // Reinstall with the same S reproduces the identical attestation key and attestation.
+    // Reinstall with the same S and upgrade before the attestation key is lazily derived:
+    // the post-upgrade canister vetKey still reproduces the identical attestation key and attestation.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    teevm.wait_until_ready();
     assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
     assert_eq!(deployed_vk(&teevm, &guest), vk);
     assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));

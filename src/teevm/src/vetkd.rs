@@ -9,8 +9,6 @@ use ic_vetkeys::{DerivedPublicKey, EncryptedVetKey, TransportSecretKey, VetKey};
 pub const DECRYPTION_KEY_CONTEXT: &[u8] = b"teevm:decryption-key";
 pub const DECRYPTION_KEY_INPUT: &[u8] = b"v0";
 pub const SIGNING_KEY_CONTEXT: &[u8] = b"teevm:signing-key";
-pub const ATTESTATION_KEY_CONTEXT: &[u8] = b"teevm:attestation-key";
-pub const ATTESTATION_KEY_INPUT: &[u8] = b"v0";
 
 pub async fn derive_vetkey(key_name: &str, context: &[u8], input: &[u8]) -> Result<VetKey, String> {
     let key_id = VetKDKeyId {

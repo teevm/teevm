@@ -165,8 +165,8 @@ service : (InitArgs) -> {
   // The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key that signs
   // `public_keys` responses under context `teevm/v0/public-keys`. Uncharged and callable by anyone
   // so integrators can pin it from a certified update reply. Returns `NotReady` until S is
-  // provisioned (and while initial derivation is in flight). Rotating S requires a reinstall and
-  // changes this key.
+  // provisioned and the canister vetKey is held. Rotating S requires a reinstall and changes this
+  // key.
   attestation_key : () -> (AttestationKeyResult);
   deploy : (DeployRequest) -> (DeployResult);
   // Controller-only and uncharged.

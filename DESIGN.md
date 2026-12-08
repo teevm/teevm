@@ -88,15 +88,16 @@ refund of a purchase.
 S = the operator's 32-byte hedge secret, written once to stable memory
 
 vetKD master key (subnet)
-├─ vetKey("teevm:decryption-key", "v0")  ──▶  DK₀
-│     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
-│           ├─ input key pair for (VK, nonce)       prepare / run
-│           ├─ at-rest key                          seals each module's SS' and the attestation secret key
-│           └─ guest randomness seed for (VK, private input)
-├─ vetKey("teevm:attestation-key", "v0")  ──▶  AS₀  (derived lazily once)
-│     └─ AS' = BLAKE3-KDF("teevm/v0/signing-seed", AS₀ ‖ S)
-│           └─ Falcon-1024 (fn-dsa 0.4.0) attestation key pair  ──▶  pk + sealed sk in stable memory
-│                 └─ signs public_keys responses under context "teevm/v0/public-keys"
+├─ vetKey("teevm:decryption-key", "v0")  (one canister-wide vetKD call)
+│     ├─ DK₀ = derive_symmetric_key("teevm/v0/decryption-key")
+│     │     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
+│     │           ├─ input key pair for (VK, nonce)       prepare / run
+│     │           ├─ at-rest key                          seals each module's SS' and the attestation secret key
+│     │           └─ guest randomness seed for (VK, private input)
+│     └─ AS₀ = derive_symmetric_key("teevm/v0/attestation-key")
+│           └─ AS' = BLAKE3-KDF("teevm/v0/signing-seed", AS₀ ‖ S)  (zeroized once sealed)
+│                 └─ Falcon-1024 (fn-dsa 0.4.0) attestation key pair  ──▶  pk + sealed sk in stable memory
+│                       └─ signs public_keys responses under context "teevm/v0/public-keys"
 └─ vetKey("teevm:signing-key", "v0/<VK hex>")  ──▶  SS₀  (derived once at deploy)
       └─ SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)  ──▶  stored sealed under DK'
             └─ SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)
@@ -191,8 +192,10 @@ without calling vetKD again.
 
 **attestation_key() → Falcon-1024 verifying key.** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0.4.0` verifying key that signs `public_keys` attestations. Uncharged and callable by
-anyone as a certified update so integrators can pin it. Returns `NotReady` until S is provisioned.
-Derived lazily once from vetKD hedged with S, then stored in stable memory; survives upgrades and
+anyone as a certified update so integrators can pin it. Returns `NotReady` until S is provisioned
+and the canister vetKey is held. Derived lazily once from the existing
+`vetKey("teevm:decryption-key", "v0")` output (under domain `"teevm/v0/attestation-key"`, no extra
+vetKD call), hedged with S, sealed under `DK'`, and stored in stable memory; survives upgrades and
 changes when S is rotated via reinstall.
 
 **public_keys(VK, signing_nonce, schemes) → { keys, attestation }.**

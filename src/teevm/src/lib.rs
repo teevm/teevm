@@ -100,9 +100,17 @@ fn decode_wasm_module(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
 enum DecryptionKeyState {
     Missing,
     Fetching,
-    /// `DK₀`, held until S is set.
-    Raw(RawDecryptionKey),
-    Ready(Rc<DecryptionKey>),
+    /// `DK₀` (and `AS₀` until the attestation key is stored), held until S is set.
+    Raw {
+        decryption_key: RawDecryptionKey,
+        attestation_seed: Option<Zeroizing<[u8; 32]>>,
+    },
+    Ready {
+        decryption_key: Rc<DecryptionKey>,
+        /// Hedged `AS'`, held only until the Falcon-1024 attestation key is lazily derived, sealed,
+        /// and stored in stable memory, then zeroized and dropped.
+        pending_attestation_seed: Option<Zeroizing<[u8; 32]>>,
+    },
 }
 
 enum ProvisioningKeyState {
@@ -117,7 +125,6 @@ thread_local! {
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
-    static ATTESTATION_KEY_DERIVING: Cell<bool> = const { Cell::new(false) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -152,26 +159,6 @@ impl Drop for GenerateGuard {
             }
         });
     }
-}
-
-/// Resets an interrupted attestation-key derivation so a later call can retry.
-struct AttestationDeriveGuard;
-
-impl Drop for AttestationDeriveGuard {
-    fn drop(&mut self) {
-        ATTESTATION_KEY_DERIVING.with(|deriving| deriving.set(false));
-    }
-}
-
-fn claim_attestation_key_derivation() -> bool {
-    ATTESTATION_KEY_DERIVING.with(|deriving| {
-        if deriving.get() {
-            false
-        } else {
-            deriving.set(true);
-            true
-        }
-    })
 }
 
 fn hedge_already_set_error() -> Error {
@@ -211,13 +198,24 @@ async fn ready_keys() -> Result<ReadyKeys, Error> {
     Ok(ReadyKeys { decryption_key })
 }
 
-/// `DK'` once `DK₀` is fetched. The first call mixes in S and drops `DK₀`.
+/// `DK'` once `DK₀` is fetched. The first call mixes in S (hedging both `DK₀` and any pending
+/// `AS₀`) and drops the raw vetKey outputs.
 fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
     DECRYPTION_KEY.with_borrow_mut(|state| match state {
-        DecryptionKeyState::Ready(key) => Some(key.clone()),
-        DecryptionKeyState::Raw(raw) => {
+        DecryptionKeyState::Ready { decryption_key, .. } => Some(decryption_key.clone()),
+        DecryptionKeyState::Raw {
+            decryption_key: raw,
+            attestation_seed,
+        } => {
             let key = Rc::new(raw.hedge(secret));
-            *state = DecryptionKeyState::Ready(key.clone());
+            let pending_attestation_seed = attestation_seed
+                .take()
+                .filter(|_| store::attestation_key().is_none())
+                .map(|seed| signing::hedge_seed(&seed, secret));
+            *state = DecryptionKeyState::Ready {
+                decryption_key: key.clone(),
+                pending_attestation_seed,
+            };
             Some(key)
         }
         DecryptionKeyState::Missing | DecryptionKeyState::Fetching => None,
@@ -235,7 +233,9 @@ fn claim_decryption_key_fetch() -> bool {
     })
 }
 
-/// Fetches `DK₀` after [`claim_decryption_key_fetch`].
+/// Fetches the single canister-wide vetKey (`teevm:decryption-key`, `v0`) after
+/// [`claim_decryption_key_fetch`], deriving `DK₀` and (when no attestation key is stored yet)
+/// `AS₀` from that same vetKey.
 async fn fetch_decryption_key() -> Result<(), Error> {
     let _guard = FetchGuard;
     let key_name = store::config().vetkd_key_name;
@@ -243,9 +243,18 @@ async fn fetch_decryption_key() -> Result<(), Error> {
         .await
         .map_err(Error::KeyDerivationFailed)?;
     let raw = RawDecryptionKey::from_vetkey(&vetkey);
+    let raw_attestation_seed = store::attestation_key()
+        .is_none()
+        .then(|| signing::raw_attestation_seed_from_vetkey(&vetkey));
     let next = match &store::hedge_record() {
-        HedgeRecord::Provisioned(secret) => DecryptionKeyState::Ready(Rc::new(raw.hedge(secret))),
-        HedgeRecord::Unset => DecryptionKeyState::Raw(raw),
+        HedgeRecord::Provisioned(secret) => DecryptionKeyState::Ready {
+            decryption_key: Rc::new(raw.hedge(secret)),
+            pending_attestation_seed: raw_attestation_seed.map(|seed| signing::hedge_seed(&seed, secret)),
+        },
+        HedgeRecord::Unset => DecryptionKeyState::Raw {
+            decryption_key: raw,
+            attestation_seed: raw_attestation_seed,
+        },
     };
     DECRYPTION_KEY.with_borrow_mut(|state| *state = next);
     DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
@@ -274,7 +283,8 @@ enum DecryptionKeyTimerOutcome {
 }
 
 fn decryption_key_held() -> bool {
-    DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Raw(_) | DecryptionKeyState::Ready(_)))
+    DECRYPTION_KEY
+        .with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. }))
 }
 
 fn record_decryption_key_fetch_failure() -> Duration {
@@ -306,7 +316,7 @@ fn begin_decryption_key_timer_step() -> DecryptionKeyTimerStep {
             DecryptionKeyTimerStep::FetchNow
         }
         DecryptionKeyState::Fetching => DecryptionKeyTimerStep::WaitForInFlight,
-        DecryptionKeyState::Raw(_) | DecryptionKeyState::Ready(_) => DecryptionKeyTimerStep::AlreadyHeld,
+        DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. } => DecryptionKeyTimerStep::AlreadyHeld,
     })
 }
 
@@ -422,44 +432,47 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
 }
 
 /// Returns the canister-wide Falcon-1024 attestation key, deriving, sealing, and storing it lazily
-/// on first use. Returns `NotReady` while S is unset or while another derivation is in flight.
-async fn ensure_attestation_key(decryption_key: &DecryptionKey) -> Result<SealedAttestationKey, Error> {
+/// from the hedged attestation seed `AS'` on first use, then dropping `AS'` from the heap.
+/// Returns `NotReady` while S is unset or the seed is not yet held. Makes no vetKD call.
+fn ensure_attestation_key(decryption_key: &DecryptionKey) -> Result<SealedAttestationKey, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
     }
     if let Some(stored) = store::attestation_key() {
         return Ok(stored);
     }
-    if !claim_attestation_key_derivation() {
+    let seed = DECRYPTION_KEY.with_borrow(|state| match state {
+        DecryptionKeyState::Ready {
+            pending_attestation_seed: Some(seed),
+            ..
+        } => Some(Zeroizing::new(**seed)),
+        _ => None,
+    });
+    let Some(seed) = seed else {
         return Err(Error::NotReady);
-    }
-    let _guard = AttestationDeriveGuard;
-    if let Some(stored) = store::attestation_key() {
-        return Ok(stored);
-    }
-    let key_name = store::config().vetkd_key_name;
-    let vetkey = vetkd::derive_vetkey(&key_name, vetkd::ATTESTATION_KEY_CONTEXT, vetkd::ATTESTATION_KEY_INPUT)
-        .await
-        .map_err(Error::KeyDerivationFailed)?;
-    // Read S only after vetKD returns, so it is not live across that await.
-    let record = store::hedge_record();
-    let hedge = match &record {
-        HedgeRecord::Provisioned(secret) => secret,
-        HedgeRecord::Unset => return Err(Error::NotReady),
     };
-    let seed = signing::seed_from_vetkey(&vetkey, hedge);
     let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
     let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
-    Ok(store::set_attestation_key_if_absent(SealedAttestationKey {
+    let stored = store::set_attestation_key_if_absent(SealedAttestationKey {
         public_key: pair.public_key,
         sealed_secret_key,
-    }))
+    });
+    DECRYPTION_KEY.with_borrow_mut(|state| {
+        if let DecryptionKeyState::Ready {
+            pending_attestation_seed,
+            ..
+        } = state
+        {
+            *pending_attestation_seed = None;
+        }
+    });
+    Ok(stored)
 }
 
 /// The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key.
 ///
 /// Uncharged and callable by anyone so integrators can pin the key from a certified update reply.
-/// Returns `NotReady` until S is provisioned (and while initial key derivation is in flight).
+/// Returns `NotReady` until S is provisioned and the canister vetKey is held.
 #[update]
 async fn attestation_key() -> AttestationKeyResult {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
@@ -469,7 +482,7 @@ async fn attestation_key() -> AttestationKeyResult {
         return Ok(ByteBuf::from(stored.public_key));
     }
     let keys = ready_keys().await?;
-    let stored = ensure_attestation_key(&keys.decryption_key).await?;
+    let stored = ensure_attestation_key(&keys.decryption_key)?;
     Ok(ByteBuf::from(stored.public_key))
 }
 
@@ -670,7 +683,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
             "the public_keys price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    let attestation_key = ensure_attestation_key(&key).await?;
+    let attestation_key = ensure_attestation_key(&key)?;
     billing::charge(caller, cap).await?;
     let response = sealed_sign::public_keys(
         &key,
@@ -1549,29 +1562,65 @@ mod tests {
         );
     }
 
+    fn raw_state() -> DecryptionKeyState {
+        DecryptionKeyState::Raw {
+            decryption_key: raw_key(),
+            attestation_seed: Some(Zeroizing::new([0x31; 32])),
+        }
+    }
+
     #[test]
-    fn attestation_key_waits_for_s_and_rejects_concurrent_derivation() {
+    fn attestation_key_waits_for_s_derives_lazily_and_drops_seed() {
         let dk = DecryptionKey::from_bytes([1; 32]);
         assert_eq!(ready(attestation_key()), Err(Error::NotReady), "neither DK0 nor S");
-        assert_eq!(ready(ensure_attestation_key(&dk)), Err(Error::NotReady), "no S");
+        assert_eq!(ensure_attestation_key(&dk), Err(Error::NotReady), "no S");
 
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(ready(attestation_key()), Err(Error::NotReady), "DK0 without S");
+        assert_eq!(store::attestation_key(), None, "not derived before S");
 
         store::set_hedge_secret(S);
-        assert!(claim_attestation_key_derivation());
-        let guard = AttestationDeriveGuard;
+        let ready_dk = held_decryption_key().unwrap();
         assert_eq!(
-            ready(ensure_attestation_key(&dk)),
-            Err(Error::NotReady),
-            "concurrent derivation returns NotReady"
+            store::attestation_key(),
+            None,
+            "hedging does not eagerly run Falcon keygen"
         );
-        drop(guard);
+        assert!(DECRYPTION_KEY.with_borrow(|state| matches!(
+            state,
+            DecryptionKeyState::Ready {
+                pending_attestation_seed: Some(_),
+                ..
+            }
+        )));
 
-        let stored = sample_sealed_attestation_key(&dk);
-        store::set_attestation_key_if_absent(stored.clone());
-        assert_eq!(ready(ensure_attestation_key(&dk)), Ok(stored.clone()));
-        assert_eq!(ready(attestation_key()), Ok(ByteBuf::from(stored.public_key.clone())));
+        let expected_pair = signing::derive(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            &signing::hedge_seed(&[0x31; 32], &S),
+        );
+        let derived = ready(attestation_key()).unwrap();
+        assert_eq!(derived.as_slice(), expected_pair.public_key.as_slice());
+        assert!(
+            DECRYPTION_KEY.with_borrow(|state| matches!(
+                state,
+                DecryptionKeyState::Ready {
+                    pending_attestation_seed: None,
+                    ..
+                }
+            )),
+            "pending attestation seed is dropped once sealed and stored"
+        );
+        let stored = store::attestation_key().expect("stored in stable memory");
+        assert_eq!(stored.public_key, expected_pair.public_key);
+        assert_eq!(
+            ready_dk
+                .unseal(signing::ATTESTATION_KEY_PATH, &stored.sealed_secret_key)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(expected_pair.secret_key.as_slice())
+        );
+        assert_eq!(ensure_attestation_key(&ready_dk), Ok(stored));
+        assert_eq!(ready(attestation_key()), Ok(derived));
 
         let vk = [0xaa; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &[5; 32]);
@@ -1706,7 +1755,7 @@ mod tests {
         assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "neither");
         assert_eq!(held_decryption_key().err(), Some(Error::NotReady), "neither (held)");
 
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "DK0 without S");
         assert_eq!(
             held_decryption_key().err(),
@@ -1733,7 +1782,7 @@ mod tests {
             "S while DK0 is fetching (held)"
         );
 
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         let keys = ready(ready_keys()).unwrap();
         assert_eq!(seal_probe(&keys.decryption_key), seal_probe(&raw_key().hedge(&S)));
         assert_ne!(
@@ -1741,7 +1790,7 @@ mod tests {
             seal_probe(&DecryptionKey::from_bytes([1; 32]))
         );
         assert!(
-            DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))),
+            DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready { .. })),
             "DK0 is dropped once S is mixed in"
         );
         assert!(Rc::ptr_eq(
@@ -1809,7 +1858,7 @@ mod tests {
         assert!(reserve_decryption_key_fetch_timer());
 
         // Once the key is fetched, a pending timer stops cleanly and resets the failure counter.
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::AlreadyHeld);
         assert_eq!(
             complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::AlreadyHeld),
@@ -1842,7 +1891,7 @@ mod tests {
         let key = Box::new(hedge::EphemeralProvisioningKey::from_seed(&[0x21; 32]));
         let public_key = key.public_key().to_vec();
         PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(key));
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
         assert_eq!(ready(provisioning_public_key()), Ok(public_key.clone()));
 
@@ -1872,7 +1921,7 @@ mod tests {
             "the provisioning key pair is dropped"
         );
         let hedged = DECRYPTION_KEY.with_borrow(|state| match state {
-            DecryptionKeyState::Ready(key) => seal_probe(key),
+            DecryptionKeyState::Ready { decryption_key, .. } => seal_probe(decryption_key),
             _ => panic!("the fetched DK0 is hedged when S lands"),
         });
         assert_eq!(hedged, seal_probe(&raw_key().hedge(&S)));

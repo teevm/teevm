@@ -48,6 +48,9 @@ pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
+/// Domain for taking the raw canister attestation seed `AS₀` from the existing canister
+/// decryption vetKey (`teevm:decryption-key`, `v0`), separate from `DK₀` (`teevm/v0/decryption-key`).
+pub const ATTESTATION_VETKEY_DOMAIN: &str = "teevm/v0/attestation-key";
 const SIGNING_NONCE_DOMAIN: &str = "teevm/v0/signing-nonce";
 
 /// At-rest sealing path for the canister-wide Falcon-1024 attestation secret key.
@@ -150,6 +153,14 @@ fn wipe_chacha20(rng: &mut ChaCha20Rng) {
 pub fn seed_from_vetkey(vetkey: &VetKey, hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let bytes = Zeroizing::new(vetkey.derive_symmetric_key(VETKEY_SEED_DOMAIN, 32));
     hedge_seed(bytes.as_slice().try_into().expect("requested 32 bytes"), hedge)
+}
+
+/// The 32-byte raw canister attestation seed `AS₀` derived from the canister decryption vetKey
+/// (`teevm:decryption-key`, `v0`) under [`ATTESTATION_VETKEY_DOMAIN`]. Must be hedged with `S`
+/// via [`hedge_seed`] before deriving the Falcon-1024 attestation key pair.
+pub fn raw_attestation_seed_from_vetkey(vetkey: &VetKey) -> Zeroizing<[u8; 32]> {
+    let bytes = Zeroizing::new(vetkey.derive_symmetric_key(ATTESTATION_VETKEY_DOMAIN, 32));
+    Zeroizing::new(bytes.as_slice().try_into().expect("requested 32 bytes"))
 }
 
 /// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`.
@@ -944,11 +955,14 @@ mod tests {
         );
         assert_eq!(FN_DSA_SIGNING_CONTEXT, b"teevm/v0/stdout");
         assert_eq!(FN_DSA_PUBLIC_KEYS_CONTEXT, b"teevm/v0/public-keys");
+        assert_eq!(ATTESTATION_VETKEY_DOMAIN, "teevm/v0/attestation-key");
         assert_eq!(ATTESTATION_KEY_PATH, "v0/attestation");
         assert_ne!(ATTESTATION_KEY_PATH, seed_path(&[0u8; 32]));
 
         let contexts = [
+            "teevm/v0/decryption-key",
             VETKEY_SEED_DOMAIN,
+            ATTESTATION_VETKEY_DOMAIN,
             SIGNING_NONCE_DOMAIN,
             SECP256K1_SCALAR_CONTEXT,
             FALCON_SIGNING_SEED_CONTEXT,
