@@ -50,10 +50,10 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus,
-        HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
-        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
+        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
@@ -127,6 +127,10 @@ thread_local! {
     /// Synthetic clock for native unit tests where `ic0::time` is unavailable.
     #[cfg(not(target_family = "wasm"))]
     static TEST_TIME_NS: Cell<u64> = const { Cell::new(0) };
+    /// Synthetic `certified_data` commitment for native unit tests where `ic0::certified_data_set`
+    /// and `ic0::data_certificate_*` are unavailable.
+    #[cfg(not(target_family = "wasm"))]
+    static TEST_CERTIFIED_DATA: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -140,6 +144,25 @@ fn current_time_ns() -> u64 {
     #[cfg(not(target_family = "wasm"))]
     {
         TEST_TIME_NS.with(Cell::get)
+    }
+}
+
+fn certify_attestation_key(public_key: &[u8]) {
+    let commitment = signing::certified_attestation_key_hash(public_key);
+    #[cfg(target_family = "wasm")]
+    ic_cdk::api::certified_data_set(commitment);
+    #[cfg(not(target_family = "wasm"))]
+    TEST_CERTIFIED_DATA.with_borrow_mut(|slot| *slot = Some(commitment));
+}
+
+fn current_data_certificate() -> Option<Vec<u8>> {
+    #[cfg(target_family = "wasm")]
+    {
+        ic_cdk::api::data_certificate()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TEST_CERTIFIED_DATA.with_borrow(|slot| slot.map(|bytes| bytes.to_vec()))
     }
 }
 
@@ -195,8 +218,8 @@ fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
 }
 
 /// `DK'`. Returns `NotReady` before any charge until both `DK₀` and S are held.
-/// Used by `deploy`, `prepare`, and `attestation_key`; `public_keys` and `run` use
-/// [`held_decryption_key`] instead.
+/// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead,
+/// and `attestation_key` is a query over certified data that never fetches vetKD.
 async fn ready_keys() -> Result<ReadyKeys, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
@@ -212,19 +235,21 @@ async fn ready_keys() -> Result<ReadyKeys, Error> {
 }
 
 /// Hedges `AS₀` with S into `AS'`, derives the canister-wide Falcon-1024 attestation key pair,
-/// seals the secret key under `DK'`, stores the pair in stable memory, and drops `AS'` and the
-/// secret key immediately.
+/// seals the secret key under `DK'`, stores the pair in stable memory, certifies its public key
+/// in IC `certified_data`, and drops `AS'` and the secret key immediately.
 fn derive_and_store_attestation_key(decryption_key: &DecryptionKey, raw_attestation_seed: &[u8; 32], hedge: &[u8; 32]) {
-    if store::attestation_key().is_some() {
+    if let Some(stored) = store::attestation_key() {
+        certify_attestation_key(&stored.public_key);
         return;
     }
     let seed = signing::hedge_seed(raw_attestation_seed, hedge);
     let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
     let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
-    store::set_attestation_key_if_absent(SealedAttestationKey {
+    let stored = store::set_attestation_key_if_absent(SealedAttestationKey {
         public_key: pair.public_key,
         sealed_secret_key,
     });
+    certify_attestation_key(&stored.public_key);
 }
 
 /// `DK'` once `DK₀` is fetched. The first call mixes in S, generates/seals/stores the canister
@@ -473,6 +498,9 @@ fn post_upgrade(args: Option<InitArgs>) {
     if let Err(reason) = validate_upgrade_config(&config, args.as_ref()) {
         ic_cdk::trap(reason);
     }
+    if let Some(stored) = store::attestation_key() {
+        certify_attestation_key(&stored.public_key);
+    }
     schedule_decryption_key_fetch(Duration::ZERO);
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         schedule_provisioning_key_fetch();
@@ -496,22 +524,25 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     Ok(decryption_key.seal(&path, &*seed))
 }
 
-/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key.
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and its IC
+/// state-tree certificate.
 ///
-/// Uncharged and callable by anyone so integrators can pin the key from a certified update reply
-/// after verifying the canister principal, `module_hash`, and controller set. Returns `NotReady`
-/// until S is provisioned and the canister vetKey is held.
-#[update]
-async fn attestation_key() -> AttestationKeyResult {
+/// Uncharged query callable by anyone so integrators can verify and pin the key without burning
+/// canister cycles. Returns `NotReady` until S is provisioned and the key has been derived during
+/// hedging (never starts vetKD). Must be called as a query so the IC supplies a data certificate;
+/// calling as an update returns `InvalidArgument`.
+#[query]
+fn attestation_key() -> AttestationKeyResult {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
     }
-    if let Some(stored) = store::attestation_key() {
-        return Ok(ByteBuf::from(stored.public_key));
-    }
-    ready_keys().await?;
     let stored = store::attestation_key().ok_or(Error::NotReady)?;
-    Ok(ByteBuf::from(stored.public_key))
+    let certificate = current_data_certificate()
+        .ok_or_else(|| Error::InvalidArgument("attestation_key must be called as a query".to_string()))?;
+    Ok(AttestationKeyResponse {
+        public_key: ByteBuf::from(stored.public_key),
+        certificate: ByteBuf::from(certificate),
+    })
 }
 
 /// The hedge methods are the operator's: controllers only, never the anonymous principal.
@@ -1591,7 +1622,7 @@ mod tests {
             .lines()
             .find(|line| line.trim_start().starts_with("attestation_key : () ->"))
             .unwrap_or_else(|| panic!("{service}"));
-        assert!(!att_method.contains("query"), "{att_method}");
+        assert!(att_method.contains("query"), "{att_method}");
         let att_result_name = att_method
             .rsplit("-> (")
             .next()
@@ -1599,9 +1630,12 @@ mod tests {
             .unwrap_or_else(|| panic!("{att_method}"));
         let att_result = candid_type_body(&service, att_result_name);
         assert!(
-            att_result.contains("Ok : blob") && att_result.contains("Err : Error"),
+            att_result.contains("Ok : AttestationKeyResponse") && att_result.contains("Err : Error"),
             "{att_result}"
         );
+        let att_response = candid_type_body(&service, "AttestationKeyResponse");
+        assert!(att_response.contains("public_key : blob"), "{att_response}");
+        assert!(att_response.contains("certificate : blob"), "{att_response}");
     }
 
     fn raw_state() -> DecryptionKeyState {
@@ -1614,15 +1648,16 @@ mod tests {
     #[test]
     fn attestation_key_waits_for_s_and_derives_on_hedge_dropping_seed() {
         let dk = DecryptionKey::from_bytes([1; 32]);
-        assert_eq!(ready(attestation_key()), Err(Error::NotReady), "neither DK0 nor S");
+        assert_eq!(attestation_key(), Err(Error::NotReady), "neither DK0 nor S");
 
         DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
-        assert_eq!(ready(attestation_key()), Err(Error::NotReady), "DK0 without S");
+        assert_eq!(attestation_key(), Err(Error::NotReady), "DK0 without S");
         assert_eq!(store::attestation_key(), None, "not derived before S");
+        assert_eq!(TEST_CERTIFIED_DATA.with_borrow(|slot| *slot), None);
 
         store::set_hedge_secret(S);
-        // Hedging derives, seals, and stores the attestation key immediately, dropping AS'
-        // without retaining it on the heap.
+        // Hedging derives, seals, stores, and certifies the attestation key immediately,
+        // dropping AS' without retaining it on the heap.
         let ready_dk = held_decryption_key().unwrap();
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))));
 
@@ -1630,8 +1665,14 @@ mod tests {
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &signing::hedge_seed(&[0x31; 32], &S),
         );
+        let expected_cert_hash = signing::certified_attestation_key_hash(&expected_pair.public_key);
         let stored = store::attestation_key().expect("stored in stable memory on hedge");
         assert_eq!(stored.public_key, expected_pair.public_key);
+        assert_eq!(
+            TEST_CERTIFIED_DATA.with_borrow(|slot| *slot),
+            Some(expected_cert_hash),
+            "certified_data commits to the attestation verifying key"
+        );
         assert_eq!(
             ready_dk
                 .unseal(signing::ATTESTATION_KEY_PATH, &stored.sealed_secret_key)
@@ -1640,9 +1681,16 @@ mod tests {
             Some(expected_pair.secret_key.as_slice())
         );
         assert_eq!(
-            ready(attestation_key()),
-            Ok(ByteBuf::from(expected_pair.public_key.clone()))
+            attestation_key(),
+            Ok(AttestationKeyResponse {
+                public_key: ByteBuf::from(expected_pair.public_key.clone()),
+                certificate: ByteBuf::from(expected_cert_hash.to_vec()),
+            })
         );
+
+        // Calling without a data certificate (e.g. as an update) fails cleanly.
+        TEST_CERTIFIED_DATA.with_borrow_mut(|slot| *slot = None);
+        assert!(matches!(attestation_key(), Err(Error::InvalidArgument(_))));
 
         let vk = [0xaa; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &[5; 32]);
@@ -1983,7 +2031,7 @@ mod tests {
             // Simulate timer not yet firing; ingress calls during cooldown get NotReady without fetching.
             TEST_TIME_NS.with(|clock| clock.set(now + expected_delay_secs * SEC - 1));
             assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady));
-            assert_eq!(ready(attestation_key()), Err(Error::NotReady));
+            assert_eq!(attestation_key(), Err(Error::NotReady));
             assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
 
             now += expected_delay_secs * SEC;

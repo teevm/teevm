@@ -116,16 +116,31 @@ pub struct PublicKeyResponse {
 
 pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
 
-/// The 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) canister-wide attestation verifying key that
-/// signs `public_keys` responses under context `teevm/v0/public-keys`.
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key together with
+/// the IC state-tree certificate binding it to `/canister/<canister_id>/certified_data`.
 ///
-/// Before trusting this key from a certified `attestation_key` update reply, verifiers pin the
-/// canister principal and check its `module_hash` and controller set. The key identifies the
-/// canister and `S`, not code: it survives upgrades and a same-`S` reinstall reproduces it, so a
-/// bad upgrade keeps the same pin. The controller set is part of the trust root, and verifiers
-/// should re-check `module_hash` (and re-fetch the pin after any `S` rotation) on each release.
-/// Rotating `S` requires a reinstall and changes this key.
-pub type AttestationKeyResult = Result<ByteBuf, Error>;
+/// Served from an uncharged query so anonymous callers cannot burn canister cycles on repeated
+/// reads. Before trusting `public_key`, verifiers must verify `certificate` against the IC root
+/// public key (checking subnet delegation and canister range for the pinned canister principal),
+/// check `/canister/<canister_id>/certified_data` equals
+/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`, and check the canister's
+/// `module_hash` and controller set via certified state.
+///
+/// The key identifies the canister and `S`, not code: it survives upgrades and a same-`S`
+/// reinstall reproduces it, so a bad upgrade keeps the same pin. The controller set is part of
+/// the trust root, and verifiers should re-check `module_hash` (and re-fetch the pin after any
+/// `S` rotation) on each release. Rotating `S` requires a reinstall and changes this key.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AttestationKeyResponse {
+    /// 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key that signs `public_keys`
+    /// responses under context `teevm/v0/public-keys`.
+    pub public_key: ByteBuf,
+    /// CBOR-encoded IC state-tree certificate (`ic_cdk::api::data_certificate()`) certifying
+    /// `/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+    pub certificate: ByteBuf,
+}
+
+pub type AttestationKeyResult = Result<AttestationKeyResponse, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PrepareRequest {

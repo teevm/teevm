@@ -42,10 +42,10 @@ use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
     api::{
-        AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus,
-        HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
-        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
+        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     envelope, hedge, module_hash, signing,
 };
@@ -541,14 +541,24 @@ impl TeeVm {
             .0
     }
 
-    fn attestation_key(&self) -> AttestationKeyResult {
+    fn attestation_key_response(&self) -> AttestationKeyResult {
+        self.attestation_key_response_as(self.user)
+    }
+
+    fn attestation_key_response_as(&self, sender: Principal) -> AttestationKeyResult {
+        query_candid_as::<_, (AttestationKeyResult,)>(&self.pic, self.id, sender, "attestation_key", ())
+            .unwrap()
+            .0
+    }
+
+    fn attestation_key(&self) -> Result<ByteBuf, Error> {
         self.attestation_key_as(self.user)
     }
 
-    fn attestation_key_as(&self, sender: Principal) -> AttestationKeyResult {
-        update_candid_as::<_, (AttestationKeyResult,)>(&self.pic, self.id, sender, "attestation_key", ())
-            .unwrap()
-            .0
+    fn attestation_key_as(&self, sender: Principal) -> Result<ByteBuf, Error> {
+        let response = self.attestation_key_response_as(sender)?;
+        assert_certified_attestation_key(&response, self.id.as_slice());
+        Ok(response.public_key)
     }
 
     fn public_keys(&self, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
@@ -1101,17 +1111,17 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let before_att_key = teevm.pic.cycle_balance(teevm.id);
     let att_key = teevm.attestation_key().unwrap();
     let first_att_key_cycles = before_att_key - teevm.pic.cycle_balance(teevm.id);
-    assert!(
-        first_att_key_cycles < 100_000_000,
-        "attestation_key reads the key derived during hedging without keygen or vetKD (spent {first_att_key_cycles} cycles)"
+    assert_eq!(
+        first_att_key_cycles, 0,
+        "attestation_key query burns zero canister cycles"
     );
 
     let before_second_att_key = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key().unwrap(), att_key);
     let second_att_key_cycles = before_second_att_key - teevm.pic.cycle_balance(teevm.id);
-    assert!(
-        second_att_key_cycles < 100_000_000,
-        "subsequent attestation_key reads from stable memory without keygen or vetKD (spent {second_att_key_cycles} cycles)"
+    assert_eq!(
+        second_att_key_cycles, 0,
+        "subsequent attestation_key query burns zero canister cycles"
     );
 
     let before_public_keys = teevm.pic.cycle_balance(teevm.id);
@@ -4222,12 +4232,69 @@ fn encode_attestation_message_offline(
     msg
 }
 
+/// Looks up a path in an IC CBOR `HashTree` (`[0]` empty, `[1, l, r]` fork, `[2, label, sub]`
+/// labeled, `[3, val]` leaf, `[4, hash]` pruned).
+fn hash_tree_lookup<'a>(tree: &'a ciborium::Value, path: &[&[u8]]) -> Option<&'a [u8]> {
+    let items = tree.as_array()?;
+    let tag = items.first()?.as_integer().and_then(|n| u8::try_from(n).ok())?;
+    match (tag, path) {
+        (0, _) | (4, _) => None,
+        (1, _) => hash_tree_lookup(items.get(1)?, path).or_else(|| hash_tree_lookup(items.get(2)?, path)),
+        (2, [head, rest @ ..]) => {
+            let label = items.get(1)?.as_bytes()?;
+            if label.as_slice() == *head {
+                hash_tree_lookup(items.get(2)?, rest)
+            } else {
+                None
+            }
+        }
+        (3, []) => items.get(1)?.as_bytes().map(Vec::as_slice),
+        _ => None,
+    }
+}
+
+/// Decodes a CBOR-encoded IC `Certificate` (unwrapping tag 55799), checks its 48-byte BLS
+/// signature and `time` leaf, and returns `/canister/<canister_id>/certified_data`.
+fn lookup_certificate_certified_data(certificate: &[u8], canister_id: &[u8]) -> Option<Vec<u8>> {
+    let parsed: ciborium::Value = ciborium::from_reader(certificate).ok()?;
+    let body = match &parsed {
+        ciborium::Value::Tag(55799, inner) => inner.as_ref(),
+        other => other,
+    };
+    let map = body.as_map()?;
+    let field = |name: &str| map.iter().find(|(k, _)| k.as_text() == Some(name)).map(|(_, v)| v);
+    let sig = field("signature")?.as_bytes()?;
+    assert_eq!(sig.len(), 48, "IC certificate carries a 48-byte BLS12-381 signature");
+    let tree = field("tree")?;
+    assert!(
+        hash_tree_lookup(tree, &[b"time"]).is_some(),
+        "IC certificate must contain a certified time leaf"
+    );
+    hash_tree_lookup(tree, &[b"canister", canister_id, b"certified_data"]).map(Vec::from)
+}
+
+fn assert_certified_attestation_key(response: &AttestationKeyResponse, canister_id: &[u8]) {
+    let certified_data = lookup_certificate_certified_data(&response.certificate, canister_id)
+        .expect("certificate must contain /canister/<id>/certified_data");
+    assert_eq!(
+        certified_data.as_slice(),
+        signing::certified_attestation_key_hash(&response.public_key).as_slice(),
+        "certified_data must commit to SHA-256(\"teevm/v0/certified-attestation-key\" || public_key)"
+    );
+}
+
 #[test]
 fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
     let teevm = TeeVm::install_unprovisioned();
+    let before_pre_s = teevm.pic.cycle_balance(teevm.id);
     for sender in [teevm.controller, teevm.user, Principal::anonymous()] {
         assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
     }
+    assert_eq!(
+        teevm.pic.cycle_balance(teevm.id),
+        before_pre_s,
+        "pre-S attestation_key queries burn zero canister cycles"
+    );
 
     // Even after DK₀ arrives, attestation_key stays NotReady until S is provisioned.
     let provisioning_key = teevm.wait_for_provisioning_key();
@@ -4238,41 +4305,72 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
     }
 
-    // Provisioning S hedges DK₀ and AS₀, derives/seals/stores the attestation key immediately,
-    // and drops AS' in the same step.
+    // Provisioning S hedges DK₀ and AS₀, derives/seals/stores/certifies the attestation key
+    // immediately, and drops AS' in the same step.
     assert_eq!(
         teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
         Ok(test_secret_ready())
     );
     teevm.wait_until_ready();
 
-    // Even the first `attestation_key` call is a cheap uncharged stable-memory read with no
-    // keygen and no extra vetKD call.
+    // Even the first `attestation_key` call is a zero-cycle certified query, uncharged and open
+    // to any caller.
     let user_balance = teevm.credits(teevm.user);
     let before_first = teevm.pic.cycle_balance(teevm.id);
-    let att_key = teevm.attestation_key_as(Principal::anonymous()).unwrap();
+    let response = teevm.attestation_key_response_as(Principal::anonymous()).unwrap();
     let first_cycles = before_first - teevm.pic.cycle_balance(teevm.id);
+    assert_eq!(first_cycles, 0, "attestation_key query burns zero canister cycles");
+    assert_certified_attestation_key(&response, teevm.id.as_slice());
+    let att_key = response.public_key.clone();
     assert_eq!(att_key.len(), 1793);
     assert_eq!(att_key[0], 0x0A);
-    assert!(
-        first_cycles < 100_000_000,
-        "first attestation_key reads the key stored during hedging (spent {first_cycles} cycles)"
+
+    // Tampering `public_key` or checking another canister id against the certificate fails.
+    let mut tampered_key = att_key.clone();
+    tampered_key[10] ^= 0x01;
+    assert_ne!(
+        lookup_certificate_certified_data(&response.certificate, teevm.id.as_slice())
+            .unwrap()
+            .as_slice(),
+        signing::certified_attestation_key_hash(&tampered_key).as_slice()
+    );
+    assert_eq!(
+        lookup_certificate_certified_data(&response.certificate, teevm.ledger.as_slice()),
+        None
     );
 
-    // Subsequent calls by any caller return the stored key without keygen, vetKD, or charge.
+    // Calling the query method via update (replicated call, no data_certificate) is rejected cleanly.
+    let as_update = update_candid_as::<_, (AttestationKeyResult,)>(
+        &teevm.pic,
+        teevm.id,
+        Principal::anonymous(),
+        "attestation_key",
+        (),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        as_update,
+        Err(Error::InvalidArgument(
+            "attestation_key must be called as a query".to_string()
+        ))
+    );
+
+    // Subsequent queries by any caller burn zero cycles and return the same certified key.
     let before_second = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key_as(teevm.user), Ok(att_key.clone()));
     assert_eq!(teevm.attestation_key_as(teevm.controller), Ok(att_key.clone()));
     assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Ok(att_key));
-    let second_cycles = before_second - teevm.pic.cycle_balance(teevm.id);
-    assert!(
-        second_cycles < 100_000_000,
-        "cached attestation_key reads from stable memory without keygen or vetKD (spent {second_cycles} cycles)"
+    assert_eq!(
+        before_second - teevm.pic.cycle_balance(teevm.id),
+        0,
+        "repeated attestation_key queries burn zero canister cycles"
     );
     assert_eq!(teevm.credits(teevm.user), user_balance, "attestation_key is uncharged");
 
     // When S is provisioned BEFORE DK₀ arrives, the vetKD fetch step hedges, generates, seals,
-    // and stores the attestation key immediately, so `public_keys` never runs keygen or vetKD.
+    // stores, and certifies the attestation key immediately, so `public_keys` never runs keygen
+    // or vetKD and `attestation_key` queries burn zero cycles.
     let fresh = TeeVm::install();
     let vk = deployed_vk(&fresh, &wat::parse_str(CAT).unwrap());
     let before_first_pk = fresh.pic.cycle_balance(fresh.id);
@@ -4290,10 +4388,10 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
 
     let before_getter = fresh.pic.cycle_balance(fresh.id);
     let pinned = fresh.attestation_key().unwrap();
-    let getter_cycles = before_getter - fresh.pic.cycle_balance(fresh.id);
-    assert!(
-        getter_cycles < 100_000_000,
-        "attestation_key reads stored key (spent {getter_cycles} cycles)"
+    assert_eq!(
+        before_getter - fresh.pic.cycle_balance(fresh.id),
+        0,
+        "attestation_key query burns zero cycles"
     );
     assert!(signing::verify_public_keys_attestation(
         &pinned,
@@ -4617,15 +4715,24 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &resp_1.attestation,
     ));
 
-    // Surviving canister upgrades keeps the attestation key in stable memory with no keygen or vetKD call.
+    // Surviving canister upgrades keeps and re-certifies the attestation key immediately,
+    // serving zero-cycle certified queries even before DK₀ refetches.
     for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
         teevm.upgrade_to(canister_wasm(), args).unwrap();
+        let before_pre_ready = teevm.pic.cycle_balance(teevm.id);
+        assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
+        assert_eq!(
+            before_pre_ready - teevm.pic.cycle_balance(teevm.id),
+            0,
+            "upgraded canister serves certified attestation_key query at zero cycle cost"
+        );
         teevm.wait_until_ready();
         let before_getter = teevm.pic.cycle_balance(teevm.id);
         assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
-        assert!(
-            before_getter - teevm.pic.cycle_balance(teevm.id) < 100_000_000,
-            "upgraded canister reads attestation_key from stable memory without keygen or vetKD"
+        assert_eq!(
+            before_getter - teevm.pic.cycle_balance(teevm.id),
+            0,
+            "upgraded canister reads attestation_key query from certified data at zero cycle cost"
         );
         let before_pk = teevm.pic.cycle_balance(teevm.id);
         assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
@@ -4730,7 +4837,7 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
 }
 
 #[test]
-fn anonymous_attestation_key_cannot_bypass_vetkd_backoff() {
+fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backoff() {
     let teevm = TeeVm::install_unprovisioned_with_key_name("nonexistent_vetkd_key");
     let fetch_failure_count = || {
         teevm
@@ -4754,32 +4861,54 @@ fn anonymous_attestation_key_cannot_bypass_vetkd_backoff() {
     let initial_failures = fetch_failure_count();
     assert_eq!(initial_failures, 1, "initial timer should fail once");
 
-    // Repeated anonymous `attestation_key` calls during the 1s backoff window must return NotReady
-    // immediately and must not trigger fresh vetKD calls.
+    // Repeated anonymous `attestation_key` queries while the key is not stored burn zero canister
+    // cycles, return NotReady, and never start vetKD.
     let before_spam = teevm.pic.cycle_balance(teevm.id);
-    for _ in 0..10 {
+    for _ in 0..20 {
         assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
     }
+    assert_eq!(
+        teevm.pic.cycle_balance(teevm.id),
+        before_spam,
+        "anonymous attestation_key queries must burn zero canister cycles"
+    );
+    assert_eq!(
+        fetch_failure_count(),
+        initial_failures,
+        "attestation_key queries must never trigger vetKD"
+    );
+
+    // Ingress calls that reach `ready_keys()` (`prepare`) still obey the 1s -> 2s -> 4s backoff.
+    let prepare_not_ready = |teevm: &TeeVm| {
+        assert_eq!(
+            teevm.prepare(&[0; 32], &[0; 32]),
+            Err(PrepareError {
+                error: Error::NotReady,
+                encryption_key: None,
+            })
+        );
+    };
     teevm.pic.advance_time(Duration::from_millis(500));
     for _ in 0..5 {
-        assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
+        prepare_not_ready(&teevm);
     }
     assert_eq!(
         fetch_failure_count(),
         initial_failures,
         "no extra vetKD fetch during 1s backoff"
     );
-    let spam_cycles = before_spam - teevm.pic.cycle_balance(teevm.id);
-    assert!(
-        spam_cycles < 500_000_000,
-        "15 backoff-paced anonymous attestation_key calls should be cheap (spent {spam_cycles} cycles)"
-    );
 
     // Advancing past the 1s cooldown permits one retry, which doubles the cooldown to 2s.
     teevm.pic.advance_time(Duration::from_millis(600));
-    let retry_1 = teevm.attestation_key_as(Principal::anonymous());
+    let retry_1 = teevm.prepare(&[0; 32], &[0; 32]);
     assert!(
-        matches!(retry_1, Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_))),
+        matches!(
+            retry_1,
+            Err(PrepareError {
+                error: Error::NotReady | Error::KeyDerivationFailed(_),
+                encryption_key: None,
+            })
+        ),
         "{retry_1:?}"
     );
     let after_retry_1 = fetch_failure_count();
@@ -4788,18 +4917,25 @@ fn anonymous_attestation_key_cannot_bypass_vetkd_backoff() {
         "at most one retry after 1s ({after_retry_1} vs {initial_failures})"
     );
 
-    // During the 2s cooldown, anonymous calls again get NotReady with zero additional vetKD calls.
+    // During the 2s cooldown, both `prepare` and anonymous `attestation_key` trigger zero vetKD calls.
     teevm.pic.advance_time(Duration::from_secs(1));
     for _ in 0..5 {
+        prepare_not_ready(&teevm);
         assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
     }
     assert_eq!(fetch_failure_count(), after_retry_1, "no vetKD fetch during 2s backoff");
 
-    // Advancing past the 2s cooldown permits one retry (doubling cooldown to 4s), then 3s of spam stays blocked.
+    // Advancing past the 2s cooldown permits one retry (doubling cooldown to 4s), then 3s stays blocked.
     teevm.pic.advance_time(Duration::from_secs(2));
-    let retry_2 = teevm.attestation_key_as(Principal::anonymous());
+    let retry_2 = teevm.prepare(&[0; 32], &[0; 32]);
     assert!(
-        matches!(retry_2, Err(Error::NotReady) | Err(Error::KeyDerivationFailed(_))),
+        matches!(
+            retry_2,
+            Err(PrepareError {
+                error: Error::NotReady | Error::KeyDerivationFailed(_),
+                encryption_key: None,
+            })
+        ),
         "{retry_2:?}"
     );
     let after_retry_2 = fetch_failure_count();
@@ -4809,6 +4945,7 @@ fn anonymous_attestation_key_cannot_bypass_vetkd_backoff() {
     );
     teevm.pic.advance_time(Duration::from_secs(3));
     for _ in 0..5 {
+        prepare_not_ready(&teevm);
         assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
     }
     assert_eq!(fetch_failure_count(), after_retry_2, "no vetKD fetch during 4s backoff");

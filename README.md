@@ -118,12 +118,17 @@ uses the context `teevm/v0/stdout`.
 
 ### Verifying a `public_keys` attestation offline
 
-An offline verifier pins the canister principal (`canister_id`) and, after verifying the canister's
-`module_hash` and controller set, pins its 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying
-key from a subnet-certified `attestation_key()` update call (uncharged, returns `NotReady` until S
-is provisioned). Each `public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte
-`attestation` signed by that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`,
-distinct from `teevm/v0/stdout`) over:
+An offline verifier pins the canister principal (`canister_id`) and the IC root public key, calls
+the uncharged `attestation_key()` **query** to obtain `{ public_key, certificate }`, verifies the
+IC state-tree `certificate` against the IC root key (including subnet delegation and canister range
+for `canister_id`), checks `/canister/<canister_id>/certified_data == SHA-256("teevm/v0/certified-attestation-key" || public_key)`
+(`teevm::signing::certified_attestation_key_hash`), and verifies the canister's `module_hash` and
+controller set via certified IC state before pinning the 1793-byte Falcon-1024
+(`fn-dsa-1024-v0-4-0`) verifying key (`attestation_key()` returns `NotReady` until S is provisioned
+and the key is derived during hedging, and never starts vetKD). Each
+`public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte `attestation` signed by
+that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`, distinct from
+`teevm/v0/stdout`) over:
 
 ```text
 vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)

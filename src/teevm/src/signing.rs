@@ -56,6 +56,9 @@ const SIGNING_NONCE_DOMAIN: &str = "teevm/v0/signing-nonce";
 /// At-rest sealing path for the canister-wide Falcon-1024 attestation secret key.
 /// Distinct from every module path (`v0/<64 hex chars>`).
 pub const ATTESTATION_KEY_PATH: &str = "v0/attestation";
+/// Domain prefix for the 32-byte IC `certified_data` commitment to the canister's attestation
+/// verifying key: `SHA-256(CERTIFIED_ATTESTATION_KEY_DOMAIN || public_key)`.
+pub const CERTIFIED_ATTESTATION_KEY_DOMAIN: &[u8] = b"teevm/v0/certified-attestation-key";
 
 /// Exact message length required by [`SignatureScheme::Ecdsa_Secp256k1`] (a raw 32-byte prehash).
 pub const ECDSA_MESSAGE_LEN: usize = 32;
@@ -293,6 +296,18 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
             })
         }
     }
+}
+
+/// Computes the 32-byte IC `certified_data` commitment for the canister's attestation verifying
+/// key: `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+///
+/// Verifiers check that `/canister/<canister_id>/certified_data` in the IC state-tree certificate
+/// returned by `attestation_key` equals this digest before trusting `public_key`.
+pub fn certified_attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
+    hasher.update(public_key);
+    hasher.finalize().into()
 }
 
 /// Encodes the signed message for a `public_keys` attestation:
@@ -1007,6 +1022,7 @@ mod tests {
         assert_eq!(FN_DSA_SIGNING_CONTEXT, b"teevm/v0/stdout");
         assert_eq!(FN_DSA_PUBLIC_KEYS_CONTEXT, b"teevm/v0/public-keys");
         assert_eq!(ATTESTATION_VETKEY_DOMAIN, "teevm/v0/attestation-key");
+        assert_eq!(CERTIFIED_ATTESTATION_KEY_DOMAIN, b"teevm/v0/certified-attestation-key");
         assert_eq!(ATTESTATION_KEY_PATH, "v0/attestation");
         assert_ne!(ATTESTATION_KEY_PATH, seed_path(&[0u8; 32]));
 
@@ -1014,6 +1030,7 @@ mod tests {
             crate::secrets::VETKEY_DOMAIN,
             VETKEY_SEED_DOMAIN,
             ATTESTATION_VETKEY_DOMAIN,
+            std::str::from_utf8(CERTIFIED_ATTESTATION_KEY_DOMAIN).unwrap(),
             SIGNING_NONCE_DOMAIN,
             SECP256K1_SCALAR_CONTEXT,
             FALCON_SIGNING_SEED_CONTEXT,

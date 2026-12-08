@@ -50,9 +50,9 @@ refund of a purchase.
 ```
 
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
-  prices are constants in the build, and the `prices` query returns them. One free public update
-  method, `attestation_key`, returns the canister-wide Falcon-1024 verifying key that signs
-  `public_keys` attestations. Three free update
+  prices are constants in the build, and the `prices` query returns them. One free public certified
+  query, `attestation_key`, returns the canister-wide Falcon-1024 verifying key and its IC
+  state-tree certificate. Three free update
   methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
   Only controllers can call them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
@@ -191,15 +191,19 @@ only the VK and no public keys. Every `deploy` call is charged (paying the same 
 raw or gzipped input); deploying the same module again validates it and returns the same VK
 without calling vetKD again.
 
-**attestation_key() → Falcon-1024 verifying key.** Returns the canister-wide 1793-byte
-`fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations. Uncharged and callable by
-anyone as a certified update so integrators can pin it after verifying the canister principal, its
-`module_hash`, and its controller set. Returns `NotReady` until S is provisioned and the canister
-vetKey is held. Derived once from the existing `vetKey("teevm:decryption-key", "v0")` output
-(under HKDF-SHA256 domain `"teevm/v0/attestation-key"`, no extra vetKD call), hedged with S,
-expanded into the Falcon-1024 key pair, sealed under `DK'`, and stored in stable memory in the same
-step that hedges `DK'` (dropping `AS'` immediately); survives upgrades, same-S reinstall reproduces
-it, and rotating S via reinstall changes it.
+**attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
+`fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC
+state-tree `certificate` (`data_certificate()`) certifying
+`/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+Served as an uncharged query so anonymous callers cannot burn canister cycles on repeated reads.
+Returns `NotReady` until S is provisioned and the key has been derived during hedging (never starts
+vetKD). Derived once from the existing `vetKey("teevm:decryption-key", "v0")` output (under
+HKDF-SHA256 domain `"teevm/v0/attestation-key"`, no extra vetKD call), hedged with S, expanded into
+the Falcon-1024 key pair, sealed under `DK'`, stored in stable memory, and committed to
+`certified_data` in the same step that hedges `DK'` (dropping `AS'` immediately); survives
+upgrades (re-certified in `post_upgrade`), same-S reinstall reproduces it, and rotating S via
+reinstall changes it. Verifiers check `certificate` against the IC root key and verify the
+canister's `module_hash` and controller set before trusting `public_key`.
 
 **public_keys(VK, signing_nonce, schemes) → { keys, attestation }.**
 

@@ -95,14 +95,14 @@ that fetches `DK₀` (retrying with backoff on failure). While S is unset, they 
 that draws the provisioning key (see [Provisioning S](#provisioning-s)). Once S is set, timers
 never draw a provisioning key. `attestation_key`, `deploy`, `prepare`, `public_keys`, and `run` read
 the hedge record first. With S unset, they return `NotReady` before any charge and start no fetch.
-With S set, `deploy`, `prepare`, and `attestation_key` (when no attestation key is stored yet) start
-the `DK₀` fetch if it is missing and no failure backoff cooldown is active; `public_keys` and `run`
-never call vetKD, `raw_rand`, or `vetkd_public_key` and return `NotReady` until `DK'` is held. A
-call that arrives while a fetch is in flight or during a post-failure backoff window (1s, 2s, 4s,
-…, capped at 64s, shared between the retry timer and ingress-triggered fetches) gets `NotReady`
-without issuing another vetKD call. A failed fetch resets the state and advances that shared
-backoff, so neither the timer nor uncharged ingress calls can spam vetKD retries. A `DK₀` fetched
-before S arrives waits on
+With S set, `deploy` and `prepare` start the `DK₀` fetch if it is missing and no failure backoff
+cooldown is active; `public_keys` and `run` never call vetKD, `raw_rand`, or `vetkd_public_key`
+and return `NotReady` until `DK'` is held, and `attestation_key` is an uncharged query over
+certified data that returns `NotReady` until the key is stored and never starts vetKD. A call that
+arrives while a fetch is in flight or during a post-failure backoff window (1s, 2s, 4s, …, capped
+at 64s, shared between the retry timer and ingress-triggered fetches) gets `NotReady` without
+issuing another vetKD call. A failed fetch resets the state and advances that shared backoff, so
+neither the timer nor ingress calls can spam vetKD retries. A `DK₀` fetched before S arrives waits on
 the heap. Once both are held, teeVM computes `DK'` and drops `DK₀`. `DK'` lives in a `thread_local`
 and is zeroized on drop. It stays on the heap for the life of the process, including while the
 guest runs. It derives every HPKE input key and encrypts each module's hedged signing seed `SS'`
@@ -133,12 +133,18 @@ nothing). In the same step that hedges `DK₀` and `AS₀` with S — inside `pr
 arrived first, or inside `fetch_decryption_key` if S was provisioned first — teeVM computes
 `AS' = signing::hedge_seed(AS₀, S)`, runs local `fn-dsa 0.4.0` degree-1024 keygen, seals the
 2305-byte secret key under `DK'` at path `"v0/attestation"`, stores both the 1793-byte verifying
-key and sealed secret key in stable memory (`ATTESTATION_KEY`, Memory 4), and immediately zeroizes
-and drops `AS₀`, `AS'`, and the Falcon secret key so `AS'` never lives on the heap. Once stored,
-subsequent upgrades that re-fetch `vetKey("teevm:decryption-key", "v0")` see `ATTESTATION_KEY`
-already populated and never derive or retain `AS₀` or `AS'`. `attestation_key` is an uncharged
-update method callable by anyone so integrators can pin the verifying key from a subnet-certified
-reply; once stored, it reads stable memory directly with no vetKD call and no keygen. Neither
+key and sealed secret key in stable memory (`ATTESTATION_KEY`, Memory 4), certifies the verifying
+key via `ic_cdk::api::certified_data_set(SHA-256("teevm/v0/certified-attestation-key" || public_key))`,
+and immediately zeroizes and drops `AS₀`, `AS'`, and the Falcon secret key so `AS'` never lives on
+the heap. On `post_upgrade`, if `ATTESTATION_KEY` is already populated, teeVM re-certifies
+`certified_data` immediately and never derives or retains `AS₀` or `AS'` when `vetKey` is
+re-fetched. `attestation_key` is an uncharged **query** method callable by anyone, returning
+`AttestationKeyResponse { public_key, certificate }` where `certificate` is
+`ic_cdk::api::data_certificate()`. Serving it as a certified query avoids letting anonymous callers
+burn canister cycles on repeated update reads while still letting verifiers cryptographically
+authenticate `public_key` against the IC root public key. While `S` is unset or `ATTESTATION_KEY`
+is not yet stored, `attestation_key` returns `NotReady` without starting vetKD; calling it as a
+replicated update (where no data certificate is supplied) returns `InvalidArgument`. Neither
 `public_keys` nor `run` ever calls vetKD, `raw_rand`, or `vetkd_public_key`: they unseal `SS'`
 (and, in `public_keys`, the attestation secret key) locally, derive each requested scheme key pair
 locally, sign, and drop the secrets immediately.
@@ -440,11 +446,21 @@ attestation.
 
 **How to verify offline.**
 
-1. Pin the canister principal (`canister_id`). Before trusting the verifying key returned by a
-   subnet-certified `attestation_key()` update call (never an uncertified query), verify the
-   canister's `module_hash` (against an audited release) and its controller set via certified
-   canister state. Re-check `module_hash` and the controller set on every release, and re-fetch
-   the pinned verifying key after any `S` rotation.
+1. Pin the canister principal (`canister_id`) and the IC root public key. Call the uncharged
+   `attestation_key()` **query**, which returns `AttestationKeyResponse { public_key, certificate }`,
+   and verify the IC certificate before trusting `public_key`:
+   - decode `certificate` (CBOR tag 55799 IC `Certificate`) and verify its BLS12-381 threshold
+     signature against the IC root public key (including checking the subnet `delegation`
+     certificate and verifying `canister_id` falls within the delegated `canister_ranges`, and
+     checking the certified `/time` leaf for freshness as appropriate),
+   - look up `/canister/<canister_id>/certified_data` in the certificate's `HashTree` and check
+     that those 32 bytes equal
+     `SHA-256("teevm/v0/certified-attestation-key" || public_key)`
+     (`teevm::signing::certified_attestation_key_hash(&public_key)`), and
+   - verify the canister's `module_hash` (against an audited release) and its controller set via
+     certified IC state (`/canister/<canister_id>/module_hash` and `/canister/<canister_id>/controllers`).
+   Re-check `module_hash` and the controller set on every release, and re-fetch and re-verify the
+   pinned verifying key after any `S` rotation.
 2. Supply your own expected `(vk, signing_nonce, canister_id, schemes)` (never accept `schemes` or
    `vk` solely from an untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
    - check `!schemes.is_empty()` and `keys.len() == schemes.len()`,
@@ -938,8 +954,7 @@ does.
 - **vetKD cost.** Each `vetkd_derive_key` costs cycles: about 26 billion on `key_1` and 10 billion
 on `test_key_1` at the time of writing. That is one call per install or upgrade (for
 `vetKey("teevm:decryption-key", "v0")`, which yields both `DK₀` and `AS₀`), plus one call per
-module when first deployed. `attestation_key`, `public_keys`, and `run` make no extra vetKD calls
-(beyond `attestation_key` triggering the single canister vetKey fetch if it has not landed yet).
+module when first deployed. `attestation_key` (a query), `public_keys`, and `run` never call vetKD.
 - **HPKE PQ hybrid is a draft.** `hpke` 0.15.2 and `ml-kem` are not independently audited and
   implement draft hybrid KEM specifications (`draft-irtf-cfrg-hybrid-kems`,
   `draft-irtf-cfrg-concrete-hybrid-kems`, `draft-ietf-hpke-pq`). `hpke` is pinned to `=0.15.2` so
@@ -1031,10 +1046,12 @@ module when first deployed. `attestation_key`, `public_keys`, and `run` make no 
   same S reproduces every key while a different S changes them, that the provisioning key lives
   only on the heap and is dropped when `provision` succeeds, that blobs sealed to pre-upgrade keys
   fail with `DecryptionFailed`, and that upgrades keep S. The tests also cover `attestation_key`
-  (returning `NotReady` until S is provisioned, derived and sealed when hedging `AS₀` with S and
-  dropping `AS'` immediately with no extra vetKD call, callable uncharged by any principal, shared
-  ingress+timer vetKD failure backoff preventing anonymous retry spam, stable across upgrades,
-  reproduced on same-S reinstall, and changed when S rotates on reinstall), `public_keys`
+  (served as a zero-cycle uncharged query over IC `certified_data`, returning `NotReady` until S is
+  provisioned and the key is stored without ever starting vetKD, rejecting update calls without a
+  data certificate, derived and sealed when hedging `AS₀` with S and dropping `AS'` immediately
+  with no extra vetKD call, shared ingress+timer vetKD failure backoff on `ready_keys`, re-certified
+  across upgrades, reproduced on same-S reinstall, and changed when S rotates on reinstall),
+  `public_keys`
   attestation verification against the exact wire encoding (rejecting any single-byte change to
   `vk`, `signing_nonce`, `canister_id`, scheme order, `scheme_id`, returned key, key length, or
   signature), cross-domain isolation proving a stdout signature never verifies as a `public_keys`
