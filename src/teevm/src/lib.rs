@@ -1128,12 +1128,7 @@ fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
 }
 
 fn scheme_slot(scheme: SignatureScheme) -> usize {
-    match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => 0,
-        SignatureScheme::Schnorr_Secp256k1 => 1,
-        SignatureScheme::Ed25519 => 2,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
-    }
+    scheme as usize
 }
 
 ic_cdk::export_candid!();
