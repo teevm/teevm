@@ -26,9 +26,9 @@ pub enum SignatureScheme {
     /// BIP-340.
     Schnorr_Secp256k1,
     Ed25519,
-    /// `fn-dsa-1024-v0.4.0`: fn-dsa 0.4.0, degree 1024, signing context `teevm/v0/stdout`.
+    /// `fn-dsa-1024-v0-4-0`: fn-dsa 0.4.0, degree 1024, signing context `teevm/v0/stdout`.
     /// Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
-    /// separate scheme with separate keys. The derivation label stays `falcon-1024`.
+    /// separate scheme with separate keys.
     Fn_Dsa_1024_V0_4_0,
 }
 
@@ -40,28 +40,17 @@ impl SignatureScheme {
         SignatureScheme::Fn_Dsa_1024_V0_4_0,
     ];
 
-    /// The name callers see. [`Self::path_segment`] is the frozen derivation label mixed into
-    /// `teevm/v0/signing-nonce`, and for [`Self::Fn_Dsa_1024_V0_4_0`] the two differ so the
-    /// scheme can be renamed without moving keys.
-    pub fn id(self) -> &'static str {
+    /// The official string for this scheme, derived from the variant name by replacing `_` with
+    /// `-` and lowercasing. Used everywhere: error messages, local signing-key derivation
+    /// (`teevm/v0/signing-nonce`), and length-prefixed `public_keys` attestation messages.
+    ///
+    /// Changing a variant's string changes that scheme's derived keys and attestation messages.
+    pub const fn id(self) -> &'static str {
         match self {
             SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
             SignatureScheme::Schnorr_Secp256k1 => "schnorr-secp256k1",
             SignatureScheme::Ed25519 => "ed25519",
-            SignatureScheme::Fn_Dsa_1024_V0_4_0 => "fn-dsa-1024-v0.4.0",
-        }
-    }
-
-    /// The `<scheme>` label mixed into local signing-key derivation (`teevm/v0/signing-nonce`).
-    /// It is bound into every derived key, so changing it changes that scheme's keys for every
-    /// module. For the three elliptic-curve schemes this is the variant name in lowercase, with
-    /// `-` for `_`. `Fn_Dsa_1024_V0_4_0` keeps the frozen label `falcon-1024`.
-    pub fn path_segment(self) -> &'static str {
-        match self {
-            SignatureScheme::Ecdsa_Secp256k1 => "ecdsa-secp256k1",
-            SignatureScheme::Schnorr_Secp256k1 => "schnorr-secp256k1",
-            SignatureScheme::Ed25519 => "ed25519",
-            SignatureScheme::Fn_Dsa_1024_V0_4_0 => "falcon-1024",
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => "fn-dsa-1024-v0-4-0",
         }
     }
 }
@@ -98,7 +87,60 @@ pub struct PublicKeyRequest {
     pub schemes: Vec<SignatureScheme>,
 }
 
-pub type PublicKeyResult = Result<Vec<ByteBuf>, Error>;
+/// Nonce-scoped public keys for a deployed module together with a canister-wide attestation.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PublicKeyResponse {
+    /// One public key per requested scheme, in request order.
+    pub keys: Vec<ByteBuf>,
+    /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
+    /// signature from the canister's attestation key (returned by `attestation_key`) over:
+    ///
+    /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
+    ///
+    /// in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is the
+    /// UTF-8 bytes of [`SignatureScheme::id`] (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`,
+    /// or `fn-dsa-1024-v0-4-0`). The statement is deterministic: identical inputs under the same
+    /// `S` always yield the same keys and attestation.
+    ///
+    /// Verifiers supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes`
+    /// list, and check each key's length against its scheme. Before trusting the pinned
+    /// verifying key from a certified `attestation_key` call, verifiers pin the canister principal
+    /// and verify its `module_hash` and controller set.
+    ///
+    /// Trust assumption: the attestation key identifies `(canister_id, vetkd_key_name, S)`, not
+    /// code. It survives upgrades and a same-`S` reinstall reproduces it, so a bad upgrade keeps
+    /// the same pin; the controller set is part of the trust root and verifiers must re-check
+    /// `module_hash` per release. Rotating `S` requires a reinstall and changes the pinned key.
+    pub attestation: ByteBuf,
+}
+
+pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
+
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key together with
+/// the IC state-tree certificate binding it to `/canister/<canister_id>/certified_data`.
+///
+/// Served from an uncharged query so anonymous callers cannot burn canister cycles on repeated
+/// reads. Before trusting `public_key`, verifiers must verify `certificate` against the IC root
+/// public key (checking subnet delegation and canister range for the pinned canister principal),
+/// check `/canister/<canister_id>/certified_data` equals
+/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`, and check the canister's
+/// `module_hash` and controller set via certified state.
+///
+/// The key identifies the canister and `S`, not code: it survives upgrades and a same-`S`
+/// reinstall reproduces it, so a bad upgrade keeps the same pin. The controller set is part of
+/// the trust root, and verifiers should re-check `module_hash` (and re-fetch the pin after any
+/// `S` rotation) on each release. Rotating `S` requires a reinstall and changes this key.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AttestationKeyResponse {
+    /// 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key that signs `public_keys`
+    /// responses under context `teevm/v0/public-keys`.
+    pub public_key: ByteBuf,
+    /// CBOR-encoded IC state-tree certificate (`ic_cdk::api::data_certificate()`) certifying
+    /// `/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+    pub certificate: ByteBuf,
+}
+
+pub type AttestationKeyResult = Result<AttestationKeyResponse, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PrepareRequest {
@@ -303,31 +345,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheme_ids_and_derivation_labels() {
+    fn scheme_ids_match_variant_names() {
         assert_eq!(
             SignatureScheme::ALL.map(SignatureScheme::id),
-            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0.4.0"]
+            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0-4-0"]
         );
-        // The derivation label is frozen. Renaming it would give every module a new key.
-        assert_eq!(
-            SignatureScheme::ALL.map(SignatureScheme::path_segment),
-            ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "falcon-1024"]
-        );
-        for scheme in [
-            SignatureScheme::Ecdsa_Secp256k1,
-            SignatureScheme::Schnorr_Secp256k1,
-            SignatureScheme::Ed25519,
-        ] {
-            assert_eq!(scheme.id(), scheme.path_segment());
+        for scheme in SignatureScheme::ALL {
             assert_eq!(
-                scheme.path_segment(),
-                format!("{scheme:?}").to_lowercase().replace('_', "-")
+                scheme.id(),
+                format!("{scheme:?}").to_lowercase().replace('_', "-"),
+                "{scheme:?}"
             );
         }
-        assert_ne!(
-            SignatureScheme::Fn_Dsa_1024_V0_4_0.id(),
-            SignatureScheme::Fn_Dsa_1024_V0_4_0.path_segment()
-        );
     }
 
     #[test]

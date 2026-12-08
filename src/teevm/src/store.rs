@@ -1,5 +1,5 @@
-//! Stable memory: the source of truth for deployed modules, sealed signing seeds, and the hedge
-//! secret S.
+//! Stable memory: the source of truth for deployed modules, sealed signing seeds, the hedge
+//! secret S, and the canister-wide attestation key.
 
 use std::{borrow::Cow, cell::RefCell, fmt};
 
@@ -20,6 +20,7 @@ const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 // Memory 2 is unused.
 const HEDGE_MEMORY: MemoryId = MemoryId::new(3);
+const ATTESTATION_KEY_MEMORY: MemoryId = MemoryId::new(4);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
@@ -35,10 +36,34 @@ pub struct ModuleV0 {
     pub sealed_signing_seed: Vec<u8>,
 }
 
-/// A config an earlier canister wrote may also hold prices. Decoding ignores them.
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation key pair.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SealedAttestationKey {
+    /// 1793-byte Falcon-1024 verifying key returned by `attestation_key`.
+    #[serde(with = "serde_bytes")]
+    pub public_key: Vec<u8>,
+    /// 2305-byte Falcon-1024 secret key sealed under `DK'` at [`crate::signing::ATTESTATION_KEY_PATH`].
+    #[serde(with = "serde_bytes")]
+    pub sealed_secret_key: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AttestationKeyRecord {
+    #[default]
+    Unset,
+    V0(SealedAttestationKey),
+}
+
+/// Current stable-memory schema version written by `init` and enforced by `post_upgrade`.
+pub const STABLE_FORMAT_VERSION: u32 = 1;
+
+/// A config an earlier canister wrote may also hold prices and omit `stable_format_version`
+/// (which decodes as `0`, causing `post_upgrade` to refuse an incompatible in-place upgrade).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
+    #[serde(default)]
+    pub stable_format_version: u32,
 }
 
 fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
@@ -73,6 +98,7 @@ macro_rules! cbor_storable {
 
 cbor_storable!(DeployedModule);
 cbor_storable!(Config);
+cbor_storable!(AttestationKeyRecord);
 
 /// The operator's hedge secret S. It is write-once per install.
 #[derive(Clone, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -179,6 +205,29 @@ thread_local! {
         MEMORY_MANAGER.with_borrow(|m| m.get(HEDGE_MEMORY)),
         StoredHedgeRecord::default(),
     ));
+
+    static ATTESTATION_KEY: RefCell<Cell<AttestationKeyRecord, Memory>> = RefCell::new(Cell::init(
+        MEMORY_MANAGER.with_borrow(|m| m.get(ATTESTATION_KEY_MEMORY)),
+        AttestationKeyRecord::default(),
+    ));
+}
+
+pub fn attestation_key() -> Option<SealedAttestationKey> {
+    ATTESTATION_KEY.with_borrow(|cell| match cell.get() {
+        AttestationKeyRecord::Unset => None,
+        AttestationKeyRecord::V0(key) => Some(key.clone()),
+    })
+}
+
+/// Stores `key` unless an attestation key is already stored, returning the stored key.
+pub fn set_attestation_key_if_absent(key: SealedAttestationKey) -> SealedAttestationKey {
+    ATTESTATION_KEY.with_borrow_mut(|cell| match cell.get() {
+        AttestationKeyRecord::V0(existing) => existing.clone(),
+        AttestationKeyRecord::Unset => {
+            cell.set(AttestationKeyRecord::V0(key.clone()));
+            key
+        }
+    })
 }
 
 pub fn hedge_record() -> HedgeRecord {
@@ -287,10 +336,17 @@ mod tests {
         assert_eq!(
             config,
             Config {
-                vetkd_key_name: "key_1".to_string()
+                vetkd_key_name: "key_1".to_string(),
+                stable_format_version: 0,
             }
         );
         assert_eq!(Config::from_bytes(config.to_bytes()), config);
+
+        let current = Config {
+            vetkd_key_name: "key_1".to_string(),
+            stable_format_version: STABLE_FORMAT_VERSION,
+        };
+        assert_eq!(Config::from_bytes(current.to_bytes()), current);
     }
 
     #[test]
@@ -359,5 +415,58 @@ mod tests {
         assert_eq!(hedge_record(), HedgeRecord::Unset);
         set_hedge_secret([0x11; 32]);
         assert_eq!(hedge_record(), HedgeRecord::Provisioned([0x11; 32]));
+    }
+
+    #[test]
+    fn attestation_key_cbor_roundtrip_and_byte_string_layout() {
+        let unset = AttestationKeyRecord::Unset;
+        assert_eq!(AttestationKeyRecord::from_bytes(unset.to_bytes()), unset);
+
+        let key = SealedAttestationKey {
+            public_key: vec![0x0a, 0x11, 0x22],
+            sealed_secret_key: vec![0x33, 0x44, 0x55],
+        };
+        let record = AttestationKeyRecord::V0(key);
+        let bytes = record.to_bytes().into_owned();
+        assert_eq!(AttestationKeyRecord::from_bytes(Cow::Owned(bytes.clone())), record);
+        assert_eq!(record.clone().into_bytes(), bytes);
+
+        let value: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let outer = value.as_map().unwrap();
+        assert_eq!(outer.len(), 1);
+        assert_eq!(outer[0].0.as_text(), Some("V0"));
+        let fields = outer[0].1.as_map().unwrap();
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k.as_text() == Some(name))
+                .map(|(_, v)| v)
+                .unwrap()
+        };
+        assert_eq!(
+            field("public_key").as_bytes().map(Vec::as_slice),
+            Some(&[0x0a, 0x11, 0x22][..])
+        );
+        assert_eq!(
+            field("sealed_secret_key").as_bytes().map(Vec::as_slice),
+            Some(&[0x33, 0x44, 0x55][..])
+        );
+    }
+
+    #[test]
+    fn attestation_key_starts_unset_and_keeps_existing() {
+        assert_eq!(attestation_key(), None);
+        let first = SealedAttestationKey {
+            public_key: vec![0x0a; 16],
+            sealed_secret_key: vec![0xbb; 32],
+        };
+        let second = SealedAttestationKey {
+            public_key: vec![0x0b; 16],
+            sealed_secret_key: vec![0xcc; 32],
+        };
+        assert_eq!(set_attestation_key_if_absent(first.clone()), first);
+        assert_eq!(attestation_key(), Some(first.clone()));
+        assert_eq!(set_attestation_key_if_absent(second), first);
+        assert_eq!(attestation_key(), Some(first));
     }
 }

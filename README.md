@@ -18,12 +18,14 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    and no public keys.
    `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
    `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
-   returns the public keys for that nonce only, in the order you name. The same module, scheme, and
-   nonce always yield the same key. A different nonce yields a different key. Any other nonce length
-   is rejected before a key is derived, and that call is not charged. Name at least one scheme. You
-   can name several. An empty list is rejected before any key is derived, and that call is not
-   charged. Each scheme may appear only once. A repeat, or a scheme teeVM does not define, is
-   rejected the same way. The call fails if that module is not deployed.
+   returns `{ keys, attestation }`: the public keys for that nonce in the order you name, together
+   with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation signature from the canister's
+   pinned attestation key (`attestation_key()`). The same module, scheme, and nonce always yield
+   the same key. A different nonce yields a different key.
+   Any other nonce length is rejected before a key is derived, and that call is not charged. Name
+   at least one scheme. You can name several. An empty list is rejected before any key is derived,
+   and that call is not charged. Each scheme may appear only once. A repeat, or a scheme teeVM does
+   not define, is rejected the same way. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early. The key does not depend on who called
@@ -50,7 +52,7 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    not binding it to the caller is intentional, because a signature under a nonce-derived key
    attests that this module produced this stdout, not who asked for it. When the schemes include
    `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed`. For BIP-340, Ed25519, and
-   `fn-dsa-1024-v0.4.0`, `committed` is optional (up to the 1 MiB stdout limit); when omitted, they
+   `fn-dsa-1024-v0-4-0`, `committed` is optional (up to the 1 MiB stdout limit); when omitted, they
    sign raw stdout and attest that the guest emitted it. `committed` is not passed to the guest,
    and whenever `committed` is provided (for any scheme), stdout must equal those exact bytes or
    the run fails as a whole with `InvalidOutput` before any key is derived, on the same charge and
@@ -86,7 +88,7 @@ can submit each other's ciphertexts.
 ## Checking a signature
 
 BIP-340 and Ed25519 sign the guest's raw `stdout` (`committed`) with no wrapper and no domain
-tag. `fn-dsa-1024-v0.4.0` signs that same stdout under the context `teevm/v0/stdout`.
+tag. `fn-dsa-1024-v0-4-0` signs that same stdout under the context `teevm/v0/stdout`.
 The per-`(VK, scheme, signing_nonce)` key separates the elliptic-curve schemes. `signing_nonce` is
 a public label that anyone can use; a valid signature attests that the guest emitted those bytes,
 not who asked for the run. ECDSA secp256k1 also signs a 32-byte stdout as a raw
@@ -105,14 +107,42 @@ with no trailing newline.
 | ECDSA secp256k1 | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request. |
 | BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
-| `fn-dsa-1024-v0.4.0` | Raw `committed` of any length, context `teevm/v0/stdout`, fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length, `teevm/v0/stdout`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0.4.0.txt`. A valid signature attests that the guest emitted those bytes. |
+| `fn-dsa-1024-v0-4-0` | Raw `committed` of any length, context `teevm/v0/stdout`, fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length, `teevm/v0/stdout`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. A valid signature attests that the guest emitted those bytes. |
 
 `teevm::signing::verify` on the ECDSA branch checks a 32-byte digest you pass in. Pass only a
 digest the verifier computes itself — fixed independently of, and before, whoever supplies the
 signature, such as the sighash from the transaction or a Keccak-256 / EIP-712 digest — not
 `committed` from the run. Those bytes stay bound, except 32 zero bytes. For BIP-340 and Ed25519,
-`verify` checks the signature against raw `committed`. For `fn-dsa-1024-v0.4.0`, `verify`
+`verify` checks the signature against raw `committed`. For `fn-dsa-1024-v0-4-0`, `verify`
 uses the context `teevm/v0/stdout`.
+
+### Verifying a `public_keys` attestation offline
+
+An offline verifier pins the canister principal (`canister_id`) and the IC root public key, calls
+the uncharged `attestation_key()` **query** to obtain `{ public_key, certificate }`, verifies the
+IC state-tree `certificate` against the IC root key (including subnet delegation and canister range
+for `canister_id`), checks `/canister/<canister_id>/certified_data == SHA-256("teevm/v0/certified-attestation-key" || public_key)`
+(`teevm::signing::certified_attestation_key_hash`), and verifies the canister's `module_hash` and
+controller set via certified IC state before pinning the 1793-byte Falcon-1024
+(`fn-dsa-1024-v0-4-0`) verifying key (`attestation_key()` returns `NotReady` until S is provisioned
+and the key is derived during hedging, and never starts vetKD). Each
+`public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte `attestation` signed by
+that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`, distinct from
+`teevm/v0/stdout`) over:
+
+```text
+vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
+  || for each returned key in request order: u8(len(scheme_id)) || scheme_id || u16be(key_len) || key_bytes
+```
+
+where `vk` is `BLAKE3(decompressed wasm)`, `canister_id` is `Principal::as_slice()`, and
+`scheme_id` is the UTF-8 official scheme string (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`,
+or `fn-dsa-1024-v0-4-0`). The statement is deterministic (no timestamp or epoch). Verifiers supply
+their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes` list, verify each key's
+length matches its scheme, and re-check `module_hash` (and the controller set) on each
+release — because the attestation key identifies canister + `S`, not code, and survives upgrades.
+Rust clients call `teevm::signing::verify_public_keys_attestation`. See
+[IMPLEMENTATION.md](IMPLEMENTATION.md) for the full encoding, verification steps, and threat model.
 
 ## Writing a guest
 
@@ -138,7 +168,7 @@ returns a key that is independent of the nonce.
 Every call is charged to your identity in USD credits. Anonymous calls are refused.
 
 [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) reads a secret on stdin and writes
-its 32-byte SHA-256 digest to stdout. A BIP-340, Ed25519, or `fn-dsa-1024-v0.4.0` signature attests that
+its 32-byte SHA-256 digest to stdout. A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature attests that
 the guest emitted that digest, which is knowledge of a preimage without revealing it. An ECDSA
 signature binds that digest only when the verifier fixes the digest independently of, and before,
 whoever supplies the signature, except when the digest is 32 zero bytes. It does not bind a digest
@@ -156,7 +186,7 @@ supplied alongside the signature, because the forger invents both the digest and
 | `Ecdsa_Secp256k1` | ECDSA secp256k1 | 33 bytes | 64 bytes |
 | `Schnorr_Secp256k1` | Schnorr BIP-340 secp256k1 | 32 bytes | 64 bytes |
 | `Ed25519` | Ed25519 | 32 bytes | 64 bytes |
-| `Fn_Dsa_1024_V0_4_0` | `fn-dsa-1024-v0.4.0` (fn-dsa 0.4.0, pre-1.0 draft, not FIPS 206) | 1793 bytes | 1280 bytes |
+| `Fn_Dsa_1024_V0_4_0` | `fn-dsa-1024-v0-4-0` (fn-dsa 0.4.0, pre-1.0 draft, not FIPS 206) | 1793 bytes | 1280 bytes |
 
 ## Credits
 
@@ -186,7 +216,7 @@ did not use:
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation ($10.00 reservation, unused part credited back; fast schemes stay at the $0.01 floor while Falcon-1024 pays for its derivation instructions) |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation and Falcon-1024 attestation signing ($10.00 reservation, unused part credited back; attestation signing uses ~128M instructions on wasm32, so calls bill ~$0.033 for EC/Ed25519 schemes and ~$0.14 when Falcon-1024 key derivation is included) |
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` after key derivation and signing (or on decryption / guest output failure). The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
@@ -222,7 +252,7 @@ stay private only if the subnet's nodes keep canister memory sealed in trusted e
 environments. On an ordinary subnet, a node operator could read them. Mainnet creation places
 teeVM and the ledger on the public confidential subnet
 `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. You also trust the canister
-code. A BIP-340, Ed25519, or `fn-dsa-1024-v0.4.0` signature attests that this code produced this output.
+code. A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature attests that this code produced this output.
 An ECDSA signature binds a 32-byte digest only when the verifier fixes those bytes independently
 of, and before, whoever supplies the signature (such as a Bitcoin sighash from the transaction or
 a Keccak-256 / EIP-712 digest), except 32 zero bytes; if the digest comes with the signature, it
@@ -231,10 +261,17 @@ None of these is a mathematical proof of execution.
 
 Every key also depends on S, a 32-byte hedge secret that the operator generates offline and
 provisions once after install. A discrete-log break on BLS12-381, the curve behind vetKeys, does
-not reveal the keys without S. Until S is provisioned, `deploy`, `prepare`, `public_keys`, and
-`run` return `NotReady` and charge nothing. You still trust the controllers and the TEEs. ECDSA,
-BIP-340, and Ed25519 signatures stay elliptic-curve. `fn-dsa-1024-v0.4.0` is post-quantum.
-[DESIGN.md](DESIGN.md) lists what the hedge covers and the residual risk it accepts.
+not reveal the keys without S. Until S is provisioned, `attestation_key`, `deploy`, `prepare`,
+`public_keys`, and `run` return `NotReady` and charge nothing. The `public_keys` attestation is only as good as the canister code, the SEV-SNP subnet, the vetKD
+threshold key, S, and the canister's controller set, which can upgrade the code. The attestation
+key identifies canister + S, not code (upgrades and same-S reinstalls keep the same pinned key),
+so verifiers must verify `module_hash` and the controller set before trusting `attestation_key()`
+and re-check `module_hash` on each release. `DK₀` and `AS₀` derive from the same canister vetKey
+under separate HKDF-SHA256 domains (both still require S, but leaking that vetKey exposes both
+halves). Rotating S requires a reinstall and changes the pinned attestation key (along with all
+module keys). ECDSA, BIP-340, and Ed25519 signatures stay
+elliptic-curve. `fn-dsa-1024-v0-4-0` is post-quantum. [DESIGN.md](DESIGN.md) lists what the hedge
+covers and the residual risk it accepts.
 
 ## Quick start
 
@@ -292,7 +329,7 @@ not reinstall. The steps are in [IMPLEMENTATION.md](IMPLEMENTATION.md), in the s
 
 - [DESIGN.md](DESIGN.md): how the pieces fit together, the key hierarchy, and the trust model.
 - [IMPLEMENTATION.md](IMPLEMENTATION.md): the decisions that are not obvious from the code,
-  including platform limits for vetKeys and `fn-dsa-1024-v0.4.0`.
+  including platform limits for vetKeys and `fn-dsa-1024-v0-4-0`.
 
 This is a first iteration. USDC and USDT are taken at $1.00, a controller withdraws them from deposit
 addresses by hand with `withdraw`, and modules cannot be removed. See the limits in

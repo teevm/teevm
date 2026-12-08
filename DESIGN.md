@@ -3,7 +3,7 @@
 ## Goal
 
 Give a caller signatures over the raw stdout of a Wasm module M. BIP-340, Ed25519, and
-`fn-dsa-1024-v0.4.0` attest that module M, given some private input, printed output O,
+`fn-dsa-1024-v0-4-0` attest that module M, given some private input, printed output O,
 and anyone can check them against
 M's public key, including directly on Bitcoin for Taproot script-path spends. An ECDSA signature
 is forgeable from the public key if the verifier checks it against a digest supplied alongside the
@@ -20,7 +20,7 @@ must be:
   the same module keeps its keys across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable.** ECDSA secp256k1, BIP-340 Schnorr, and Ed25519 use those standards.
-  `fn-dsa-1024-v0.4.0` verifies with fn-dsa 0.4.0 (a pre-1.0 FN-DSA draft; round-3 Falcon
+  `fn-dsa-1024-v0-4-0` verifies with fn-dsa 0.4.0 (a pre-1.0 FN-DSA draft; round-3 Falcon
   verifiers reject it, and it is not FIPS 206).
   A run names one or more schemes and signs its stdout once for each.
 
@@ -50,7 +50,9 @@ refund of a purchase.
 ```
 
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
-  prices are constants in the build, and the `prices` query returns them. Three free update
+  prices are constants in the build, and the `prices` query returns them. One free public certified
+  query, `attestation_key`, returns the canister-wide Falcon-1024 verifying key and its IC
+  state-tree certificate. Three free update
   methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
   Only controllers can call them.
 - **Billing.** Each paid call is charged to the caller's principal through a separate ledger
@@ -76,8 +78,9 @@ refund of a purchase.
 - **Key material.** Every key combines a vetKey with S. vetKD is the ICP service that derives
   secret keys for a canister from a subnet-held master key. S is a 32-byte secret that the
   operator generates offline and provisions once after install.
-- **Stable storage.** Deployed modules, their sealed signing seeds, and S. This is the source of
-  truth and survives upgrades.
+- **Stable storage.** Deployed modules, their sealed signing seeds, S, and the canister-wide
+  attestation key (verifying key and sealed secret key). This is the source of truth and survives
+  upgrades.
 
 ## Keys
 
@@ -85,11 +88,16 @@ refund of a purchase.
 S = the operator's 32-byte hedge secret, written once to stable memory
 
 vetKD master key (subnet)
-├─ vetKey("teevm:decryption-key", "v0")  ──▶  DK₀
-│     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
-│           ├─ input key pair for (VK, nonce)       prepare / run
-│           ├─ at-rest key                          seals each module's SS' in stable memory
-│           └─ guest randomness seed for (VK, private input)
+├─ vetKey("teevm:decryption-key", "v0")  (one canister-wide vetKD call)
+│     ├─ DK₀ = derive_symmetric_key("teevm/v0/decryption-key")
+│     │     └─ DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ ‖ S)  ──▶  canister decryption key (heap only)
+│     │           ├─ input key pair for (VK, nonce)       prepare / run
+│     │           ├─ at-rest key                          seals each module's SS' and the attestation secret key
+│     │           └─ guest randomness seed for (VK, private input)
+│     └─ AS₀ = derive_symmetric_key("teevm/v0/attestation-key")
+│           └─ AS' = BLAKE3-KDF("teevm/v0/signing-seed", AS₀ ‖ S)  (zeroized once sealed)
+│                 └─ Falcon-1024 (fn-dsa 0.4.0) attestation key pair  ──▶  pk + sealed sk in stable memory
+│                       └─ signs public_keys responses under context "teevm/v0/public-keys"
 └─ vetKey("teevm:signing-key", "v0/<VK hex>")  ──▶  SS₀  (derived once at deploy)
       └─ SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ ‖ S)  ──▶  stored sealed under DK'
             └─ SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)
@@ -141,10 +149,11 @@ vetKD master key (subnet)
   `deploy` returns only the VK and no public keys. `public_keys` and `run` never call vetKD,
   `raw_rand`, or `vetkd_public_key`. Instead they unseal `SS'` locally, mix the caller's 32-byte
   `signing_nonce` and `<scheme>` (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-  `falcon-1024`) via `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`,
+  `fn-dsa-1024-v0-4-0`) via `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`,
   derive the scheme key pair locally (including local fn-dsa 0.4.0 keygen), use it, and drop the
-  secret. The derivation label `falcon-1024` is frozen for `Fn_Dsa_1024_V0_4_0` (scheme id
-  `fn-dsa-1024-v0.4.0`): renaming the label would move every module's key. Scheme separation lives
+  secret. Each scheme has one official string (`SignatureScheme::id`), derived from the variant
+  name by replacing `_` with `-` and lowercasing, used for error messages, derivation labels, and
+  attestation wire ids. Scheme separation lives
   in that local derivation, not in per-call vetKD paths. The same module, scheme, and nonce always
   yield the same key. A different nonce yields a different key. No method returns a
   nonce-independent public key. `signing_nonce` is a public label that any caller can use; not
@@ -182,7 +191,21 @@ only the VK and no public keys. Every `deploy` call is charged (paying the same 
 raw or gzipped input); deploying the same module again validates it and returns the same VK
 without calling vetKD again.
 
-**public_keys(VK, signing_nonce, schemes) → public keys.**
+**attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
+`fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC
+state-tree `certificate` (`data_certificate()`) certifying
+`/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+Served as an uncharged query so anonymous callers cannot burn canister cycles on repeated reads.
+Returns `NotReady` until S is provisioned and the key has been derived during hedging (never starts
+vetKD). Derived once from the existing `vetKey("teevm:decryption-key", "v0")` output (under
+HKDF-SHA256 domain `"teevm/v0/attestation-key"`, no extra vetKD call), hedged with S, expanded into
+the Falcon-1024 key pair, sealed under `DK'`, stored in stable memory, and committed to
+`certified_data` in the same step that hedges `DK'` (dropping `AS'` immediately); survives
+upgrades (re-certified in `post_upgrade`), same-S reinstall reproduces it, and rotating S via
+reinstall changes it. Verifiers check `certificate` against the IC root key and verify the
+canister's `module_hash` and controller set before trusting `public_key`.
+
+**public_keys(VK, signing_nonce, schemes) → { keys, attestation }.**
 
 `signing_nonce` is 32 bytes. Any other length is `InvalidArgument` (`signing_nonce must be 32
 bytes, got <n>`) before a key is derived, and the caller is not charged. `schemes` is a list of
@@ -194,15 +217,19 @@ A scheme this build does not define fails while the request is decoded, and the 
 charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
 key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <id>
 is repeated`, where `<id>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`fn-dsa-1024-v0.4.0`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
-return an error. Then reserve the maximum instruction price ($10.00, the instruction term at 40
-billion instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
-BLAKE3-KDF, generate each requested public key locally (no vetKD), drop the secrets, read
+`fn-dsa-1024-v0-4-0`) before any signing key is derived, and the caller is not charged. Otherwise
+load the module and the stored attestation key. If no module is stored under the VK, return an
+error. Then reserve the maximum instruction price ($10.00, the instruction term at 40 billion
+instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
+BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
+Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
+u8(len(canister_id)) || canister_id || u8(key_count) || (u8(len(scheme_id)) || scheme_id || u16be(key_len) ||
+key_bytes)...` under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of
-$0.01 (`public_key`) and the instruction term, and return the public keys in request order. Fast
-schemes under 40 million instructions land at the $0.01 floor (several fast schemes together still
-cost $0.01), while `fn-dsa-1024-v0.4.0` pays its instruction term. If the call traps or fails before the
-refund, the reservation stands.
+$0.01 (`public_key`) and the instruction term, and return `{ keys, attestation }`. Because
+Falcon-1024 attestation signing takes ~128 million instructions on wasm32, every call bills its
+instruction term above the $0.01 floor. If the call traps or fails before the refund, the
+reservation stands.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
 the 1665-byte public key. If no module is stored under the VK, return an error that still carries
@@ -297,7 +324,7 @@ not match.
 ## Signatures
 
 ECDSA, BIP-340, and Ed25519 sign stdout with no domain string. The only separation between two
-of those signatures is the key, bound to `(VK, scheme, signing_nonce)`. `fn-dsa-1024-v0.4.0`
+of those signatures is the key, bound to `(VK, scheme, signing_nonce)`. `fn-dsa-1024-v0-4-0`
 also binds the context string `teevm/v0/stdout`. Stdout is signed as is. ECDSA is rejected unless
 stdout is exactly 32 bytes and those bytes are the caller's `committed`. Non-ECDSA schemes may omit
 `committed` and then sign raw stdout of any length up to the existing limit; whenever `committed`
@@ -317,7 +344,7 @@ What each scheme does with raw `stdout`:
 | ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed` | Verify only against a 32-byte digest fixed independently of, and before, whoever supplies the signature — computed by the verifier itself (such as a Bitcoin sighash from the transaction or a Keccak-256 / EIP-712 digest), never `committed` handed over with the signature. Binds that digest except for 32 zero bytes (`r = x(Q) mod n`, `s = r`, then low-S); otherwise forgeable from the public key, because whoever supplies the signature can invent both the digest and the signature. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
-| `fn-dsa-1024-v0.4.0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
+| `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
 
 The module vetKD path is `v0/<VK hex>`, and the hedge label stays `teevm/v0/signing-seed`.
 `public_keys` and `run` mix `signing_nonce` and the scheme name locally under
@@ -363,6 +390,9 @@ Stable memory holds these structures:
 - **Config:** the vetKD key name chosen at install.
 - **Hedge record:** memory 3, written once per install. It is unset or holds S. Only a reinstall
   clears the record.
+- **Attestation key:** memory 4, derived once when `AS₀` is hedged with S (dropping `AS'`
+  immediately) and stored as CBOR (`Unset` or `V0` with the 1793-byte Falcon-1024 verifying key and
+  its sealed secret key). Survives canister upgrades; cleared on reinstall.
 
 Used nonces are not stored. See the note under `run` for why the same caller may replay a
 ciphertext, and why another caller cannot.
@@ -420,13 +450,27 @@ that uses hybrid post-quantum TLS.
 
 The hedge protects keys, not the signature schemes. ECDSA, BIP-340, and Ed25519 signatures stay
 elliptic-curve. A discrete-log break on their curves forges them from the public key, whatever S
-is. `fn-dsa-1024-v0.4.0` is post-quantum.
+is. `fn-dsa-1024-v0-4-0` is post-quantum.
+
+The `public_keys` attestation lets an offline verifier pin the canister principal and one
+canister-wide Falcon-1024 verifying key (`attestation_key()`, after checking the canister's
+`module_hash` and controller set) and check that teeVM derived a given set of nonce-scoped keys for
+`(vk, signing_nonce, canister_id, schemes)`. That attestation is only as good as the canister code,
+the SEV-SNP subnet, the vetKD threshold key, S, and the canister's controller set (which can
+upgrade the code). The attestation key identifies canister + S, not code: it survives upgrades and
+a same-S reinstall reproduces it, so a bad upgrade keeps the same pin; verifiers must re-check
+`module_hash` and the controller set on every release and supply their own expected scheme list.
+Because `DK₀` and `AS₀` derive from the single `vetKey("teevm:decryption-key", "v0")` output under
+separate HKDF-SHA256 domains (`teevm/v0/decryption-key` and `teevm/v0/attestation-key`), S is still
+required for both, but a compromise of that one vetKey (together with S) exposes both `DK'` and
+`AS'`. Rotating S requires a reinstall and changes the pinned attestation key.
 
 ## Limits
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
 compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
 message is limited to 40 billion instructions, which bounds the execution after `charge`
-(decryption, guest work, key derivation, and signing for `run`; key derivation for `public_keys`)
+(decryption, guest work, key derivation, and signing for `run`; key derivation and attestation
+signing for `public_keys`)
 and is what instruction-billed calls are measured in. vetKD calls cost cycles. fn-dsa 0.4.0 is
 not FIPS 206. IMPLEMENTATION.md has the details.

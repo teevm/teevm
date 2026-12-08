@@ -19,6 +19,23 @@ type PublicKeyRequest = record {
   // only once; a repeat is rejected the same way.
   schemes : vec SignatureScheme;
 };
+type PublicKeyResponse = record {
+  // One public key per requested scheme, in request order.
+  keys : vec blob;
+  // 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
+  // signature from the canister's attestation key (returned by `attestation_key`) over:
+  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
+  // in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is the UTF-8
+  // official scheme string (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+  // `fn-dsa-1024-v0-4-0`). Verifiers supply their own expected `canister_id`, `vk`,
+  // `signing_nonce`, and `schemes` list and check each key's length against its scheme.
+  //
+  // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
+  // and a same-S reinstall reproduces it, so a bad upgrade keeps the same pin. Pin the canister
+  // principal and verify its `module_hash` and controller set before trusting `attestation_key`,
+  // and re-check `module_hash` per release. Rotating S requires a reinstall and changes the pin.
+  attestation : blob;
+};
 type Error = variant {
   InvalidModule : text;
   ModuleNotFound;
@@ -74,13 +91,22 @@ type HedgeStatus = record {
   // `BLAKE3-KDF("teevm/v0/hedge-check", S)`, set when `state` is `Ready`.
   check_value : opt blob;
 };
+// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and IC certificate.
+type AttestationKeyResponse = record {
+  // 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
+  public_key : blob;
+  // CBOR-encoded IC state-tree certificate binding `/canister/<canister_id>/certified_data` to
+  // `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+  certificate : blob;
+};
+type AttestationKeyResult = variant { Ok : AttestationKeyResponse; Err : Error };
 type DeployResult = variant { Ok : DeployResponse; Err : Error };
 // The 1665-byte MLKEM1024-P384 public key to seal S to.
 type ProvisioningKeyResult = variant { Ok : blob; Err : Error };
 type ProvisionResult = variant { Ok : HedgeStatus; Err : Error };
 type HedgeStatusResult = variant { Ok : HedgeStatus; Err : Error };
 type PrepareResult = variant { Ok : PrepareResponse; Err : PrepareError };
-type PublicKeyResult = variant { Ok : vec blob; Err : Error };
+type PublicKeyResult = variant { Ok : PublicKeyResponse; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
@@ -128,9 +154,9 @@ type RunResponse = record {
   committed : blob;
 };
 type SignatureScheme = variant {
-  // fn-dsa-1024-v0.4.0: fn-dsa 0.4.0, degree 1024, signing context teevm/v0/stdout.
+  // fn-dsa-1024-v0-4-0: fn-dsa 0.4.0, degree 1024, signing context teevm/v0/stdout.
   // Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
-  // separate scheme with separate keys. The derivation label stays falcon-1024.
+  // separate scheme with separate keys.
   Fn_Dsa_1024_V0_4_0;
   Ed25519;
   // Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key if checked against a
@@ -146,6 +172,14 @@ type SignatureScheme = variant {
   Schnorr_Secp256k1;
 };
 service : (InitArgs) -> {
+  // The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and IC
+  // state-tree certificate, served as an uncharged query. Returns `NotReady` until S is
+  // provisioned and the key has been derived during hedging (never starts vetKD). Verifiers must
+  // check `certificate` against the IC root key, verify `/canister/<canister_id>/certified_data`
+  // equals `SHA-256("teevm/v0/certified-attestation-key" || public_key)`, and check the canister's
+  // `module_hash` and controller set. Identifies canister + S (not code); survives upgrades,
+  // same-S reinstall reproduces it, and rotating S via reinstall changes it.
+  attestation_key : () -> (AttestationKeyResult) query;
   deploy : (DeployRequest) -> (DeployResult);
   // Controller-only and uncharged.
   hedge_status : () -> (HedgeStatusResult);

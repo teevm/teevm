@@ -50,15 +50,15 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
-        MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureScheme,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
+        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, Vk},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, Vk},
 };
 
 /// The module VK: BLAKE3 of the raw Wasm bytes.
@@ -100,8 +100,13 @@ fn decode_wasm_module(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
 enum DecryptionKeyState {
     Missing,
     Fetching,
-    /// `DK₀`, held until S is set.
-    Raw(RawDecryptionKey),
+    /// `DK₀` (and `AS₀` until the attestation key is stored), held until S is set.
+    Raw {
+        decryption_key: RawDecryptionKey,
+        attestation_seed: Option<Zeroizing<[u8; 32]>>,
+    },
+    /// `DK'`. `AS'` is never kept here: it is hedged, expanded into the Falcon-1024 attestation
+    /// key pair, sealed under `DK'`, stored in stable memory, and dropped in the same step.
     Ready(Rc<DecryptionKey>),
 }
 
@@ -115,11 +120,50 @@ thread_local! {
     static DECRYPTION_KEY: RefCell<DecryptionKeyState> = const { RefCell::new(DecryptionKeyState::Missing) };
     static DECRYPTION_KEY_FETCH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
+    /// Earliest IC timestamp (ns) when a retry may start after a failed decryption-key vetKD fetch.
+    static DECRYPTION_KEY_NEXT_FETCH_AT_NS: Cell<u64> = const { Cell::new(0) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
+    /// Synthetic clock for native unit tests where `ic0::time` is unavailable.
+    #[cfg(not(target_family = "wasm"))]
+    static TEST_TIME_NS: Cell<u64> = const { Cell::new(0) };
+    /// Synthetic `certified_data` commitment for native unit tests where `ic0::certified_data_set`
+    /// and `ic0::data_certificate_*` are unavailable.
+    #[cfg(not(target_family = "wasm"))]
+    static TEST_CERTIFIED_DATA: RefCell<Option<[u8; 32]>> = const { RefCell::new(None) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+fn current_time_ns() -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        ic_cdk::api::time()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TEST_TIME_NS.with(Cell::get)
+    }
+}
+
+fn certify_attestation_key(public_key: &[u8]) {
+    let commitment = signing::certified_attestation_key_hash(public_key);
+    #[cfg(target_family = "wasm")]
+    ic_cdk::api::certified_data_set(commitment);
+    #[cfg(not(target_family = "wasm"))]
+    TEST_CERTIFIED_DATA.with_borrow_mut(|slot| *slot = Some(commitment));
+}
+
+fn current_data_certificate() -> Option<Vec<u8>> {
+    #[cfg(target_family = "wasm")]
+    {
+        ic_cdk::api::data_certificate()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TEST_CERTIFIED_DATA.with_borrow(|slot| slot.map(|bytes| bytes.to_vec()))
+    }
 }
 
 #[cfg(test)]
@@ -174,28 +218,53 @@ fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
 }
 
 /// `DK'`. Returns `NotReady` before any charge until both `DK₀` and S are held.
-/// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead so
-/// they never call vetKD.
+/// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead,
+/// and `attestation_key` is a query over certified data that never fetches vetKD.
 async fn ready_keys() -> Result<ReadyKeys, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
     }
-    if claim_decryption_key_fetch()
+    if claim_decryption_key_fetch(current_time_ns())
         && let Err(error) = fetch_decryption_key().await
     {
-        schedule_decryption_key_fetch_after_failure();
+        schedule_decryption_key_fetch_after_failure(current_time_ns());
         return Err(error);
     }
     let decryption_key = held_decryption_key()?;
     Ok(ReadyKeys { decryption_key })
 }
 
-/// `DK'` once `DK₀` is fetched. The first call mixes in S and drops `DK₀`.
+/// Hedges `AS₀` with S into `AS'`, derives the canister-wide Falcon-1024 attestation key pair,
+/// seals the secret key under `DK'`, stores the pair in stable memory, certifies its public key
+/// in IC `certified_data`, and drops `AS'` and the secret key immediately.
+fn derive_and_store_attestation_key(decryption_key: &DecryptionKey, raw_attestation_seed: &[u8; 32], hedge: &[u8; 32]) {
+    if let Some(stored) = store::attestation_key() {
+        certify_attestation_key(&stored.public_key);
+        return;
+    }
+    let seed = signing::hedge_seed(raw_attestation_seed, hedge);
+    let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
+    let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
+    let stored = store::set_attestation_key_if_absent(SealedAttestationKey {
+        public_key: pair.public_key,
+        sealed_secret_key,
+    });
+    certify_attestation_key(&stored.public_key);
+}
+
+/// `DK'` once `DK₀` is fetched. The first call mixes in S, generates/seals/stores the canister
+/// attestation key if not yet stored, and drops `DK₀`, `AS₀`, and `AS'` immediately.
 fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
     DECRYPTION_KEY.with_borrow_mut(|state| match state {
-        DecryptionKeyState::Ready(key) => Some(key.clone()),
-        DecryptionKeyState::Raw(raw) => {
+        DecryptionKeyState::Ready(decryption_key) => Some(decryption_key.clone()),
+        DecryptionKeyState::Raw {
+            decryption_key: raw,
+            attestation_seed,
+        } => {
             let key = Rc::new(raw.hedge(secret));
+            if let Some(raw_seed) = attestation_seed.take() {
+                derive_and_store_attestation_key(&key, &raw_seed, secret);
+            }
             *state = DecryptionKeyState::Ready(key.clone());
             Some(key)
         }
@@ -203,8 +272,12 @@ fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
     })
 }
 
-/// Marks `DK₀` as fetching unless it is held or a fetch is already running.
-fn claim_decryption_key_fetch() -> bool {
+/// Marks `DK₀` as fetching unless it is held, a fetch is already running, or a previous failure's
+/// backoff cooldown has not elapsed yet.
+fn claim_decryption_key_fetch(now_ns: u64) -> bool {
+    if now_ns < DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get) {
+        return false;
+    }
     DECRYPTION_KEY.with_borrow_mut(|state| {
         let missing = matches!(state, DecryptionKeyState::Missing);
         if missing {
@@ -214,7 +287,10 @@ fn claim_decryption_key_fetch() -> bool {
     })
 }
 
-/// Fetches `DK₀` after [`claim_decryption_key_fetch`].
+/// Fetches the single canister-wide vetKey (`teevm:decryption-key`, `v0`) after
+/// [`claim_decryption_key_fetch`], deriving `DK₀` and (when no attestation key is stored yet)
+/// `AS₀` from that same vetKey. When S is already provisioned, hedges `AS₀`, generates/seals/stores
+/// the attestation key, and drops `AS'` immediately.
 async fn fetch_decryption_key() -> Result<(), Error> {
     let _guard = FetchGuard;
     let key_name = store::config().vetkd_key_name;
@@ -222,16 +298,29 @@ async fn fetch_decryption_key() -> Result<(), Error> {
         .await
         .map_err(Error::KeyDerivationFailed)?;
     let raw = RawDecryptionKey::from_vetkey(&vetkey);
+    let raw_attestation_seed = store::attestation_key()
+        .is_none()
+        .then(|| signing::raw_attestation_seed_from_vetkey(&vetkey));
     let next = match &store::hedge_record() {
-        HedgeRecord::Provisioned(secret) => DecryptionKeyState::Ready(Rc::new(raw.hedge(secret))),
-        HedgeRecord::Unset => DecryptionKeyState::Raw(raw),
+        HedgeRecord::Provisioned(secret) => {
+            let key = Rc::new(raw.hedge(secret));
+            if let Some(raw_seed) = raw_attestation_seed {
+                derive_and_store_attestation_key(&key, &raw_seed, secret);
+            }
+            DecryptionKeyState::Ready(key)
+        }
+        HedgeRecord::Unset => DecryptionKeyState::Raw {
+            decryption_key: raw,
+            attestation_seed: raw_attestation_seed,
+        },
     };
     DECRYPTION_KEY.with_borrow_mut(|state| *state = next);
     DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+    DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
     Ok(())
 }
 
-/// Delay after `failures` unsuccessful timer attempts: 1s, 2s, 4s, … capped at 64s.
+/// Delay after `failures` unsuccessful fetch attempts: 1s, 2s, 4s, … capped at 64s.
 fn retry_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     Duration::from_secs(1).saturating_mul(1_u32 << shift)
@@ -241,6 +330,7 @@ fn retry_delay(failures: u32) -> Duration {
 enum DecryptionKeyTimerStep {
     FetchNow,
     WaitForInFlight,
+    WaitForBackoff(Duration),
     AlreadyHeld,
 }
 
@@ -249,19 +339,23 @@ enum DecryptionKeyTimerOutcome {
     Fetched,
     Failed,
     InFlight,
+    Backoff(Duration),
     AlreadyHeld,
 }
 
 fn decryption_key_held() -> bool {
-    DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Raw(_) | DecryptionKeyState::Ready(_)))
+    DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready(_)))
 }
 
-fn record_decryption_key_fetch_failure() -> Duration {
-    DECRYPTION_KEY_FETCH_FAILURES.with(|failures| {
+fn record_decryption_key_fetch_failure(now_ns: u64) -> Duration {
+    let delay = DECRYPTION_KEY_FETCH_FAILURES.with(|failures| {
         let next = failures.get().saturating_add(1);
         failures.set(next);
         retry_delay(next)
-    })
+    });
+    let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(now_ns.saturating_add(delay_ns)));
+    delay
 }
 
 fn reserve_decryption_key_fetch_timer() -> bool {
@@ -278,41 +372,52 @@ fn reserve_decryption_key_fetch_timer() -> bool {
     })
 }
 
-fn begin_decryption_key_timer_step() -> DecryptionKeyTimerStep {
+fn begin_decryption_key_timer_step(now_ns: u64) -> DecryptionKeyTimerStep {
+    let next_at = DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get);
     DECRYPTION_KEY.with_borrow_mut(|state| match state {
         DecryptionKeyState::Missing => {
-            *state = DecryptionKeyState::Fetching;
-            DecryptionKeyTimerStep::FetchNow
+            if now_ns < next_at {
+                DecryptionKeyTimerStep::WaitForBackoff(Duration::from_nanos(next_at - now_ns))
+            } else {
+                *state = DecryptionKeyState::Fetching;
+                DecryptionKeyTimerStep::FetchNow
+            }
         }
         DecryptionKeyState::Fetching => DecryptionKeyTimerStep::WaitForInFlight,
-        DecryptionKeyState::Raw(_) | DecryptionKeyState::Ready(_) => DecryptionKeyTimerStep::AlreadyHeld,
+        DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready(_) => DecryptionKeyTimerStep::AlreadyHeld,
     })
 }
 
-fn complete_decryption_key_timer_step(outcome: DecryptionKeyTimerOutcome) -> Option<Duration> {
+fn complete_decryption_key_timer_step(outcome: DecryptionKeyTimerOutcome, now_ns: u64) -> Option<Duration> {
     DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
     match outcome {
         DecryptionKeyTimerOutcome::Fetched | DecryptionKeyTimerOutcome::AlreadyHeld => {
             DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+            DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
             None
         }
-        DecryptionKeyTimerOutcome::Failed => Some(record_decryption_key_fetch_failure()),
+        DecryptionKeyTimerOutcome::Failed => Some(record_decryption_key_fetch_failure(now_ns)),
         DecryptionKeyTimerOutcome::InFlight => {
             let failures = DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get);
             Some(retry_delay(failures.max(1)))
         }
+        DecryptionKeyTimerOutcome::Backoff(remaining) => Some(remaining),
     }
 }
 
-fn decryption_key_retry_after_ingress_failure() -> Option<Duration> {
-    if DECRYPTION_KEY_FETCH_SCHEDULED.with(Cell::get) || decryption_key_held() {
+fn decryption_key_retry_after_ingress_failure(now_ns: u64) -> Option<Duration> {
+    if decryption_key_held() {
         return None;
     }
-    Some(record_decryption_key_fetch_failure())
+    let delay = record_decryption_key_fetch_failure(now_ns);
+    if DECRYPTION_KEY_FETCH_SCHEDULED.with(Cell::get) {
+        return None;
+    }
+    Some(delay)
 }
 
-fn schedule_decryption_key_fetch_after_failure() {
-    if let Some(delay) = decryption_key_retry_after_ingress_failure() {
+fn schedule_decryption_key_fetch_after_failure(now_ns: u64) {
+    if let Some(delay) = decryption_key_retry_after_ingress_failure(now_ns) {
         schedule_decryption_key_fetch(delay);
     }
 }
@@ -323,7 +428,7 @@ fn schedule_decryption_key_fetch(delay: Duration) {
         return;
     }
     ic_cdk_timers::set_timer(delay, async {
-        let outcome = match begin_decryption_key_timer_step() {
+        let outcome = match begin_decryption_key_timer_step(current_time_ns()) {
             DecryptionKeyTimerStep::FetchNow => match fetch_decryption_key().await {
                 Ok(()) => DecryptionKeyTimerOutcome::Fetched,
                 Err(error) => {
@@ -332,9 +437,10 @@ fn schedule_decryption_key_fetch(delay: Duration) {
                 }
             },
             DecryptionKeyTimerStep::WaitForInFlight => DecryptionKeyTimerOutcome::InFlight,
+            DecryptionKeyTimerStep::WaitForBackoff(remaining) => DecryptionKeyTimerOutcome::Backoff(remaining),
             DecryptionKeyTimerStep::AlreadyHeld => DecryptionKeyTimerOutcome::AlreadyHeld,
         };
-        if let Some(next_delay) = complete_decryption_key_timer_step(outcome) {
+        if let Some(next_delay) = complete_decryption_key_timer_step(outcome, current_time_ns()) {
             schedule_decryption_key_fetch(next_delay);
         }
     });
@@ -361,21 +467,39 @@ fn init(args: InitArgs) {
     }
     store::set_config(Config {
         vetkd_key_name: args.vetkd_key_name,
+        stable_format_version: store::STABLE_FORMAT_VERSION,
     });
     schedule_decryption_key_fetch(Duration::ZERO);
     schedule_provisioning_key_fetch();
 }
 
-#[post_upgrade]
-fn post_upgrade(args: Option<InitArgs>) {
-    let config = store::config();
+fn validate_upgrade_config(config: &Config, args: Option<&InitArgs>) -> Result<(), String> {
+    if config.stable_format_version != store::STABLE_FORMAT_VERSION {
+        return Err(format!(
+            "incompatible stable-memory format version {} (expected {}); reinstall instead",
+            config.stable_format_version,
+            store::STABLE_FORMAT_VERSION
+        ));
+    }
     if let Some(args) = args
         && args.vetkd_key_name != config.vetkd_key_name
     {
-        ic_cdk::trap(format!(
+        return Err(format!(
             "vetkd_key_name is fixed at install (`{}`); changing it would orphan every sealed signing seed",
             config.vetkd_key_name
         ));
+    }
+    Ok(())
+}
+
+#[post_upgrade]
+fn post_upgrade(args: Option<InitArgs>) {
+    let config = store::config();
+    if let Err(reason) = validate_upgrade_config(&config, args.as_ref()) {
+        ic_cdk::trap(reason);
+    }
+    if let Some(stored) = store::attestation_key() {
+        certify_attestation_key(&stored.public_key);
     }
     schedule_decryption_key_fetch(Duration::ZERO);
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
@@ -398,6 +522,27 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     };
     let seed = signing::seed_from_vetkey(&vetkey, hedge);
     Ok(decryption_key.seal(&path, &*seed))
+}
+
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and its IC
+/// state-tree certificate.
+///
+/// Uncharged query callable by anyone so integrators can verify and pin the key without burning
+/// canister cycles. Returns `NotReady` until S is provisioned and the key has been derived during
+/// hedging (never starts vetKD). Must be called as a query so the IC supplies a data certificate;
+/// calling as an update returns `InvalidArgument`.
+#[query]
+fn attestation_key() -> AttestationKeyResult {
+    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+        return Err(Error::NotReady);
+    }
+    let stored = store::attestation_key().ok_or(Error::NotReady)?;
+    let certificate = current_data_certificate()
+        .ok_or_else(|| Error::InvalidArgument("attestation_key must be called as a query".to_string()))?;
+    Ok(AttestationKeyResponse {
+        public_key: ByteBuf::from(stored.public_key),
+        certificate: ByteBuf::from(certificate),
+    })
 }
 
 /// The hedge methods are the operator's: controllers only, never the anonymous principal.
@@ -597,10 +742,20 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
             "the public_keys price does not fit in a 64-bit balance".to_string(),
         ));
     };
+    let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
     billing::charge(caller, cap).await?;
-    let keys = sealed_sign::public_keys(&key, &vk, &sealed_signing_seed, &signing_nonce, &request.schemes)?;
+    let canister_id = ic_cdk::api::canister_self();
+    let response = sealed_sign::public_keys(
+        &key,
+        &vk,
+        &sealed_signing_seed,
+        &attestation_key.sealed_secret_key,
+        &signing_nonce,
+        canister_id.as_slice(),
+        &request.schemes,
+    )?;
     refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
-    Ok(keys)
+    Ok(response)
 }
 
 #[update]
@@ -719,8 +874,8 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
     // Counter 0: instructions since this message execution started, which is the charge reply. It
     // resets at that await, so this covers every step between `charge` and here in one execution
     // (for `run`, decrypt, module load, guest execution, key derivation, and signing; for
-    // `public_keys`, key derivation). A failure before this point never gets here, so there is no
-    // credit and the reservation stands.
+    // `public_keys`, key derivation and attestation signing). A failure before this point never
+    // gets here, so there is no credit and the reservation stands.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
     ic_cdk::println!("{label} instructions {instructions}");
     let refund = cap.saturating_sub(price(instructions));
@@ -735,10 +890,13 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
 ///
 /// [`Committed`] is private. Nothing outside this module can construct it, and
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
-/// not compile. [`public_keys`] returns only public halves. Neither path calls vetKD, `raw_rand`,
-/// or `vetkd_public_key`.
+/// not compile. [`public_keys`] returns only public halves and the canister attestation. Neither
+/// path calls vetKD, `raw_rand`, or `vetkd_public_key`.
 mod sealed_sign {
-    use super::{ByteBuf, DecryptionKey, Error, Future, GuestInput, RunResponse, SignatureScheme, Vk, guest, signing};
+    use super::{
+        ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme, Vk, guest,
+        signing,
+    };
     use zeroize::Zeroizing;
 
     /// Stdout the guest committed, after it passes the output checks for the requested schemes.
@@ -802,23 +960,50 @@ mod sealed_sign {
         Ok(seed)
     }
 
-    /// Public halves for `(vk, schemes, signing_nonce)` in request order. Derived locally from the
-    /// stored sealed signing seed; secrets are dropped before returning.
+    fn unseal_attestation_secret_key(
+        key: &DecryptionKey,
+        sealed_secret_key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        key.unseal(signing::ATTESTATION_KEY_PATH, sealed_secret_key)
+            .ok_or_else(|| Error::KeyDerivationFailed("failed to unseal attestation secret key".to_string()))
+    }
+
+    /// Public halves for `(vk, schemes, signing_nonce)` in request order, plus a Falcon-1024
+    /// attestation from the canister's attestation key bound to `canister_id`. Derived and signed
+    /// locally from the stored sealed secrets; secrets are dropped before returning.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn public_keys(
         key: &DecryptionKey,
         vk: &Vk,
         sealed_seed: &[u8],
+        sealed_attestation_secret_key: &[u8],
         signing_nonce: &[u8; 32],
+        canister_id: &[u8],
         schemes: &[SignatureScheme],
-    ) -> Result<Vec<ByteBuf>, Error> {
-        let seed = unseal_signing_seed(key, vk, sealed_seed)?;
-        let mut out = Vec::with_capacity(schemes.len());
-        for scheme in schemes.iter().copied() {
-            let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
-            let pair = signing::derive(scheme, &mixed);
-            out.push(ByteBuf::from(pair.public_key));
-        }
-        Ok(out)
+    ) -> Result<PublicKeyResponse, Error> {
+        let keys = {
+            let seed = unseal_signing_seed(key, vk, sealed_seed)?;
+            let mut out = Vec::with_capacity(schemes.len());
+            for scheme in schemes.iter().copied() {
+                let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
+                let pair = signing::derive(scheme, &mixed);
+                out.push(ByteBuf::from(pair.public_key));
+            }
+            out
+        };
+        let message = signing::public_keys_attestation_message(vk, signing_nonce, canister_id, schemes, &keys)
+            .ok_or_else(|| {
+                Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
+            })?;
+        let attestation = {
+            let secret = unseal_attestation_secret_key(key, sealed_attestation_secret_key)?;
+            signing::sign_public_keys_attestation(&secret, &message)
+                .map_err(|error| Error::KeyDerivationFailed(error.to_string()))?
+        };
+        Ok(PublicKeyResponse {
+            keys,
+            attestation: ByteBuf::from(attestation),
+        })
     }
 
     /// Runs the guest, checks the committed output, unseals the module's signing seed to derive
@@ -943,12 +1128,7 @@ fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
 }
 
 fn scheme_slot(scheme: SignatureScheme) -> usize {
-    match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => 0,
-        SignatureScheme::Schnorr_Secp256k1 => 1,
-        SignatureScheme::Ed25519 => 2,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
-    }
+    scheme as usize
 }
 
 ic_cdk::export_candid!();
@@ -976,19 +1156,45 @@ mod tests {
         }
     }
 
+    fn sample_sealed_attestation_key(dk: &DecryptionKey) -> SealedAttestationKey {
+        let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[0x77; 32]);
+        let sealed_secret_key = dk.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
+        SealedAttestationKey {
+            public_key: pair.public_key,
+            sealed_secret_key,
+        }
+    }
+
     #[test]
     fn a_failed_guest_does_not_unseal_signing_seed() {
         let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
         let vk = [0xaa; 32];
         let seed = [5; 32];
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
         let scheme = SignatureScheme::Ed25519;
         let schemes = [scheme];
-        let public_key = sealed_sign::public_keys(&dk, &vk, &sealed_seed, &signing_nonce, &schemes)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let response = sealed_sign::public_keys(
+            &dk,
+            &vk,
+            &sealed_seed,
+            &att_key.sealed_secret_key,
+            &signing_nonce,
+            &CANISTER_ID,
+            &schemes,
+        )
+        .unwrap();
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &signing_nonce,
+            &CANISTER_ID,
+            &schemes,
+            &response.keys,
+            &response.attestation,
+        ));
+        let public_key = response.keys.into_iter().next().unwrap();
         let trap =
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
         let exit = wat::parse_str(
@@ -1081,12 +1287,31 @@ mod tests {
     #[test]
     fn ecdsa_precommit_rejects_before_unseal_and_allows_other_schemes() {
         let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
         let vk = [0xbb; 32];
         let seed = [5; 32];
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
-        let public_keys =
-            sealed_sign::public_keys(&dk, &vk, &sealed_seed, &signing_nonce, &SignatureScheme::ALL).unwrap();
+        let public_keys_response = sealed_sign::public_keys(
+            &dk,
+            &vk,
+            &sealed_seed,
+            &att_key.sealed_secret_key,
+            &signing_nonce,
+            &CANISTER_ID,
+            &SignatureScheme::ALL,
+        )
+        .unwrap();
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &signing_nonce,
+            &CANISTER_ID,
+            &SignatureScheme::ALL,
+            &public_keys_response.keys,
+            &public_keys_response.attestation,
+        ));
+        let public_keys = public_keys_response.keys;
 
         let cat = wat::parse_str(
             r#"(module
@@ -1312,7 +1537,7 @@ mod tests {
         assert_eq!(
             super::schemes_argument(&[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0]),
             Err(Error::InvalidArgument(
-                "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+                "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
             ))
         );
     }
@@ -1363,12 +1588,15 @@ mod tests {
     }
 
     #[test]
-    fn public_keys_takes_schemes_and_returns_keys() {
+    fn public_keys_takes_schemes_and_returns_keys_and_attestation() {
         let service = __export_service();
         let request = candid_type_body(&service, "PublicKeyRequest");
         assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
         assert!(request.contains("signing_nonce : blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
+        let response = candid_type_body(&service, "PublicKeyResponse");
+        assert!(response.contains("keys : vec blob"), "{response}");
+        assert!(response.contains("attestation : blob"), "{response}");
         let method = service
             .lines()
             .find(|line| line.contains("public_keys : (PublicKeyRequest) ->"))
@@ -1379,10 +1607,137 @@ mod tests {
             .and_then(|rest| rest.split(')').next())
             .unwrap_or_else(|| panic!("{method}"));
         let result = candid_type_body(&service, result_name);
-        assert!(result.contains("Ok : vec blob"), "{result}");
+        assert!(result.contains("Ok : PublicKeyResponse"), "{result}");
         assert!(
             service.lines().all(|line| !line.contains("public_key : (")),
             "{service}"
+        );
+
+        let att_method = service
+            .lines()
+            .find(|line| line.trim_start().starts_with("attestation_key : () ->"))
+            .unwrap_or_else(|| panic!("{service}"));
+        assert!(att_method.contains("query"), "{att_method}");
+        let att_result_name = att_method
+            .rsplit("-> (")
+            .next()
+            .and_then(|rest| rest.split(')').next())
+            .unwrap_or_else(|| panic!("{att_method}"));
+        let att_result = candid_type_body(&service, att_result_name);
+        assert!(
+            att_result.contains("Ok : AttestationKeyResponse") && att_result.contains("Err : Error"),
+            "{att_result}"
+        );
+        let att_response = candid_type_body(&service, "AttestationKeyResponse");
+        assert!(att_response.contains("public_key : blob"), "{att_response}");
+        assert!(att_response.contains("certificate : blob"), "{att_response}");
+    }
+
+    fn raw_state() -> DecryptionKeyState {
+        DecryptionKeyState::Raw {
+            decryption_key: raw_key(),
+            attestation_seed: Some(Zeroizing::new([0x31; 32])),
+        }
+    }
+
+    #[test]
+    fn attestation_key_waits_for_s_and_derives_on_hedge_dropping_seed() {
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        assert_eq!(attestation_key(), Err(Error::NotReady), "neither DK0 nor S");
+
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
+        assert_eq!(attestation_key(), Err(Error::NotReady), "DK0 without S");
+        assert_eq!(store::attestation_key(), None, "not derived before S");
+        assert_eq!(TEST_CERTIFIED_DATA.with_borrow(|slot| *slot), None);
+
+        store::set_hedge_secret(S);
+        // Hedging derives, seals, stores, and certifies the attestation key immediately,
+        // dropping AS' without retaining it on the heap.
+        let ready_dk = held_decryption_key().unwrap();
+        assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))));
+
+        let expected_pair = signing::derive(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            &signing::hedge_seed(&[0x31; 32], &S),
+        );
+        let expected_cert_hash = signing::certified_attestation_key_hash(&expected_pair.public_key);
+        let stored = store::attestation_key().expect("stored in stable memory on hedge");
+        assert_eq!(stored.public_key, expected_pair.public_key);
+        assert_eq!(
+            TEST_CERTIFIED_DATA.with_borrow(|slot| *slot),
+            Some(expected_cert_hash),
+            "certified_data commits to the attestation verifying key"
+        );
+        assert_eq!(
+            ready_dk
+                .unseal(signing::ATTESTATION_KEY_PATH, &stored.sealed_secret_key)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(expected_pair.secret_key.as_slice())
+        );
+        assert_eq!(
+            attestation_key(),
+            Ok(AttestationKeyResponse {
+                public_key: ByteBuf::from(expected_pair.public_key.clone()),
+                certificate: ByteBuf::from(expected_cert_hash.to_vec()),
+            })
+        );
+
+        // Calling without a data certificate (e.g. as an update) fails cleanly.
+        TEST_CERTIFIED_DATA.with_borrow_mut(|slot| *slot = None);
+        assert!(matches!(attestation_key(), Err(Error::InvalidArgument(_))));
+
+        let vk = [0xaa; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &[5; 32]);
+        assert!(matches!(
+            sealed_sign::public_keys(
+                &dk,
+                &vk,
+                &sealed_seed,
+                b"corrupt",
+                &[0x24; 32],
+                &CANISTER_ID,
+                &[SignatureScheme::Ed25519]
+            ),
+            Err(Error::KeyDerivationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn post_upgrade_rejects_incompatible_stable_format_version() {
+        let current = Config {
+            vetkd_key_name: "test_key_1".to_string(),
+            stable_format_version: store::STABLE_FORMAT_VERSION,
+        };
+        assert_eq!(validate_upgrade_config(&current, None), Ok(()));
+        assert_eq!(
+            validate_upgrade_config(
+                &current,
+                Some(&InitArgs {
+                    vetkd_key_name: "test_key_1".to_string(),
+                }),
+            ),
+            Ok(())
+        );
+        assert!(
+            validate_upgrade_config(
+                &current,
+                Some(&InitArgs {
+                    vetkd_key_name: "key_1".to_string(),
+                }),
+            )
+            .unwrap_err()
+            .contains("vetkd_key_name is fixed at install")
+        );
+
+        let legacy = Config {
+            vetkd_key_name: "test_key_1".to_string(),
+            stable_format_version: 0,
+        };
+        assert!(
+            validate_upgrade_config(&legacy, None)
+                .unwrap_err()
+                .contains("incompatible stable-memory format version 0")
         );
     }
 
@@ -1504,7 +1859,7 @@ mod tests {
         assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "neither");
         assert_eq!(held_decryption_key().err(), Some(Error::NotReady), "neither (held)");
 
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "DK0 without S");
         assert_eq!(
             held_decryption_key().err(),
@@ -1531,7 +1886,7 @@ mod tests {
             "S while DK0 is fetching (held)"
         );
 
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         let keys = ready(ready_keys()).unwrap();
         assert_eq!(seal_probe(&keys.decryption_key), seal_probe(&raw_key().hedge(&S)));
         assert_ne!(
@@ -1551,71 +1906,131 @@ mod tests {
 
     #[test]
     fn decryption_key_fetch_retries_survive_failed_ingress_fetch() {
+        const SEC: u64 = 1_000_000_000;
+        let mut now = 100 * SEC;
         DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Missing);
         DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
         DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+        DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
 
         // Initial timer scheduled after init/post_upgrade; duplicate scheduling is suppressed.
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
-        // `prepare`/`deploy` starts fetching before the timer runs.
-        assert!(claim_decryption_key_fetch());
+        // `prepare`/`deploy`/`attestation_key` starts fetching before the timer runs.
+        assert!(claim_decryption_key_fetch(now));
         let ingress_guard = FetchGuard;
 
         // Timer fires while the ingress fetch is in flight: must reschedule instead of stopping.
         assert_eq!(
-            begin_decryption_key_timer_step(),
+            begin_decryption_key_timer_step(now),
             DecryptionKeyTimerStep::WaitForInFlight
         );
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::InFlight),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::InFlight, now),
             Some(Duration::from_secs(1))
         );
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
         // Ingress fetch fails; FetchGuard resets to Missing. Because the retry timer is already
-        // armed, the ingress error path does not stack a second timer.
+        // armed, the ingress error path does not stack a second timer, but it still records the
+        // failure and sets the 1s backoff cooldown.
         drop(ingress_guard);
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
-        assert_eq!(decryption_key_retry_after_ingress_failure(), None);
+        assert_eq!(decryption_key_retry_after_ingress_failure(now), None);
+        assert_eq!(DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get), 1);
 
-        // Rescheduled timer fires, sees Missing, claims the fetch, and backs off on failure.
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::FetchNow);
-        drop(FetchGuard);
+        // During the 1s cooldown, neither ingress nor an early timer can trigger another vetKD call.
+        assert!(!claim_decryption_key_fetch(now));
+        assert!(!claim_decryption_key_fetch(now + SEC - 1));
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed),
-            Some(Duration::from_secs(1))
+            begin_decryption_key_timer_step(now + 200_000_000),
+            DecryptionKeyTimerStep::WaitForBackoff(Duration::from_nanos(800_000_000))
+        );
+        assert_eq!(
+            complete_decryption_key_timer_step(
+                DecryptionKeyTimerOutcome::Backoff(Duration::from_nanos(800_000_000)),
+                now + 200_000_000,
+            ),
+            Some(Duration::from_nanos(800_000_000))
         );
         assert!(reserve_decryption_key_fetch_timer());
 
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::FetchNow);
+        // Once the 1s cooldown expires, the timer fires, claims the fetch, and backs off to 2s on failure.
+        now += SEC;
+        assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed, now),
             Some(Duration::from_secs(2))
         );
+        assert!(reserve_decryption_key_fetch_timer());
+        assert!(!claim_decryption_key_fetch(now + 2 * SEC - 1));
 
-        // If an ingress fetch fails while no timer is armed, background retries resume.
-        assert!(claim_decryption_key_fetch());
+        // After the 2s cooldown expires, another timer failure backs off to 4s.
+        now += 2 * SEC;
+        assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
         assert_eq!(
-            decryption_key_retry_after_ingress_failure(),
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::Failed, now),
             Some(Duration::from_secs(4))
         );
+
+        // If an ingress fetch fails after the 4s cooldown while no timer is armed, background
+        // retries resume at 8s and ingress is blocked until then.
+        assert!(!claim_decryption_key_fetch(now + 4 * SEC - 1));
+        now += 4 * SEC;
+        assert!(claim_decryption_key_fetch(now));
+        drop(FetchGuard);
+        assert_eq!(
+            decryption_key_retry_after_ingress_failure(now),
+            Some(Duration::from_secs(8))
+        );
+        assert!(!claim_decryption_key_fetch(now + 8 * SEC - 1));
         assert!(reserve_decryption_key_fetch_timer());
 
-        // Once the key is fetched, a pending timer stops cleanly and resets the failure counter.
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
-        assert_eq!(begin_decryption_key_timer_step(), DecryptionKeyTimerStep::AlreadyHeld);
+        // Once the key is fetched, a pending timer stops cleanly and resets failures and cooldown.
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(
-            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::AlreadyHeld),
+            begin_decryption_key_timer_step(now),
+            DecryptionKeyTimerStep::AlreadyHeld
+        );
+        assert_eq!(
+            complete_decryption_key_timer_step(DecryptionKeyTimerOutcome::AlreadyHeld, now),
             None
         );
         assert_eq!(DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get), 0);
+        assert_eq!(DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(Cell::get), 0);
         assert!(!reserve_decryption_key_fetch_timer());
-        assert_eq!(decryption_key_retry_after_ingress_failure(), None);
+        assert_eq!(decryption_key_retry_after_ingress_failure(now), None);
+    }
+
+    #[test]
+    fn ingress_decryption_key_fetch_respects_exponential_backoff() {
+        const SEC: u64 = 1_000_000_000;
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Missing);
+        DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
+        DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
+        DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
+        store::set_hedge_secret(S);
+
+        let mut now = 10 * SEC;
+        for expected_delay_secs in [1u64, 2, 4, 8, 16, 32, 64, 64] {
+            assert!(claim_decryption_key_fetch(now), "delay {expected_delay_secs}s");
+            drop(FetchGuard);
+            assert_eq!(
+                decryption_key_retry_after_ingress_failure(now),
+                Some(Duration::from_secs(expected_delay_secs))
+            );
+            // Simulate timer not yet firing; ingress calls during cooldown get NotReady without fetching.
+            TEST_TIME_NS.with(|clock| clock.set(now + expected_delay_secs * SEC - 1));
+            assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady));
+            assert_eq!(attestation_key(), Err(Error::NotReady));
+            assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
+
+            now += expected_delay_secs * SEC;
+        }
     }
 
     #[test]
@@ -1640,7 +2055,7 @@ mod tests {
         let key = Box::new(hedge::EphemeralProvisioningKey::from_seed(&[0x21; 32]));
         let public_key = key.public_key().to_vec();
         PROVISIONING_KEY.with_borrow_mut(|state| *state = ProvisioningKeyState::Ready(key));
-        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
         assert_eq!(ready(provisioning_public_key()), Ok(public_key.clone()));
 
@@ -1670,7 +2085,7 @@ mod tests {
             "the provisioning key pair is dropped"
         );
         let hedged = DECRYPTION_KEY.with_borrow(|state| match state {
-            DecryptionKeyState::Ready(key) => seal_probe(key),
+            DecryptionKeyState::Ready(decryption_key) => seal_probe(decryption_key),
             _ => panic!("the fetched DK0 is hedged when S lands"),
         });
         assert_eq!(hedged, seal_probe(&raw_key().hedge(&S)));
