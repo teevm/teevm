@@ -128,10 +128,11 @@ type RunRequest = record {
   // other length is rejected before the guest starts and is not charged. It is not the prepare
   // nonce, not stdin, not argv, and not the guest PRNG seed.
   signing_nonce : blob;
-  // Optional expected stdout. Required and must be 32 bytes, and not all zeros, when `schemes`
-  // includes `Ecdsa_Secp256k1`; for other schemes, if present, it may be up to the stdout limit.
-  // A missing ECDSA value, an out-of-bounds length, or 32 zero bytes with ECDSA is rejected
-  // before the guest starts and is not charged. It is not passed to the guest. Whenever
+  // Optional expected stdout. Required and must be 32 bytes, and not zero modulo the secp256k1
+  // order, when `schemes` includes `Ecdsa_Secp256k1`. That rules out 32 zero bytes and the
+  // 32-byte encoding of the order. For other schemes, if present, it may be up to the stdout
+  // limit. A missing ECDSA value, an out-of-bounds length, or a zero scalar with ECDSA is
+  // rejected before the guest starts and is not charged. It is not passed to the guest. Whenever
   // `committed` is provided, the guest's stdout must equal these exact bytes after the guest
   // finishes or the run fails with no signature, regardless of scheme.
   committed : opt blob;

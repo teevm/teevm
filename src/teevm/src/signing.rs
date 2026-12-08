@@ -15,6 +15,7 @@ use k256::{
         self,
         signature::hazmat::{PrehashSigner as _, PrehashVerifier as _},
     },
+    elliptic_curve::{Curve, bigint::ArrayEncoding},
     schnorr,
 };
 use rand_chacha::{
@@ -62,6 +63,16 @@ pub const CERTIFIED_ATTESTATION_KEY_DOMAIN: &[u8] = b"teevm/v0/certified-attesta
 
 /// Exact message length required by [`SignatureScheme::Ecdsa_Secp256k1`] (a raw 32-byte prehash).
 pub const ECDSA_MESSAGE_LEN: usize = 32;
+
+/// Whether `prehash` is the secp256k1 scalar 0.
+///
+/// ECDSA reduces a 32-byte digest modulo the group order. The all-zero digest and the 32-byte
+/// encoding of that order are both that scalar. A signature on either can be produced from the
+/// public key alone.
+pub fn ecdsa_prehash_is_zero(prehash: &[u8]) -> bool {
+    let order = k256::Secp256k1::ORDER.to_be_byte_array();
+    prehash == [0u8; ECDSA_MESSAGE_LEN] || prehash == order.as_slice()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignError {

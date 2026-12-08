@@ -314,7 +314,7 @@ cannot silently diverge.
 
 | Scheme | What is signed | Encoding |
 | --- | --- | --- |
-| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed`. A 32-byte all-zero `committed` is `InvalidArgument` before the guest starts | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
+| `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and the same stdout is `InvalidOutput` before signing | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
 | `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = 32 zero bytes | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
 | `Fn_Dsa_1024_V0_4_0` | raw `stdout` of any length, context `teevm/v0/stdout`, `HASH_ID_RAW` | 1793-byte public key, header `0x0A`; 1280-byte signature, header `0x3A` |
@@ -327,7 +327,9 @@ For ECDSA, `sign_prehash` and
 and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
 derived (`signing::sign` also enforces the 32-byte check as defense in depth so `ecdsa` 0.17's
 truncation/left-padding and `rfc6979`'s empty-input debug assert cannot be hit). `parse_committed`
-rejects a 32-byte all-zero `committed` with `InvalidArgument` before the guest starts.
+rejects a `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's
+32-byte encoding) with `InvalidArgument` before the guest starts. `Committed::from_ran` rejects
+that same stdout with `InvalidOutput` before any signing key is derived.
 
 An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output
 equals `committed`, a 32-byte digest the verifier computed in advance from the data it is
@@ -336,9 +338,10 @@ they computed themselves.
 
 Note. ECDSA here signs `committed` as a raw 32-byte digest, with no hashing inside. Raw-digest
 ECDSA admits a known existential forgery: from the public key alone one can produce a valid
-signature on a pseudorandom digest one cannot choose, or on the all-zero digest. This is harmless
-when the verifier computes the digest itself, as required above. teeVM also refuses to sign z = 0
-as a second layer of protection.
+signature on a pseudorandom digest one cannot choose, or on z = 0. The all-zero digest and the
+32-byte encoding of the group order are both that scalar. This is harmless when the verifier
+computes the digest itself, as required above. teeVM also refuses to sign z = 0, both the
+all-zero digest and the 32-byte encoding of the secp256k1 order, as a second layer of protection.
 
 A mixed scheme set containing ECDSA fails as a whole with `InvalidOutput` and derives no key.
 Non-ECDSA schemes may omit `committed` and then sign raw stdout; whenever `committed` is provided

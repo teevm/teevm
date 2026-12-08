@@ -254,11 +254,13 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    guest starts and is not charged. It is not the prepare nonce and it is not the guest PRNG seed.
    `committed` is optional except when `schemes` includes `Ecdsa_Secp256k1`, which requires it
    (`committed is required for ecdsa-secp256k1`), requires it to be exactly 32 bytes
-   (`committed must be 32 bytes for ecdsa-secp256k1, got <n>`), and rejects 32 zero bytes
-   (`committed must not be 32 zero bytes for ecdsa-secp256k1`). For other schemes, if `committed`
-   is present it may be up to the 1 MiB stdout limit (`committed must be at most 1048576 bytes,
-   got <n>`), including 32 zero bytes. A missing ECDSA value, an invalid length, or an all-zero
-   ECDSA digest is `InvalidArgument` before the guest starts and is not charged. `committed` is
+   (`committed must be 32 bytes for ecdsa-secp256k1, got <n>`), and rejects a digest that is zero
+   modulo the secp256k1 order (`committed must not be zero modulo the secp256k1 order for
+   ecdsa-secp256k1`). That is 32 zero bytes or the order's own 32-byte encoding. For other
+   schemes, if `committed` is present it may be up to the 1 MiB stdout limit (`committed must be
+   at most 1048576 bytes, got <n>`), including those two encodings. A missing ECDSA value, an
+   invalid length, or a digest that is zero modulo the order is `InvalidArgument` before the guest
+   starts and is not charged. `committed` is
    not passed to the guest: not stdin, not argv, and not the guest seed. Otherwise load the module.
    A missing module does not start the guest.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
@@ -327,11 +329,12 @@ not match.
 ECDSA, BIP-340, and Ed25519 sign stdout with no domain string. The only separation between two
 of those signatures is the key, bound to `(VK, scheme, signing_nonce)`. `fn-dsa-1024-v0-4-0`
 also binds the context string `teevm/v0/stdout`. Stdout is signed as is. ECDSA is rejected unless
-stdout is exactly 32 bytes and those bytes are the caller's `committed`. A 32-byte all-zero
-`committed` is `InvalidArgument` before the guest starts when the schemes include ECDSA.
-Non-ECDSA schemes may omit `committed` and then sign raw stdout of any length up to the existing
-limit; whenever `committed` is provided for any scheme, stdout must equal `committed` or the run
-fails with `InvalidOutput`.
+stdout is exactly 32 bytes and those bytes are the caller's `committed`. A `committed` that is
+zero modulo the secp256k1 order, 32 zero bytes or the order's 32-byte encoding, is
+`InvalidArgument` before the guest starts when the schemes include ECDSA. The same stdout is
+rejected before signing. Non-ECDSA schemes may omit `committed` and then sign raw stdout of any
+length up to the existing limit; whenever `committed` is provided for any scheme, stdout must
+equal `committed` or the run fails with `InvalidOutput`.
 
 Shaping the signed bytes is the guest program's job: for a Bitcoin spend, the guest computes and
 writes the exact 32-byte sighash (with no trailing newline). Each module's hedged signing seed
@@ -344,7 +347,7 @@ What each scheme does with raw `stdout`:
 
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
-| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. An all-zero `committed` is `InvalidArgument` before the guest starts | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
+| ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and that stdout is rejected before signing | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
 | `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |

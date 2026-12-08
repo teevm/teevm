@@ -851,12 +851,13 @@ async fn run(request: RunRequest) -> RunResult {
     .await
 }
 
-/// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not all zeros.
+/// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not zero
+/// modulo the secp256k1 order.
 ///
-/// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, a 32-byte all-zero ECDSA
-/// `committed`, or a value larger than [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not
-/// charged. Whenever `committed` is provided, the guest's stdout must equal it after the guest
-/// returns, regardless of scheme.
+/// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, an ECDSA `committed` that is
+/// zero modulo the order (32 zero bytes or the order's own 32-byte encoding), or a value larger
+/// than [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not charged. Whenever `committed` is
+/// provided, the guest's stdout must equal it after the guest returns, regardless of scheme.
 fn parse_committed<'a>(
     committed: Option<&'a ByteBuf>,
     schemes: &BTreeSet<SignatureScheme>,
@@ -871,11 +872,10 @@ fn parse_committed<'a>(
                     bytes.len()
                 )));
             }
-            if bytes.as_slice() == [0u8; signing::ECDSA_MESSAGE_LEN] {
-                return Err(Error::InvalidArgument(format!(
-                    "committed must not be {} zero bytes for ecdsa-secp256k1",
-                    signing::ECDSA_MESSAGE_LEN
-                )));
+            if signing::ecdsa_prehash_is_zero(bytes) {
+                return Err(Error::InvalidArgument(
+                    "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string(),
+                ));
             }
             Ok(Some(bytes.as_slice()))
         }
@@ -928,8 +928,8 @@ mod sealed_sign {
 
     impl Committed {
         /// Fails when the guest trapped, exited non-zero, wrote too much, emitted a non-32-byte
-        /// ECDSA output, or did not match a caller-supplied `committed` value. Does not unseal the
-        /// module's signing seed.
+        /// ECDSA output, emitted an ECDSA digest that is zero modulo the secp256k1 order, or did
+        /// not match a caller-supplied `committed` value. Does not unseal the module's signing seed.
         fn from_ran(
             ran: guest::Ran,
             schemes: &BTreeSet<SignatureScheme>,
@@ -956,6 +956,13 @@ mod sealed_sign {
                 && stdout.as_slice() != expected
             {
                 return Err(Error::InvalidOutput("output does not match committed".to_string()));
+            }
+            // The request check rejects these before the guest starts. This is the output path, so
+            // a guest that prints either encoding of z = 0 is not signed.
+            if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) && signing::ecdsa_prehash_is_zero(&stdout) {
+                return Err(Error::InvalidOutput(
+                    "ecdsa-secp256k1 output is zero modulo the secp256k1 order".to_string(),
+                ));
             }
             Ok(Self { stdout })
         }
@@ -1405,6 +1412,46 @@ mod tests {
         }
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), unsealed);
 
+        // Either encoding of z = 0 matches `committed` and is still not signed.
+        let order: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
+            0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+        ];
+        let zero_scalars: [&[u8]; 2] = [&[0u8; 32], &order];
+        let unsealed = super::UNSEAL_COUNT.with(Cell::get);
+        for digest in zero_scalars {
+            assert!(
+                matches!(drive(digest, &ecdsa_only, Some(digest)), Err(Error::InvalidOutput(_))),
+                "ecdsa must not sign a zero scalar"
+            );
+            assert!(matches!(
+                drive(digest, &all_schemes, Some(digest)),
+                Err(Error::InvalidOutput(_))
+            ));
+        }
+        assert_eq!(
+            super::UNSEAL_COUNT.with(Cell::get),
+            unsealed,
+            "a zero scalar must not unseal the signing seed"
+        );
+        for digest in zero_scalars {
+            for scheme in [
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            ] {
+                let schemes = BTreeSet::from([scheme]);
+                let response = drive(digest, &schemes, Some(digest)).unwrap();
+                assert_eq!(response.committed.as_slice(), digest);
+                assert!(signing::verify(
+                    scheme,
+                    &public_keys[&scheme],
+                    digest,
+                    &response.signatures[&scheme]
+                ));
+            }
+        }
+
         // Valid 32-byte output that matches committed succeeds for ECDSA alone and for all schemes.
         super::UNSEAL_COUNT.with(|count| count.set(0));
         let single = drive(&valid, &ecdsa_only, Some(&valid)).unwrap();
@@ -1551,7 +1598,7 @@ mod tests {
         let zeros = ByteBuf::from(vec![0; signing::ECDSA_MESSAGE_LEN]);
         let rejected = || {
             Err(Error::InvalidArgument(
-                "committed must not be 32 zero bytes for ecdsa-secp256k1".to_string(),
+                "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string(),
             ))
         };
         assert_eq!(super::parse_committed(Some(&zeros), &ecdsa), rejected());
@@ -1580,13 +1627,53 @@ mod tests {
                 "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
             ))
         );
-        // Any non-zero byte is a normal ECDSA precommit.
+        // A 32-byte digest that is not 0 mod n is a normal ECDSA precommit.
         let mut almost = vec![0u8; signing::ECDSA_MESSAGE_LEN];
         almost[31] = 1;
         let almost = ByteBuf::from(almost);
         assert_eq!(
             super::parse_committed(Some(&almost), &ecdsa).unwrap(),
             Some(almost.as_slice())
+        );
+    }
+
+    #[test]
+    fn ecdsa_rejects_the_secp256k1_order_encoding() {
+        let ecdsa = BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]);
+        let order = ByteBuf::from(vec![
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
+            0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+        ]);
+        assert!(signing::ecdsa_prehash_is_zero(&order));
+        let rejected = || {
+            Err(Error::InvalidArgument(
+                "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string(),
+            ))
+        };
+        assert_eq!(super::parse_committed(Some(&order), &ecdsa), rejected());
+        assert_eq!(
+            super::parse_committed(Some(&order), &BTreeSet::from(SignatureScheme::ALL)),
+            rejected()
+        );
+        for scheme in [
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        ] {
+            assert_eq!(
+                super::parse_committed(Some(&order), &BTreeSet::from([scheme])).unwrap(),
+                Some(order.as_slice()),
+                "{scheme:?}"
+            );
+        }
+        // One more than the order is the scalar 1, which ECDSA may sign.
+        let mut next = order.to_vec();
+        next[31] += 1;
+        let next = ByteBuf::from(next);
+        assert!(!signing::ecdsa_prehash_is_zero(&next));
+        assert_eq!(
+            super::parse_committed(Some(&next), &ecdsa).unwrap(),
+            Some(next.as_slice())
         );
     }
 

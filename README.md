@@ -55,7 +55,8 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    does not change the guest's random bytes. `signing_nonce` is a public label that anyone can use;
    not binding it to the caller is intentional, because a signature under a nonce-derived key
    attests that this module produced this stdout, not who asked for it. When the schemes include
-   `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed` that is not all zeros. For
+   `Ecdsa_Secp256k1`, `run` also requires a 32-byte `committed` that is not zero modulo the
+   secp256k1 order. That rules out 32 zero bytes and the 32-byte encoding of the order. For
    BIP-340, Ed25519, and `fn-dsa-1024-v0-4-0`, `committed` is optional (up to the 1 MiB stdout
    limit); when omitted, they sign raw stdout and attest that the guest emitted it. `committed` is
    not passed to the guest, and whenever `committed` is provided (for any scheme), stdout must
@@ -100,7 +101,7 @@ computed themselves. The guest writes that digest with no trailing newline.
 
 | Scheme | Check |
 | --- | --- |
-| ECDSA secp256k1 | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request, and it rejects an all-zero `committed` before signing. |
+| ECDSA secp256k1 | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request, and it rejects a `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) before signing. |
 | BIP-340 | Raw `committed` of any length, zero aux randomness. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
 | `fn-dsa-1024-v0-4-0` | Raw `committed` of any length, context `teevm/v0/stdout`, fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length, `teevm/v0/stdout`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. A valid signature attests that the guest emitted those bytes. |
