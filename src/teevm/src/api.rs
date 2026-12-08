@@ -24,14 +24,7 @@ pub struct InitArgs {
 #[allow(non_camel_case_types)]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignatureScheme {
-    /// Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key if checked against
-    /// a digest supplied alongside the signature (such as `committed` from the run), because
-    /// whoever supplies the signature can invent both the digest and the signature (`R = aG + bQ`,
-    /// `r = x(R) mod n`, `s = r / b mod n`, `z = a * s mod n`). Verify only against a digest
-    /// fixed independently of, and before, whoever supplies the signature — computed by the
-    /// verifier itself (such as a Bitcoin sighash or a Keccak-256 / EIP-712 digest). Those bytes
-    /// stay bound, except for 32 zero bytes, which can be signed from the public key alone
-    /// (`r = x(Q) mod n`, `s = r`, then low-S).
+    /// Raw 32-byte prehash (no extra SHA-256). Verifiers must check against a digest they computed themselves.
     Ecdsa_Secp256k1,
     /// BIP-340.
     Schnorr_Secp256k1,
@@ -207,12 +200,13 @@ pub struct RunRequest {
     /// asked for it. Any other length is rejected before the guest starts and is not charged. It
     /// is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
     pub signing_nonce: ByteBuf,
-    /// Optional expected stdout. Required and must be 32 bytes when `schemes` includes
-    /// [`SignatureScheme::Ecdsa_Secp256k1`]; for other schemes, if present, it may be up to the
-    /// stdout limit. A missing ECDSA value or an out-of-bounds length is rejected before the guest
-    /// starts and is not charged. It is not passed to the guest. Whenever `committed` is provided,
-    /// the guest's stdout must equal these exact bytes after the guest finishes or the run fails
-    /// with no signature, regardless of scheme.
+    /// Optional expected stdout. Required and must be 32 bytes, and not zero modulo the secp256k1
+    /// order, when `schemes` includes [`SignatureScheme::Ecdsa_Secp256k1`]. That rules out 32 zero
+    /// bytes and the 32-byte encoding of the order. For other schemes, if present, it may be up to
+    /// the stdout limit. A missing ECDSA value, an out-of-bounds length, or a zero scalar with
+    /// ECDSA is rejected before the guest starts and is not charged. It is not passed to the
+    /// guest. Whenever `committed` is provided, the guest's stdout must equal these exact bytes
+    /// after the guest finishes or the run fails with no signature, regardless of scheme.
     pub committed: Option<ByteBuf>,
 }
 

@@ -909,6 +909,27 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &nonce_a,
         Some(&[0x11; 31]),
     );
+    let zero_commit = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x30; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        Some(&[0; 32]),
+    );
+    let order_commit = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x31; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        Some(&[
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
+            0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+        ]),
+    );
     // `prepare` inside the builders is charged. The rejected calls themselves are not.
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
@@ -933,6 +954,18 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         teevm.run(bad_commit),
         Err(Error::InvalidArgument(
             "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(zero_commit),
+        Err(Error::InvalidArgument(
+            "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(order_commit),
+        Err(Error::InvalidArgument(
+            "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string()
         ))
     );
     assert_eq!(teevm.credits(teevm.user), Some(balance), "bad requests are not charged");
