@@ -496,7 +496,7 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     Ok(decryption_key.seal(&path, &*seed))
 }
 
-/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key.
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key.
 ///
 /// Uncharged and callable by anyone so integrators can pin the key from a certified update reply
 /// after verifying the canister principal, `module_hash`, and controller set. Returns `NotReady`
@@ -1097,7 +1097,12 @@ fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
 }
 
 fn scheme_slot(scheme: SignatureScheme) -> usize {
-    usize::from(scheme.wire_id())
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => 0,
+        SignatureScheme::Schnorr_Secp256k1 => 1,
+        SignatureScheme::Ed25519 => 2,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
+    }
 }
 
 ic_cdk::export_candid!();
@@ -1506,7 +1511,7 @@ mod tests {
         assert_eq!(
             super::schemes_argument(&[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0]),
             Err(Error::InvalidArgument(
-                "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+                "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
             ))
         );
     }

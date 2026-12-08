@@ -36,7 +36,7 @@ pub struct ModuleV0 {
     pub sealed_signing_seed: Vec<u8>,
 }
 
-/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation key pair.
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation key pair.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SealedAttestationKey {
     /// 1793-byte Falcon-1024 verifying key returned by `attestation_key`.

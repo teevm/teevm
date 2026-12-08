@@ -51,22 +51,22 @@ uses the same assumption. Under it, `DK'`, `SS'`, and `AS'` are pseudorandom if 
 half or S is secret and uniform. That is heuristic. BLAKE3's compression function is not indifferentiable
 ([BLAKE3 specification](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.tex)).
 
-`<scheme>` is the derivation label, and `scheme_id` is the 1-byte numeric id used in `public_keys`
-attestation messages (`SignatureScheme::wire_id`) and internal slot indexing:
+Each `SignatureScheme` has one official string (`SignatureScheme::id`), derived from its variant
+name by replacing `_` with `-` and lowercasing. That string is used everywhere: error messages,
+local signing-key derivation (`teevm/v0/signing-nonce`), and length-prefixed `public_keys`
+attestation messages:
 
-| `SignatureScheme` | `scheme_id` | Scheme id | `<scheme>` |
-| --- | --- | --- | --- |
-| `Ecdsa_Secp256k1` | `0` | `ecdsa-secp256k1` | `ecdsa-secp256k1` |
-| `Schnorr_Secp256k1` | `1` | `schnorr-secp256k1` | `schnorr-secp256k1` |
-| `Ed25519` | `2` | `ed25519` | `ed25519` |
-| `Fn_Dsa_1024_V0_4_0` | `3` | `fn-dsa-1024-v0.4.0` | `falcon-1024` |
+| `SignatureScheme` | Official string (`SignatureScheme::id`) |
+| --- | --- |
+| `Ecdsa_Secp256k1` | `ecdsa-secp256k1` |
+| `Schnorr_Secp256k1` | `schnorr-secp256k1` |
+| `Ed25519` | `ed25519` |
+| `Fn_Dsa_1024_V0_4_0` | `fn-dsa-1024-v0-4-0` |
 
-The scheme label is bound into the local `SK` derivation (`teevm/v0/signing-nonce`), so renaming a
-label changes that scheme's keys for every module. `falcon-1024` stays the frozen derivation label
-for `Fn_Dsa_1024_V0_4_0`; the scheme id `fn-dsa-1024-v0.4.0` is not that label. `signing_nonce` is
-a public label that anyone can use; not binding it to the caller is intentional, because a
-signature under a nonce-derived key attests that this module produced this stdout, not who asked
-for it.
+Because the official string is bound into local `SK` derivation (`teevm/v0/signing-nonce`),
+changing it changes that scheme's keys for every module. `signing_nonce` is a public label that
+anyone can use; not binding it to the caller is intentional, because a signature under a
+nonce-derived key attests that this module produced this stdout, not who asked for it.
 
 Each 32-byte derived seed `SK` becomes a key pair locally:
 
@@ -76,7 +76,7 @@ Each 32-byte derived seed `SK` becomes a key pair locally:
   is BLAKE3's `derive_key` mode. The two schemes pass different scheme strings into
   `mix_signing_nonce`, so they get independent scalars.
 - **Ed25519:** the seed is the RFC 8032 secret key.
-- **`fn-dsa-1024-v0.4.0`:** local fn-dsa 0.4.0 key generation at degree 1024, with a ChaCha20 RNG seeded by the seed.
+- **`fn-dsa-1024-v0-4-0`:** local fn-dsa 0.4.0 key generation at degree 1024, with a ChaCha20 RNG seeded by the seed.
 
 The canister decrypts vetKeys itself. The transport key is seeded from `raw_rand`, and the result
 is checked against `vetkd_public_key` (`decrypt_and_verify`). The subnet's replicas know
@@ -314,7 +314,7 @@ cannot silently diverge.
 
 ECDSA, BIP-340, and Ed25519 sign the guest's raw stdout directly, with no wrapper or domain tag.
 For those three, the only domain separation is the per-`(VK, scheme, signing_nonce)` key.
-`fn-dsa-1024-v0.4.0` signs the same raw stdout and also binds the context `teevm/v0/stdout`.
+`fn-dsa-1024-v0-4-0` signs the same raw stdout and also binds the context `teevm/v0/stdout`.
 For ECDSA, `sign_prehash` and
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
 and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
@@ -335,7 +335,7 @@ for any scheme, `Committed::from_ran` rejects a stdout that does not equal `comm
 permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
 for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
-`fn-dsa-1024-v0.4.0` signing consumes randomness. teeVM seeds it with
+`fn-dsa-1024-v0-4-0` signing consumes randomness. teeVM seeds it with
 BLAKE3-KDF(`"teevm/v0/fn-dsa-0.4.0/signing-seed"`, secret key ‖ message). The context contains
 `FN_DSA_IMPL_TAG` (`fn-dsa-0.4.0`). Bumping the `fn-dsa` crate requires bumping that tag, so a
 new implementation does not reuse a salt for the same key and message. Two signatures of one
@@ -369,7 +369,7 @@ is `0x0A` (`0x00 + logn` for `logn` 10). The rest is the public polynomial in NT
 next 40 bytes are the nonce. The remainder is the compressed signature polynomial, zero-padded
 out to 1280 bytes. The L-infinity norm bound is 840.
 
-The published vectors live in `src/teevm/testdata/fn-dsa-1024-v0.4.0.txt`. They record verifying
+The published vectors live in `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. They record verifying
 keys and signatures across four message lengths (empty, 5 bytes, 32-byte SHA-256 of
 `committed stdout`, and a 256-byte multi-block message) and two seeds. Unit tests also pin the
 versions and `Cargo.lock` checksums of all five `fn-dsa*` crates (`fn-dsa`, `fn-dsa-comm`,
@@ -415,7 +415,7 @@ vk (32 bytes)
 || canister_id (Principal::as_slice(), up to 29 bytes)
 || u8(key_count)
 || for each returned key in request order:
-     u8(scheme_id) || u16be(key_len) || key_bytes
+     u8(len(scheme_id)) || scheme_id (UTF-8 bytes) || u16be(key_len) || key_bytes
 ```
 
 - `vk` is the 32-byte BLAKE3 hash of the raw decompressed Wasm module (for both raw and gzipped
@@ -424,9 +424,9 @@ vk (32 bytes)
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
 - `key_count` is `keys.len()` as a single byte (`1..=4`).
-- `scheme_id` is the 1-byte internal scheme id (`SignatureScheme::wire_id`): `0` for
-  `Ecdsa_Secp256k1`, `1` for `Schnorr_Secp256k1`, `2` for `Ed25519`, and `3` for
-  `Fn_Dsa_1024_V0_4_0`.
+- `scheme_id` is the UTF-8 bytes of the scheme's official string (`SignatureScheme::id`:
+  `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or `fn-dsa-1024-v0-4-0`), prefixed by its
+  1-byte length `u8(len(scheme_id))`.
 - `key_len` is `key_bytes.len()` as a 2-byte big-endian unsigned integer, matching
   `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`).
 - `key_bytes` are the exact bytes of each public key in request order.
@@ -948,7 +948,7 @@ module when first deployed. `attestation_key`, `public_keys`, and `run` make no 
   unpublished FN-DSA draft. Keys and signatures may differ from FIPS 206 and from round-3 Falcon.
   The dependency is pinned at `=0.4.0`. Bumping it requires bumping `FN_DSA_IMPL_TAG`. FIPS 206
   will be a separate scheme with separate keys. Verifiers need fn-dsa 0.4.0, which Rust clients
-  get through `teevm::signing::verify`. The scheme id is `fn-dsa-1024-v0.4.0`. The golden
+  get through `teevm::signing::verify`. The scheme id is `fn-dsa-1024-v0-4-0`. The golden
   tests flag any signature change. fn-dsa's constant-time behavior is best-effort, especially
   under Wasm.
 - **Message limits.** The 2 MiB ingress limit bounds private-input size and compressed `deploy`

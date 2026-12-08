@@ -24,7 +24,7 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          diff_out=$(git diff "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt')
+          diff_out=$(git diff -M "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt')
           if printf '%s\n' "$diff_out" | grep -q '^-sig='; then
             if ! printf '%s\n' "$diff_out" | grep -q '^-salt-context=' || ! printf '%s\n' "$diff_out" | grep -q '^+salt-context='; then
               echo "error: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG" >&2

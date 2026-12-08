@@ -22,13 +22,13 @@ type PublicKeyRequest = record {
 type PublicKeyResponse = record {
   // One public key per requested scheme, in request order.
   keys : vec blob;
-  // 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
+  // 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
   // signature from the canister's attestation key (returned by `attestation_key`) over:
-  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
-  // in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is 0
-  // (`Ecdsa_Secp256k1`), 1 (`Schnorr_Secp256k1`), 2 (`Ed25519`), or 3 (`Fn_Dsa_1024_V0_4_0`).
-  // Verifiers supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes` list
-  // and check each key's length against its `scheme_id`.
+  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
+  // in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is the UTF-8
+  // official scheme string (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
+  // `fn-dsa-1024-v0-4-0`). Verifiers supply their own expected `canister_id`, `vk`,
+  // `signing_nonce`, and `schemes` list and check each key's length against its scheme.
   //
   // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
   // and a same-S reinstall reproduces it, so a bad upgrade keeps the same pin. Pin the canister
@@ -91,7 +91,7 @@ type HedgeStatus = record {
   // `BLAKE3-KDF("teevm/v0/hedge-check", S)`, set when `state` is `Ready`.
   check_value : opt blob;
 };
-// The 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) canister-wide attestation verifying key.
+// The 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) canister-wide attestation verifying key.
 type AttestationKeyResult = variant { Ok : blob; Err : Error };
 type DeployResult = variant { Ok : DeployResponse; Err : Error };
 // The 1665-byte MLKEM1024-P384 public key to seal S to.
@@ -147,9 +147,9 @@ type RunResponse = record {
   committed : blob;
 };
 type SignatureScheme = variant {
-  // fn-dsa-1024-v0.4.0: fn-dsa 0.4.0, degree 1024, signing context teevm/v0/stdout.
+  // fn-dsa-1024-v0-4-0: fn-dsa 0.4.0, degree 1024, signing context teevm/v0/stdout.
   // Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
-  // separate scheme with separate keys. The derivation label stays falcon-1024.
+  // separate scheme with separate keys.
   Fn_Dsa_1024_V0_4_0;
   Ed25519;
   // Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key if checked against a
@@ -165,7 +165,7 @@ type SignatureScheme = variant {
   Schnorr_Secp256k1;
 };
 service : (InitArgs) -> {
-  // The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key that signs
+  // The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key that signs
   // `public_keys` responses under context `teevm/v0/public-keys`. Uncharged and callable by anyone
   // so integrators can pin it from a certified update reply after checking the canister principal,
   // `module_hash`, and controller set. Returns `NotReady` until S is provisioned and the canister

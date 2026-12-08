@@ -1,6 +1,6 @@
 //! Example teeVM guest: writes the SHA-256 digest of stdin to stdout.
 //!
-//! A BIP-340, Ed25519, or `fn-dsa-1024-v0.4.0` signature is a standalone attestation that the guest
+//! A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature is a standalone attestation that the guest
 //! emitted that digest, and therefore that it knew a preimage. An ECDSA signature binds that
 //! digest only when the verifier fixes the digest independently of, and before, whoever supplies
 //! the signature, except for 32 zero bytes, which can be signed from the public key alone

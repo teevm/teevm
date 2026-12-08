@@ -20,7 +20,7 @@ fn signing_is_deterministic() {
 
 #[test]
 fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
-    let raw = include_str!("../../src/teevm/testdata/fn-dsa-1024-v0.4.0.txt");
+    let raw = include_str!("../../src/teevm/testdata/fn-dsa-1024-v0-4-0.txt");
     let mut blocks = raw.split("\n\n").filter(|block| !block.trim().is_empty());
     let header = parse_fields(blocks.next().expect("golden header"));
     assert_eq!(header["implementation"], teevm::signing::FN_DSA_IMPL_TAG);

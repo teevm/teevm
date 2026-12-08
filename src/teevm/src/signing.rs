@@ -38,7 +38,7 @@ const BIP340_AUX_RAND: [u8; 32] = [0; 32];
 /// (ePrint 2007/432).
 pub const FN_DSA_IMPL_TAG: &str = "fn-dsa-0.4.0";
 pub const FALCON_SIGNING_SEED_CONTEXT: &str = "teevm/v0/fn-dsa-0.4.0/signing-seed";
-/// Domain separation for `fn-dsa-1024-v0.4.0`. fn-dsa hashes this into `mu`.
+/// Domain separation for `fn-dsa-1024-v0-4-0`. fn-dsa hashes this into `mu`.
 pub const FN_DSA_SIGNING_CONTEXT: &[u8] = b"teevm/v0/stdout";
 const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTEXT);
 /// Domain separation for `public_keys` attestations signed by the canister's Falcon-1024
@@ -171,7 +171,7 @@ pub fn hedge_seed(seed: &[u8; 32], hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
-/// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce || scheme.path_segment())`.
+/// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce || scheme.id())`.
 ///
 /// `SS'` is the module's hedged signing seed. Mixing `signing_nonce` and `scheme` here makes each
 /// scheme key depend on the caller-supplied nonce and separates the four schemes locally without
@@ -182,7 +182,7 @@ pub fn mix_signing_nonce(seed: &[u8; 32], scheme: SignatureScheme, signing_nonce
     let mut hasher = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
     hasher.update(seed);
     hasher.update(signing_nonce);
-    hasher.update(scheme.path_segment().as_bytes());
+    hasher.update(scheme.id().as_bytes());
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
@@ -254,7 +254,7 @@ pub const fn signature_len(scheme: SignatureScheme) -> usize {
 ///
 /// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; RFC 6979, low-S,
 /// 64-byte `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
-/// Ed25519, and `fn-dsa-1024-v0.4.0` sign raw `message` of any length. `fn-dsa-1024-v0.4.0`
+/// Ed25519, and `fn-dsa-1024-v0-4-0` sign raw `message` of any length. `fn-dsa-1024-v0-4-0`
 /// uses [`FN_DSA_SIGNING_CONTEXT`] and `HASH_ID_RAW`. A signature is returned only after
 /// `sign` succeeds and the signature verifies under the signing key's public key.
 ///
@@ -299,13 +299,14 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
 ///
 /// ```text
 /// vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count)
-///   || for each returned key in request order: u8(scheme_id) || u16be(key_len) || key_bytes
+///   || for each returned key in request order:
+///        u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes
 /// ```
 ///
 /// `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`).
-/// `scheme_id` is [`SignatureScheme::wire_id`]. Returns `None` if `schemes.len() != keys.len()`,
-/// if `canister_id.len() > u8::MAX`, if `keys.len() > u8::MAX`, or if any key exceeds
-/// `u16::MAX` bytes.
+/// `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. Returns `None` if
+/// `schemes.len() != keys.len()`, if `canister_id.len() > u8::MAX`, if `keys.len() > u8::MAX`, if
+/// any scheme id exceeds `u8::MAX` bytes, or if any key exceeds `u16::MAX` bytes.
 pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
     vk: &Vk,
     signing_nonce: &[u8; 32],
@@ -318,10 +319,15 @@ pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
     }
     let canister_id_len = u8::try_from(canister_id.len()).ok()?;
     let key_count = u8::try_from(keys.len()).ok()?;
-    let entries_len = keys.iter().try_fold(0usize, |acc, key| {
-        let key_len = u16::try_from(key.as_ref().len()).ok()?;
-        acc.checked_add(1 + 2 + usize::from(key_len))
-    })?;
+    let entries_len = schemes
+        .iter()
+        .copied()
+        .zip(keys)
+        .try_fold(0usize, |acc, (scheme, key)| {
+            let scheme_len = u8::try_from(scheme.id().len()).ok()?;
+            let key_len = u16::try_from(key.as_ref().len()).ok()?;
+            acc.checked_add(1 + usize::from(scheme_len) + 2 + usize::from(key_len))
+        })?;
     let mut msg = Vec::with_capacity(32 + 32 + 1 + canister_id.len() + 1 + entries_len);
     msg.extend_from_slice(vk);
     msg.extend_from_slice(signing_nonce);
@@ -329,9 +335,12 @@ pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
     msg.extend_from_slice(canister_id);
     msg.push(key_count);
     for (scheme, key) in schemes.iter().copied().zip(keys) {
+        let scheme_id = scheme.id().as_bytes();
+        let scheme_len = u8::try_from(scheme_id.len()).ok()?;
         let key = key.as_ref();
         let key_len = u16::try_from(key.len()).ok()?;
-        msg.push(scheme.wire_id());
+        msg.push(scheme_len);
+        msg.extend_from_slice(scheme_id);
         msg.extend_from_slice(&key_len.to_be_bytes());
         msg.extend_from_slice(key);
     }
@@ -339,7 +348,7 @@ pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
 }
 
 /// Signs an encoded `public_keys` attestation message with the canister's Falcon-1024
-/// (`fn-dsa-1024-v0.4.0`) attestation secret key under [`FN_DSA_PUBLIC_KEYS_CONTEXT`]
+/// (`fn-dsa-1024-v0-4-0`) attestation secret key under [`FN_DSA_PUBLIC_KEYS_CONTEXT`]
 /// (`teevm/v0/public-keys`) and `HASH_ID_RAW`.
 ///
 /// Returns the 1280-byte signature only after `sign` succeeds and the signature verifies under
@@ -445,7 +454,7 @@ pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "02a6a665d4d36342520a67090813bbca4412c8b681fc907857420ab0be043e3a",
     "811a754df7ed190461e738bdf7df4356ff9944bbacbbc3f407ddcd5f6dbbceba",
     "04edc1a79f3bf9fb42e393c58fd2cea38f6dd46b3f673044078739ac5a49afdd",
-    "af3fe4070ac4bdfbc7eeab5768a1e48ee9c8942bb81264af60713c750cb4f1ed",
+    "fe83ddc15fcce89763a2724903ca3be18b8d8b3c84817298a0f8a42f85b917de",
 ];
 
 /// The signing nonce mixed into [`deterministic_signing_fingerprints`].
@@ -468,7 +477,7 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 /// SHA-256 of the Falcon-1024 `public_keys` attestation signature for a fixed seed, hedge, VK,
 /// signing nonce, canister principal, and all four schemes. Must match on native and `wasm32-wasip1`.
 pub const DETERMINISTIC_ATTESTATION_FINGERPRINT: &str =
-    "6f7e044ef1829545162bbef8b42d67c3189124866841b348e1c428d4f9c0ae3c";
+    "6290494be57b080d1488970a5755731a1bd5930c207c18726948a9281461b77a";
 
 /// Computes [`DETERMINISTIC_ATTESTATION_FINGERPRINT`]. The wasm32 job calls this so attestation
 /// signing determinism is verified across x86_64 and wasm32.
@@ -605,7 +614,7 @@ mod tests {
                 "b90e5d89bef278e4cb9419ec6ed67369ad0c10c03dfa3fdbd5dc1d4a75728af1",
                 "8db8f46d9ffaf26196104e17a5e8a861cb307f2a19e441700930966807d48d64",
                 "db0052e48692c68d784c4959127ff8b56d4cc91e31e644020bb0684fedc794c2",
-                "dff967d0b33ac6af14d43ca6cab159ba7516971578e098b10053e56d41aadf5f",
+                "921383fa4b39f97a57561e8d04339c96e31260d200cb1b54c68f68634d69a5f1",
             ]
         );
     }
@@ -640,17 +649,17 @@ mod tests {
         let schnorr = derive(SignatureScheme::Schnorr_Secp256k1, &mixed_all[1]);
         assert_ne!(*ecdsa.secret_key, *schnorr.secret_key);
 
-        // `Fn_Dsa_1024_V0_4_0` keeps the frozen `falcon-1024` derivation label, not its scheme id.
-        let mut frozen = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
-        frozen.update(&SEED);
-        frozen.update(&FINGERPRINT_SIGNING_NONCE);
-        frozen.update(b"falcon-1024");
-        assert_eq!(*mixed_all[3], *frozen.finalize().as_bytes());
+        // `Fn_Dsa_1024_V0_4_0` uses its official scheme id (`fn-dsa-1024-v0-4-0`), not `falcon-1024`.
         let mut by_id = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
         by_id.update(&SEED);
         by_id.update(&FINGERPRINT_SIGNING_NONCE);
         by_id.update(SignatureScheme::Fn_Dsa_1024_V0_4_0.id().as_bytes());
-        assert_ne!(*mixed_all[3], *by_id.finalize().as_bytes());
+        assert_eq!(*mixed_all[3], *by_id.finalize().as_bytes());
+        let mut legacy = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
+        legacy.update(&SEED);
+        legacy.update(&FINGERPRINT_SIGNING_NONCE);
+        legacy.update(b"falcon-1024");
+        assert_ne!(*mixed_all[3], *legacy.finalize().as_bytes());
     }
 
     #[test]
@@ -721,7 +730,7 @@ mod tests {
                 "99b11742bc6956c6390f6516343d6d9be3377b49ccae5840f8c997a4047bc74e",
                 "5bf3ab67a8c287fe294d7c5dd6d206bd47bea9b05c9efae04da651e17cad72b9",
                 "86f0e6295292fbf0ab0b65d2308ea082b1a18312f8d8e9a1f5f1eb6bb7fa6615",
-                "dc4e494f3443fbac0837c82f72e1980cddee460aa3831a65f4c4aaf48e58aeb1",
+                "8fd9e215548ecbc69b0ecc6bfdd7e555f1d3f6158ec7bd182f4546f0d04090cb",
             ]
         );
         assert_eq!(
@@ -730,7 +739,7 @@ mod tests {
                 "152aade9e99ca41ae3f2e809771f4752d1fccb88de7589f3e0c00ac792c5f308",
                 "9a7e3a4e9cc8091281f4f3a34c197955cd88a8c3749b1b951419734715f39cf3",
                 "35e1b7377121d6d19f30853c41d14c7ce1a7e08888f294a79e836ad4cdb17589",
-                "e06237cfb3ef193f3ac0a7c40e882a2afa8e073b6945f426a05779a7aa9205f4",
+                "2fe09745b1649291f39e925ef03f16bf482785018b29e1001021960e8b5bd877",
             ]
         );
     }
@@ -1168,7 +1177,7 @@ mod tests {
     // This fails when the signature bytes change and the vectors still name the old tag.
     #[test]
     fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
-        let raw = include_str!("../testdata/fn-dsa-1024-v0.4.0.txt");
+        let raw = include_str!("../testdata/fn-dsa-1024-v0-4-0.txt");
         let mut blocks = raw.split("\n\n").filter(|block| !block.trim().is_empty());
         let header = golden_fields(blocks.next().expect("golden header"));
         assert_eq!(header["implementation"], FN_DSA_IMPL_TAG);
@@ -1237,10 +1246,12 @@ mod tests {
         expected.push(10u8);
         expected.extend_from_slice(&canister_id);
         expected.push(2u8);
-        expected.push(2u8); // Ed25519
+        expected.push(7u8);
+        expected.extend_from_slice(b"ed25519");
         expected.extend_from_slice(&32u16.to_be_bytes());
         expected.extend_from_slice(&keys[0]);
-        expected.push(3u8); // Fn_Dsa_1024_V0_4_0
+        expected.push(18u8);
+        expected.extend_from_slice(b"fn-dsa-1024-v0-4-0");
         expected.extend_from_slice(&1793u16.to_be_bytes());
         expected.extend_from_slice(&keys[1]);
         assert_eq!(encoded, expected);

@@ -1340,7 +1340,7 @@ fn run_signs_each_requested_scheme_over_the_same_stdout() {
     assert_eq!(
         teevm.run(request),
         Err(Error::InvalidArgument(
-            "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+            "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
         ))
     );
     assert_eq!(
@@ -1438,7 +1438,7 @@ fn public_keys_follow_the_requested_schemes() {
             &[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0],
         ),
         Err(Error::InvalidArgument(
-            "scheme fn-dsa-1024-v0.4.0 is repeated".to_string()
+            "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
         )),
         "a repeated scheme is rejected before the module is loaded"
     );
@@ -4192,7 +4192,7 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
 }
 
 /// Independent offline encoder for the `public_keys` attestation message, matching the wire spec:
-/// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id) || u16be(key_len) || key_bytes)...`
+/// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes)...`
 fn encode_attestation_message_offline(
     vk: &[u8; 32],
     signing_nonce: &[u8; 32],
@@ -4208,13 +4208,14 @@ fn encode_attestation_message_offline(
     msg.extend_from_slice(canister_id);
     msg.push(u8::try_from(keys.len()).unwrap());
     for (scheme, key) in schemes.iter().zip(keys) {
-        let scheme_id: u8 = match scheme {
-            SignatureScheme::Ecdsa_Secp256k1 => 0,
-            SignatureScheme::Schnorr_Secp256k1 => 1,
-            SignatureScheme::Ed25519 => 2,
-            SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
+        let scheme_id: &[u8] = match scheme {
+            SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
+            SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
+            SignatureScheme::Ed25519 => b"ed25519",
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => b"fn-dsa-1024-v0-4-0",
         };
-        msg.push(scheme_id);
+        msg.push(u8::try_from(scheme_id.len()).unwrap());
+        msg.extend_from_slice(scheme_id);
         msg.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
         msg.extend_from_slice(key);
     }
