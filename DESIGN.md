@@ -208,23 +208,24 @@ canister's `module_hash` and controller set before trusting `public_key`.
 **public_keys(VK, signing_nonce, schemes) → { keys, attestation }.**
 
 `signing_nonce` is 32 bytes. Any other length is `InvalidArgument` (`signing_nonce must be 32
-bytes, got <n>`) before a key is derived, and the caller is not charged. `schemes` is a list of
-at least one scheme. The public keys in the result follow it: one key for that nonce per entry.
-Each scheme may appear only once. The same module, scheme, and nonce always yield the same key.
-A different nonce yields a different key.
+bytes, got <n>`) before a key is derived, and the caller is not charged. `schemes` is a set of at
+least one scheme (`BTreeSet<SignatureScheme>`, encoded in Candid as `vec SignatureScheme`; wire
+order does not matter and repeated wire entries deduplicate). `keys` in the result is a map from
+each requested scheme to its public key for that nonce (`BTreeMap<SignatureScheme, ByteBuf>`,
+encoded in Candid as `vec record { SignatureScheme; blob }`). The same module, scheme, and nonce
+always yield the same key. A different nonce yields a different key.
 
 A scheme this build does not define fails while the request is decoded, and the caller is not
-charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
-key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <id>
-is repeated`, where `<id>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`fn-dsa-1024-v0-4-0`) before any signing key is derived, and the caller is not charged. Otherwise
+charged. An empty set is `InvalidArgument` (`schemes must name at least one`) before any signing
+key is derived, and the caller is not charged. Otherwise
 load the module and the stored attestation key. If no module is stored under the VK, return an
 error. Then reserve the maximum instruction price ($10.00, the instruction term at 40 billion
 instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
 BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
 Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
 u8(len(canister_id)) || canister_id || u8(key_count) || (u8(len(scheme_id)) || scheme_id || u16be(key_len) ||
-key_bytes)...` under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
+key_bytes)...` with map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
+`ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`) under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of
 $0.01 (`public_key`) and the instruction term, and return `{ keys, attestation }`. Because
 Falcon-1024 attestation signing takes ~128 million instructions on wasm32, every call bills its
@@ -242,15 +243,17 @@ it, so those users can submit each other's ciphertexts. Seal to the principal th
 
 **run(VK, nonce, encrypted input, schemes, signing_nonce, committed?) → output, signatures.**
 
-`schemes` is a list of at least one scheme. The signatures in the result follow it: one signature
-per entry, over the guest's raw stdout. Each scheme may appear only once.
+`schemes` is a set of at least one scheme (`BTreeSet<SignatureScheme>`, encoded in Candid as
+`vec SignatureScheme`; wire order does not matter and repeated wire entries deduplicate).
+`signatures` in the result is a map from each requested scheme to its signature over the guest's
+raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
+`vec record { SignatureScheme; blob }`).
 
 1. A scheme this build does not define fails while the request is decoded, before the guest
-   starts, and the caller is not charged. An empty list is `InvalidArgument` (`schemes must name
-   at least one`) before the guest starts, and the caller is not charged. A repeated scheme is
-   `InvalidArgument` (`scheme <path> is repeated`) before the guest starts, and the caller is not
-   charged. A list whose signatures cannot sit beside a full stdout under the 2 MiB response limit
-   is `InvalidArgument`, and it is not charged either. `signing_nonce` must be 32 bytes
+   starts, and the caller is not charged. An empty set is `InvalidArgument` (`schemes must name
+   at least one`) before the guest starts, and the caller is not charged. All four distinct schemes
+   fit well inside the remaining 1 MiB beside a full 1 MiB stdout under the 2 MiB response limit.
+   `signing_nonce` must be 32 bytes
    (`signing_nonce must be 32 bytes, got <n>`); any other length is `InvalidArgument` before the
    guest starts and is not charged. It is not the prepare nonce and it is not the guest PRNG seed.
    `committed` is optional except when `schemes` includes `Ecdsa_Secp256k1`, which requires it
@@ -307,7 +310,7 @@ per entry, over the guest's raw stdout. Each scheme may appear only once.
    base fee plus the instructions used.
 4. Otherwise, in the same message execution, unseal the module's stored `SS'` locally (no vetKD),
    mix `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, sign the
-   raw stdout for each scheme in request order, and drop the secrets. An internal unseal or signing
+   raw stdout for each requested scheme, and drop the secrets. An internal unseal or signing
    failure returns before the refund and keeps the reservation. After signing finishes, read
    `performance_counter(0)` once and credit back the reservation above the price of that count so
    decryption, module load, guest execution, key derivation, and signing are all billed in the single
@@ -454,12 +457,13 @@ is. `fn-dsa-1024-v0-4-0` is post-quantum.
 
 The `public_keys` attestation lets an offline verifier pin the canister principal and one
 canister-wide Falcon-1024 verifying key (`attestation_key()`, after checking the canister's
-`module_hash` and controller set) and check that teeVM derived a given set of nonce-scoped keys for
-`(vk, signing_nonce, canister_id, schemes)`. That attestation is only as good as the canister code,
+`module_hash` and controller set) and check that teeVM derived a given map of nonce-scoped keys for
+`(vk, signing_nonce, canister_id)`. That attestation is only as good as the canister code,
 the SEV-SNP subnet, the vetKD threshold key, S, and the canister's controller set (which can
 upgrade the code). The attestation key identifies canister + S, not code: it survives upgrades and
 a same-S reinstall reproduces it, so a bad upgrade keeps the same pin; verifiers must re-check
-`module_hash` and the controller set on every release and supply their own expected scheme list.
+`module_hash` and the controller set on every release and verify that `keys` contains the schemes
+they expect.
 Because `DK₀` and `AS₀` derive from the single `vetKey("teevm:decryption-key", "v0")` output under
 separate HKDF-SHA256 domains (`teevm/v0/decryption-key` and `teevm/v0/attestation-key`), S is still
 required for both, but a compromise of that one vetKey (together with S) exposes both `DK'` and

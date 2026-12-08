@@ -1,5 +1,10 @@
 //! Candid types of the canister interface.
 
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+
 use candid::{CandidType, Deserialize};
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
@@ -11,8 +16,13 @@ pub struct InitArgs {
 }
 
 /// The variant names are also the Candid labels.
+///
+/// Ordered by [`SignatureScheme::id`] in ascending UTF-8 byte order (`ecdsa-secp256k1` < `ed25519`
+/// < `fn-dsa-1024-v0-4-0` < `schnorr-secp256k1`), so `BTreeSet<SignatureScheme>`,
+/// `BTreeMap<SignatureScheme, _>`, Candid map serialization, and `public_keys` attestation
+/// encoding share one canonical order independent of variant declaration order.
 #[allow(non_camel_case_types)]
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignatureScheme {
     /// Raw 32-byte prehash (no extra SHA-256). Forgeable from the public key if checked against
     /// a digest supplied alongside the signature (such as `committed` from the run), because
@@ -30,6 +40,18 @@ pub enum SignatureScheme {
     /// Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
     /// separate scheme with separate keys.
     Fn_Dsa_1024_V0_4_0,
+}
+
+impl Ord for SignatureScheme {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id().cmp(other.id())
+    }
+}
+
+impl PartialOrd for SignatureScheme {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl SignatureScheme {
@@ -81,31 +103,34 @@ pub struct PublicKeyRequest {
     /// Any other length is rejected before a key is derived and is not charged. The same module,
     /// scheme, and nonce always yield the same key. A different nonce yields a different key.
     pub signing_nonce: ByteBuf,
-    /// Signature schemes, in the order of the public keys to return. At least one is required.
-    /// An empty list is rejected before any key is derived and is not charged. Each scheme may
-    /// appear only once; a repeat is rejected the same way.
-    pub schemes: Vec<SignatureScheme>,
+    /// Set of signature schemes to derive public keys for. At least one is required. An empty set
+    /// is rejected before any key is derived and is not charged. Encoded in Candid as
+    /// `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+    pub schemes: BTreeSet<SignatureScheme>,
 }
 
 /// Nonce-scoped public keys for a deployed module together with a canister-wide attestation.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeyResponse {
-    /// One public key per requested scheme, in request order.
-    pub keys: Vec<ByteBuf>,
+    /// Map from each requested scheme to its public key, encoded in Candid as
+    /// `vec record { SignatureScheme; blob }` ordered by ascending UTF-8 byte order of
+    /// [`SignatureScheme::id`].
+    pub keys: BTreeMap<SignatureScheme, ByteBuf>,
     /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
     /// signature from the canister's attestation key (returned by `attestation_key`) over:
     ///
     /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
     ///
-    /// in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is the
-    /// UTF-8 bytes of [`SignatureScheme::id`] (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`,
-    /// or `fn-dsa-1024-v0-4-0`). The statement is deterministic: identical inputs under the same
-    /// `S` always yield the same keys and attestation.
+    /// with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
+    /// `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
+    /// `Principal::as_slice()` and `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. The
+    /// statement is deterministic: identical `(canister_id, vk, signing_nonce, schemes)` under the
+    /// same `S` always yield the same keys map and attestation regardless of Candid wire order.
     ///
-    /// Verifiers supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes`
-    /// list, and check each key's length against its scheme. Before trusting the pinned
-    /// verifying key from a certified `attestation_key` call, verifiers pin the canister principal
-    /// and verify its `module_hash` and controller set.
+    /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`, verify that
+    /// `keys` contains the expected schemes, and check each key's length against its scheme.
+    /// Before trusting the pinned verifying key from a certified `attestation_key` call, verifiers
+    /// pin the canister principal and verify its `module_hash` and controller set.
     ///
     /// Trust assumption: the attestation key identifies `(canister_id, vetkd_key_name, S)`, not
     /// code. It survives upgrades and a same-`S` reinstall reproduces it, so a bad upgrade keeps
@@ -172,10 +197,10 @@ pub struct RunRequest {
     /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
     /// with this caller's principal in the HPKE `info`.
     pub encrypted_input: ByteBuf,
-    /// Signature schemes, in the order of the signatures to return. At least one is required.
-    /// An empty list is rejected before the guest starts and is not charged. Each scheme may appear
-    /// only once; a repeat is rejected the same way.
-    pub schemes: Vec<SignatureScheme>,
+    /// Set of signature schemes to sign stdout with. At least one is required. An empty set is
+    /// rejected before the guest starts and is not charged. Encoded in Candid as
+    /// `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+    pub schemes: BTreeSet<SignatureScheme>,
     /// 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
     /// `public_keys` uses. Any caller may use any nonce; not binding it to the caller is
     /// intentional, because a signature attests that this module produced this stdout, not who
@@ -195,8 +220,10 @@ pub struct RunRequest {
 pub struct RunResponse {
     /// The guest's raw stdout, which is the signed message.
     pub committed: ByteBuf,
-    /// One signature per requested scheme, over `committed`, in request order.
-    pub signatures: Vec<ByteBuf>,
+    /// Map from each requested scheme to its signature over `committed`, encoded in Candid as
+    /// `vec record { SignatureScheme; blob }` ordered by ascending UTF-8 byte order of
+    /// [`SignatureScheme::id`].
+    pub signatures: BTreeMap<SignatureScheme, ByteBuf>,
 }
 
 pub type RunResult = Result<RunResponse, Error>;
@@ -356,6 +383,24 @@ mod tests {
                 format!("{scheme:?}").to_lowercase().replace('_', "-"),
                 "{scheme:?}"
             );
+        }
+    }
+
+    #[test]
+    fn scheme_ord_is_ascending_id_utf8_order() {
+        let sorted: Vec<SignatureScheme> = BTreeSet::from(SignatureScheme::ALL).into_iter().collect();
+        assert_eq!(
+            sorted,
+            [
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Schnorr_Secp256k1,
+            ]
+        );
+        for pair in sorted.windows(2) {
+            assert!(pair[0] < pair[1]);
+            assert!(pair[0].id().as_bytes() < pair[1].id().as_bytes());
         }
     }
 

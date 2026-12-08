@@ -13,6 +13,7 @@ mod vetkd;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io::Read,
     rc::Rc,
@@ -781,13 +782,29 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     }
 }
 
-/// The IC response limit. A run's stdout is capped at [`guest::STDOUT_LIMIT`], and the signatures
-/// have to fit in what remains.
+/// The IC response limit. A run's stdout is capped at [`guest::STDOUT_LIMIT`], and the signature
+/// map has to fit in what remains.
 const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
-/// Candid framing around the stdout blob and the signature vector, with slack for the reply envelope.
+/// Candid framing around the stdout blob and the signature map, with slack for the reply envelope.
 const RESPONSE_ENVELOPE: usize = 1024;
-/// Longest LEB128 length prefix Candid uses for a blob or a vector.
+/// Longest LEB128 length prefix Candid uses for a blob, variant index, or vector.
 const CANDID_LEN_PREFIX: usize = 5;
+
+const fn all_signatures_fit() -> bool {
+    let mut total = guest::STDOUT_LIMIT.saturating_add(RESPONSE_ENVELOPE);
+    let mut i = 0;
+    while i < SignatureScheme::ALL.len() {
+        let entry = CANDID_LEN_PREFIX
+            .saturating_add(signing::signature_len(SignatureScheme::ALL[i]))
+            .saturating_add(CANDID_LEN_PREFIX);
+        total = total.saturating_add(entry);
+        i += 1;
+    }
+    total = total.saturating_add(CANDID_LEN_PREFIX);
+    total <= RESPONSE_LIMIT
+}
+
+const _: () = assert!(all_signatures_fit());
 
 #[update]
 async fn run(request: RunRequest) -> RunResult {
@@ -799,11 +816,6 @@ async fn run(request: RunRequest) -> RunResult {
     let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
     schemes_argument(&request.schemes)?;
     let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
-    if !signatures_fit(&request.schemes) {
-        return Err(Error::InvalidArgument(
-            "signatures do not fit in the response".to_string(),
-        ));
-    }
     let key = held_decryption_key()?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
@@ -844,7 +856,10 @@ async fn run(request: RunRequest) -> RunResult {
 /// A missing ECDSA `committed`, a wrong-length ECDSA `committed`, or a value larger than
 /// [`guest::STDOUT_LIMIT`] is `InvalidArgument` and is not charged. Whenever `committed` is
 /// provided, the guest's stdout must equal it after the guest returns, regardless of scheme.
-fn parse_committed<'a>(committed: Option<&'a ByteBuf>, schemes: &[SignatureScheme]) -> Result<Option<&'a [u8]>, Error> {
+fn parse_committed<'a>(
+    committed: Option<&'a ByteBuf>,
+    schemes: &BTreeSet<SignatureScheme>,
+) -> Result<Option<&'a [u8]>, Error> {
     let needs_ecdsa = schemes.contains(&SignatureScheme::Ecdsa_Secp256k1);
     match committed {
         Some(bytes) if needs_ecdsa => {
@@ -894,8 +909,8 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
 /// path calls vetKD, `raw_rand`, or `vetkd_public_key`.
 mod sealed_sign {
     use super::{
-        ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme, Vk, guest,
-        signing,
+        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse,
+        SignatureScheme, Vk, guest, signing,
     };
     use zeroize::Zeroizing;
 
@@ -908,7 +923,11 @@ mod sealed_sign {
         /// Fails when the guest trapped, exited non-zero, wrote too much, emitted a non-32-byte
         /// ECDSA output, or did not match a caller-supplied `committed` value. Does not unseal the
         /// module's signing seed.
-        fn from_ran(ran: guest::Ran, schemes: &[SignatureScheme], precommitted: Option<&[u8]>) -> Result<Self, Error> {
+        fn from_ran(
+            ran: guest::Ran,
+            schemes: &BTreeSet<SignatureScheme>,
+            precommitted: Option<&[u8]>,
+        ) -> Result<Self, Error> {
             let stdout = ran.stdout.map_err(|error| match error {
                 guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
                 guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
@@ -968,7 +987,7 @@ mod sealed_sign {
             .ok_or_else(|| Error::KeyDerivationFailed("failed to unseal attestation secret key".to_string()))
     }
 
-    /// Public halves for `(vk, schemes, signing_nonce)` in request order, plus a Falcon-1024
+    /// Public halves for `(vk, schemes, signing_nonce)` keyed by scheme, plus a Falcon-1024
     /// attestation from the canister's attestation key bound to `canister_id`. Derived and signed
     /// locally from the stored sealed secrets; secrets are dropped before returning.
     #[allow(clippy::too_many_arguments)]
@@ -979,20 +998,20 @@ mod sealed_sign {
         sealed_attestation_secret_key: &[u8],
         signing_nonce: &[u8; 32],
         canister_id: &[u8],
-        schemes: &[SignatureScheme],
+        schemes: &BTreeSet<SignatureScheme>,
     ) -> Result<PublicKeyResponse, Error> {
         let keys = {
             let seed = unseal_signing_seed(key, vk, sealed_seed)?;
-            let mut out = Vec::with_capacity(schemes.len());
-            for scheme in schemes.iter().copied() {
+            let mut out = BTreeMap::new();
+            for &scheme in schemes {
                 let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
                 let pair = signing::derive(scheme, &mixed);
-                out.push(ByteBuf::from(pair.public_key));
+                out.insert(scheme, ByteBuf::from(pair.public_key));
             }
             out
         };
-        let message = signing::public_keys_attestation_message(vk, signing_nonce, canister_id, schemes, &keys)
-            .ok_or_else(|| {
+        let message =
+            signing::public_keys_attestation_message(vk, signing_nonce, canister_id, &keys).ok_or_else(|| {
                 Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
             })?;
         let attestation = {
@@ -1018,7 +1037,7 @@ mod sealed_sign {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_run<F, Fut>(
         wasm: &[u8],
-        schemes: &[SignatureScheme],
+        schemes: &BTreeSet<SignatureScheme>,
         precommitted: Option<&[u8]>,
         input: GuestInput,
         after: F,
@@ -1049,12 +1068,12 @@ mod sealed_sign {
         };
         let response = {
             let seed = committed.unseal_seed(key, vk, sealed_seed)?;
-            let mut signatures = Vec::with_capacity(schemes.len());
-            for scheme in schemes.iter().copied() {
+            let mut signatures = BTreeMap::new();
+            for &scheme in schemes {
                 let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
                 let pair = signing::derive(scheme, &mixed);
                 let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout)?;
-                signatures.push(ByteBuf::from(signature));
+                signatures.insert(scheme, ByteBuf::from(signature));
             }
             RunResponse {
                 committed: ByteBuf::from(committed.stdout),
@@ -1073,62 +1092,15 @@ mod sealed_sign {
     }
 }
 
-/// One signature per requested scheme, in request order. The caller has already rejected an empty
-/// list and a repeat. Production signs inside `sealed_sign`; this helper is what the unit test
-/// checks.
-#[cfg_attr(not(test), allow(dead_code))]
-fn signatures_in_request_order(
-    schemes: &[SignatureScheme],
-    mut sign_scheme: impl FnMut(SignatureScheme) -> Result<Vec<u8>, Error>,
-) -> Result<Vec<ByteBuf>, Error> {
-    let mut signatures = Vec::with_capacity(schemes.len());
-    for scheme in schemes.iter().copied() {
-        signatures.push(ByteBuf::from(sign_scheme(scheme)?));
-    }
-    Ok(signatures)
-}
-
-/// `InvalidArgument` when `schemes` is empty or names one scheme twice.
+/// `InvalidArgument` when `schemes` is empty.
 ///
-/// An empty list is `schemes must name at least one`. A repeat uses that scheme's id, such as
-/// `ed25519` (`scheme ed25519 is repeated`). Callers check this before they read a signing key or
-/// start the guest, so neither failure does that work or is charged.
-fn schemes_argument(schemes: &[SignatureScheme]) -> Result<(), Error> {
+/// Callers check this before they read a signing key or start the guest, so an empty set does not
+/// do that work and is not charged.
+fn schemes_argument(schemes: &BTreeSet<SignatureScheme>) -> Result<(), Error> {
     if schemes.is_empty() {
         return Err(Error::InvalidArgument("schemes must name at least one".to_string()));
     }
-    match repeated_scheme(schemes) {
-        Some(scheme) => Err(Error::InvalidArgument(format!("scheme {} is repeated", scheme.id()))),
-        None => Ok(()),
-    }
-}
-
-/// The first scheme named more than once. An empty list and a list of distinct schemes
-/// return `None`. [`schemes_argument`] rejects an empty list before it calls this.
-fn repeated_scheme(schemes: &[SignatureScheme]) -> Option<SignatureScheme> {
-    let mut seen = [false; SignatureScheme::ALL.len()];
-    for scheme in schemes.iter().copied() {
-        let slot = scheme_slot(scheme);
-        if seen[slot] {
-            return Some(scheme);
-        }
-        seen[slot] = true;
-    }
-    None
-}
-
-/// Whether `schemes` can be returned with a committed output of [`guest::STDOUT_LIMIT`] bytes.
-fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
-    let mut total = guest::STDOUT_LIMIT.saturating_add(RESPONSE_ENVELOPE);
-    for scheme in schemes {
-        total = total.saturating_add(signing::signature_len(*scheme).saturating_add(CANDID_LEN_PREFIX));
-    }
-    total = total.saturating_add(CANDID_LEN_PREFIX);
-    total <= RESPONSE_LIMIT
-}
-
-fn scheme_slot(scheme: SignatureScheme) -> usize {
-    scheme as usize
+    Ok(())
 }
 
 ic_cdk::export_candid!();
@@ -1174,7 +1146,7 @@ mod tests {
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
         let scheme = SignatureScheme::Ed25519;
-        let schemes = [scheme];
+        let schemes = BTreeSet::from([scheme]);
         let response = sealed_sign::public_keys(
             &dk,
             &vk,
@@ -1190,11 +1162,10 @@ mod tests {
             &vk,
             &signing_nonce,
             &CANISTER_ID,
-            &schemes,
             &response.keys,
             &response.attestation,
         ));
-        let public_key = response.keys.into_iter().next().unwrap();
+        let public_key = response.keys[&scheme].clone();
         let trap =
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
         let exit = wat::parse_str(
@@ -1276,11 +1247,12 @@ mod tests {
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         assert_eq!(refunds.get(), 4);
         assert_eq!(unseals_at_refund.get(), 1, "refund runs after unsealing and signing");
+        assert_eq!(response.signatures.len(), 1);
         assert!(signing::verify(
             scheme,
             &public_key,
             &response.committed,
-            &response.signatures[0]
+            &response.signatures[&scheme]
         ));
     }
 
@@ -1292,6 +1264,7 @@ mod tests {
         let seed = [5; 32];
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
+        let all_schemes = BTreeSet::from(SignatureScheme::ALL);
         let public_keys_response = sealed_sign::public_keys(
             &dk,
             &vk,
@@ -1299,7 +1272,7 @@ mod tests {
             &att_key.sealed_secret_key,
             &signing_nonce,
             &CANISTER_ID,
-            &SignatureScheme::ALL,
+            &all_schemes,
         )
         .unwrap();
         assert!(signing::verify_public_keys_attestation(
@@ -1307,7 +1280,6 @@ mod tests {
             &vk,
             &signing_nonce,
             &CANISTER_ID,
-            &SignatureScheme::ALL,
             &public_keys_response.keys,
             &public_keys_response.attestation,
         ));
@@ -1333,7 +1305,7 @@ mod tests {
         )
         .unwrap();
 
-        let drive = |payload: &[u8], schemes: &[SignatureScheme], precommitted: Option<&[u8]>| {
+        let drive = |payload: &[u8], schemes: &BTreeSet<SignatureScheme>, precommitted: Option<&[u8]>| {
             ready(super::sealed_sign::finish_run(
                 &cat,
                 schemes,
@@ -1351,30 +1323,22 @@ mod tests {
         };
 
         let bad_payloads: [&[u8]; 3] = [&[], &[0xaa; 31], &[0xaa; 33]];
+        let ecdsa_only = BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]);
         super::UNSEAL_COUNT.with(|count| count.set(0));
         for payload in bad_payloads {
             // ECDSA alone fails before unseal.
             assert!(
                 matches!(
-                    drive(payload, &[SignatureScheme::Ecdsa_Secp256k1], Some(&[0x11; 32])),
+                    drive(payload, &ecdsa_only, Some(&[0x11; 32])),
                     Err(Error::InvalidOutput(_))
                 ),
                 "payload len {}",
                 payload.len()
             );
-            // Mixed list containing ECDSA fails as a whole before unseal.
+            // Mixed set containing ECDSA fails as a whole before unseal.
             assert!(
                 matches!(
-                    drive(
-                        payload,
-                        &[
-                            SignatureScheme::Ed25519,
-                            SignatureScheme::Schnorr_Secp256k1,
-                            SignatureScheme::Ecdsa_Secp256k1,
-                            SignatureScheme::Fn_Dsa_1024_V0_4_0,
-                        ],
-                        Some(&[0x11; 32]),
-                    ),
+                    drive(payload, &all_schemes, Some(&[0x11; 32])),
                     Err(Error::InvalidOutput(_))
                 ),
                 "mixed payload len {}",
@@ -1395,22 +1359,24 @@ mod tests {
                 SignatureScheme::Ed25519,
                 SignatureScheme::Fn_Dsa_1024_V0_4_0,
             ] {
-                let response = drive(payload, &[scheme], None).unwrap();
+                let single_set = BTreeSet::from([scheme]);
+                let response = drive(payload, &single_set, None).unwrap();
                 assert_eq!(response.committed.as_slice(), payload);
+                assert_eq!(response.signatures.len(), 1);
                 assert!(signing::verify(
                     scheme,
-                    &public_keys[super::scheme_slot(scheme)],
+                    &public_keys[&scheme],
                     payload,
-                    &response.signatures[0]
+                    &response.signatures[&scheme]
                 ));
 
-                let matched = drive(payload, &[scheme], Some(payload)).unwrap();
+                let matched = drive(payload, &single_set, Some(payload)).unwrap();
                 assert_eq!(matched.committed.as_slice(), payload);
                 assert_eq!(matched.signatures, response.signatures);
 
                 let unsealed = super::UNSEAL_COUNT.with(Cell::get);
                 assert!(matches!(
-                    drive(payload, &[scheme], Some(b"not-the-stdout")),
+                    drive(payload, &single_set, Some(b"not-the-stdout")),
                     Err(Error::InvalidOutput(_))
                 ));
                 assert_eq!(
@@ -1426,34 +1392,30 @@ mod tests {
         let unsealed = super::UNSEAL_COUNT.with(Cell::get);
         for scheme in SignatureScheme::ALL {
             assert!(matches!(
-                drive(&valid, &[scheme], Some(&[0x44; 32])),
+                drive(&valid, &BTreeSet::from([scheme]), Some(&[0x44; 32])),
                 Err(Error::InvalidOutput(_))
             ));
         }
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), unsealed);
 
-        // Valid 32-byte output that matches committed succeeds for ECDSA alone and for a mixed list.
+        // Valid 32-byte output that matches committed succeeds for ECDSA alone and for all schemes.
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let single = drive(&valid, &[SignatureScheme::Ecdsa_Secp256k1], Some(&valid)).unwrap();
+        let single = drive(&valid, &ecdsa_only, Some(&valid)).unwrap();
         assert_eq!(single.committed.as_slice(), valid.as_slice());
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         assert!(signing::verify(
             SignatureScheme::Ecdsa_Secp256k1,
-            &public_keys[super::scheme_slot(SignatureScheme::Ecdsa_Secp256k1)],
+            &public_keys[&SignatureScheme::Ecdsa_Secp256k1],
             &valid,
-            &single.signatures[0]
+            &single.signatures[&SignatureScheme::Ecdsa_Secp256k1]
         ));
 
-        let mixed = drive(&valid, &SignatureScheme::ALL, Some(&valid)).unwrap();
+        let mixed = drive(&valid, &all_schemes, Some(&valid)).unwrap();
         assert_eq!(mixed.committed.as_slice(), valid.as_slice());
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 2);
-        for (scheme, sig) in SignatureScheme::ALL.into_iter().zip(&mixed.signatures) {
-            assert!(signing::verify(
-                scheme,
-                &public_keys[super::scheme_slot(scheme)],
-                &valid,
-                sig
-            ));
+        assert_eq!(mixed.signatures.len(), SignatureScheme::ALL.len());
+        for (&scheme, sig) in &mixed.signatures {
+            assert!(signing::verify(scheme, &public_keys[&scheme], &valid, sig));
         }
     }
 
@@ -1485,7 +1447,10 @@ mod tests {
         assert!(request.contains("committed : opt blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
         assert!(!request.contains("public_input"), "{request}");
-        assert!(response.contains("signatures : vec blob"), "{response}");
+        assert!(
+            response.contains("signatures : vec record { SignatureScheme; blob }"),
+            "{response}"
+        );
         assert!(response.contains("committed"), "{response}");
         assert!(!response.contains("public_key"), "{response}");
         assert!(!response.contains("signature :"), "{response}");
@@ -1499,53 +1464,39 @@ mod tests {
             .find(&format!("type {name}"))
             .unwrap_or_else(|| panic!("{name}"));
         let body = &service[start..];
-        let end = body.find("};").unwrap_or_else(|| panic!("end of {name}"));
-        &body[..end]
+        let mut depth = 0usize;
+        for (idx, ch) in body.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && body[idx..].starts_with("};") {
+                        return &body[..idx + 2];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("end of {name}");
     }
 
     #[test]
-    fn a_repeated_scheme_is_the_first_one_named_again() {
-        assert_eq!(super::repeated_scheme(&[]), None);
-        assert_eq!(super::repeated_scheme(&SignatureScheme::ALL), None);
+    fn an_empty_scheme_set_is_rejected() {
         assert_eq!(
-            super::repeated_scheme(&[
-                SignatureScheme::Fn_Dsa_1024_V0_4_0,
-                SignatureScheme::Ed25519,
-                SignatureScheme::Schnorr_Secp256k1,
-                SignatureScheme::Ed25519,
-            ]),
-            Some(SignatureScheme::Ed25519)
-        );
-    }
-
-    #[test]
-    fn an_empty_scheme_list_is_rejected_and_a_repeat_names_its_id() {
-        assert_eq!(
-            super::schemes_argument(&[]),
+            super::schemes_argument(&BTreeSet::new()),
             Err(Error::InvalidArgument("schemes must name at least one".to_string()))
         );
-        assert_eq!(super::schemes_argument(&SignatureScheme::ALL), Ok(()));
-        assert_eq!(super::schemes_argument(&[SignatureScheme::Ed25519]), Ok(()));
+        assert_eq!(super::schemes_argument(&BTreeSet::from(SignatureScheme::ALL)), Ok(()));
         assert_eq!(
-            super::schemes_argument(&[
-                SignatureScheme::Fn_Dsa_1024_V0_4_0,
-                SignatureScheme::Ed25519,
-                SignatureScheme::Ed25519,
-            ]),
-            Err(Error::InvalidArgument("scheme ed25519 is repeated".to_string()))
-        );
-        assert_eq!(
-            super::schemes_argument(&[SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Fn_Dsa_1024_V0_4_0]),
-            Err(Error::InvalidArgument(
-                "scheme fn-dsa-1024-v0-4-0 is repeated".to_string()
-            ))
+            super::schemes_argument(&BTreeSet::from([SignatureScheme::Ed25519])),
+            Ok(())
         );
     }
 
     #[test]
     fn committed_is_required_for_ecdsa_and_bounded_for_other_schemes() {
-        let ecdsa = [SignatureScheme::Ecdsa_Secp256k1];
-        let ed25519 = [SignatureScheme::Ed25519];
+        let ecdsa = BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]);
+        let ed25519 = BTreeSet::from([SignatureScheme::Ed25519]);
         assert_eq!(
             super::parse_committed(None, &ed25519),
             Ok(None),
@@ -1595,7 +1546,10 @@ mod tests {
         assert!(request.contains("signing_nonce : blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
         let response = candid_type_body(&service, "PublicKeyResponse");
-        assert!(response.contains("keys : vec blob"), "{response}");
+        assert!(
+            response.contains("keys : vec record { SignatureScheme; blob }"),
+            "{response}"
+        );
         assert!(response.contains("attestation : blob"), "{response}");
         let method = service
             .lines()
@@ -1697,7 +1651,7 @@ mod tests {
                 b"corrupt",
                 &[0x24; 32],
                 &CANISTER_ID,
-                &[SignatureScheme::Ed25519]
+                &BTreeSet::from([SignatureScheme::Ed25519]),
             ),
             Err(Error::KeyDerivationFailed(_))
         ));
@@ -1742,92 +1696,23 @@ mod tests {
     }
 
     #[test]
-    fn signatures_follow_the_requested_schemes() {
-        let seed = [0x5a; 32];
-        let message = [0x42u8; 32];
-        let mut secrets: [Option<_>; SignatureScheme::ALL.len()] = Default::default();
-        for scheme in SignatureScheme::ALL {
-            secrets[super::scheme_slot(scheme)] = Some(signing::derive(scheme, &seed).secret_key);
-        }
-        let schemes = [
-            SignatureScheme::Ed25519,
-            SignatureScheme::Schnorr_Secp256k1,
-            SignatureScheme::Ecdsa_Secp256k1,
-            SignatureScheme::Fn_Dsa_1024_V0_4_0,
-        ];
-        let signatures = super::signatures_in_request_order(&schemes, |scheme| {
-            let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
-            signing::sign(scheme, secret, &message).map_err(|error| Error::KeyDerivationFailed(error.to_string()))
-        })
-        .unwrap();
-        assert_eq!(signatures.len(), schemes.len());
-        for (scheme, signature) in schemes.into_iter().zip(&signatures) {
-            let secret = secrets[super::scheme_slot(scheme)].as_ref().unwrap();
-            let fresh = signing::sign(scheme, secret, &message).unwrap();
-            assert_eq!(signature.as_slice(), fresh.as_slice(), "{scheme:?}");
-        }
-    }
-
-    #[test]
-    fn scheme_slots_cover_every_scheme_once() {
-        let mut seen = [false; SignatureScheme::ALL.len()];
-        for scheme in SignatureScheme::ALL {
-            let slot = super::scheme_slot(scheme);
-            assert!(slot < seen.len() && !seen[slot], "{scheme:?} slot {slot}");
-            seen[slot] = true;
-        }
-    }
-
-    #[test]
-    fn signature_lists_that_fit_beside_a_full_stdout_are_the_ones_a_response_can_carry() {
+    fn all_schemes_fit_beside_a_full_stdout_in_candid_response() {
         use candid::encode_one;
 
-        assert!(super::signatures_fit(&[]));
-        assert!(super::signatures_fit(&SignatureScheme::ALL));
-        assert!(super::signatures_fit(&[
-            SignatureScheme::Ed25519,
-            SignatureScheme::Ed25519
-        ]));
-
-        for scheme in SignatureScheme::ALL {
-            let count = largest_fitting(scheme);
-            assert!(count >= 1, "{scheme:?}");
-            let fitting = encode_one(sample_response(scheme, count)).expect("encode");
-            assert!(
-                fitting.len() <= super::RESPONSE_LIMIT,
-                "{scheme:?} x {count} encoded to {} bytes",
-                fitting.len()
-            );
-        }
-        assert!(largest_fitting(SignatureScheme::Ed25519) > largest_fitting(SignatureScheme::Fn_Dsa_1024_V0_4_0));
-        assert!(!super::signatures_fit(&vec![
-            SignatureScheme::Fn_Dsa_1024_V0_4_0;
-            largest_fitting(
-                SignatureScheme::Fn_Dsa_1024_V0_4_0
-            ) + 1
-        ]));
-    }
-
-    fn largest_fitting(scheme: SignatureScheme) -> usize {
-        let mut low: usize = 0;
-        let mut high: usize = 100_000;
-        while low < high {
-            let mid = low + (high - low).div_ceil(2);
-            if super::signatures_fit(&vec![scheme; mid]) {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        low
-    }
-
-    fn sample_response(scheme: SignatureScheme, count: usize) -> RunResult {
-        let signature = serde_bytes::ByteBuf::from(vec![0u8; signing::signature_len(scheme)]);
-        Ok(RunResponse {
-            committed: serde_bytes::ByteBuf::from(vec![0u8; crate::guest::STDOUT_LIMIT]),
-            signatures: vec![signature; count],
-        })
+        let signatures = SignatureScheme::ALL
+            .into_iter()
+            .map(|scheme| (scheme, ByteBuf::from(vec![0u8; signing::signature_len(scheme)])))
+            .collect();
+        let response: RunResult = Ok(RunResponse {
+            committed: ByteBuf::from(vec![0u8; crate::guest::STDOUT_LIMIT]),
+            signatures,
+        });
+        let encoded = encode_one(response).expect("encode");
+        assert!(
+            encoded.len() <= super::RESPONSE_LIMIT,
+            "full stdout + all scheme signatures encoded to {} bytes",
+            encoded.len()
+        );
     }
 
     const S: [u8; 32] = [0x11; 32];
