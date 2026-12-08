@@ -118,21 +118,26 @@ uses the context `teevm/v0/stdout`.
 
 ### Verifying a `public_keys` attestation offline
 
-An offline verifier pins the canister's 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) verifying key
-from a subnet-certified `attestation_key()` update call (uncharged, returns `NotReady` until S is
-provisioned). Each `public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte
+An offline verifier pins the canister principal (`canister_id`) and, after verifying the canister's
+`module_hash` and controller set, pins its 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) verifying
+key from a subnet-certified `attestation_key()` update call (uncharged, returns `NotReady` until S
+is provisioned). Each `public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte
 `attestation` signed by that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`,
 distinct from `teevm/v0/stdout`) over:
 
 ```text
-vk (32) || signing_nonce (32) || u8(key_count)
+vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
   || for each returned key in request order: u8(scheme_id) || u16be(key_len) || key_bytes
 ```
 
-where `vk` is `BLAKE3(decompressed wasm)` and `scheme_id` is `0` (`Ecdsa_Secp256k1`), `1`
-(`Schnorr_Secp256k1`), `2` (`Ed25519`), or `3` (`Fn_Dsa_1024_V0_4_0`). Rust clients call
-`teevm::signing::verify_public_keys_attestation`. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
-full encoding and verification steps.
+where `vk` is `BLAKE3(decompressed wasm)`, `canister_id` is `Principal::as_slice()`, and
+`scheme_id` is `0` (`Ecdsa_Secp256k1`), `1` (`Schnorr_Secp256k1`), `2` (`Ed25519`), or `3`
+(`Fn_Dsa_1024_V0_4_0`). The statement is deterministic (no timestamp or epoch). Verifiers supply
+their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes` list, verify each key's
+length matches its `scheme_id`, and re-check `module_hash` (and the controller set) on each
+release — because the attestation key identifies canister + `S`, not code, and survives upgrades.
+Rust clients call `teevm::signing::verify_public_keys_attestation`. See
+[IMPLEMENTATION.md](IMPLEMENTATION.md) for the full encoding, verification steps, and threat model.
 
 ## Writing a guest
 
@@ -252,10 +257,14 @@ None of these is a mathematical proof of execution.
 Every key also depends on S, a 32-byte hedge secret that the operator generates offline and
 provisions once after install. A discrete-log break on BLS12-381, the curve behind vetKeys, does
 not reveal the keys without S. Until S is provisioned, `attestation_key`, `deploy`, `prepare`,
-`public_keys`, and `run` return `NotReady` and charge nothing. The `public_keys` attestation is
-only as good as the canister code, the SEV-SNP subnet, the vetKD threshold key, S, and the
-canister controller, which can upgrade the code. Rotating S requires a reinstall and changes the
-pinned attestation key (along with all module keys). ECDSA, BIP-340, and Ed25519 signatures stay
+`public_keys`, and `run` return `NotReady` and charge nothing. The `public_keys` attestation is only as good as the canister code, the SEV-SNP subnet, the vetKD
+threshold key, S, and the canister's controller set, which can upgrade the code. The attestation
+key identifies canister + S, not code (upgrades and same-S reinstalls keep the same pinned key),
+so verifiers must verify `module_hash` and the controller set before trusting `attestation_key()`
+and re-check `module_hash` on each release. `DK₀` and `AS₀` derive from the same canister vetKey
+under separate HKDF-SHA256 domains (both still require S, but leaking that vetKey exposes both
+halves). Rotating S requires a reinstall and changes the pinned attestation key (along with all
+module keys). ECDSA, BIP-340, and Ed25519 signatures stay
 elliptic-curve. `fn-dsa-1024-v0.4.0` is post-quantum. [DESIGN.md](DESIGN.md) lists what the hedge
 covers and the residual risk it accepts.
 

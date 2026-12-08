@@ -192,11 +192,13 @@ without calling vetKD again.
 
 **attestation_key() → Falcon-1024 verifying key.** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0.4.0` verifying key that signs `public_keys` attestations. Uncharged and callable by
-anyone as a certified update so integrators can pin it. Returns `NotReady` until S is provisioned
-and the canister vetKey is held. Derived lazily once from the existing
-`vetKey("teevm:decryption-key", "v0")` output (under domain `"teevm/v0/attestation-key"`, no extra
-vetKD call), hedged with S, sealed under `DK'`, and stored in stable memory; survives upgrades and
-changes when S is rotated via reinstall.
+anyone as a certified update so integrators can pin it after verifying the canister principal, its
+`module_hash`, and its controller set. Returns `NotReady` until S is provisioned and the canister
+vetKey is held. Derived once from the existing `vetKey("teevm:decryption-key", "v0")` output
+(under HKDF-SHA256 domain `"teevm/v0/attestation-key"`, no extra vetKD call), hedged with S,
+expanded into the Falcon-1024 key pair, sealed under `DK'`, and stored in stable memory in the same
+step that hedges `DK'` (dropping `AS'` immediately); survives upgrades, same-S reinstall reproduces
+it, and rotating S via reinstall changes it.
 
 **public_keys(VK, signing_nonce, schemes) → { keys, attestation }.**
 
@@ -210,13 +212,14 @@ A scheme this build does not define fails while the request is decoded, and the 
 charged. An empty list is `InvalidArgument` (`schemes must name at least one`) before any signing
 key is derived, and the caller is not charged. A repeated scheme is `InvalidArgument` (`scheme <id>
 is repeated`, where `<id>` is `ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
-`fn-dsa-1024-v0.4.0`) before any signing key is derived, and the caller is not charged. Otherwise load the module. If no module is stored under the VK,
-return an error. Ensure the canister's attestation key is derived and stored (lazily once). Then
-reserve the maximum instruction price ($10.00, the instruction term at 40 billion instructions)
-with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via BLAKE3-KDF, generate
-each requested public key locally, drop `SS'`, unseal the canister's Falcon-1024 attestation secret
-key locally, sign `vk (32) || signing_nonce (32) || u8(key_count) || (u8(scheme_id) ||
-u16be(key_len) || key_bytes)...` under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
+`fn-dsa-1024-v0.4.0`) before any signing key is derived, and the caller is not charged. Otherwise
+load the module and the stored attestation key. If no module is stored under the VK, return an
+error. Then reserve the maximum instruction price ($10.00, the instruction term at 40 billion
+instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
+BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
+Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
+u8(len(canister_id)) || canister_id || u8(key_count) || (u8(scheme_id) || u16be(key_len) ||
+key_bytes)...` under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of
 $0.01 (`public_key`) and the instruction term, and return `{ keys, attestation }`. Because
 Falcon-1024 attestation signing takes ~128 million instructions on wasm32, every call bills its
@@ -382,9 +385,9 @@ Stable memory holds these structures:
 - **Config:** the vetKD key name chosen at install.
 - **Hedge record:** memory 3, written once per install. It is unset or holds S. Only a reinstall
   clears the record.
-- **Attestation key:** memory 4, derived lazily once per install and stored as CBOR (`Unset` or
-  `V0` with the 1793-byte Falcon-1024 verifying key and its sealed secret key). Survives canister
-  upgrades; cleared on reinstall.
+- **Attestation key:** memory 4, derived once when `AS₀` is hedged with S (dropping `AS'`
+  immediately) and stored as CBOR (`Unset` or `V0` with the 1793-byte Falcon-1024 verifying key and
+  its sealed secret key). Survives canister upgrades; cleared on reinstall.
 
 Used nonces are not stored. See the note under `run` for why the same caller may replay a
 ciphertext, and why another caller cannot.
@@ -444,11 +447,18 @@ The hedge protects keys, not the signature schemes. ECDSA, BIP-340, and Ed25519 
 elliptic-curve. A discrete-log break on their curves forges them from the public key, whatever S
 is. `fn-dsa-1024-v0.4.0` is post-quantum.
 
-The `public_keys` attestation lets an offline verifier pin one canister-wide Falcon-1024 verifying
-key (`attestation_key()`) and check that teeVM derived a given set of nonce-scoped keys for
-`(vk, signing_nonce, schemes)`. That attestation is only as good as the canister code, the SEV-SNP
-subnet, the vetKD threshold key, S, and the canister controller (which can upgrade the code).
-Rotating S requires a reinstall and changes the pinned attestation key.
+The `public_keys` attestation lets an offline verifier pin the canister principal and one
+canister-wide Falcon-1024 verifying key (`attestation_key()`, after checking the canister's
+`module_hash` and controller set) and check that teeVM derived a given set of nonce-scoped keys for
+`(vk, signing_nonce, canister_id, schemes)`. That attestation is only as good as the canister code,
+the SEV-SNP subnet, the vetKD threshold key, S, and the canister's controller set (which can
+upgrade the code). The attestation key identifies canister + S, not code: it survives upgrades and
+a same-S reinstall reproduces it, so a bad upgrade keeps the same pin; verifiers must re-check
+`module_hash` and the controller set on every release and supply their own expected scheme list.
+Because `DK₀` and `AS₀` derive from the single `vetKey("teevm:decryption-key", "v0")` output under
+separate HKDF-SHA256 domains (`teevm/v0/decryption-key` and `teevm/v0/attestation-key`), S is still
+required for both, but a compromise of that one vetKey (together with S) exposes both `DK'` and
+`AS'`. Rotating S requires a reinstall and changes the pinned attestation key.
 
 ## Limits
 

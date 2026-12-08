@@ -105,12 +105,9 @@ enum DecryptionKeyState {
         decryption_key: RawDecryptionKey,
         attestation_seed: Option<Zeroizing<[u8; 32]>>,
     },
-    Ready {
-        decryption_key: Rc<DecryptionKey>,
-        /// Hedged `AS'`, held only until the Falcon-1024 attestation key is lazily derived, sealed,
-        /// and stored in stable memory, then zeroized and dropped.
-        pending_attestation_seed: Option<Zeroizing<[u8; 32]>>,
-    },
+    /// `DK'`. `AS'` is never kept here: it is hedged, expanded into the Falcon-1024 attestation
+    /// key pair, sealed under `DK'`, stored in stable memory, and dropped in the same step.
+    Ready(Rc<DecryptionKey>),
 }
 
 enum ProvisioningKeyState {
@@ -214,24 +211,36 @@ async fn ready_keys() -> Result<ReadyKeys, Error> {
     Ok(ReadyKeys { decryption_key })
 }
 
-/// `DK'` once `DK₀` is fetched. The first call mixes in S (hedging both `DK₀` and any pending
-/// `AS₀`) and drops the raw vetKey outputs.
+/// Hedges `AS₀` with S into `AS'`, derives the canister-wide Falcon-1024 attestation key pair,
+/// seals the secret key under `DK'`, stores the pair in stable memory, and drops `AS'` and the
+/// secret key immediately.
+fn derive_and_store_attestation_key(decryption_key: &DecryptionKey, raw_attestation_seed: &[u8; 32], hedge: &[u8; 32]) {
+    if store::attestation_key().is_some() {
+        return;
+    }
+    let seed = signing::hedge_seed(raw_attestation_seed, hedge);
+    let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
+    let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
+    store::set_attestation_key_if_absent(SealedAttestationKey {
+        public_key: pair.public_key,
+        sealed_secret_key,
+    });
+}
+
+/// `DK'` once `DK₀` is fetched. The first call mixes in S, generates/seals/stores the canister
+/// attestation key if not yet stored, and drops `DK₀`, `AS₀`, and `AS'` immediately.
 fn hedge_decryption_key(secret: &[u8; 32]) -> Option<Rc<DecryptionKey>> {
     DECRYPTION_KEY.with_borrow_mut(|state| match state {
-        DecryptionKeyState::Ready { decryption_key, .. } => Some(decryption_key.clone()),
+        DecryptionKeyState::Ready(decryption_key) => Some(decryption_key.clone()),
         DecryptionKeyState::Raw {
             decryption_key: raw,
             attestation_seed,
         } => {
             let key = Rc::new(raw.hedge(secret));
-            let pending_attestation_seed = attestation_seed
-                .take()
-                .filter(|_| store::attestation_key().is_none())
-                .map(|seed| signing::hedge_seed(&seed, secret));
-            *state = DecryptionKeyState::Ready {
-                decryption_key: key.clone(),
-                pending_attestation_seed,
-            };
+            if let Some(raw_seed) = attestation_seed.take() {
+                derive_and_store_attestation_key(&key, &raw_seed, secret);
+            }
+            *state = DecryptionKeyState::Ready(key.clone());
             Some(key)
         }
         DecryptionKeyState::Missing | DecryptionKeyState::Fetching => None,
@@ -255,7 +264,8 @@ fn claim_decryption_key_fetch(now_ns: u64) -> bool {
 
 /// Fetches the single canister-wide vetKey (`teevm:decryption-key`, `v0`) after
 /// [`claim_decryption_key_fetch`], deriving `DK₀` and (when no attestation key is stored yet)
-/// `AS₀` from that same vetKey.
+/// `AS₀` from that same vetKey. When S is already provisioned, hedges `AS₀`, generates/seals/stores
+/// the attestation key, and drops `AS'` immediately.
 async fn fetch_decryption_key() -> Result<(), Error> {
     let _guard = FetchGuard;
     let key_name = store::config().vetkd_key_name;
@@ -267,10 +277,13 @@ async fn fetch_decryption_key() -> Result<(), Error> {
         .is_none()
         .then(|| signing::raw_attestation_seed_from_vetkey(&vetkey));
     let next = match &store::hedge_record() {
-        HedgeRecord::Provisioned(secret) => DecryptionKeyState::Ready {
-            decryption_key: Rc::new(raw.hedge(secret)),
-            pending_attestation_seed: raw_attestation_seed.map(|seed| signing::hedge_seed(&seed, secret)),
-        },
+        HedgeRecord::Provisioned(secret) => {
+            let key = Rc::new(raw.hedge(secret));
+            if let Some(raw_seed) = raw_attestation_seed {
+                derive_and_store_attestation_key(&key, &raw_seed, secret);
+            }
+            DecryptionKeyState::Ready(key)
+        }
         HedgeRecord::Unset => DecryptionKeyState::Raw {
             decryption_key: raw,
             attestation_seed: raw_attestation_seed,
@@ -306,8 +319,7 @@ enum DecryptionKeyTimerOutcome {
 }
 
 fn decryption_key_held() -> bool {
-    DECRYPTION_KEY
-        .with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. }))
+    DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready(_)))
 }
 
 fn record_decryption_key_fetch_failure(now_ns: u64) -> Duration {
@@ -347,7 +359,7 @@ fn begin_decryption_key_timer_step(now_ns: u64) -> DecryptionKeyTimerStep {
             }
         }
         DecryptionKeyState::Fetching => DecryptionKeyTimerStep::WaitForInFlight,
-        DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready { .. } => DecryptionKeyTimerStep::AlreadyHeld,
+        DecryptionKeyState::Raw { .. } | DecryptionKeyState::Ready(_) => DecryptionKeyTimerStep::AlreadyHeld,
     })
 }
 
@@ -430,21 +442,36 @@ fn init(args: InitArgs) {
     }
     store::set_config(Config {
         vetkd_key_name: args.vetkd_key_name,
+        stable_format_version: store::STABLE_FORMAT_VERSION,
     });
     schedule_decryption_key_fetch(Duration::ZERO);
     schedule_provisioning_key_fetch();
 }
 
-#[post_upgrade]
-fn post_upgrade(args: Option<InitArgs>) {
-    let config = store::config();
+fn validate_upgrade_config(config: &Config, args: Option<&InitArgs>) -> Result<(), String> {
+    if config.stable_format_version != store::STABLE_FORMAT_VERSION {
+        return Err(format!(
+            "incompatible stable-memory format version {} (expected {}); reinstall instead",
+            config.stable_format_version,
+            store::STABLE_FORMAT_VERSION
+        ));
+    }
     if let Some(args) = args
         && args.vetkd_key_name != config.vetkd_key_name
     {
-        ic_cdk::trap(format!(
+        return Err(format!(
             "vetkd_key_name is fixed at install (`{}`); changing it would orphan every sealed signing seed",
             config.vetkd_key_name
         ));
+    }
+    Ok(())
+}
+
+#[post_upgrade]
+fn post_upgrade(args: Option<InitArgs>) {
+    let config = store::config();
+    if let Err(reason) = validate_upgrade_config(&config, args.as_ref()) {
+        ic_cdk::trap(reason);
     }
     schedule_decryption_key_fetch(Duration::ZERO);
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
@@ -469,48 +496,11 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     Ok(decryption_key.seal(&path, &*seed))
 }
 
-/// Returns the canister-wide Falcon-1024 attestation key, deriving, sealing, and storing it lazily
-/// from the hedged attestation seed `AS'` on first use, then dropping `AS'` from the heap.
-/// Returns `NotReady` while S is unset or the seed is not yet held. Makes no vetKD call.
-fn ensure_attestation_key(decryption_key: &DecryptionKey) -> Result<SealedAttestationKey, Error> {
-    if matches!(store::hedge_record(), HedgeRecord::Unset) {
-        return Err(Error::NotReady);
-    }
-    if let Some(stored) = store::attestation_key() {
-        return Ok(stored);
-    }
-    let seed = DECRYPTION_KEY.with_borrow(|state| match state {
-        DecryptionKeyState::Ready {
-            pending_attestation_seed: Some(seed),
-            ..
-        } => Some(Zeroizing::new(**seed)),
-        _ => None,
-    });
-    let Some(seed) = seed else {
-        return Err(Error::NotReady);
-    };
-    let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
-    let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
-    let stored = store::set_attestation_key_if_absent(SealedAttestationKey {
-        public_key: pair.public_key,
-        sealed_secret_key,
-    });
-    DECRYPTION_KEY.with_borrow_mut(|state| {
-        if let DecryptionKeyState::Ready {
-            pending_attestation_seed,
-            ..
-        } = state
-        {
-            *pending_attestation_seed = None;
-        }
-    });
-    Ok(stored)
-}
-
 /// The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key.
 ///
-/// Uncharged and callable by anyone so integrators can pin the key from a certified update reply.
-/// Returns `NotReady` until S is provisioned and the canister vetKey is held.
+/// Uncharged and callable by anyone so integrators can pin the key from a certified update reply
+/// after verifying the canister principal, `module_hash`, and controller set. Returns `NotReady`
+/// until S is provisioned and the canister vetKey is held.
 #[update]
 async fn attestation_key() -> AttestationKeyResult {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
@@ -519,8 +509,8 @@ async fn attestation_key() -> AttestationKeyResult {
     if let Some(stored) = store::attestation_key() {
         return Ok(ByteBuf::from(stored.public_key));
     }
-    let keys = ready_keys().await?;
-    let stored = ensure_attestation_key(&keys.decryption_key)?;
+    ready_keys().await?;
+    let stored = store::attestation_key().ok_or(Error::NotReady)?;
     Ok(ByteBuf::from(stored.public_key))
 }
 
@@ -721,14 +711,16 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
             "the public_keys price does not fit in a 64-bit balance".to_string(),
         ));
     };
-    let attestation_key = ensure_attestation_key(&key)?;
+    let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
     billing::charge(caller, cap).await?;
+    let canister_id = ic_cdk::api::canister_self();
     let response = sealed_sign::public_keys(
         &key,
         &vk,
         &sealed_signing_seed,
         &attestation_key.sealed_secret_key,
         &signing_nonce,
+        canister_id.as_slice(),
         &request.schemes,
     )?;
     refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
@@ -946,14 +938,16 @@ mod sealed_sign {
     }
 
     /// Public halves for `(vk, schemes, signing_nonce)` in request order, plus a Falcon-1024
-    /// attestation from the canister's attestation key. Derived and signed locally from the stored
-    /// sealed secrets; secrets are dropped before returning.
+    /// attestation from the canister's attestation key bound to `canister_id`. Derived and signed
+    /// locally from the stored sealed secrets; secrets are dropped before returning.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn public_keys(
         key: &DecryptionKey,
         vk: &Vk,
         sealed_seed: &[u8],
         sealed_attestation_secret_key: &[u8],
         signing_nonce: &[u8; 32],
+        canister_id: &[u8],
         schemes: &[SignatureScheme],
     ) -> Result<PublicKeyResponse, Error> {
         let keys = {
@@ -966,9 +960,10 @@ mod sealed_sign {
             }
             out
         };
-        let message = signing::public_keys_attestation_message(vk, signing_nonce, schemes, &keys).ok_or_else(|| {
-            Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
-        })?;
+        let message = signing::public_keys_attestation_message(vk, signing_nonce, canister_id, schemes, &keys)
+            .ok_or_else(|| {
+                Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
+            })?;
         let attestation = {
             let secret = unseal_attestation_secret_key(key, sealed_attestation_secret_key)?;
             signing::sign_public_keys_attestation(&secret, &message)
@@ -1155,6 +1150,7 @@ mod tests {
             &sealed_seed,
             &att_key.sealed_secret_key,
             &signing_nonce,
+            &CANISTER_ID,
             &schemes,
         )
         .unwrap();
@@ -1162,6 +1158,7 @@ mod tests {
             &att_key.public_key,
             &vk,
             &signing_nonce,
+            &CANISTER_ID,
             &schemes,
             &response.keys,
             &response.attestation,
@@ -1270,6 +1267,7 @@ mod tests {
             &sealed_seed,
             &att_key.sealed_secret_key,
             &signing_nonce,
+            &CANISTER_ID,
             &SignatureScheme::ALL,
         )
         .unwrap();
@@ -1277,6 +1275,7 @@ mod tests {
             &att_key.public_key,
             &vk,
             &signing_nonce,
+            &CANISTER_ID,
             &SignatureScheme::ALL,
             &public_keys_response.keys,
             &public_keys_response.attestation,
@@ -1608,47 +1607,25 @@ mod tests {
     }
 
     #[test]
-    fn attestation_key_waits_for_s_derives_lazily_and_drops_seed() {
+    fn attestation_key_waits_for_s_and_derives_on_hedge_dropping_seed() {
         let dk = DecryptionKey::from_bytes([1; 32]);
         assert_eq!(ready(attestation_key()), Err(Error::NotReady), "neither DK0 nor S");
-        assert_eq!(ensure_attestation_key(&dk), Err(Error::NotReady), "no S");
 
         DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(ready(attestation_key()), Err(Error::NotReady), "DK0 without S");
         assert_eq!(store::attestation_key(), None, "not derived before S");
 
         store::set_hedge_secret(S);
+        // Hedging derives, seals, and stores the attestation key immediately, dropping AS'
+        // without retaining it on the heap.
         let ready_dk = held_decryption_key().unwrap();
-        assert_eq!(
-            store::attestation_key(),
-            None,
-            "hedging does not eagerly run Falcon keygen"
-        );
-        assert!(DECRYPTION_KEY.with_borrow(|state| matches!(
-            state,
-            DecryptionKeyState::Ready {
-                pending_attestation_seed: Some(_),
-                ..
-            }
-        )));
+        assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))));
 
         let expected_pair = signing::derive(
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &signing::hedge_seed(&[0x31; 32], &S),
         );
-        let derived = ready(attestation_key()).unwrap();
-        assert_eq!(derived.as_slice(), expected_pair.public_key.as_slice());
-        assert!(
-            DECRYPTION_KEY.with_borrow(|state| matches!(
-                state,
-                DecryptionKeyState::Ready {
-                    pending_attestation_seed: None,
-                    ..
-                }
-            )),
-            "pending attestation seed is dropped once sealed and stored"
-        );
-        let stored = store::attestation_key().expect("stored in stable memory");
+        let stored = store::attestation_key().expect("stored in stable memory on hedge");
         assert_eq!(stored.public_key, expected_pair.public_key);
         assert_eq!(
             ready_dk
@@ -1657,8 +1634,10 @@ mod tests {
                 .map(Vec::as_slice),
             Some(expected_pair.secret_key.as_slice())
         );
-        assert_eq!(ensure_attestation_key(&ready_dk), Ok(stored));
-        assert_eq!(ready(attestation_key()), Ok(derived));
+        assert_eq!(
+            ready(attestation_key()),
+            Ok(ByteBuf::from(expected_pair.public_key.clone()))
+        );
 
         let vk = [0xaa; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &[5; 32]);
@@ -1669,10 +1648,49 @@ mod tests {
                 &sealed_seed,
                 b"corrupt",
                 &[0x24; 32],
+                &CANISTER_ID,
                 &[SignatureScheme::Ed25519]
             ),
             Err(Error::KeyDerivationFailed(_))
         ));
+    }
+
+    #[test]
+    fn post_upgrade_rejects_incompatible_stable_format_version() {
+        let current = Config {
+            vetkd_key_name: "test_key_1".to_string(),
+            stable_format_version: store::STABLE_FORMAT_VERSION,
+        };
+        assert_eq!(validate_upgrade_config(&current, None), Ok(()));
+        assert_eq!(
+            validate_upgrade_config(
+                &current,
+                Some(&InitArgs {
+                    vetkd_key_name: "test_key_1".to_string(),
+                }),
+            ),
+            Ok(())
+        );
+        assert!(
+            validate_upgrade_config(
+                &current,
+                Some(&InitArgs {
+                    vetkd_key_name: "key_1".to_string(),
+                }),
+            )
+            .unwrap_err()
+            .contains("vetkd_key_name is fixed at install")
+        );
+
+        let legacy = Config {
+            vetkd_key_name: "test_key_1".to_string(),
+            stable_format_version: 0,
+        };
+        assert!(
+            validate_upgrade_config(&legacy, None)
+                .unwrap_err()
+                .contains("incompatible stable-memory format version 0")
+        );
     }
 
     #[test]
@@ -1828,7 +1846,7 @@ mod tests {
             seal_probe(&DecryptionKey::from_bytes([1; 32]))
         );
         assert!(
-            DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready { .. })),
+            DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))),
             "DK0 is dropped once S is mixed in"
         );
         assert!(Rc::ptr_eq(
@@ -2019,7 +2037,7 @@ mod tests {
             "the provisioning key pair is dropped"
         );
         let hedged = DECRYPTION_KEY.with_borrow(|state| match state {
-            DecryptionKeyState::Ready { decryption_key, .. } => seal_probe(decryption_key),
+            DecryptionKeyState::Ready(decryption_key) => seal_probe(decryption_key),
             _ => panic!("the fetched DK0 is hedged when S lands"),
         });
         assert_eq!(hedged, seal_probe(&raw_key().hedge(&S)));

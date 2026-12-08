@@ -11,12 +11,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # `@master` requires `toolchain`. 1.100.0 matches rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
+      - name: Check fn-dsa golden vector salt-tag discipline
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          diff_out=$(git diff "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt')
+          if printf '%s\n' "$diff_out" | grep -q '^-sig='; then
+            if ! printf '%s\n' "$diff_out" | grep -q '^-salt-context=' || ! printf '%s\n' "$diff_out" | grep -q '^+salt-context='; then
+              echo "error: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG" >&2
+              exit 1
+            fi
+          fi
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy

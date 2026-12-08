@@ -15,7 +15,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{envelope, store::Vk};
 
-const VETKEY_DOMAIN: &str = "teevm/v0/decryption-key";
+pub(crate) const VETKEY_DOMAIN: &str = "teevm/v0/decryption-key";
 const PREPARE_CONTEXT: &str = "teevm/v0/prepare";
 const AT_REST_CONTEXT: &str = "teevm/v0/at-rest";
 const GUEST_RANDOM_CONTEXT: &str = "teevm/v0/guest-random";
@@ -33,6 +33,11 @@ impl RawDecryptionKey {
     #[cfg(test)]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ || S)`.

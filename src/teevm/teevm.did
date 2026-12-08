@@ -24,13 +24,16 @@ type PublicKeyResponse = record {
   keys : vec blob;
   // 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
   // signature from the canister's attestation key (returned by `attestation_key`) over:
-  // `vk (32) || signing_nonce (32) || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
-  // in request order, where `scheme_id` is 0 (`Ecdsa_Secp256k1`), 1 (`Schnorr_Secp256k1`),
-  // 2 (`Ed25519`), or 3 (`Fn_Dsa_1024_V0_4_0`).
+  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
+  // in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is 0
+  // (`Ecdsa_Secp256k1`), 1 (`Schnorr_Secp256k1`), 2 (`Ed25519`), or 3 (`Fn_Dsa_1024_V0_4_0`).
+  // Verifiers supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes` list
+  // and check each key's length against its `scheme_id`.
   //
-  // Trust assumption: the attestation is only as good as the canister code, the SEV-SNP subnet,
-  // the vetKD threshold key, S, and the canister controller, which can upgrade the code. Rotating
-  // S requires a reinstall and changes the pinned attestation key.
+  // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
+  // and a same-S reinstall reproduces it, so a bad upgrade keeps the same pin. Pin the canister
+  // principal and verify its `module_hash` and controller set before trusting `attestation_key`,
+  // and re-check `module_hash` per release. Rotating S requires a reinstall and changes the pin.
   attestation : blob;
 };
 type Error = variant {
@@ -164,9 +167,10 @@ type SignatureScheme = variant {
 service : (InitArgs) -> {
   // The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key that signs
   // `public_keys` responses under context `teevm/v0/public-keys`. Uncharged and callable by anyone
-  // so integrators can pin it from a certified update reply. Returns `NotReady` until S is
-  // provisioned and the canister vetKey is held. Rotating S requires a reinstall and changes this
-  // key.
+  // so integrators can pin it from a certified update reply after checking the canister principal,
+  // `module_hash`, and controller set. Returns `NotReady` until S is provisioned and the canister
+  // vetKey is held. Identifies canister + S (not code); survives upgrades, same-S reinstall
+  // reproduces it, and rotating S via reinstall changes it.
   attestation_key : () -> (AttestationKeyResult);
   deploy : (DeployRequest) -> (DeployResult);
   // Controller-only and uncharged.

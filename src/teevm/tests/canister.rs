@@ -926,6 +926,7 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &att_key,
         &vk,
         &nonce_a,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_a.keys,
         &resp_a.attestation,
@@ -937,6 +938,7 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &att_key,
         &vk,
         &nonce_b,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_b.keys,
         &resp_b.attestation,
@@ -1100,15 +1102,15 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let att_key = teevm.attestation_key().unwrap();
     let first_att_key_cycles = before_att_key - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        first_att_key_cycles < ONE_VETKD_CALL_CYCLES / 2,
-        "first attestation_key derives locally from the existing vetKey without vetKD (spent {first_att_key_cycles} cycles)"
+        first_att_key_cycles < 100_000_000,
+        "attestation_key reads the key derived during hedging without keygen or vetKD (spent {first_att_key_cycles} cycles)"
     );
 
     let before_second_att_key = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key().unwrap(), att_key);
     let second_att_key_cycles = before_second_att_key - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        second_att_key_cycles < ONE_VETKD_CALL_CYCLES / 100,
+        second_att_key_cycles < 100_000_000,
         "subsequent attestation_key reads from stable memory without keygen or vetKD (spent {second_att_key_cycles} cycles)"
     );
 
@@ -1129,6 +1131,7 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         &att_key,
         &vk,
         &nonce_a,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_a.keys,
         &resp_a.attestation,
@@ -1137,6 +1140,7 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         &att_key,
         &vk,
         &nonce_b,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_b.keys,
         &resp_b.attestation,
@@ -1393,6 +1397,7 @@ fn public_keys_follow_the_requested_schemes() {
         &att_key,
         &vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &schemes,
         &keys,
         &attestation,
@@ -4187,10 +4192,11 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
 }
 
 /// Independent offline encoder for the `public_keys` attestation message, matching the wire spec:
-/// `vk (32) || signing_nonce (32) || u8(key_count) || (u8(scheme_id) || u16be(key_len) || key_bytes)...`
+/// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id) || u16be(key_len) || key_bytes)...`
 fn encode_attestation_message_offline(
     vk: &[u8; 32],
     signing_nonce: &[u8; 32],
+    canister_id: &[u8],
     schemes: &[SignatureScheme],
     keys: &[ByteBuf],
 ) -> Vec<u8> {
@@ -4198,6 +4204,8 @@ fn encode_attestation_message_offline(
     let mut msg = Vec::new();
     msg.extend_from_slice(vk);
     msg.extend_from_slice(signing_nonce);
+    msg.push(u8::try_from(canister_id.len()).unwrap());
+    msg.extend_from_slice(canister_id);
     msg.push(u8::try_from(keys.len()).unwrap());
     for (scheme, key) in schemes.iter().zip(keys) {
         let scheme_id: u8 = match scheme {
@@ -4214,9 +4222,7 @@ fn encode_attestation_message_offline(
 }
 
 #[test]
-fn attestation_key_requires_s_is_lazy_and_public() {
-    const ONE_VETKD_CALL_CYCLES: u128 = 10_000_000_000;
-
+fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
     let teevm = TeeVm::install_unprovisioned();
     for sender in [teevm.controller, teevm.user, Principal::anonymous()] {
         assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
@@ -4231,14 +4237,16 @@ fn attestation_key_requires_s_is_lazy_and_public() {
         assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
     }
 
+    // Provisioning S hedges DK₀ and AS₀, derives/seals/stores the attestation key immediately,
+    // and drops AS' in the same step.
     assert_eq!(
         teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
         Ok(test_secret_ready())
     );
     teevm.wait_until_ready();
 
-    // First call lazily derives the Falcon-1024 attestation key locally from the existing
-    // canister vetKey (no extra vetKD call) and is uncharged.
+    // Even the first `attestation_key` call is a cheap uncharged stable-memory read with no
+    // keygen and no extra vetKD call.
     let user_balance = teevm.credits(teevm.user);
     let before_first = teevm.pic.cycle_balance(teevm.id);
     let att_key = teevm.attestation_key_as(Principal::anonymous()).unwrap();
@@ -4246,8 +4254,8 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     assert_eq!(att_key.len(), 1793);
     assert_eq!(att_key[0], 0x0A);
     assert!(
-        first_cycles > 300_000_000 && first_cycles < ONE_VETKD_CALL_CYCLES / 2,
-        "first attestation_key runs lazy Falcon-1024 keygen locally with no vetKD call (spent {first_cycles} cycles)"
+        first_cycles < 100_000_000,
+        "first attestation_key reads the key stored during hedging (spent {first_cycles} cycles)"
     );
 
     // Subsequent calls by any caller return the stored key without keygen, vetKD, or charge.
@@ -4262,8 +4270,8 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     );
     assert_eq!(teevm.credits(teevm.user), user_balance, "attestation_key is uncharged");
 
-    // Lazy derivation also works when `public_keys` is the first caller before `attestation_key`,
-    // making no vetKD call and not billing the one-time pre-charge keygen to the first caller.
+    // When S is provisioned BEFORE DK₀ arrives, the vetKD fetch step hedges, generates, seals,
+    // and stores the attestation key immediately, so `public_keys` never runs keygen or vetKD.
     let fresh = TeeVm::install();
     let vk = deployed_vk(&fresh, &wat::parse_str(CAT).unwrap());
     let before_first_pk = fresh.pic.cycle_balance(fresh.id);
@@ -4271,12 +4279,12 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     let first_pk_cycles = before_first_pk - fresh.pic.cycle_balance(fresh.id);
     let first_pk_billed_instructions = recorded_instructions(&fresh, "public_keys");
     assert!(
-        first_pk_cycles > 400_000_000 && first_pk_cycles < ONE_VETKD_CALL_CYCLES / 2,
-        "first public_keys derives attestation key lazily with no vetKD call (spent {first_pk_cycles} cycles)"
+        first_pk_cycles < 300_000_000,
+        "first public_keys does not run attestation keygen or vetKD (spent {first_pk_cycles} cycles)"
     );
     assert!(
         first_pk_billed_instructions < 200_000_000,
-        "first public_keys caller is not billed for one-time attestation keygen ({first_pk_billed_instructions})"
+        "first public_keys bills only Ed25519 derivation + attestation signing ({first_pk_billed_instructions})"
     );
 
     let before_getter = fresh.pic.cycle_balance(fresh.id);
@@ -4284,12 +4292,13 @@ fn attestation_key_requires_s_is_lazy_and_public() {
     let getter_cycles = before_getter - fresh.pic.cycle_balance(fresh.id);
     assert!(
         getter_cycles < 100_000_000,
-        "attestation_key reuses key derived by public_keys (spent {getter_cycles} cycles)"
+        "attestation_key reads stored key (spent {getter_cycles} cycles)"
     );
     assert!(signing::verify_public_keys_attestation(
         &pinned,
         &vk,
         &SIGNING_NONCE,
+        fresh.id.as_slice(),
         &[SignatureScheme::Ed25519],
         &resp.keys,
         &resp.attestation,
@@ -4304,6 +4313,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     let vrfy_key = VerifyingKey1024::decode(&att_key).expect("valid fn-dsa-1024 verifying key");
     let att_domain = DomainContext(b"teevm/v0/public-keys");
     let nonce = [0x42; 32];
+    let canister_id = teevm.id.as_slice();
 
     let order_a = [
         SignatureScheme::Ed25519,
@@ -4325,16 +4335,17 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert_ne!(resp_a.attestation, resp_b.attestation);
 
     // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
-    let exact_msg = encode_attestation_message_offline(&vk, &nonce, &order_a, &resp_a.keys);
+    let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &order_a, &resp_a.keys);
     assert_eq!(
         Some(exact_msg.clone()),
-        signing::public_keys_attestation_message(&vk, &nonce, &order_a, &resp_a.keys)
+        signing::public_keys_attestation_message(&vk, &nonce, canister_id, &order_a, &resp_a.keys)
     );
     assert!(vrfy_key.verify(&resp_a.attestation, &att_domain, &HASH_ID_RAW, &exact_msg));
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &order_a,
         &resp_a.keys,
         &resp_a.attestation,
@@ -4343,6 +4354,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &order_b,
         &resp_b.keys,
         &resp_b.attestation,
@@ -4357,6 +4369,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                 &att_key,
                 &bad_vk,
                 &nonce,
+                canister_id,
                 &order_a,
                 &resp_a.keys,
                 &resp_a.attestation,
@@ -4374,6 +4387,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                 &att_key,
                 &vk,
                 &bad_nonce,
+                canister_id,
                 &order_a,
                 &resp_a.keys,
                 &resp_a.attestation,
@@ -4382,11 +4396,43 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         );
     }
 
+    // Wrong, flipped, or truncated canister principal fails verification.
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        teevm.ledger.as_slice(),
+        &order_a,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+    let mut flipped_canister = canister_id.to_vec();
+    *flipped_canister.last_mut().unwrap() ^= 0x01;
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &flipped_canister,
+        &order_a,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &canister_id[..canister_id.len() - 1],
+        &order_a,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+
     // Scheme order change fails verification (both with keys reordered to match and without).
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &order_b,
         &resp_b.keys,
         &resp_a.attestation,
@@ -4395,6 +4441,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &order_b,
         &resp_a.keys,
         &resp_a.attestation,
@@ -4410,6 +4457,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                     &att_key,
                     &vk,
                     &nonce,
+                    canister_id,
                     &order_a,
                     &bad_keys,
                     &resp_a.attestation,
@@ -4427,6 +4475,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &[SignatureScheme::Ed25519],
         &single_ed.keys,
         &single_ed.attestation,
@@ -4435,7 +4484,18 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &[SignatureScheme::Schnorr_Secp256k1],
+        &single_ed.keys,
+        &single_ed.attestation,
+    ));
+    // Wrong key length for scheme fails verification.
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        canister_id,
+        &[SignatureScheme::Ecdsa_Secp256k1],
         &single_ed.keys,
         &single_ed.attestation,
     ));
@@ -4447,6 +4507,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &att_key,
         &vk,
         &nonce,
+        canister_id,
         &order_a,
         &resp_a.keys,
         &bad_sig,
@@ -4465,7 +4526,9 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         .public_keys_for(teevm.user, &vk, &signing_nonce, &schemes)
         .unwrap();
     let module_falcon_pk = &pub_resp.keys[0];
-    let att_msg = signing::public_keys_attestation_message(&vk, &signing_nonce, &schemes, &pub_resp.keys).unwrap();
+    let att_msg =
+        signing::public_keys_attestation_message(&vk, &signing_nonce, teevm.id.as_slice(), &schemes, &pub_resp.keys)
+            .unwrap();
 
     // Have the CAT guest emit the exact attestation message bytes on stdout and sign with Falcon-1024.
     let run_resp = teevm
@@ -4547,6 +4610,7 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &att_key_1,
         &vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_1.keys,
         &resp_1.attestation,
@@ -4570,8 +4634,8 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         );
     }
 
-    // Reinstall with the same S and upgrade before the attestation key is lazily derived:
-    // the post-upgrade canister vetKey still reproduces the identical attestation key and attestation.
+    // Reinstall with the same S and upgrade before any getter call: the attestation key derived
+    // during hedging survives the upgrade and reproduces the identical key and attestation.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
@@ -4597,6 +4661,7 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &att_key_2,
         &vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_2.keys,
         &resp_2.attestation,
@@ -4605,6 +4670,7 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &att_key_1,
         &vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_2.keys,
         &resp_2.attestation,
@@ -4613,6 +4679,7 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &att_key_2,
         &vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &resp_1.keys,
         &resp_1.attestation,
@@ -4637,6 +4704,7 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
         &att_key,
         &raw_vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &from_gzip.keys,
         &from_gzip.attestation,
@@ -4645,6 +4713,7 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
         &att_key,
         &gzipped_vk,
         &SIGNING_NONCE,
+        teevm.id.as_slice(),
         &SignatureScheme::ALL,
         &from_gzip.keys,
         &from_gzip.attestation,

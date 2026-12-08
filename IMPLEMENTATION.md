@@ -24,11 +24,12 @@ teeVM then combines each value with the operator's 32-byte hedge secret S:
   (`signing::hedge_seed`), derived once at `deploy` and stored sealed under `DK'`.
 - `AS' = BLAKE3-KDF("teevm/v0/signing-seed", AS₀ ‖ S)` is the canister-wide attestation seed
   (`signing::hedge_seed`), derived from the same `vetKey("teevm:decryption-key", "v0")` output
-  under its own domain `"teevm/v0/attestation-key"` (so the canister makes only one canister-wide
-  vetKD call, not a separate one for attestation). On the first call to `attestation_key` or
-  `public_keys`, `AS'` is expanded via local `fn-dsa 0.4.0` keygen into the canister's Falcon-1024
-  attestation key pair, its secret key is stored sealed under `DK'` at `"v0/attestation"` alongside
-  its 1793-byte verifying key, and `AS'` is zeroized and dropped from the heap.
+  under its own HKDF-SHA256 domain `"teevm/v0/attestation-key"` (separate from `DK₀`'s
+  `"teevm/v0/decryption-key"`, so the canister makes only one canister-wide vetKD call). In the
+  same step that hedges `AS₀` with S, teeVM expands `AS'` via local `fn-dsa 0.4.0` keygen into
+  the canister's Falcon-1024 attestation key pair, seals the secret key under `DK'` at
+  `"v0/attestation"`, stores both in stable memory (Memory 4), and immediately zeroizes and drops
+  `AS'` and the secret key — `AS'` is never retained on the heap.
 - `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)` is the seed each scheme
   key pair is derived from locally (`signing::mix_signing_nonce`) in `public_keys` and `run`.
   `signing_nonce` is the 32-byte field on `public_keys` and `run`. It is not the prepare nonce and
@@ -126,28 +127,28 @@ without calling vetKD again.
 The canister-wide Falcon-1024 attestation key makes no extra vetKD call. When the canister's
 single `vetKey("teevm:decryption-key", "v0")` fetch finishes and `ATTESTATION_KEY` (Memory 4) is
 still `Unset`, teeVM takes `AS₀ = vetkey.derive_symmetric_key("teevm/v0/attestation-key", 32)`
-from that same vetKey alongside `DK₀`. Once S is provisioned, `AS₀` is hedged into
-`AS' = signing::hedge_seed(AS₀, S)` alongside `DK'`, and `AS₀` is dropped. The Falcon-1024 key
-pair is derived lazily on the first call to `attestation_key` or `public_keys` (before S is
-provisioned, both return `NotReady` and derive nothing): `ensure_attestation_key` runs local
-`fn-dsa 0.4.0` degree-1024 keygen synchronously, seals the 2305-byte secret key under `DK'` at path
-`"v0/attestation"`, stores both the 1793-byte verifying key and sealed secret key in stable memory
-(`ATTESTATION_KEY`, Memory 4), and zeroizes and drops `AS'` from the heap. Once stored,
+from that same vetKey alongside `DK₀`. Both `DK₀` and `AS₀` wait on the heap only while S is
+unset (before S is provisioned, `attestation_key` and `public_keys` return `NotReady` and derive
+nothing). In the same step that hedges `DK₀` and `AS₀` with S — inside `provision` if the vetKey
+arrived first, or inside `fetch_decryption_key` if S was provisioned first — teeVM computes
+`AS' = signing::hedge_seed(AS₀, S)`, runs local `fn-dsa 0.4.0` degree-1024 keygen, seals the
+2305-byte secret key under `DK'` at path `"v0/attestation"`, stores both the 1793-byte verifying
+key and sealed secret key in stable memory (`ATTESTATION_KEY`, Memory 4), and immediately zeroizes
+and drops `AS₀`, `AS'`, and the Falcon secret key so `AS'` never lives on the heap. Once stored,
 subsequent upgrades that re-fetch `vetKey("teevm:decryption-key", "v0")` see `ATTESTATION_KEY`
-already populated and never derive or retain `AS₀` or `AS'` on the heap. `attestation_key` is an
-uncharged update method callable by anyone so integrators can pin the verifying key from a
-subnet-certified reply; once stored, it reads stable memory directly with no vetKD call and no
-keygen. In `public_keys`, ensuring the attestation key exists runs synchronously before `charge`,
-so the first caller does not pay for the one-time canister keygen and `performance_counter(0)`
-after `charge` meters only that call's key derivation and attestation signing. Neither
+already populated and never derive or retain `AS₀` or `AS'`. `attestation_key` is an uncharged
+update method callable by anyone so integrators can pin the verifying key from a subnet-certified
+reply; once stored, it reads stable memory directly with no vetKD call and no keygen. Neither
 `public_keys` nor `run` ever calls vetKD, `raw_rand`, or `vetkd_public_key`: they unseal `SS'`
 (and, in `public_keys`, the attestation secret key) locally, derive each requested scheme key pair
 locally, sign, and drop the secrets immediately.
 
-The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) is fixed at install.
-`post_upgrade` accepts no argument or the same one, because `icp` re-sends `init_args` on upgrade.
-It rejects a different name, which would make every stored sealed signing seed and the sealed
-attestation key impossible to decrypt.
+The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) and stable-memory
+format version (`store::STABLE_FORMAT_VERSION`) are fixed at install. `post_upgrade` accepts no
+argument or the same `vetkd_key_name` (because `icp` re-sends `init_args` on upgrade), traps on a
+different name (which would make every stored sealed signing seed and the sealed attestation key
+impossible to decrypt), and traps if `config.stable_format_version != STABLE_FORMAT_VERSION` so an
+incompatible pre-versioned canister cannot be upgraded in place.
 
 ### Provisioning S
 
@@ -222,9 +223,12 @@ keys.
 ### Installing and upgrading
 
 This build is deployed by a fresh install (or reinstall), followed by `provision`, then deploying
-modules. Upgrading an older pre-nonce or pre-hedge canister in place is unsupported. Subsequent
-upgrades of a canister running this build keep S and every deployed module with its sealed signing
-seed.
+modules. Upgrading an older pre-nonce, pre-hedge, or pre-attestation canister in place is
+unsupported (`post_upgrade` enforces `Config.stable_format_version == STABLE_FORMAT_VERSION`).
+Note the breaking Candid interface change: `public_keys` now returns `variant { Ok :
+PublicKeyResponse; Err : Error }` (holding `keys` and `attestation`) instead of `variant { Ok : vec
+blob; Err : Error }`. Subsequent upgrades of a canister running this build keep S, the attestation
+key, and every deployed module with its sealed signing seed.
 
 ### Operator steps
 
@@ -407,6 +411,8 @@ same deterministic RNG derivation (`FALCON_SIGNING_SEED_CONTEXT`) and verify-aft
 ```text
 vk (32 bytes)
 || signing_nonce (32 bytes)
+|| u8(len(canister_id))
+|| canister_id (Principal::as_slice(), up to 29 bytes)
 || u8(key_count)
 || for each returned key in request order:
      u8(scheme_id) || u16be(key_len) || key_bytes
@@ -415,44 +421,68 @@ vk (32 bytes)
 - `vk` is the 32-byte BLAKE3 hash of the raw decompressed Wasm module (for both raw and gzipped
   deploys).
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
+- `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
+  on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
 - `key_count` is `keys.len()` as a single byte (`1..=4`).
 - `scheme_id` is the 1-byte internal scheme id (`SignatureScheme::wire_id`): `0` for
   `Ecdsa_Secp256k1`, `1` for `Schnorr_Secp256k1`, `2` for `Ed25519`, and `3` for
   `Fn_Dsa_1024_V0_4_0`.
-- `key_len` is `key_bytes.len()` as a 2-byte big-endian unsigned integer (`33`, `32`, `32`, or
-  `1793`).
+- `key_len` is `key_bytes.len()` as a 2-byte big-endian unsigned integer, matching
+  `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`).
 - `key_bytes` are the exact bytes of each public key in request order.
 
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
-single-byte change to `vk`, `signing_nonce`, `key_count`, `scheme_id`, scheme order, `key_len`, or
-any `key_bytes` changes `message` and invalidates the signature.
+single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, scheme order,
+`key_len`, or any `key_bytes` changes `message` and invalidates the signature. The attested
+statement is deterministic (it carries no timestamp, key id, or epoch): identical `(vk,
+signing_nonce, canister_id, schemes)` under the same `S` always yield the same keys and the same
+attestation.
 
 **How to verify offline.**
 
-1. Fetch the 1793-byte verifying key from a subnet-certified `attestation_key()` update call (never
-   an uncertified query) and pin it.
-2. Given the expected `(vk, signing_nonce, schemes)` and a `PublicKeyResponse { keys, attestation }`:
-   - check `keys.len() == schemes.len()`,
+1. Pin the canister principal (`canister_id`). Before trusting the verifying key returned by a
+   subnet-certified `attestation_key()` update call (never an uncertified query), verify the
+   canister's `module_hash` (against an audited release) and its controller set via certified
+   canister state. Re-check `module_hash` and the controller set on every release, and re-fetch
+   the pinned verifying key after any `S` rotation.
+2. Supply your own expected `(vk, signing_nonce, canister_id, schemes)` (never accept `schemes` or
+   `vk` solely from an untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
+   - check `!schemes.is_empty()` and `keys.len() == schemes.len()`,
+   - check each key's length against `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`),
    - build `message` using the exact byte layout above, and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
      `DomainContext(b"teevm/v0/public-keys")` against the pinned key.
-   Rust verifiers can call `teevm::signing::verify_public_keys_attestation` directly (or
-   `public_keys_attestation_message` + `verify_public_keys_attestation_message`).
+   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, which
+   enforces the non-empty list and per-scheme key-length checks before verifying the signature.
 3. Verify guest stdout signatures from `run` against the attested nonce-scoped keys in `keys`.
 
 **Trust assumption.** A valid attestation proves that the canister holding the attestation key
-returned those nonce-scoped keys for `(vk, signing_nonce, schemes)`. It is not a cryptographic
-proof of execution and is only as good as:
+returned those nonce-scoped keys for `(vk, signing_nonce, canister_id, schemes)`. It is not a
+cryptographic proof of execution and is only as good as:
 
 - the canister code running on teeVM,
 - the SEV-SNP confidential subnet guarding canister memory and execution,
 - the subnet's vetKD threshold key,
 - the operator's hedge secret `S`, and
-- the canister controller, which can upgrade the canister code.
+- the canister's controller set, which can upgrade the canister code at any time.
 
-An in-place canister upgrade keeps `S` and the attestation key unchanged. Rotating `S` requires a
-reinstall and changes the pinned attestation key (along with all module keys), so verifiers must
-re-pin after an `S` rotation. Reinstalling with the same `S` reproduces the same attestation key.
+**Key identity and upgrade semantics.** The attestation key identifies `(canister_id,
+vetkd_key_name, S)` — **not** the running Wasm code. An in-place canister upgrade keeps `S` and
+the attestation key unchanged, and reinstalling with the same `S` reproduces the exact same key,
+so a buggy or malicious upgrade keeps the same pinned verifying key. The controller set is
+therefore part of the trust root, and verifiers must re-check `module_hash` (and the controller
+set) on each release rather than relying on the pinned key alone to detect code changes. Rotating
+`S` requires a reinstall and changes the pinned attestation key (along with all module keys), so
+verifiers must re-pin after an `S` rotation.
+
+**Coupling between `DK₀` and `AS₀`.** Both `DK₀` and `AS₀` derive from the single canister-wide
+`vetKey("teevm:decryption-key", "v0")` output via HKDF-SHA256 (`VetKey::derive_symmetric_key`)
+under separate domain labels (`"teevm/v0/decryption-key"` and `"teevm/v0/attestation-key"`), and
+both still require `S` (`DK'` and `AS'`). Because they share that one underlying vetKey, a leak of
+that vetKey (before `derive_symmetric_key`), combined with a leak of `S`, exposes both `DK'`
+(private inputs and at-rest sealing) and `AS'` (the canister attestation key) together. Once `AS'`
+is hedged, expanded, sealed under `DK'`, and dropped, a heap-only leak of `DK'` without stable
+memory does not expose the attestation secret key.
 
 ## Guest runtime
 
@@ -866,8 +896,10 @@ transfer succeeded.
 The `ic-stable-structures` memory manager holds four structures (memory 2 is unused):
 
 - **Memory 0** (`MODULES`) is a `StableBTreeMap<[u8; 32], DeployedModule>`.
-- **Memory 1** (`CONFIG`) is a `Cell<Config>`: the vetKD key name. A config an earlier canister
-  wrote may also hold prices; decoding ignores them.
+- **Memory 1** (`CONFIG`) is a `Cell<Config>`: the vetKD key name and `stable_format_version`
+  (`store::STABLE_FORMAT_VERSION`). A config an earlier canister wrote may hold prices and omit
+  `stable_format_version` (decoding as `0`), which `post_upgrade` rejects so incompatible canisters
+  are reinstalled rather than upgraded in place.
 - **Memory 3** (`HEDGE`) is a `Cell<StoredHedgeRecord>`, bounded at 33 bytes. One tag byte says
   which record it is: `0` for unset, or `1` followed by the 32 bytes of S. It changes at most once
   per install. Controllers can read S, and so can anyone allowed to read the canister's snapshots,
@@ -998,15 +1030,17 @@ module when first deployed. `attestation_key`, `public_keys`, and `run` make no 
   S), that reinstalling with the
   same S reproduces every key while a different S changes them, that the provisioning key lives
   only on the heap and is dropped when `provision` succeeds, that blobs sealed to pre-upgrade keys
-  fail with `DecryptionFailed`, and that upgrades keep S.   The tests also cover `attestation_key` (returning `NotReady` until S is provisioned, lazy
-  local keygen from the existing canister vetKey with no extra vetKD call, callable uncharged by
-  any principal, stable across upgrades, reproduced on same-S reinstall, and changed when S rotates
-  on reinstall), `public_keys`
+  fail with `DecryptionFailed`, and that upgrades keep S. The tests also cover `attestation_key`
+  (returning `NotReady` until S is provisioned, derived and sealed when hedging `AS₀` with S and
+  dropping `AS'` immediately with no extra vetKD call, callable uncharged by any principal, shared
+  ingress+timer vetKD failure backoff preventing anonymous retry spam, stable across upgrades,
+  reproduced on same-S reinstall, and changed when S rotates on reinstall), `public_keys`
   attestation verification against the exact wire encoding (rejecting any single-byte change to
-  `vk`, `signing_nonce`, scheme order, `scheme_id`, returned key, or signature), cross-domain
-  isolation proving a stdout signature never verifies as a `public_keys` attestation or vice versa,
-  and gzipped deploys proving `vk` remains `BLAKE3(decompressed wasm)` in both `deploy` and the
-  signed `public_keys` attestation.
+  `vk`, `signing_nonce`, `canister_id`, scheme order, `scheme_id`, returned key, key length, or
+  signature), cross-domain isolation proving a stdout signature never verifies as a `public_keys`
+  attestation or vice versa, incompatible `stable_format_version` rejection in `post_upgrade`, and
+  gzipped deploys proving `vk` remains `BLAKE3(decompressed wasm)` in both `deploy` and the signed
+  `public_keys` attestation.
 - **Ledger tests** cover a charge that stops at zero and refuses to go below,
   overflow, amount limits, the minimum
   purchase, and the pointless-claim fee as unit tests: a missing account is not created, zero and

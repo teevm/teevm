@@ -54,10 +54,16 @@ pub enum AttestationKeyRecord {
     V0(SealedAttestationKey),
 }
 
-/// A config an earlier canister wrote may also hold prices. Decoding ignores them.
+/// Current stable-memory schema version written by `init` and enforced by `post_upgrade`.
+pub const STABLE_FORMAT_VERSION: u32 = 1;
+
+/// A config an earlier canister wrote may also hold prices and omit `stable_format_version`
+/// (which decodes as `0`, causing `post_upgrade` to refuse an incompatible in-place upgrade).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub vetkd_key_name: String,
+    #[serde(default)]
+    pub stable_format_version: u32,
 }
 
 fn to_cbor<T: Serialize>(value: &T) -> Vec<u8> {
@@ -330,10 +336,17 @@ mod tests {
         assert_eq!(
             config,
             Config {
-                vetkd_key_name: "key_1".to_string()
+                vetkd_key_name: "key_1".to_string(),
+                stable_format_version: 0,
             }
         );
         assert_eq!(Config::from_bytes(config.to_bytes()), config);
+
+        let current = Config {
+            vetkd_key_name: "key_1".to_string(),
+            stable_format_version: STABLE_FORMAT_VERSION,
+        };
+        assert_eq!(Config::from_bytes(current.to_bytes()), current);
     }
 
     #[test]

@@ -121,14 +121,22 @@ pub struct PublicKeyResponse {
     /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
     /// signature from the canister's attestation key (returned by `attestation_key`) over:
     ///
-    /// `vk (32) || signing_nonce (32) || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
+    /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
     ///
-    /// in request order, where `scheme_id` is `0` (`Ecdsa_Secp256k1`), `1` (`Schnorr_Secp256k1`),
-    /// `2` (`Ed25519`), or `3` (`Fn_Dsa_1024_V0_4_0`).
+    /// in request order, where `canister_id` is `Principal::as_slice()` and `scheme_id` is `0`
+    /// (`Ecdsa_Secp256k1`), `1` (`Schnorr_Secp256k1`), `2` (`Ed25519`), or `3`
+    /// (`Fn_Dsa_1024_V0_4_0`). The statement is deterministic: identical inputs under the same `S`
+    /// always yield the same keys and attestation.
     ///
-    /// Trust assumption: this attestation is only as good as the canister code, the SEV-SNP
-    /// subnet, the vetKD threshold key, S, and the canister controller, which can upgrade the
-    /// code. Rotating S requires a reinstall and changes the pinned attestation key.
+    /// Verifiers supply their own expected `canister_id`, `vk`, `signing_nonce`, and `schemes`
+    /// list, and check each key's length against its `scheme_id`. Before trusting the pinned
+    /// verifying key from a certified `attestation_key` call, verifiers pin the canister principal
+    /// and verify its `module_hash` and controller set.
+    ///
+    /// Trust assumption: the attestation key identifies `(canister_id, vetkd_key_name, S)`, not
+    /// code. It survives upgrades and a same-`S` reinstall reproduces it, so a bad upgrade keeps
+    /// the same pin; the controller set is part of the trust root and verifiers must re-check
+    /// `module_hash` per release. Rotating `S` requires a reinstall and changes the pinned key.
     pub attestation: ByteBuf,
 }
 
@@ -137,10 +145,12 @@ pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
 /// The 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) canister-wide attestation verifying key that
 /// signs `public_keys` responses under context `teevm/v0/public-keys`.
 ///
-/// Integrators pin this key from a certified `attestation_key` update reply and verify
-/// `public_keys` attestations offline. Trust assumption: the attestation is only as good as the
-/// canister code, the SEV-SNP subnet, the vetKD threshold key, S, and the canister controller,
-/// which can upgrade the code. Rotating S requires a reinstall and changes this key.
+/// Before trusting this key from a certified `attestation_key` update reply, verifiers pin the
+/// canister principal and check its `module_hash` and controller set. The key identifies the
+/// canister and `S`, not code: it survives upgrades and a same-`S` reinstall reproduces it, so a
+/// bad upgrade keeps the same pin. The controller set is part of the trust root, and verifiers
+/// should re-check `module_hash` (and re-fetch the pin after any `S` rotation) on each release.
+/// Rotating `S` requires a reinstall and changes this key.
 pub type AttestationKeyResult = Result<ByteBuf, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
