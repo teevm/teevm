@@ -64,6 +64,21 @@ impl SignatureScheme {
             SignatureScheme::Fn_Dsa_1024_V0_4_0 => "falcon-1024",
         }
     }
+
+    /// The 1-byte scheme id used in `public_keys` attestation messages and internal slot indexing.
+    ///
+    /// - `0`: [`SignatureScheme::Ecdsa_Secp256k1`]
+    /// - `1`: [`SignatureScheme::Schnorr_Secp256k1`]
+    /// - `2`: [`SignatureScheme::Ed25519`]
+    /// - `3`: [`SignatureScheme::Fn_Dsa_1024_V0_4_0`]
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            SignatureScheme::Ecdsa_Secp256k1 => 0,
+            SignatureScheme::Schnorr_Secp256k1 => 1,
+            SignatureScheme::Ed25519 => 2,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
+        }
+    }
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -98,7 +113,35 @@ pub struct PublicKeyRequest {
     pub schemes: Vec<SignatureScheme>,
 }
 
-pub type PublicKeyResult = Result<Vec<ByteBuf>, Error>;
+/// Nonce-scoped public keys for a deployed module together with a canister-wide attestation.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PublicKeyResponse {
+    /// One public key per requested scheme, in request order.
+    pub keys: Vec<ByteBuf>,
+    /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
+    /// signature from the canister's attestation key (returned by `attestation_key`) over:
+    ///
+    /// `vk (32) || signing_nonce (32) || u8(keys.len()) || (u8(scheme_id) || u16be(key.len()) || key)...`
+    ///
+    /// in request order, where `scheme_id` is `0` (`Ecdsa_Secp256k1`), `1` (`Schnorr_Secp256k1`),
+    /// `2` (`Ed25519`), or `3` (`Fn_Dsa_1024_V0_4_0`).
+    ///
+    /// Trust assumption: this attestation is only as good as the canister code, the SEV-SNP
+    /// subnet, the vetKD threshold key, S, and the canister controller, which can upgrade the
+    /// code. Rotating S requires a reinstall and changes the pinned attestation key.
+    pub attestation: ByteBuf,
+}
+
+pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
+
+/// The 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) canister-wide attestation verifying key that
+/// signs `public_keys` responses under context `teevm/v0/public-keys`.
+///
+/// Integrators pin this key from a certified `attestation_key` update reply and verify
+/// `public_keys` attestations offline. Trust assumption: the attestation is only as good as the
+/// canister code, the SEV-SNP subnet, the vetKD threshold key, S, and the canister controller,
+/// which can upgrade the code. Rotating S requires a reinstall and changes this key.
+pub type AttestationKeyResult = Result<ByteBuf, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PrepareRequest {
@@ -308,6 +351,8 @@ mod tests {
             SignatureScheme::ALL.map(SignatureScheme::id),
             ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0.4.0"]
         );
+        // The wire ids are frozen in signed `public_keys` attestation messages.
+        assert_eq!(SignatureScheme::ALL.map(SignatureScheme::wire_id), [0, 1, 2, 3]);
         // The derivation label is frozen. Renaming it would give every module a new key.
         assert_eq!(
             SignatureScheme::ALL.map(SignatureScheme::path_segment),

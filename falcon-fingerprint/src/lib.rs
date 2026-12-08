@@ -12,6 +12,10 @@ fn signing_is_deterministic() {
             .map(String::as_str),
         teevm::signing::DETERMINISTIC_SIGNING_FINGERPRINTS
     );
+    assert_eq!(
+        teevm::signing::deterministic_attestation_fingerprint(),
+        teevm::signing::DETERMINISTIC_ATTESTATION_FINGERPRINT
+    );
 }
 
 #[test]

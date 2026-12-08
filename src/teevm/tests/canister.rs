@@ -21,6 +21,7 @@ use bitcoin::{
 use bitcoinconsensus::Utxo;
 use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use flate2::{Compression, write::GzEncoder};
+use fn_dsa::{DOMAIN_NONE, DomainContext, HASH_ID_RAW, VerifyingKey as _, VerifyingKey1024};
 use hpke::{
     Deserializable, HpkeError, Kem as _, OpModeS, Serializable,
     aead::ChaCha20Poly1305,
@@ -41,10 +42,10 @@ use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
-        MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureScheme,
+        AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus,
+        HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse,
+        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
+        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     envelope, hedge, module_hash, signing,
 };
@@ -529,6 +530,16 @@ impl TeeVm {
             .0
     }
 
+    fn attestation_key(&self) -> AttestationKeyResult {
+        self.attestation_key_as(self.user)
+    }
+
+    fn attestation_key_as(&self, sender: Principal) -> AttestationKeyResult {
+        update_candid_as::<_, (AttestationKeyResult,)>(&self.pic, self.id, sender, "attestation_key", ())
+            .unwrap()
+            .0
+    }
+
     fn public_keys(&self, vk: &[u8], schemes: &[SignatureScheme]) -> PublicKeyResult {
         self.public_keys_for(self.user, vk, &SIGNING_NONCE, schemes)
     }
@@ -559,8 +570,8 @@ impl TeeVm {
     }
 
     fn public_key_as(&self, sender: Principal, vk: &[u8], scheme: SignatureScheme) -> Result<ByteBuf, Error> {
-        self.public_keys_as(sender, vk, &[scheme]).map(|keys| {
-            let [key] = <[ByteBuf; 1]>::try_from(keys).expect("one scheme returns one public key");
+        self.public_keys_as(sender, vk, &[scheme]).map(|response| {
+            let [key] = <[ByteBuf; 1]>::try_from(response.keys).expect("one scheme returns one public key");
             key
         })
     }
@@ -892,18 +903,37 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     );
     assert_eq!(teevm.credits(teevm.user), Some(balance), "bad requests are not charged");
 
-    let keys_a = teevm
+    let att_key = teevm.attestation_key().unwrap();
+    let resp_a = teevm
         .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
         .unwrap();
     assert_eq!(
         teevm.public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL),
-        Ok(keys_a.clone())
+        Ok(resp_a.clone())
     );
-    let keys_b = teevm
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce_a,
+        &SignatureScheme::ALL,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+    let resp_b = teevm
         .public_keys_for(teevm.user, &vk, &nonce_b, &SignatureScheme::ALL)
         .unwrap();
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce_b,
+        &SignatureScheme::ALL,
+        &resp_b.keys,
+        &resp_b.attestation,
+    ));
+    let keys_a = &resp_a.keys;
+    let keys_b = &resp_b.keys;
     assert_ne!(keys_a, keys_b);
-    for (left, right) in keys_a.iter().zip(&keys_b) {
+    for (left, right) in keys_a.iter().zip(keys_b) {
         assert_ne!(left, right);
     }
 
@@ -1055,19 +1085,51 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         "a repeat deploy is still charged the deploy fee"
     );
 
+    let before_att_key = teevm.pic.cycle_balance(teevm.id);
+    let att_key = teevm.attestation_key().unwrap();
+    let first_att_key_cycles = before_att_key - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_att_key_cycles),
+        "first attestation_key call derives via vetKD exactly once (spent {first_att_key_cycles} cycles)"
+    );
+
+    let before_second_att_key = teevm.pic.cycle_balance(teevm.id);
+    assert_eq!(teevm.attestation_key().unwrap(), att_key);
+    let second_att_key_cycles = before_second_att_key - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        second_att_key_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "subsequent attestation_key reads from stable memory without vetKD (spent {second_att_key_cycles} cycles)"
+    );
+
     let before_public_keys = teevm.pic.cycle_balance(teevm.id);
-    let keys_a = teevm
+    let resp_a = teevm
         .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
         .unwrap();
-    let keys_b = teevm
+    let resp_b = teevm
         .public_keys_for(teevm.user, &vk, &nonce_b, &SignatureScheme::ALL)
         .unwrap();
     let public_keys_cycles = before_public_keys - teevm.pic.cycle_balance(teevm.id);
     assert!(
-        public_keys_cycles < ONE_VETKD_CALL_CYCLES / 10,
-        "public_keys for all schemes across two nonces must not call vetKD (spent {public_keys_cycles} cycles)"
+        public_keys_cycles < ONE_VETKD_CALL_CYCLES / 2,
+        "public_keys for all schemes across two nonces must not call vetKD once the attestation key is stored (spent {public_keys_cycles} cycles)"
     );
-    assert_ne!(keys_a, keys_b);
+    assert_ne!(resp_a.keys, resp_b.keys);
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce_a,
+        &SignatureScheme::ALL,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce_b,
+        &SignatureScheme::ALL,
+        &resp_b.keys,
+        &resp_b.attestation,
+    ));
 
     let request = teevm.sealed_signing(
         teevm.user,
@@ -1085,7 +1147,11 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
         run_cycles < ONE_VETKD_CALL_CYCLES / 10,
         "run for all schemes must not call vetKD (spent {run_cycles} cycles)"
     );
-    for ((scheme, key), sig) in SignatureScheme::ALL.into_iter().zip(&keys_a).zip(&response.signatures) {
+    for ((scheme, key), sig) in SignatureScheme::ALL
+        .into_iter()
+        .zip(&resp_a.keys)
+        .zip(&response.signatures)
+    {
         assert!(signing::verify(scheme, key, &response.committed, sig), "{scheme:?}");
     }
 }
@@ -1304,13 +1370,22 @@ fn public_keys_follow_the_requested_schemes() {
     ];
 
     let before = teevm.credits(teevm.user).unwrap();
-    let keys = teevm.public_keys(&vk, &schemes).unwrap();
+    let PublicKeyResponse { keys, attestation } = teevm.public_keys(&vk, &schemes).unwrap();
     let count = recorded_instructions(&teevm, "public_keys");
     assert_eq!(
         before - teevm.credits(teevm.user).unwrap(),
         i128::from(PRICES.public_keys(count)),
         "count {count}"
     );
+    let att_key = teevm.attestation_key().unwrap();
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &SIGNING_NONCE,
+        &schemes,
+        &keys,
+        &attestation,
+    ));
     assert_eq!(keys.len(), schemes.len());
     for (scheme, key) in schemes.iter().zip(&keys) {
         assert_eq!(
@@ -2106,7 +2181,17 @@ fn each_paid_method_charges_its_price() {
     let encryption_key = teevm.prepare_as(alice, &vk, &nonce).unwrap().encryption_key;
     assert_eq!(charged(), cents(1));
     teevm.public_key_as(alice, &vk, scheme).unwrap();
-    assert_eq!(charged(), cents(1));
+    let ed25519_count = recorded_instructions(&teevm, "public_keys");
+    let ed25519_paid = charged();
+    assert_eq!(
+        ed25519_paid,
+        i128::from(PRICES.public_keys(ed25519_count)),
+        "count {ed25519_count}"
+    );
+    assert!(
+        ed25519_paid > cents(1) && ed25519_paid < public_keys_cap(),
+        "Falcon-1024 attestation signing exceeds the $0.01 floor ({ed25519_paid})"
+    );
     teevm
         .public_keys_as(
             alice,
@@ -2118,7 +2203,17 @@ fn each_paid_method_charges_its_price() {
             ],
         )
         .unwrap();
-    assert_eq!(charged(), cents(1), "fast schemes stay at the $0.01 floor");
+    let fast_schemes_count = recorded_instructions(&teevm, "public_keys");
+    let fast_schemes_paid = charged();
+    assert_eq!(
+        fast_schemes_paid,
+        i128::from(PRICES.public_keys(fast_schemes_count)),
+        "count {fast_schemes_count}"
+    );
+    assert!(
+        fast_schemes_paid > ed25519_paid && fast_schemes_paid < public_keys_cap(),
+        "three EC schemes plus attestation bills slightly above Ed25519 alone ({fast_schemes_paid} vs {ed25519_paid})"
+    );
     teevm.public_keys_as(alice, &vk, &SignatureScheme::ALL).unwrap();
     let all_keys_count = recorded_instructions(&teevm, "public_keys");
     let all_keys_paid = charged();
@@ -2128,8 +2223,8 @@ fn each_paid_method_charges_its_price() {
         "count {all_keys_count}"
     );
     assert!(
-        all_keys_paid > cents(1) && all_keys_paid < public_keys_cap(),
-        "Falcon-1024 derivation exceeds the $0.01 floor ({all_keys_paid})"
+        all_keys_paid > fast_schemes_paid + cents(10) && all_keys_paid < public_keys_cap(),
+        "Falcon-1024 derivation adds >$0.10 on top of fast schemes + attestation ({all_keys_paid} vs {fast_schemes_paid})"
     );
     assert_eq!(
         teevm.public_keys_as(alice, &vk, &[]),
@@ -2775,16 +2870,26 @@ fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
     );
     assert_eq!(teevm.credits(alice), Some(i128::from(short)));
 
-    // Landing on exactly zero during the reservation succeeds and refunds down to the $0.01 floor.
+    // Landing on exactly zero during the reservation succeeds and refunds down to the measured
+    // instruction price (which includes the ~128M-instruction Falcon-1024 attestation signature).
     teevm.grant(alice, 1).unwrap();
     let before_ed25519 = teevm.credits(alice).unwrap();
     assert_eq!(before_ed25519, public_keys_cap());
     assert!(teevm.public_key_as(alice, &vk, SignatureScheme::Ed25519).is_ok());
     let ed25519_count = recorded_instructions(&teevm, "public_keys");
-    assert!(ed25519_count <= 40_000_000, "{ed25519_count}");
-    assert_eq!(before_ed25519 - teevm.credits(alice).unwrap(), cents(1));
+    let ed25519_paid = before_ed25519 - teevm.credits(alice).unwrap();
+    assert!(ed25519_count > 100_000_000, "{ed25519_count}");
+    assert_eq!(
+        ed25519_paid,
+        i128::from(PRICES.public_keys(ed25519_count)),
+        "count {ed25519_count}"
+    );
+    assert!(
+        ed25519_paid > cents(1) && ed25519_paid < public_keys_cap(),
+        "Ed25519 plus Falcon-1024 attestation bills its instruction term above the $0.01 floor ({ed25519_paid})"
+    );
 
-    // Falcon-1024 derivation exceeds 40M instructions and bills the instruction term above the floor.
+    // Falcon-1024 derivation adds >400M instructions on top of attestation signing.
     teevm.grant(alice, 100 * DOLLAR).unwrap();
     let before_falcon = teevm.credits(alice).unwrap();
     assert!(
@@ -2794,15 +2899,18 @@ fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
     );
     let falcon_count = recorded_instructions(&teevm, "public_keys");
     let falcon_paid = before_falcon - teevm.credits(alice).unwrap();
-    assert!(falcon_count > 400_000_000, "{falcon_count}");
+    assert!(
+        falcon_count > ed25519_count + 400_000_000,
+        "{falcon_count} vs {ed25519_count}"
+    );
     assert_eq!(
         falcon_paid,
         i128::from(PRICES.public_keys(falcon_count)),
         "count {falcon_count}"
     );
     assert!(
-        falcon_paid > cents(10) && falcon_paid < public_keys_cap(),
-        "Falcon-1024 public_keys bills >$0.10 ({falcon_paid})"
+        falcon_paid > ed25519_paid + cents(10) && falcon_paid < public_keys_cap(),
+        "Falcon-1024 public_keys adds >$0.10 over Ed25519 ({falcon_paid} vs {ed25519_paid})"
     );
 }
 
@@ -4065,4 +4173,465 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
             sig
         ));
     }
+}
+
+/// Independent offline encoder for the `public_keys` attestation message, matching the wire spec:
+/// `vk (32) || signing_nonce (32) || u8(key_count) || (u8(scheme_id) || u16be(key_len) || key_bytes)...`
+fn encode_attestation_message_offline(
+    vk: &[u8; 32],
+    signing_nonce: &[u8; 32],
+    schemes: &[SignatureScheme],
+    keys: &[ByteBuf],
+) -> Vec<u8> {
+    assert_eq!(schemes.len(), keys.len());
+    let mut msg = Vec::new();
+    msg.extend_from_slice(vk);
+    msg.extend_from_slice(signing_nonce);
+    msg.push(u8::try_from(keys.len()).unwrap());
+    for (scheme, key) in schemes.iter().zip(keys) {
+        let scheme_id: u8 = match scheme {
+            SignatureScheme::Ecdsa_Secp256k1 => 0,
+            SignatureScheme::Schnorr_Secp256k1 => 1,
+            SignatureScheme::Ed25519 => 2,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
+        };
+        msg.push(scheme_id);
+        msg.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
+        msg.extend_from_slice(key);
+    }
+    msg
+}
+
+#[test]
+fn attestation_key_requires_s_is_lazy_and_public() {
+    const ONE_VETKD_CALL_CYCLES: u128 = 10_000_000_000;
+
+    let teevm = TeeVm::install_unprovisioned();
+    for sender in [teevm.controller, teevm.user, Principal::anonymous()] {
+        assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
+    }
+
+    // Even after DK₀ arrives, attestation_key stays NotReady until S is provisioned.
+    let provisioning_key = teevm.wait_for_provisioning_key();
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    for sender in [teevm.controller, teevm.user, Principal::anonymous()] {
+        assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
+    }
+
+    assert_eq!(
+        teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
+        Ok(test_secret_ready())
+    );
+    teevm.wait_until_ready();
+
+    // First call lazily derives the attestation key via one vetKD call, uncharged.
+    let user_balance = teevm.credits(teevm.user);
+    let before_first = teevm.pic.cycle_balance(teevm.id);
+    let att_key = teevm.attestation_key_as(Principal::anonymous()).unwrap();
+    let first_cycles = before_first - teevm.pic.cycle_balance(teevm.id);
+    assert_eq!(att_key.len(), 1793);
+    assert_eq!(att_key[0], 0x0A);
+    assert!(
+        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_cycles),
+        "first attestation_key derives lazily via vetKD once (spent {first_cycles} cycles)"
+    );
+
+    // Subsequent calls by any caller return the stored key without vetKD and without charge.
+    let before_second = teevm.pic.cycle_balance(teevm.id);
+    assert_eq!(teevm.attestation_key_as(teevm.user), Ok(att_key.clone()));
+    assert_eq!(teevm.attestation_key_as(teevm.controller), Ok(att_key.clone()));
+    assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Ok(att_key));
+    let second_cycles = before_second - teevm.pic.cycle_balance(teevm.id);
+    assert!(
+        second_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "cached attestation_key does not call vetKD (spent {second_cycles} cycles)"
+    );
+    assert_eq!(teevm.credits(teevm.user), user_balance, "attestation_key is uncharged");
+
+    // Lazy derivation also works when `public_keys` is the first caller before `attestation_key`.
+    let fresh = TeeVm::install();
+    let vk = deployed_vk(&fresh, &wat::parse_str(CAT).unwrap());
+    let before_first_pk = fresh.pic.cycle_balance(fresh.id);
+    let resp = fresh.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let first_pk_cycles = before_first_pk - fresh.pic.cycle_balance(fresh.id);
+    assert!(
+        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_pk_cycles),
+        "first public_keys lazily derives the attestation key once (spent {first_pk_cycles} cycles)"
+    );
+
+    let before_getter = fresh.pic.cycle_balance(fresh.id);
+    let pinned = fresh.attestation_key().unwrap();
+    let getter_cycles = before_getter - fresh.pic.cycle_balance(fresh.id);
+    assert!(
+        getter_cycles < ONE_VETKD_CALL_CYCLES / 10,
+        "attestation_key reuses key derived by public_keys (spent {getter_cycles} cycles)"
+    );
+    assert!(signing::verify_public_keys_attestation(
+        &pinned,
+        &vk,
+        &SIGNING_NONCE,
+        &[SignatureScheme::Ed25519],
+        &resp.keys,
+        &resp.attestation,
+    ));
+}
+
+#[test]
+fn public_keys_attestation_verifies_and_rejects_any_tampering() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let att_key = teevm.attestation_key().unwrap();
+    let vrfy_key = VerifyingKey1024::decode(&att_key).expect("valid fn-dsa-1024 verifying key");
+    let att_domain = DomainContext(b"teevm/v0/public-keys");
+    let nonce = [0x42; 32];
+
+    let order_a = [
+        SignatureScheme::Ed25519,
+        SignatureScheme::Schnorr_Secp256k1,
+        SignatureScheme::Ecdsa_Secp256k1,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+    ];
+    let order_b = [
+        SignatureScheme::Schnorr_Secp256k1,
+        SignatureScheme::Ed25519,
+        SignatureScheme::Ecdsa_Secp256k1,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+    ];
+
+    let resp_a = teevm.public_keys_for(teevm.user, &vk, &nonce, &order_a).unwrap();
+    let resp_b = teevm.public_keys_for(teevm.user, &vk, &nonce, &order_b).unwrap();
+    assert_eq!(resp_a.attestation.len(), 1280);
+    assert_eq!(resp_a.attestation[0], 0x3A);
+    assert_ne!(resp_a.attestation, resp_b.attestation);
+
+    // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
+    let exact_msg = encode_attestation_message_offline(&vk, &nonce, &order_a, &resp_a.keys);
+    assert_eq!(
+        Some(exact_msg.clone()),
+        signing::public_keys_attestation_message(&vk, &nonce, &order_a, &resp_a.keys)
+    );
+    assert!(vrfy_key.verify(&resp_a.attestation, &att_domain, &HASH_ID_RAW, &exact_msg));
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &order_a,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &order_b,
+        &resp_b.keys,
+        &resp_b.attestation,
+    ));
+
+    // One-byte change to `vk` fails verification.
+    for pos in [0, 15, 31] {
+        let mut bad_vk = vk;
+        bad_vk[pos] ^= 0x01;
+        assert!(
+            !signing::verify_public_keys_attestation(
+                &att_key,
+                &bad_vk,
+                &nonce,
+                &order_a,
+                &resp_a.keys,
+                &resp_a.attestation,
+            ),
+            "vk flip at {pos} must fail"
+        );
+    }
+
+    // One-byte change to `signing_nonce` fails verification.
+    for pos in [0, 15, 31] {
+        let mut bad_nonce = nonce;
+        bad_nonce[pos] ^= 0x01;
+        assert!(
+            !signing::verify_public_keys_attestation(
+                &att_key,
+                &vk,
+                &bad_nonce,
+                &order_a,
+                &resp_a.keys,
+                &resp_a.attestation,
+            ),
+            "nonce flip at {pos} must fail"
+        );
+    }
+
+    // Scheme order change fails verification (both with keys reordered to match and without).
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &order_b,
+        &resp_b.keys,
+        &resp_a.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &order_b,
+        &resp_a.keys,
+        &resp_a.attestation,
+    ));
+
+    // One-byte change to any returned key fails verification.
+    for (idx, scheme) in order_a.iter().enumerate() {
+        for pos in [0, resp_a.keys[idx].len() - 1] {
+            let mut bad_keys = resp_a.keys.clone();
+            bad_keys[idx][pos] ^= 0x01;
+            assert!(
+                !signing::verify_public_keys_attestation(
+                    &att_key,
+                    &vk,
+                    &nonce,
+                    &order_a,
+                    &bad_keys,
+                    &resp_a.attestation,
+                ),
+                "{scheme:?} key flip at {pos} must fail"
+            );
+        }
+    }
+
+    // Scheme id swap on same-length (32-byte) keys fails verification.
+    let single_ed = teevm
+        .public_keys_for(teevm.user, &vk, &nonce, &[SignatureScheme::Ed25519])
+        .unwrap();
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &[SignatureScheme::Ed25519],
+        &single_ed.keys,
+        &single_ed.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &[SignatureScheme::Schnorr_Secp256k1],
+        &single_ed.keys,
+        &single_ed.attestation,
+    ));
+
+    // One-byte change to the attestation signature fails verification.
+    let mut bad_sig = resp_a.attestation.clone();
+    bad_sig[42] ^= 0x01;
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &vk,
+        &nonce,
+        &order_a,
+        &resp_a.keys,
+        &bad_sig,
+    ));
+}
+
+#[test]
+fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let att_key = teevm.attestation_key().unwrap();
+    let schemes = [SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Ed25519];
+    let signing_nonce = [0x88; 32];
+
+    let pub_resp = teevm
+        .public_keys_for(teevm.user, &vk, &signing_nonce, &schemes)
+        .unwrap();
+    let module_falcon_pk = &pub_resp.keys[0];
+    let att_msg = signing::public_keys_attestation_message(&vk, &signing_nonce, &schemes, &pub_resp.keys).unwrap();
+
+    // Have the CAT guest emit the exact attestation message bytes on stdout and sign with Falcon-1024.
+    let run_resp = teevm
+        .run(teevm.sealed_signing(
+            teevm.user,
+            &vk,
+            &[0x89; 32],
+            &att_msg,
+            &[SignatureScheme::Fn_Dsa_1024_V0_4_0],
+            &signing_nonce,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(run_resp.committed.as_slice(), att_msg.as_slice());
+    let stdout_sig = &run_resp.signatures[0];
+
+    // Each signature verifies only in its own domain and under its own key.
+    assert!(signing::verify_public_keys_attestation_message(
+        &att_key,
+        &att_msg,
+        &pub_resp.attestation,
+    ));
+    assert!(signing::verify(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        module_falcon_pk,
+        &att_msg,
+        stdout_sig,
+    ));
+
+    // A stdout signature never verifies as a public_keys attestation (under either key).
+    assert!(!signing::verify_public_keys_attestation_message(
+        &att_key, &att_msg, stdout_sig,
+    ));
+    assert!(!signing::verify_public_keys_attestation_message(
+        module_falcon_pk,
+        &att_msg,
+        stdout_sig,
+    ));
+
+    // A public_keys attestation never verifies as a stdout signature (under either key).
+    assert!(!signing::verify(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &att_key,
+        &att_msg,
+        &pub_resp.attestation,
+    ));
+    assert!(!signing::verify(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        module_falcon_pk,
+        &att_msg,
+        &pub_resp.attestation,
+    ));
+
+    // Neither verifies under DOMAIN_NONE.
+    assert!(!VerifyingKey1024::decode(&att_key).unwrap().verify(
+        &pub_resp.attestation,
+        &DOMAIN_NONE,
+        &HASH_ID_RAW,
+        &att_msg,
+    ));
+    assert!(!VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
+        stdout_sig,
+        &DOMAIN_NONE,
+        &HASH_ID_RAW,
+        &att_msg,
+    ));
+}
+
+#[test]
+fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
+    const ONE_VETKD_CALL_CYCLES: u128 = 10_000_000_000;
+
+    let teevm = TeeVm::install();
+    let guest = sha256_guest();
+    let vk = deployed_vk(&teevm, &guest);
+    let att_key_1 = teevm.attestation_key().unwrap();
+    let resp_1 = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+    assert!(signing::verify_public_keys_attestation(
+        &att_key_1,
+        &vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &resp_1.keys,
+        &resp_1.attestation,
+    ));
+
+    // Surviving canister upgrades keeps the attestation key in stable memory with no vetKD call.
+    for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
+        teevm.upgrade_to(canister_wasm(), args).unwrap();
+        teevm.wait_until_ready();
+        let before_getter = teevm.pic.cycle_balance(teevm.id);
+        assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
+        assert!(
+            before_getter - teevm.pic.cycle_balance(teevm.id) < ONE_VETKD_CALL_CYCLES / 10,
+            "upgraded canister reads attestation_key from stable memory"
+        );
+        let before_pk = teevm.pic.cycle_balance(teevm.id);
+        assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
+        assert!(
+            before_pk - teevm.pic.cycle_balance(teevm.id) < ONE_VETKD_CALL_CYCLES / 10,
+            "upgraded canister signs attestations without calling vetKD"
+        );
+    }
+
+    // Reinstall with the same S reproduces the identical attestation key and attestation.
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
+    assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
+    assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
+    assert_eq!(deployed_vk(&teevm, &guest), vk);
+    assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
+
+    // Rotating S via reinstall produces a new attestation key; old and new attestations do not cross-verify.
+    teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
+    assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
+    teevm.provision_and_wait(&OTHER_HEDGE_SECRET);
+    let att_key_2 = teevm.attestation_key().unwrap();
+    assert_ne!(att_key_2, att_key_1);
+    assert_eq!(deployed_vk(&teevm, &guest), vk);
+    let resp_2 = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+    assert_ne!(resp_2.keys, resp_1.keys);
+    assert_ne!(resp_2.attestation, resp_1.attestation);
+    assert!(signing::verify_public_keys_attestation(
+        &att_key_2,
+        &vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &resp_2.keys,
+        &resp_2.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key_1,
+        &vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &resp_2.keys,
+        &resp_2.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key_2,
+        &vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &resp_1.keys,
+        &resp_1.attestation,
+    ));
+}
+
+#[test]
+fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
+    let teevm = TeeVm::install();
+    let raw = sha256_guest();
+    let gzipped = gzip_bytes(&raw);
+    let raw_vk = module_hash(&raw);
+    let gzipped_vk = module_hash(&gzipped);
+    assert_ne!(raw_vk, gzipped_vk);
+
+    let deployed = teevm.deploy(&gzipped).unwrap();
+    assert_eq!(vk_of(&deployed), raw_vk);
+
+    let att_key = teevm.attestation_key().unwrap();
+    let from_gzip = teevm.public_keys(&raw_vk, &SignatureScheme::ALL).unwrap();
+    assert!(signing::verify_public_keys_attestation(
+        &att_key,
+        &raw_vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &from_gzip.keys,
+        &from_gzip.attestation,
+    ));
+    assert!(!signing::verify_public_keys_attestation(
+        &att_key,
+        &gzipped_vk,
+        &SIGNING_NONCE,
+        &SignatureScheme::ALL,
+        &from_gzip.keys,
+        &from_gzip.attestation,
+    ));
+    assert_eq!(
+        teevm.public_keys(&gzipped_vk, &[SignatureScheme::Ed25519]),
+        Err(Error::ModuleNotFound)
+    );
+
+    // Deploying the raw Wasm produces the exact same VK, keys, and attestation.
+    assert_eq!(teevm.deploy(&raw).unwrap(), deployed);
+    assert_eq!(teevm.public_keys(&raw_vk, &SignatureScheme::ALL), Ok(from_gzip));
 }

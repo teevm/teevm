@@ -50,15 +50,15 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
-        MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResult, RunRequest, RunResponse, RunResult,
-        SignatureScheme,
+        AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState, HedgeStatus,
+        HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest, PrepareResponse,
+        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
+        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, Vk},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, Vk},
 };
 
 /// The module VK: BLAKE3 of the raw Wasm bytes.
@@ -117,6 +117,7 @@ thread_local! {
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Heap only: the key pair is never written to stable memory.
     static PROVISIONING_KEY: RefCell<ProvisioningKeyState> = const { RefCell::new(ProvisioningKeyState::Missing) };
+    static ATTESTATION_KEY_DERIVING: Cell<bool> = const { Cell::new(false) };
     /// Counts signing-seed unseals so a test can see that a failed guest never unseals it.
     #[cfg(test)]
     static UNSEAL_COUNT: Cell<u32> = const { Cell::new(0) };
@@ -153,6 +154,26 @@ impl Drop for GenerateGuard {
     }
 }
 
+/// Resets an interrupted attestation-key derivation so a later call can retry.
+struct AttestationDeriveGuard;
+
+impl Drop for AttestationDeriveGuard {
+    fn drop(&mut self) {
+        ATTESTATION_KEY_DERIVING.with(|deriving| deriving.set(false));
+    }
+}
+
+fn claim_attestation_key_derivation() -> bool {
+    ATTESTATION_KEY_DERIVING.with(|deriving| {
+        if deriving.get() {
+            false
+        } else {
+            deriving.set(true);
+            true
+        }
+    })
+}
+
 fn hedge_already_set_error() -> Error {
     Error::InvalidArgument("hedge secret already set".to_string())
 }
@@ -174,8 +195,8 @@ fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
 }
 
 /// `DK'`. Returns `NotReady` before any charge until both `DK₀` and S are held.
-/// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead so
-/// they never call vetKD.
+/// Used by `deploy`, `prepare`, and `attestation_key`; `public_keys` and `run` use
+/// [`held_decryption_key`] instead.
 async fn ready_keys() -> Result<ReadyKeys, Error> {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
         return Err(Error::NotReady);
@@ -400,6 +421,58 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     Ok(decryption_key.seal(&path, &*seed))
 }
 
+/// Returns the canister-wide Falcon-1024 attestation key, deriving, sealing, and storing it lazily
+/// on first use. Returns `NotReady` while S is unset or while another derivation is in flight.
+async fn ensure_attestation_key(decryption_key: &DecryptionKey) -> Result<SealedAttestationKey, Error> {
+    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+        return Err(Error::NotReady);
+    }
+    if let Some(stored) = store::attestation_key() {
+        return Ok(stored);
+    }
+    if !claim_attestation_key_derivation() {
+        return Err(Error::NotReady);
+    }
+    let _guard = AttestationDeriveGuard;
+    if let Some(stored) = store::attestation_key() {
+        return Ok(stored);
+    }
+    let key_name = store::config().vetkd_key_name;
+    let vetkey = vetkd::derive_vetkey(&key_name, vetkd::ATTESTATION_KEY_CONTEXT, vetkd::ATTESTATION_KEY_INPUT)
+        .await
+        .map_err(Error::KeyDerivationFailed)?;
+    // Read S only after vetKD returns, so it is not live across that await.
+    let record = store::hedge_record();
+    let hedge = match &record {
+        HedgeRecord::Provisioned(secret) => secret,
+        HedgeRecord::Unset => return Err(Error::NotReady),
+    };
+    let seed = signing::seed_from_vetkey(&vetkey, hedge);
+    let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &seed);
+    let sealed_secret_key = decryption_key.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
+    Ok(store::set_attestation_key_if_absent(SealedAttestationKey {
+        public_key: pair.public_key,
+        sealed_secret_key,
+    }))
+}
+
+/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0.4.0`) attestation verifying key.
+///
+/// Uncharged and callable by anyone so integrators can pin the key from a certified update reply.
+/// Returns `NotReady` until S is provisioned (and while initial key derivation is in flight).
+#[update]
+async fn attestation_key() -> AttestationKeyResult {
+    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+        return Err(Error::NotReady);
+    }
+    if let Some(stored) = store::attestation_key() {
+        return Ok(ByteBuf::from(stored.public_key));
+    }
+    let keys = ready_keys().await?;
+    let stored = ensure_attestation_key(&keys.decryption_key).await?;
+    Ok(ByteBuf::from(stored.public_key))
+}
+
 /// The hedge methods are the operator's: controllers only, never the anonymous principal.
 fn require_controller(action: &str) -> Result<(), Error> {
     let caller = ic_cdk::api::msg_caller();
@@ -597,10 +670,18 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
             "the public_keys price does not fit in a 64-bit balance".to_string(),
         ));
     };
+    let attestation_key = ensure_attestation_key(&key).await?;
     billing::charge(caller, cap).await?;
-    let keys = sealed_sign::public_keys(&key, &vk, &sealed_signing_seed, &signing_nonce, &request.schemes)?;
+    let response = sealed_sign::public_keys(
+        &key,
+        &vk,
+        &sealed_signing_seed,
+        &attestation_key.sealed_secret_key,
+        &signing_nonce,
+        &request.schemes,
+    )?;
     refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
-    Ok(keys)
+    Ok(response)
 }
 
 #[update]
@@ -719,8 +800,8 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
     // Counter 0: instructions since this message execution started, which is the charge reply. It
     // resets at that await, so this covers every step between `charge` and here in one execution
     // (for `run`, decrypt, module load, guest execution, key derivation, and signing; for
-    // `public_keys`, key derivation). A failure before this point never gets here, so there is no
-    // credit and the reservation stands.
+    // `public_keys`, key derivation and attestation signing). A failure before this point never
+    // gets here, so there is no credit and the reservation stands.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
     ic_cdk::println!("{label} instructions {instructions}");
     let refund = cap.saturating_sub(price(instructions));
@@ -735,10 +816,13 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
 ///
 /// [`Committed`] is private. Nothing outside this module can construct it, and
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
-/// not compile. [`public_keys`] returns only public halves. Neither path calls vetKD, `raw_rand`,
-/// or `vetkd_public_key`.
+/// not compile. [`public_keys`] returns only public halves and the canister attestation. Neither
+/// path calls vetKD, `raw_rand`, or `vetkd_public_key`.
 mod sealed_sign {
-    use super::{ByteBuf, DecryptionKey, Error, Future, GuestInput, RunResponse, SignatureScheme, Vk, guest, signing};
+    use super::{
+        ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme, Vk, guest,
+        signing,
+    };
     use zeroize::Zeroizing;
 
     /// Stdout the guest committed, after it passes the output checks for the requested schemes.
@@ -802,23 +886,47 @@ mod sealed_sign {
         Ok(seed)
     }
 
-    /// Public halves for `(vk, schemes, signing_nonce)` in request order. Derived locally from the
-    /// stored sealed signing seed; secrets are dropped before returning.
+    fn unseal_attestation_secret_key(
+        key: &DecryptionKey,
+        sealed_secret_key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        key.unseal(signing::ATTESTATION_KEY_PATH, sealed_secret_key)
+            .ok_or_else(|| Error::KeyDerivationFailed("failed to unseal attestation secret key".to_string()))
+    }
+
+    /// Public halves for `(vk, schemes, signing_nonce)` in request order, plus a Falcon-1024
+    /// attestation from the canister's attestation key. Derived and signed locally from the stored
+    /// sealed secrets; secrets are dropped before returning.
     pub(super) fn public_keys(
         key: &DecryptionKey,
         vk: &Vk,
         sealed_seed: &[u8],
+        sealed_attestation_secret_key: &[u8],
         signing_nonce: &[u8; 32],
         schemes: &[SignatureScheme],
-    ) -> Result<Vec<ByteBuf>, Error> {
-        let seed = unseal_signing_seed(key, vk, sealed_seed)?;
-        let mut out = Vec::with_capacity(schemes.len());
-        for scheme in schemes.iter().copied() {
-            let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
-            let pair = signing::derive(scheme, &mixed);
-            out.push(ByteBuf::from(pair.public_key));
-        }
-        Ok(out)
+    ) -> Result<PublicKeyResponse, Error> {
+        let keys = {
+            let seed = unseal_signing_seed(key, vk, sealed_seed)?;
+            let mut out = Vec::with_capacity(schemes.len());
+            for scheme in schemes.iter().copied() {
+                let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
+                let pair = signing::derive(scheme, &mixed);
+                out.push(ByteBuf::from(pair.public_key));
+            }
+            out
+        };
+        let message = signing::public_keys_attestation_message(vk, signing_nonce, schemes, &keys).ok_or_else(|| {
+            Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
+        })?;
+        let attestation = {
+            let secret = unseal_attestation_secret_key(key, sealed_attestation_secret_key)?;
+            signing::sign_public_keys_attestation(&secret, &message)
+                .map_err(|error| Error::KeyDerivationFailed(error.to_string()))?
+        };
+        Ok(PublicKeyResponse {
+            keys,
+            attestation: ByteBuf::from(attestation),
+        })
     }
 
     /// Runs the guest, checks the committed output, unseals the module's signing seed to derive
@@ -943,12 +1051,7 @@ fn signatures_fit(schemes: &[SignatureScheme]) -> bool {
 }
 
 fn scheme_slot(scheme: SignatureScheme) -> usize {
-    match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => 0,
-        SignatureScheme::Schnorr_Secp256k1 => 1,
-        SignatureScheme::Ed25519 => 2,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 3,
-    }
+    usize::from(scheme.wire_id())
 }
 
 ic_cdk::export_candid!();
@@ -976,19 +1079,43 @@ mod tests {
         }
     }
 
+    fn sample_sealed_attestation_key(dk: &DecryptionKey) -> SealedAttestationKey {
+        let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[0x77; 32]);
+        let sealed_secret_key = dk.seal(signing::ATTESTATION_KEY_PATH, &pair.secret_key);
+        SealedAttestationKey {
+            public_key: pair.public_key,
+            sealed_secret_key,
+        }
+    }
+
     #[test]
     fn a_failed_guest_does_not_unseal_signing_seed() {
         let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
         let vk = [0xaa; 32];
         let seed = [5; 32];
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
         let scheme = SignatureScheme::Ed25519;
         let schemes = [scheme];
-        let public_key = sealed_sign::public_keys(&dk, &vk, &sealed_seed, &signing_nonce, &schemes)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let response = sealed_sign::public_keys(
+            &dk,
+            &vk,
+            &sealed_seed,
+            &att_key.sealed_secret_key,
+            &signing_nonce,
+            &schemes,
+        )
+        .unwrap();
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &signing_nonce,
+            &schemes,
+            &response.keys,
+            &response.attestation,
+        ));
+        let public_key = response.keys.into_iter().next().unwrap();
         let trap =
             wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
         let exit = wat::parse_str(
@@ -1081,12 +1208,29 @@ mod tests {
     #[test]
     fn ecdsa_precommit_rejects_before_unseal_and_allows_other_schemes() {
         let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
         let vk = [0xbb; 32];
         let seed = [5; 32];
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
-        let public_keys =
-            sealed_sign::public_keys(&dk, &vk, &sealed_seed, &signing_nonce, &SignatureScheme::ALL).unwrap();
+        let public_keys_response = sealed_sign::public_keys(
+            &dk,
+            &vk,
+            &sealed_seed,
+            &att_key.sealed_secret_key,
+            &signing_nonce,
+            &SignatureScheme::ALL,
+        )
+        .unwrap();
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &signing_nonce,
+            &SignatureScheme::ALL,
+            &public_keys_response.keys,
+            &public_keys_response.attestation,
+        ));
+        let public_keys = public_keys_response.keys;
 
         let cat = wat::parse_str(
             r#"(module
@@ -1363,12 +1507,15 @@ mod tests {
     }
 
     #[test]
-    fn public_keys_takes_schemes_and_returns_keys() {
+    fn public_keys_takes_schemes_and_returns_keys_and_attestation() {
         let service = __export_service();
         let request = candid_type_body(&service, "PublicKeyRequest");
         assert!(request.contains("schemes : vec SignatureScheme"), "{request}");
         assert!(request.contains("signing_nonce : blob"), "{request}");
         assert!(!request.contains("scheme :"), "{request}");
+        let response = candid_type_body(&service, "PublicKeyResponse");
+        assert!(response.contains("keys : vec blob"), "{response}");
+        assert!(response.contains("attestation : blob"), "{response}");
         let method = service
             .lines()
             .find(|line| line.contains("public_keys : (PublicKeyRequest) ->"))
@@ -1379,11 +1526,66 @@ mod tests {
             .and_then(|rest| rest.split(')').next())
             .unwrap_or_else(|| panic!("{method}"));
         let result = candid_type_body(&service, result_name);
-        assert!(result.contains("Ok : vec blob"), "{result}");
+        assert!(result.contains("Ok : PublicKeyResponse"), "{result}");
         assert!(
             service.lines().all(|line| !line.contains("public_key : (")),
             "{service}"
         );
+
+        let att_method = service
+            .lines()
+            .find(|line| line.trim_start().starts_with("attestation_key : () ->"))
+            .unwrap_or_else(|| panic!("{service}"));
+        assert!(!att_method.contains("query"), "{att_method}");
+        let att_result_name = att_method
+            .rsplit("-> (")
+            .next()
+            .and_then(|rest| rest.split(')').next())
+            .unwrap_or_else(|| panic!("{att_method}"));
+        let att_result = candid_type_body(&service, att_result_name);
+        assert!(
+            att_result.contains("Ok : blob") && att_result.contains("Err : Error"),
+            "{att_result}"
+        );
+    }
+
+    #[test]
+    fn attestation_key_waits_for_s_and_rejects_concurrent_derivation() {
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        assert_eq!(ready(attestation_key()), Err(Error::NotReady), "neither DK0 nor S");
+        assert_eq!(ready(ensure_attestation_key(&dk)), Err(Error::NotReady), "no S");
+
+        DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Raw(raw_key()));
+        assert_eq!(ready(attestation_key()), Err(Error::NotReady), "DK0 without S");
+
+        store::set_hedge_secret(S);
+        assert!(claim_attestation_key_derivation());
+        let guard = AttestationDeriveGuard;
+        assert_eq!(
+            ready(ensure_attestation_key(&dk)),
+            Err(Error::NotReady),
+            "concurrent derivation returns NotReady"
+        );
+        drop(guard);
+
+        let stored = sample_sealed_attestation_key(&dk);
+        store::set_attestation_key_if_absent(stored.clone());
+        assert_eq!(ready(ensure_attestation_key(&dk)), Ok(stored.clone()));
+        assert_eq!(ready(attestation_key()), Ok(ByteBuf::from(stored.public_key.clone())));
+
+        let vk = [0xaa; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &[5; 32]);
+        assert!(matches!(
+            sealed_sign::public_keys(
+                &dk,
+                &vk,
+                &sealed_seed,
+                b"corrupt",
+                &[0x24; 32],
+                &[SignatureScheme::Ed25519]
+            ),
+            Err(Error::KeyDerivationFailed(_))
+        ));
     }
 
     #[test]

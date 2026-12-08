@@ -17,13 +17,15 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
    seed `SS'`, and stores both raw. Deploy returns only the raw module's BLAKE3 hash (its **VK**)
    and no public keys.
    `public_keys` takes that VK, a 32-byte `signing_nonce`, and the schemes you name, mixes
-   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD), and
-   returns the public keys for that nonce only, in the order you name. The same module, scheme, and
-   nonce always yield the same key. A different nonce yields a different key. Any other nonce length
-   is rejected before a key is derived, and that call is not charged. Name at least one scheme. You
-   can name several. An empty list is rejected before any key is derived, and that call is not
-   charged. Each scheme may appear only once. A repeat, or a scheme teeVM does not define, is
-   rejected the same way. The call fails if that module is not deployed.
+   `signing_nonce` and each scheme into the stored seed locally via BLAKE3-KDF (no vetKD once the
+   canister attestation key is stored), and returns `{ keys, attestation }`: the public keys for
+   that nonce in the order you name, together with a 1280-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`)
+   attestation signature from the canister's pinned attestation key (`attestation_key()`). The same
+   module, scheme, and nonce always yield the same key. A different nonce yields a different key.
+   Any other nonce length is rejected before a key is derived, and that call is not charged. Name
+   at least one scheme. You can name several. An empty list is rejected before any key is derived,
+   and that call is not charged. Each scheme may appear only once. A repeat, or a scheme teeVM does
+   not define, is rejected the same way. The call fails if that module is not deployed.
 2. **Prepare** a run: send the VK and a fresh 256-bit nonce, and get back an encryption key for
    the private input. This works before the module is deployed. You get a "not deployed" error
    together with the key, so you can encrypt early. The key does not depend on who called
@@ -114,6 +116,24 @@ signature, such as the sighash from the transaction or a Keccak-256 / EIP-712 di
 `verify` checks the signature against raw `committed`. For `fn-dsa-1024-v0.4.0`, `verify`
 uses the context `teevm/v0/stdout`.
 
+### Verifying a `public_keys` attestation offline
+
+An offline verifier pins the canister's 1793-byte Falcon-1024 (`fn-dsa-1024-v0.4.0`) verifying key
+from a subnet-certified `attestation_key()` update call (uncharged, returns `NotReady` until S is
+provisioned). Each `public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte
+`attestation` signed by that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`,
+distinct from `teevm/v0/stdout`) over:
+
+```text
+vk (32) || signing_nonce (32) || u8(key_count)
+  || for each returned key in request order: u8(scheme_id) || u16be(key_len) || key_bytes
+```
+
+where `vk` is `BLAKE3(decompressed wasm)` and `scheme_id` is `0` (`Ecdsa_Secp256k1`), `1`
+(`Schnorr_Secp256k1`), `2` (`Ed25519`), or `3` (`Fn_Dsa_1024_V0_4_0`). Rust clients call
+`teevm::signing::verify_public_keys_attestation`. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for the
+full encoding and verification steps.
+
 ## Writing a guest
 
 - **The program is the policy.** A guest signs whatever it prints, under the key for its VK, the
@@ -186,7 +206,7 @@ did not use:
 | --- | --- |
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
-| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation ($10.00 reservation, unused part credited back; fast schemes stay at the $0.01 floor while Falcon-1024 pays for its derivation instructions) |
+| `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents from `performance_counter(0)` after key derivation and Falcon-1024 attestation signing ($10.00 reservation, unused part credited back; attestation signing uses ~128M instructions on wasm32, so calls bill ~$0.033 for EC/Ed25519 schemes and ~$0.14 when Falcon-1024 key derivation is included) |
 | `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents ($0.000250 per million instructions). The count is `performance_counter(0)` after key derivation and signing (or on decryption / guest output failure). The charge taken first is both terms at 40 billion instructions, $10.10, and the rest is credited back |
 
 The `prices` query returns these prices. They are constants in the build: no call changes them, and
@@ -231,10 +251,13 @@ None of these is a mathematical proof of execution.
 
 Every key also depends on S, a 32-byte hedge secret that the operator generates offline and
 provisions once after install. A discrete-log break on BLS12-381, the curve behind vetKeys, does
-not reveal the keys without S. Until S is provisioned, `deploy`, `prepare`, `public_keys`, and
-`run` return `NotReady` and charge nothing. You still trust the controllers and the TEEs. ECDSA,
-BIP-340, and Ed25519 signatures stay elliptic-curve. `fn-dsa-1024-v0.4.0` is post-quantum.
-[DESIGN.md](DESIGN.md) lists what the hedge covers and the residual risk it accepts.
+not reveal the keys without S. Until S is provisioned, `attestation_key`, `deploy`, `prepare`,
+`public_keys`, and `run` return `NotReady` and charge nothing. The `public_keys` attestation is
+only as good as the canister code, the SEV-SNP subnet, the vetKD threshold key, S, and the
+canister controller, which can upgrade the code. Rotating S requires a reinstall and changes the
+pinned attestation key (along with all module keys). ECDSA, BIP-340, and Ed25519 signatures stay
+elliptic-curve. `fn-dsa-1024-v0.4.0` is post-quantum. [DESIGN.md](DESIGN.md) lists what the hedge
+covers and the residual risk it accepts.
 
 ## Quick start
 
