@@ -909,6 +909,15 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &nonce_a,
         Some(&[0x11; 31]),
     );
+    let zero_commit = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x30; 32],
+        SECRET,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &nonce_a,
+        Some(&[0; 32]),
+    );
     // `prepare` inside the builders is charged. The rejected calls themselves are not.
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
@@ -933,6 +942,12 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         teevm.run(bad_commit),
         Err(Error::InvalidArgument(
             "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.run(zero_commit),
+        Err(Error::InvalidArgument(
+            "committed must not be 32 zero bytes for ecdsa-secp256k1".to_string()
         ))
     );
     assert_eq!(teevm.credits(teevm.user), Some(balance), "bad requests are not charged");

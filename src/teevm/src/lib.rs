@@ -1539,6 +1539,48 @@ mod tests {
     }
 
     #[test]
+    fn ecdsa_rejects_an_all_zero_committed() {
+        let ecdsa = [SignatureScheme::Ecdsa_Secp256k1];
+        let zeros = ByteBuf::from(vec![0; signing::ECDSA_MESSAGE_LEN]);
+        let rejected = || {
+            Err(Error::InvalidArgument(
+                "committed must not be 32 zero bytes for ecdsa-secp256k1".to_string(),
+            ))
+        };
+        assert_eq!(super::parse_committed(Some(&zeros), &ecdsa), rejected());
+        // A mixed list signs those bytes with ECDSA, so it is the same rejection.
+        assert_eq!(super::parse_committed(Some(&zeros), &SignatureScheme::ALL), rejected());
+        // Other schemes still accept 32 zero bytes.
+        for scheme in [
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        ] {
+            assert_eq!(
+                super::parse_committed(Some(&zeros), &[scheme]).unwrap(),
+                Some(zeros.as_slice()),
+                "{scheme:?}"
+            );
+        }
+        // Length is checked first: a short all-zero blob is the length error.
+        let short_zeros = ByteBuf::from(vec![0; 31]);
+        assert_eq!(
+            super::parse_committed(Some(&short_zeros), &ecdsa),
+            Err(Error::InvalidArgument(
+                "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
+            ))
+        );
+        // Any non-zero byte is a normal ECDSA precommit.
+        let mut almost = vec![0u8; signing::ECDSA_MESSAGE_LEN];
+        almost[31] = 1;
+        let almost = ByteBuf::from(almost);
+        assert_eq!(
+            super::parse_committed(Some(&almost), &ecdsa).unwrap(),
+            Some(almost.as_slice())
+        );
+    }
+
+    #[test]
     fn public_keys_takes_schemes_and_returns_keys_and_attestation() {
         let service = __export_service();
         let request = candid_type_body(&service, "PublicKeyRequest");
