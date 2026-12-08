@@ -436,7 +436,8 @@ vk (32 bytes)
   `ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`), prefixed by its
   1-byte length `u8(len(scheme_id))`.
 - `key_len` is `key_bytes.len()` as a 2-byte big-endian unsigned integer, matching
-  `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`).
+  `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`, `ed25519`: `32`,
+  `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`).
 - `key_bytes` are the exact bytes of each public key.
 - **Canonical map ordering:** map entries are encoded in ascending UTF-8 (ASCII) lexicographic byte
   order of `scheme_id`: `ecdsa-secp256k1` < `ed25519` < `fn-dsa-1024-v0-4-0` < `schnorr-secp256k1`.
@@ -472,7 +473,8 @@ or repeated wire entries.
 2. Supply your own expected `(vk, signing_nonce, canister_id)` (never accept `vk` solely from an
    untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
    - check `!keys.is_empty()` and verify `keys` contains every scheme you expect,
-   - check each key's length against `signing::public_key_len(scheme)` (`33`, `32`, `32`, or `1793`),
+   - check each key's length against `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`,
+     `ed25519`: `32`, `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`),
    - sort entries by ascending UTF-8 byte order of `scheme_id` and build `message` using the exact
      byte layout above, and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
