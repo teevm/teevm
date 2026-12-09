@@ -24,21 +24,47 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          diff_out=$(git diff -M "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt')
-          if printf '%s\n' "$diff_out" | grep -q '^-sig='; then
-            salt_bumped=0
-            aux_recorded=0
-            if printf '%s\n' "$diff_out" | grep -q '^-salt-context=' && printf '%s\n' "$diff_out" | grep -q '^+salt-context='; then
-              salt_bumped=1
-            fi
-            if printf '%s\n' "$diff_out" | grep -q '^[+-]aux-rand='; then
-              aux_recorded=1
-            fi
-            if [ "$salt_bumped" -eq 0 ] && [ "$aux_recorded" -eq 0 ]; then
-              echo "error: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG, or recording aux-rand" >&2
-              exit 1
-            fi
-          fi
+          git diff -M "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt' | python3 -c '
+          import sys
+          files = {}
+          current = None
+          for line in sys.stdin:
+              if line.startswith("diff --git "):
+                  current = line.strip().split(" b/")[-1]
+                  files[current] = {"sig": False, "old_salt": False, "new_salt": False, "old_aux": set(), "new_aux": set()}
+                  continue
+              if current is None or line.startswith(("---", "+++", "@@", "index ", "new file", "deleted file", "similarity", "rename")):
+                  continue
+              if line.startswith("-"):
+                  body = line[1:].strip()
+                  slot = files[current]
+                  if body.startswith("sig="):
+                      slot["sig"] = True
+                  elif body.startswith("salt-context="):
+                      slot["old_salt"] = True
+                  elif body.startswith("aux-rand="):
+                      slot["old_aux"].add(body.split("=", 1)[1])
+              elif line.startswith("+"):
+                  body = line[1:].strip()
+                  slot = files[current]
+                  if body.startswith("salt-context="):
+                      slot["new_salt"] = True
+                  elif body.startswith("aux-rand="):
+                      slot["new_aux"].add(body.split("=", 1)[1])
+          failed = False
+          for path, slot in files.items():
+              if not slot["sig"]:
+                  continue
+              salt_bumped = slot["old_salt"] and slot["new_salt"]
+              aux_changed = bool(slot["new_aux"] - slot["old_aux"])
+              if not salt_bumped and not aux_changed:
+                  print(
+                      f"error: {path}: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG, or recording a new aux-rand value",
+                      file=sys.stderr,
+                  )
+                  failed = True
+          sys.exit(1 if failed else 0)
+          '
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
