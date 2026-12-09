@@ -96,7 +96,7 @@ that draws the provisioning key (see [Provisioning S](#provisioning-s)). Once S 
 never draw a provisioning key. `attestation_key`, `deploy`, `prepare`, `public_keys`, and `run` read
 the hedge record first. With S unset, they return `NotReady` before any charge and start no fetch.
 With S set, `deploy` and `prepare` start the `DK₀` fetch if it is missing and no failure backoff
-cooldown is active; `public_keys` and `run` never call vetKD, `raw_rand`, or `vetkd_public_key`
+cooldown is active; `public_keys` and `run` never call vetKD or `vetkd_public_key`
 and return `NotReady` until `DK'` is held, and `attestation_key` is an uncharged query over
 certified data that returns `NotReady` until the key is stored and never starts vetKD. A call that
 arrives while a fetch is in flight or during a post-failure backoff window (1s, 2s, 4s, …, capped
@@ -145,9 +145,10 @@ burn canister cycles on repeated update reads while still letting verifiers cryp
 authenticate `public_key` against the IC root public key. While `S` is unset or `ATTESTATION_KEY`
 is not yet stored, `attestation_key` returns `NotReady` without starting vetKD; calling it as a
 replicated update (where no data certificate is supplied) returns `InvalidArgument`. Neither
-`public_keys` nor `run` ever calls vetKD, `raw_rand`, or `vetkd_public_key`: they unseal `SS'`
-(and, in `public_keys`, the attestation secret key) locally, derive each requested scheme key pair
-locally, sign, and drop the secrets immediately.
+`public_keys` nor `run` ever calls vetKD or `vetkd_public_key`. Each draws one consensus
+`raw_rand` after its charge returns, before any signing secret is unsealed, and drops that tape
+before the refund await. They unseal `SS'` (and, in `public_keys`, the attestation secret key)
+locally, derive each requested scheme key pair locally, sign, and drop the secrets immediately.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) and stable-memory
 format version (`store::STABLE_FORMAT_VERSION`) are fixed at install. `post_upgrade` accepts no
@@ -306,16 +307,22 @@ attestation secret key, signs the attestation, and drops that secret before retu
 while secrets are live). `run` unseals `SS'` only after the guest has committed stdout and the
 output / `committed` check has passed.
 
-## Deterministic signing
+## Hedged signing
 
-Every replica must return identical bytes. Signing therefore never draws fresh randomness, and the
-`getrandom` backend is wired to always fail, so accidental use of OS randomness is an error and
-cannot silently diverge.
+Every replica of one update must return identical bytes. `public_keys` and `run` each draw one
+32-byte ICP consensus `raw_rand` after `charge` returns and before any signing secret is unsealed,
+then drop that tape before the refund await. An await checkpoints the Wasm heap, so the tape and
+the unsealed secrets do not live across one. The tape is the same on every replica and fresh on
+every call. teeVM expands it with
+BLAKE3-KDF(`"teevm/v0/signing-aux"`, raw_rand ‖ scheme id) into an independent 32-byte `aux_rand`
+per scheme. Falcon and BIP-340 mix that `aux_rand` in and keep the key and the message. ECDSA and
+Ed25519 ignore it. The `getrandom` backend is wired to always fail, so accidental use of OS
+randomness is an error and cannot silently diverge.
 
 | Scheme | What is signed | Encoding |
 | --- | --- | --- |
 | `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and the same stdout is `InvalidOutput` before signing | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
-| `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = 32 zero bytes | 32-byte x-only public key; 64-byte signature |
+| `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = that scheme's `aux_rand` | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
 | `Fn_Dsa_1024_V0_4_0` | raw `stdout` of any length, context `teevm/v0/stdout`, `HASH_ID_RAW` | 1793-byte public key, header `0x0A`; 1280-byte signature, header `0x3A` |
 
@@ -347,15 +354,22 @@ A mixed scheme set containing ECDSA fails as a whole with `InvalidOutput` and de
 Non-ECDSA schemes may omit `committed` and then sign raw stdout; whenever `committed` is provided
 for any scheme, `Committed::from_ran` rejects a stdout that does not equal `committed` with
 `InvalidOutput` before unsealing `SS'`. BIP-340
-permits fixed zero auxiliary randomness, and its nonce still depends on the key and the message;
-for Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
+passes that scheme's `aux_rand` to `sign_raw`. The nonce still depends on the key and the message.
+A repeated call draws a new tape, so the signature changes; replicas of one call match. For
+Bitcoin Taproot script-path spends, Bitcoin verifies only when stdout is the exact 32-byte
 BIP-341/342 sighash.
+ECDSA does not mix `aux_rand`. `k256` 0.14 `SigningKey::sign_prehash` calls RFC 6979 with empty
+additional data. `sign_prehash_with_rng` fills that field from an RNG rather than taking a byte
+string, and `ecdsa::hazmat::sign_prehashed_rfc6979` is the hazardous interface. teeVM does not
+hand-roll the nonce. Ed25519 stays RFC 8032 and ignores `aux_rand`.
 `fn-dsa-1024-v0-4-0` signing consumes randomness. teeVM seeds it with
-BLAKE3-KDF(`"teevm/v0/fn-dsa-0.4.0/signing-seed"`, secret key ‖ message). The context contains
+BLAKE3-KDF(`"teevm/v0/fn-dsa-0.4.0/signing-seed"`, secret key ‖ message ‖ aux_rand ‖ domain). The
+domain is `teevm/v0/stdout` for a run and `teevm/v0/public-keys` for an attestation. `aux_rand`
+is the `fn-dsa-1024-v0-4-0` hedge from that call's tape. The context contains
 `FN_DSA_IMPL_TAG` (`fn-dsa-0.4.0`). Bumping the `fn-dsa` crate requires bumping that tag, so a
-new implementation does not reuse a salt for the same key and message. Two signatures of one
-GPV hash point leak the secret (ePrint 2007/432). The salt differs per message and matches on
-every replica. fn-dsa reads a 40-byte seed from the ChaCha20 stream seeded by that 32-byte KDF
+new implementation does not reuse a salt for the same key, message, hedge, and domain. Two
+signatures of one GPV hash point leak the secret (ePrint 2007/432). The salt differs per message
+and per `aux_rand`, and matches on every replica of the call. fn-dsa reads a 40-byte seed from the ChaCha20 stream seeded by that 32-byte KDF
 output, then hedges it into a 40-byte derived seed via SHAKE256(hashed signing key ‖ `mu` ‖
 seed40). On each signing attempt (`counter` in `0..27`), fn-dsa seeds a SHAKE256 PRNG with
 `derived_seed ‖ counter`, takes the first 40 bytes as the nonce stored in the signature, and draws
@@ -419,8 +433,8 @@ mu = SHAKE256(SHAKE256(attestation_pk) || 0x00 || 0x14 || "teevm/v0/public-keys"
 where `0x00` selects raw-message mode and `0x14` (20) is the context length. Because both the
 domain context and the key are separate, a stdout signature never verifies as a `public_keys`
 attestation, and a `public_keys` attestation never verifies as a stdout signature. Signing uses the
-same deterministic RNG derivation (`FALCON_SIGNING_SEED_CONTEXT`) and verify-after-sign check under
-`teevm/v0/public-keys`.
+same seed derivation (`FALCON_SIGNING_SEED_CONTEXT`, including `aux_rand` and the domain) and the
+verify-after-sign check under `teevm/v0/public-keys`.
 
 **Exact message encoding.** The signed `message` is:
 
@@ -456,10 +470,11 @@ vk (32 bytes)
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
 single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, `key_len`, or
 any `key_bytes` (including swapping keys between two schemes or dropping a scheme) changes
-`message` and invalidates the signature. The attested statement is deterministic (it carries no
-timestamp, key id, or epoch): identical `(vk, signing_nonce, canister_id, schemes)` under the same
-`S` always yield the same keys map and the same attestation regardless of Candid request wire order
-or repeated wire entries.
+`message` and invalidates the signature. The attested statement carries no timestamp, key id, or
+epoch: identical `(vk, signing_nonce, canister_id, schemes)` under the same `S` always yield the
+same keys map regardless of Candid request wire order or repeated wire entries. The attestation
+signature is hedged with that call's `aux_rand`, so a repeated call signs the same message with a
+fresh signature.
 
 **How to verify offline.**
 
@@ -633,7 +648,8 @@ price as a `u64`. The ledger still refuses the amount, where it converts `Nat` t
 amount does not fit in a 64-bit balance.
 
 The instructions are `performance_counter(0)` at the moment above. A new message execution starts
-after the charge await, and the counter counts only that execution. The subnet stops an execution
+after an await, and the counter counts only that execution. For `public_keys` and `run` the priced
+execution is the one after `raw_rand`, which follows `charge`. The subnet stops an execution
 at 40 billion instructions, so the read cannot be higher than that: exceeding the limit rejects
 the message before the read. `MAX_RUN_INSTRUCTIONS` is 40 billion, not the sum of the earlier
 awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $10.00, 1,010,000,000

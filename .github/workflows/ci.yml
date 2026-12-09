@@ -26,8 +26,16 @@ jobs:
         run: |
           diff_out=$(git diff -M "origin/$BASE_REF...HEAD" -- 'src/teevm/testdata/fn-dsa-*.txt')
           if printf '%s\n' "$diff_out" | grep -q '^-sig='; then
-            if ! printf '%s\n' "$diff_out" | grep -q '^-salt-context=' || ! printf '%s\n' "$diff_out" | grep -q '^+salt-context='; then
-              echo "error: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG" >&2
+            salt_bumped=0
+            aux_recorded=0
+            if printf '%s\n' "$diff_out" | grep -q '^-salt-context=' && printf '%s\n' "$diff_out" | grep -q '^+salt-context='; then
+              salt_bumped=1
+            fi
+            if printf '%s\n' "$diff_out" | grep -q '^[+-]aux-rand='; then
+              aux_recorded=1
+            fi
+            if [ "$salt_bumped" -eq 0 ] && [ "$aux_recorded" -eq 0 ]; then
+              echo "error: modifying existing sig= golden vectors requires bumping salt-context / FN_DSA_IMPL_TAG, or recording aux-rand" >&2
               exit 1
             fi
           fi

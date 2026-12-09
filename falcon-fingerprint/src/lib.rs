@@ -31,6 +31,7 @@ fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
     );
     assert_eq!(header["salt-context"], teevm::signing::FALCON_SIGNING_SEED_CONTEXT);
     assert!(teevm::signing::FALCON_SIGNING_SEED_CONTEXT.contains(teevm::signing::FN_DSA_IMPL_TAG));
+    let aux: [u8; 32] = decode_hex(header["aux-rand"]).try_into().unwrap();
 
     let scheme = teevm::api::SignatureScheme::Fn_Dsa_1024_V0_4_0;
     let vectors: Vec<_> = blocks.map(parse_fields).collect();
@@ -41,7 +42,7 @@ fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
         let seed: [u8; 32] = decode_hex(fields["seed"]).try_into().unwrap();
         let message = decode_hex(fields["message"]);
         let pair = teevm::signing::derive(scheme, &seed);
-        let signature = teevm::signing::sign(scheme, &pair.secret_key, &message).unwrap();
+        let signature = teevm::signing::sign(scheme, &pair.secret_key, &message, &aux).unwrap();
         assert_eq!(hex(&pair.public_key), fields["vk"], "{name}");
         assert_eq!(hex(&signature), fields["sig"], "{name}");
         assert!(
