@@ -286,10 +286,10 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
     }
 }
 
-/// Signs a deploy approval. `message` is `u32be(version) || code_hash`.
+/// Signs a deploy approval. `message` is the 32-byte [`crate::admin::signed_message`].
 ///
-/// `ecdsa-secp256k1` signs `SHA-256(message)` as a 32-byte prehash. Ed25519 and BIP-340 sign
-/// `message`. `fn-dsa-1024-v0-4-0` signs `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
+/// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
+/// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
 pub fn sign_deploy(
     scheme: SignatureScheme,
     secret_key: &[u8],
@@ -297,11 +297,9 @@ pub fn sign_deploy(
     aux_rand: &[u8; 32],
 ) -> Result<Vec<u8>, SignError> {
     match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => {
-            let digest: [u8; 32] = Sha256::digest(message).into();
-            sign(scheme, secret_key, &digest, aux_rand)
+        SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
+            sign(scheme, secret_key, message, aux_rand)
         }
-        SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => sign(scheme, secret_key, message, aux_rand),
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_deploy_updatable(secret_key, message, aux_rand),
     }
 }
@@ -309,11 +307,9 @@ pub fn sign_deploy(
 /// Verifies a signature produced by [`sign_deploy`].
 pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
-        SignatureScheme::Ecdsa_Secp256k1 => {
-            let digest: [u8; 32] = Sha256::digest(message).into();
-            verify(scheme, public_key, &digest, signature)
+        SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
+            verify(scheme, public_key, message, signature)
         }
-        SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => verify(scheme, public_key, message, signature),
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_deploy_updatable(public_key, message, signature),
     }
 }

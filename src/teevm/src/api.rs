@@ -89,9 +89,8 @@ pub struct Signed {
     pub signature_scheme: SignatureScheme,
     /// Verifying key for `signature_scheme`. It defines the VK and never changes.
     pub public_key: ByteBuf,
-    /// Signature of `u32be(version) || BLAKE3(decompressed wasm)` under `signature_scheme`.
-    /// `ecdsa-secp256k1` signs `SHA-256` of those bytes as a 32-byte prehash. The other schemes
-    /// sign the bytes directly. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and context
+    /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
+    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and context
     /// `teevm/v0/deploy-updatable`.
     pub signature: ByteBuf,
 }
@@ -126,7 +125,7 @@ pub struct ModuleMetadataRequest {
 }
 
 /// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
-/// signing key, its scheme, the signature over `version || BLAKE3(wasm)`, and the version. Version
+/// signing key, its scheme, the signature over `BLAKE3(version || BLAKE3(wasm))`, and the version. Version
 /// [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {

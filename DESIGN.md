@@ -201,9 +201,8 @@ the first updatable deploy. `signature_scheme` is any supported scheme. `public_
 verifying key for that scheme. A group uses its own threshold scheme and publishes that one key.
 `vk` must equal `BLAKE3(scheme_id || public_key)`, where `scheme_id` is the UTF-8 scheme string,
 checked before the charge. `signature_scheme` and `public_key` are immutable. `version` is a `u32`
-of at least 1. The signature is over `u32be(version) || BLAKE3(decompressed wasm)`.
-`ecdsa-secp256k1` signs SHA-256 of those bytes. The other schemes sign the bytes.
-`fn-dsa-1024-v0-4-0` uses domain `teevm/v0/deploy-updatable`. The stored record is
+of at least 1. Every scheme signs `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
+`fn-dsa-1024-v0-4-0` uses domain `teevm/v0/deploy-updatable` on that hash. The stored record is
 `(version, signature_scheme, public_key, signature, wasm)` plus the sealed signing seed derived
 once from the VK. `code_hash` is not stored. If `vk` is already an immutable module, deploy is
 rejected, and the reverse is rejected too.

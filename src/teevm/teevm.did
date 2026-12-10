@@ -6,9 +6,8 @@ type Signed = record {
   signature_scheme : SignatureScheme;
   // Verifying key for `signature_scheme`. Immutable for this VK.
   public_key : blob;
-  // Signature of u32be(version) || BLAKE3(decompressed wasm).
-  // ecdsa-secp256k1 signs SHA-256 of those bytes. The other schemes sign the bytes.
-  // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and context teevm/v0/deploy-updatable.
+  // Signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)). Every scheme signs those
+  // 32 bytes. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and context teevm/v0/deploy-updatable.
   signature : blob;
 };
 type DeployRequest = record {

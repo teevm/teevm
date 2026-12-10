@@ -988,18 +988,16 @@ scheme_id = UTF-8(SignatureScheme::id())
 VK = BLAKE3(scheme_id || public_key)
 ```
 
-`public_key` is one verifying key for `signature_scheme` and must decode. The signed bytes are:
+`public_key` is one verifying key for `signature_scheme` and must decode. Every scheme signs:
 
 ```text
-u32be(version) || code_hash (32)
+BLAKE3(u32be(version) || code_hash)
 ```
 
-`ecdsa-secp256k1` signs `SHA-256` of those bytes as a 32-byte prehash. Ed25519 and
-`schnorr-secp256k1` sign the bytes. `fn-dsa-1024-v0-4-0` signs the bytes under domain
-`teevm/v0/deploy-updatable` and `HASH_ID_RAW`.
-
-`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `signing::sign_deploy` takes the
-aux the signer chooses. Ed25519 and ECDSA ignore it. Verification does not use it.
+`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `fn-dsa-1024-v0-4-0` signs that
+32-byte hash under domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`. The other schemes sign
+the same hash. `signing::sign_deploy` takes the aux the signer chooses. Ed25519 and ECDSA ignore
+it. Verification does not use it.
 
 `SS'` is still `vetKey("teevm:signing-key", "v0/<VK hex>")` hedged with S and sealed under `DK'`.
 It is derived once, at the initial deploy, and kept across updates. Input keys and guest randomness

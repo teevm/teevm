@@ -33,13 +33,13 @@ pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
     *blake3::hash(&input).as_bytes()
 }
 
-/// Bytes signed under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`:
-/// `u32be(version) || code_hash`.
-pub fn signed_message(version: u32, code_hash: &[u8; 32]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(4 + 32);
-    message.extend_from_slice(&version.to_be_bytes());
-    message.extend_from_slice(code_hash);
-    message
+/// `BLAKE3(u32be(version) || code_hash)`. Every scheme signs these 32 bytes.
+/// `fn-dsa-1024-v0-4-0` signs them under domain `teevm/v0/deploy-updatable`.
+pub fn signed_message(version: u32, code_hash: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = [0u8; 36];
+    preimage[..4].copy_from_slice(&version.to_be_bytes());
+    preimage[4..].copy_from_slice(code_hash);
+    *blake3::hash(&preimage).as_bytes()
 }
 
 #[cfg(test)]
@@ -82,9 +82,11 @@ mod tests {
         assert_ne!(updatable_vk(scheme, &key), updatable_vk(scheme, &other));
         assert_ne!(updatable_vk(scheme, &key), updatable_vk(SignatureScheme::Ed25519, &key));
         let code = [0x44; 32];
+        let mut preimage = [0u8; 36];
+        preimage[..4].copy_from_slice(&4u32.to_be_bytes());
+        preimage[4..].copy_from_slice(&code);
         let message = signed_message(4, &code);
-        assert_eq!(&message[..4], &4u32.to_be_bytes());
-        assert_eq!(&message[4..], &code);
+        assert_eq!(message, *blake3::hash(&preimage).as_bytes());
         assert_ne!(signed_message(5, &code), message);
         assert_ne!(signed_message(4, &[0x45; 32]), message);
         assert_eq!(FROZEN_VERSION, 0xffff_ffff);
