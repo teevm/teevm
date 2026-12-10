@@ -119,7 +119,13 @@ pub struct WasiCtx {
 }
 
 impl WasiCtx {
-    pub fn new(stdin: Zeroizing<Vec<u8>>, random_seed: [u8; 32], stdout_limit: usize, limits: StoreLimits) -> Self {
+    pub fn new(
+        stdin: Zeroizing<Vec<u8>>,
+        random_seed: Zeroizing<[u8; 32]>,
+        stdout_limit: usize,
+        limits: StoreLimits,
+    ) -> Self {
+        let rng = ChaCha20Rng::from_seed(*random_seed);
         Self {
             args: vec![PROGRAM_NAME.to_vec()],
             stdin,
@@ -127,7 +133,7 @@ impl WasiCtx {
             stdout: Vec::new(),
             stdout_limit,
             stdout_overflow: false,
-            rng: ChaCha20Rng::from_seed(random_seed),
+            rng,
             closed: [false; 3],
             limits,
         }
@@ -144,6 +150,12 @@ impl WasiCtx {
     /// Bytes `args_get` writes into the argument buffer.
     fn args_size(&self) -> usize {
         self.args.iter().map(|arg| arg.len() + 1).sum()
+    }
+}
+
+impl Drop for WasiCtx {
+    fn drop(&mut self) {
+        crate::signing::wipe_chacha20(&mut self.rng);
     }
 }
 

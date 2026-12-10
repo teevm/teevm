@@ -68,6 +68,13 @@ impl SignatureScheme {
             SignatureScheme::Fn_Dsa_1024_V0_4_0 => "fn-dsa-1024-v0-4-0",
         }
     }
+
+    pub const fn uses_aux_rand(self) -> bool {
+        match self {
+            SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Fn_Dsa_1024_V0_4_0 => true,
+            SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Ed25519 => false,
+        }
+    }
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -248,11 +255,10 @@ pub type HedgeStatusResult = Result<HedgeStatus, Error>;
 
 /// Instructions one update-message execution may run on an application subnet.
 ///
-/// `performance_counter(0)` counts from the start of the current message execution and a new
-/// execution starts after each await, so the read after the guest is only that one execution.
+/// `performance_counter(0)` counts from the start of the current message execution, and a new
+/// execution starts after each await.
 pub const MESSAGE_INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 
-/// The most that read can return: one message execution, not the sum across earlier awaits.
 pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 
 /// What each paid method costs, in microcents ($10⁻⁸).

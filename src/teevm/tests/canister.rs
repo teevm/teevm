@@ -3235,6 +3235,130 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
 }
 
 #[test]
+fn run_skips_raw_rand_unless_an_aux_scheme_is_about_to_sign() {
+    let teevm = TeeVm::install();
+    let payload = [0x5a; 32];
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let trap = deployed_vk(
+        &teevm,
+        &wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap(),
+    );
+    let order: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
+        0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+    ];
+
+    for digest in [[0u8; 32], order] {
+        let request = teevm.sealed_signing(
+            teevm.user,
+            &vk,
+            &digest,
+            &digest,
+            &[SignatureScheme::Ecdsa_Secp256k1],
+            &SIGNING_NONCE,
+            Some(&digest),
+        );
+        let before = teevm.credits(teevm.user).unwrap();
+        assert_eq!(
+            teevm.run(request),
+            Err(Error::InvalidArgument(
+                "committed must not be zero modulo the secp256k1 order for ecdsa-secp256k1".to_string()
+            ))
+        );
+        assert_eq!(teevm.credits(teevm.user), Some(before));
+        assert_logged(&teevm, "run raw_rand", false);
+    }
+
+    let bad = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&[0x72; 32]),
+        encrypted_input: bytes(b"not a ciphertext"),
+        schemes: BTreeSet::from([SignatureScheme::Schnorr_Secp256k1]),
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
+    };
+    assert_eq!(teevm.run(bad), Err(Error::DecryptionFailed));
+    assert_logged(&teevm, "run loading", false);
+    assert_logged(&teevm, "run raw_rand", false);
+
+    let trapped = teevm.sealed_request(&trap, &[0x73; 32], b"x", SignatureScheme::Schnorr_Secp256k1);
+    assert!(matches!(teevm.run(trapped), Err(Error::GuestFailed(_))));
+    assert_logged(&teevm, "run raw_rand", false);
+
+    let ecdsa = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x74; 32],
+        &payload,
+        &[SignatureScheme::Ecdsa_Secp256k1],
+        &SIGNING_NONCE,
+        Some(&payload),
+    );
+    let ecdsa = teevm.run(ecdsa).unwrap();
+    assert_eq!(ecdsa.committed.as_slice(), payload.as_slice());
+    assert_signed(
+        SignatureScheme::Ecdsa_Secp256k1,
+        scheme_key(&teevm, &vk, SignatureScheme::Ecdsa_Secp256k1),
+        &ecdsa,
+    );
+    assert_logged(&teevm, "run raw_rand", false);
+
+    let ed25519 = teevm.sealed_request(&vk, &[0x75; 32], &payload, SignatureScheme::Ed25519);
+    let ed25519 = teevm.run(ed25519).unwrap();
+    assert_eq!(ed25519.committed.as_slice(), payload.as_slice());
+    assert_signed(
+        SignatureScheme::Ed25519,
+        scheme_key(&teevm, &vk, SignatureScheme::Ed25519),
+        &ed25519,
+    );
+    assert_logged(&teevm, "run raw_rand", false);
+
+    let both = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x76; 32],
+        &payload,
+        &[SignatureScheme::Ecdsa_Secp256k1, SignatureScheme::Ed25519],
+        &SIGNING_NONCE,
+        Some(&payload),
+    );
+    let both = teevm.run(both).unwrap();
+    assert_eq!(both.signatures.len(), 2);
+    assert_logged(&teevm, "run raw_rand", false);
+
+    let mismatch = teevm.sealed_signing(
+        teevm.user,
+        &vk,
+        &[0x77; 32],
+        &payload,
+        &[SignatureScheme::Schnorr_Secp256k1],
+        &SIGNING_NONCE,
+        Some(b"not the stdout"),
+    );
+    assert_eq!(
+        teevm.run(mismatch),
+        Err(Error::InvalidOutput("output does not match committed".to_string()))
+    );
+    assert_logged(&teevm, "run raw_rand", false);
+    let guest_count = recorded_run_instructions(&teevm);
+
+    let schnorr = teevm.sealed_request(&vk, &[0x78; 32], &payload, SignatureScheme::Schnorr_Secp256k1);
+    let schnorr = teevm.run(schnorr).unwrap();
+    assert_eq!(schnorr.committed.as_slice(), payload.as_slice());
+    assert_signed(
+        SignatureScheme::Schnorr_Secp256k1,
+        scheme_key(&teevm, &vk, SignatureScheme::Schnorr_Secp256k1),
+        &schnorr,
+    );
+    assert_logged(&teevm, "run raw_rand", true);
+    let signed_count = recorded_run_instructions(&teevm);
+    assert!(
+        signed_count > guest_count,
+        "a hedged run bills the guest execution and signing ({signed_count} vs {guest_count})"
+    );
+}
+
+#[test]
 fn short_old_format_and_off_curve_ciphertexts_charge_and_refund() {
     let teevm = TeeVm::install();
     let alice = principal(0x6c);

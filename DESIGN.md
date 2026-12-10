@@ -143,9 +143,12 @@ vetKD master key (subnet)
   `v0/<wasm_hash>`. vetKD only produces BLS-based key material, so `deploy` turns that vetKey
   into a 32-byte seed `SS₀`, combines it with S into `SS'`, and stores `SS'` sealed under `DK'`.
   `deploy` returns only the VK and no public keys. `public_keys` and `run` never call vetKD or
-  `vetkd_public_key`. Each signing update draws one ICP consensus `raw_rand` after its charge
-  returns and before any signing secret is unsealed, then drops that tape before the refund
-  await. They unseal `SS'` locally, mix the caller's 32-byte
+  `vetkd_public_key`. `public_keys` draws one ICP consensus `raw_rand` after its charge returns
+  and before any signing secret is unsealed. `run` draws that tape only after decryption, the
+  guest, and the output checks succeed, and only when the request includes `Schnorr_Secp256k1` or
+  `Fn_Dsa_1024_V0_4_0`. A request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519` does not.
+  A failed decryption, a rejected output, or a guest trap does not. Both methods drop the tape
+  before the refund await. They unseal `SS'` locally, mix the caller's 32-byte
   `signing_nonce` and `<scheme>` (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `fn-dsa-1024-v0-4-0`) via `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`,
   derive the scheme key pair locally (including local fn-dsa 0.4.0 keygen), use it, and drop the
@@ -280,25 +283,26 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not decrypt the input
    or compile the module.
-   The charge is an await. `run` then awaits `raw_rand`, and that reply starts the execution the
-   counter counts: decrypt the input, load and run the guest, derive the signing keys, and sign.
+   The charge is an await. For a request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519`,
+   that reply starts the execution the counter counts: decrypt the input, load and run the guest,
+   derive the signing keys, and sign. A request that includes `Schnorr_Secp256k1` or
+   `Fn_Dsa_1024_V0_4_0` splits that work around `raw_rand`, and the priced count is the sum.
    `deploy`, `public_keys`, and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
    again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
    guest unless the charge succeeds.
-   After the charge succeeds, draw one consensus `raw_rand`. A failure there credits the unused
-   reservation and returns `KeyDerivationFailed` without opening the ciphertext. Then open the
-   ciphertext once for this caller. Charging before decrypting
-   stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
-   the `raw_rand` await and the guest context, signing tape, and signing secrets are dropped before the `credit_unused`
-   await, no plaintext or signing secret lives across any await (an await checkpoints the Wasm heap,
-   including live `Zeroizing` buffers). The P-384 basepoint table is built once per Wasm instance.
+   After the charge succeeds, open the ciphertext once for this caller. A failure credits the unused
+   reservation and returns `DecryptionFailed` without calling `raw_rand`. Charging before decrypting
+   stops callers from forcing free HPKE work at teeVM's cost. The call drops its `DK'` handle, the
+   plaintext, and the guest scratch before `raw_rand` or `credit_unused`. The resident `DK'` cache
+   stays on the heap. Signing secrets are unsealed only after a tape returns, and the tape is
+   dropped before `credit_unused`. An await checkpoints the Wasm heap, including live `Zeroizing`
+   buffers, so those call-scoped secrets are gone before either await. The P-384 basepoint table is built once per Wasm instance.
    On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
    first `prepare` after install and 107,327,423 for the first `prepare` after an upgrade.
-   The first decrypt after an upgrade costs 160,497,327. A later `prepare` costs 28,360,829 to
-   28,389,415 instructions, and a later decrypt costs 81,529,206 to 81,529,802. The decrypt counts
-   are an AEAD failure that does not start the guest.
+   A later `prepare` costs 28,360,829 to 28,389,415 instructions. A decrypt that fails does not
+   start the guest and does not call `raw_rand`.
    If the ciphertext does not decrypt (including one sealed for a different principal), read
    `performance_counter(0)`, credit back the unused part of the reservation via
    `credit_unused`, and return `DecryptionFailed`; the caller pays the base fee plus the
@@ -311,27 +315,34 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    or panics, the counter read never happens, so there is no credit and the reservation stands.
 3. Check the guest's exit status, output size, and `committed`: if the guest trapped or exited
    non-zero (`GuestFailed`), wrote more than 1 MiB (`OutputTooLarge`), included `Ecdsa_Secp256k1`
-   with stdout not equal to 32 bytes, or provided `committed` (for any scheme) that does not equal
-   stdout (`InvalidOutput`), reject the whole run before `SS'` is unsealed (no signing key is
+   with stdout not equal to 32 bytes, printed an ECDSA digest that is zero modulo the secp256k1
+   order, or provided `committed` (for any scheme) that does not equal stdout (`InvalidOutput`),
+   reject the whole run before `SS'` is unsealed and before `raw_rand` (no signing key is
    derived and no signatures are returned for any scheme), read `performance_counter(0)`, credit
    back the reservation above the price of that count, and return the error; the caller pays the
    base fee plus the instructions used.
-4. Otherwise, in the same message execution, unseal the module's stored `SS'` locally (no vetKD),
-   mix `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, sign the
-   raw stdout for each requested scheme with that scheme's `aux_rand` from the tape drawn before
-   decrypt, and drop the secrets and the tape. An internal unseal or signing
-   failure returns before the refund and keeps the reservation. After signing finishes, read
-   `performance_counter(0)` once and credit back the reservation above the price of that count so
-   decryption, module load, guest execution, key derivation, and signing are all billed in the single
-   instruction refund. A credit that fails leaves the reservation charged, and the run still returns
-   its result. Return the raw stdout and the signatures.
+4. A request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519` unseals `SS'` in the same
+   execution as the guest and does not call `raw_rand`. A request that includes
+   `Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0` records `performance_counter(0)` after the call's
+   `DK'` handle, the plaintext, and the guest scratch are dropped, then draws one consensus
+   `raw_rand`. A failure there credits the unused reservation, including the guest execution, and
+   returns `KeyDerivationFailed`. After the tape returns, `run` unseals `SS'`. Either way, mix
+   `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, and sign.
+   Each hedged scheme uses its `aux_rand` from that tape. ECDSA and Ed25519 ignore `aux_rand`.
+   Drop the secrets and the tape before the refund. An internal unseal or signing failure returns
+   before the refund and keeps the reservation. The refund prices the guest execution plus the
+   signing execution when a tape was drawn, and the single execution after `charge` otherwise, so
+   decryption, module load, guest execution, key derivation, and signing are billed in that one
+   credit. A sum above the reservation credits nothing. A credit that fails leaves the reservation
+   charged, and the run still returns its result. Return the raw stdout and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
 make those ciphertexts replayable again. The guest is a function of the module and the input,
 so the second run prints the same stdout. ECDSA and Ed25519 sign that stdout deterministically,
 so those signatures match. Falcon and BIP-340 mix a fresh `aux_rand`, so those signatures differ
-and both verify. Replicas of one call share the tape and return the same bytes. Another principal
+and both verify. Replicas of one call return the same bytes. A hedged call shares one tape.
+Another principal
 cannot use that ciphertext. Their `run` opens with their own principal, and the HPKE `info` does
 not match.
 
@@ -482,8 +493,9 @@ required for both, but a compromise of that one vetKey (together with S) exposes
 
 The main limits come from the platform. Ingress messages are limited to 2 MiB, which bounds
 compressed module size and input size; gzipped modules may decompress up to 10 MiB. A single
-message is limited to 40 billion instructions, which bounds the execution after `charge`
-(decryption, guest work, key derivation, and signing for `run`; key derivation and attestation
-signing for `public_keys`)
-and is what instruction-billed calls are measured in. vetKD calls cost cycles. fn-dsa 0.4.0 is
+message is limited to 40 billion instructions. That bounds each execution after an await.
+`public_keys` does key derivation and attestation signing in the execution after `raw_rand`.
+A `run` that does not draw `raw_rand` does decryption, guest work, key derivation, and signing
+in the execution after `charge`. A hedged `run` splits guest work and signing around `raw_rand`
+and prices the sum. The reservation is still one execution. vetKD calls cost cycles. fn-dsa 0.4.0 is
 not FIPS 206. IMPLEMENTATION.md has the details.
