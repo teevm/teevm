@@ -12,8 +12,9 @@ Bitcoin sighash). Verifiers must check the signature against a digest they compu
 That is how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature
 must be:
 
-- **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
-  the same module keeps its keys across calls and canister upgrades.
+- **Bound to the VK.** An immutable module's VK is BLAKE3 of its Wasm, so two programs never share
+  a key. An updatable module's VK is its initial admin policy, so approved revisions keep that key.
+  Either way the key stays across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable.** ECDSA secp256k1, BIP-340 Schnorr, and Ed25519 use those standards.
   `fn-dsa-1024-v0-4-0` verifies with fn-dsa 0.4.0 (a pre-1.0 FN-DSA draft; round-3 Falcon
@@ -190,7 +191,38 @@ BLAKE3. If the module is new, call vetKD once for the module, hedge the seed wit
 seal `SS'` under `DK'`, and store the raw module and sealed seed under the hash. Deploy returns
 only the VK and no public keys. Every `deploy` call is charged (paying the same raw-byte total for
 raw or gzipped input); deploying the same module again validates it and returns the same VK
-without calling vetKD again.
+without calling vetKD again. If that BLAKE3 value is already an updatable module, `deploy` returns
+`InvalidArgument` and does not replace it.
+
+**deploy_updatable(initial_policy, wasm, version, next_admin, signatures) → VK.** The VK is
+`BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))`. It does not change when
+the acting admin rotates or the module freezes. `version` is at least 1. `next_admin` is normally
+`Some(initial_policy)`; `None` stores the module frozen. Wasm is validated like `deploy`, including
+gzip, and charged the same `deploy` price. Signatures are checked under `initial_policy`, not under
+`next_admin`. The stored record is `(version, admin = next_admin, wasm, code_hash = BLAKE3(wasm))`
+plus the sealed signing seed derived once from the VK. A second deploy of the same policy is
+rejected. If the VK is already an immutable module, deploy is rejected, and the reverse is rejected
+too.
+
+**update_updatable(vk, wasm, version, next_admin, signatures).** Rejects a missing updatable module
+and a frozen one (`admin` is `None`). `version` must be strictly greater than the stored version, so
+an old approval cannot be replayed. `wasm` `Some` is validated like `deploy` and replaces the bytes
+and `code_hash`. `wasm` `None` keeps both and is charged `deploy_base`. `next_admin` `Some` is
+validated; `None` freezes the module. That freeze is irreversible. Signatures are checked under the
+admin stored before the call. The new tuple replaces the old one in one stable write. The sealed
+signing seed stays, so `SS'`, `DK'` input keys, and stdout keys for this VK stay the same.
+
+An updatable VK is a trust shift. An immutable VK commits to exact Wasm. An updatable VK commits to
+the initial admin policy: whoever meets its threshold can approve new Wasm, and that Wasm decrypts
+ciphertexts sealed to the same VK and signs with the same keys. Verifiers who need a fixed program
+require `vk_kind` `0x00`, or they pin `code_hash` from `module_metadata` and accept that the admin
+can replace it at a higher version. The version counter blocks replay of an old authorization. It
+does not stop the current admin from signing old bytes as a new version. Rotation replaces the
+acting policy; the previous keys stop authorizing. Freeze clears the admin. Later upgrades,
+rotations, and freezes fail.
+
+`module_metadata(vk)` is an uncertified query. It returns `Immutable`, or `Updatable { version,
+code_hash, frozen, admin }`. `frozen` is true exactly when `admin` is null.
 
 **attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC
@@ -224,9 +256,9 @@ error. Then reserve the maximum instruction price ($10.00, the instruction term 
 instructions) with `charge`, draw one 32-byte consensus `raw_rand` (no signing secret is live
 across that await), unseal `SS'` locally, mix `signing_nonce` and each scheme via
 BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
-Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
+Falcon-1024 attestation secret key locally, sign `vk (32) || vk_kind (1) || signing_nonce (32) ||
 u8(len(canister_id)) || canister_id || u8(key_count) || (u8(len(scheme_id)) || scheme_id || u16be(key_len) ||
-key_bytes)...` with map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
+key_bytes)...` with `vk_kind` `0x00` for an immutable module and `0x01` for an updatable one, and map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
 `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`) under FN-DSA context `teevm/v0/public-keys`, mixing that call's Falcon `aux_rand` into the
 signing seed, drop the secret and the tape, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of

@@ -4,9 +4,64 @@ type DeployRequest = record {
   wasm_module : blob;
 };
 type DeployResponse = record {
-  // BLAKE3 of the raw Wasm bytes. Deploy derives and seals the module's signing seed once and returns no public keys.
+  // Immutable deploy: BLAKE3 of the raw Wasm bytes. Updatable deploy: BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy)).
+  // Either way, deploy derives and seals the module's signing seed once and returns no public keys.
   vk : blob;
 };
+type AdminKey = variant {
+  // 1793-byte fn-dsa-1024-v0-4-0 verifying key.
+  FnDsa1024V040 : blob;
+};
+// k-of-n. `keys` order is the signer index order. 1 <= threshold <= keys.size() <= 16. Duplicate keys are rejected.
+type AdminPolicy = record {
+  threshold : nat8;
+  keys : vec AdminKey;
+};
+type AdminSignature = record {
+  // Index into the policy that must approve this call.
+  signer : nat8;
+  // 1280-byte fn-dsa-1024-v0-4-0 signature, HASH_ID_RAW, context teevm/v0/deploy-updatable.
+  signature : blob;
+};
+type DeployUpdatableRequest = record {
+  initial_policy : AdminPolicy;
+  // WASI preview 1 command module, raw or gzipped, validated like `deploy`.
+  wasm_module : blob;
+  // Stored version. Must be at least 1.
+  version : nat64;
+  // Acting admin after this deploy. `null` freezes the module immediately.
+  next_admin : opt AdminPolicy;
+  // Approvals under `initial_policy`.
+  signatures : vec AdminSignature;
+};
+type UpdateUpdatableRequest = record {
+  vk : blob;
+  // `null` keeps the current Wasm and its code hash.
+  wasm_module : opt blob;
+  // Must be strictly greater than the stored version.
+  version : nat64;
+  // Acting admin after this call. `null` freezes the module. A frozen module rejects every later call.
+  next_admin : opt AdminPolicy;
+  // Approvals under the acting admin stored before this call.
+  signatures : vec AdminSignature;
+};
+type VkKind = variant {
+  // vk_kind byte 0x00. VK is BLAKE3 of the Wasm.
+  Immutable;
+  // vk_kind byte 0x01. VK is the initial admin policy. Code can change; keys do not.
+  Updatable;
+};
+type ModuleMetadata = variant {
+  Immutable;
+  Updatable : record {
+    version : nat64;
+    code_hash : blob;
+    frozen : bool;
+    admin : opt AdminPolicy;
+  };
+};
+type ModuleMetadataRequest = record { vk : blob };
+type ModuleMetadataResult = variant { Ok : ModuleMetadata; Err : Error };
 type PublicKeyRequest = record {
   vk : blob;
   // 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use any
@@ -23,13 +78,15 @@ type PublicKeyResponse = record {
   // Map from each requested scheme to its public key, ordered by ascending UTF-8 byte order of
   // `scheme_id` (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`).
   keys : vec record { SignatureScheme; blob };
+  // 0x00 Immutable, 0x01 Updatable. Verifiers must expect the kind they trust.
+  vk_kind : VkKind;
   // 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
   // signature from the canister's attestation key (returned by `attestation_key`) over:
-  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
+  // `vk (32) || vk_kind (1) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
   // with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
   // `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
   // `Principal::as_slice()` and `scheme_id` is the UTF-8 official scheme string. Verifiers supply
-  // their own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
+  // their own expected `canister_id`, `vk`, `vk_kind`, and `signing_nonce`, verify that `keys` contains the
   // expected schemes, and check each key's length against its scheme.
   //
   // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
@@ -179,6 +236,10 @@ service : (InitArgs) -> {
   // same-S reinstall reproduces it, and rotating S via reinstall changes it.
   attestation_key : () -> (AttestationKeyResult) query;
   deploy : (DeployRequest) -> (DeployResult);
+  // Charges the `deploy` price. Signs under `initial_policy`. Stores `next_admin`, not `initial_policy`.
+  deploy_updatable : (DeployUpdatableRequest) -> (DeployResult);
+  // Uncertified query. `frozen` is true exactly when `admin` is null, and that state rejects every later update.
+  module_metadata : (ModuleMetadataRequest) -> (ModuleMetadataResult) query;
   // Controller-only and uncharged.
   hedge_status : () -> (HedgeStatusResult);
   prepare : (PrepareRequest) -> (PrepareResult);
@@ -192,4 +253,7 @@ service : (InitArgs) -> {
   provisioning_key : () -> (ProvisioningKeyResult);
   public_keys : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
+  // Charges `deploy` for a new Wasm and `deploy_base` when `wasm_module` is null.
+  // A frozen module, a version that does not increase, or a signature that fails is rejected.
+  update_updatable : (UpdateUpdatableRequest) -> (DeployResult);
 }

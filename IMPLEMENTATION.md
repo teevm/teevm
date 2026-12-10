@@ -971,9 +971,56 @@ The `ic-stable-structures` memory manager holds four structures (memory 2 is unu
   `DK'` at `"v0/attestation"`. Survives canister upgrades and is cleared on reinstall.
 
 Memories 0, 1, and 4 hold CBOR (ciborium with serde) in externally tagged form:
-`{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for modules and
+`{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for an immutable module,
+`{"Updatable": {"version": <u64>, "admin": <policy or null>, "wasm": <bytes>, "code_hash": <32 integers>, "sealed_signing_seed": <bytes>}}`
+for an updatable module, and
 `{"V0": {"public_key": <bytes>, "sealed_secret_key": <bytes>}}` for the attestation key. Binary
-fields are CBOR byte strings. Deploying an existing VK keeps the stored entry and its sealed seed.
+fields are CBOR byte strings. `admin` null is frozen. Deploying an existing immutable VK keeps the
+stored entry and its sealed seed. An updatable VK is not replaced by `deploy`, and an immutable VK
+is not replaced by `deploy_updatable`.
+
+### Updatable modules
+
+`encode_admin_policy` is:
+
+```text
+u8(threshold) || u8(keys.len()) || for each key, in vector order:
+  u8(0x00) || u16be(1793) || fn-dsa-1024-v0-4-0 verifying key
+```
+
+Key order is the signer index order. The same keys in another order are another policy.
+`1 <= threshold <= keys.len() <= 16`. Duplicate keys and any other length are rejected.
+
+```text
+VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))
+admin commitment = BLAKE3-KDF("teevm/v0/admin-policy", encode_admin_policy(policy))
+```
+
+The signed bytes, under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`, are:
+
+```text
+u8(canister_id.len()) || canister_id || vk (32) || u64be(version) || code_hash (32) || tag
+```
+
+`tag` is `0x00` when `next_admin` is absent, or `0x01 || admin commitment` (33 bytes) when it is
+present. `canister_id` is this canister's `Principal::as_slice()`, not a field of the request.
+Each signature carries a signer index. Out-of-range and duplicate indices are rejected. Every
+supplied signature is verified, and the count must be at least `threshold`. The helper
+`signing::sign_deploy_updatable` takes the fn-dsa aux the signer chooses. Verification does not.
+
+`SS'` is still `vetKey("teevm:signing-key", "v0/<VK hex>")` hedged with S and sealed under `DK'`.
+It is derived once, at the initial deploy, and kept across updates. Input keys and guest randomness
+still mix `DK'`, the VK, and the nonce or private input. New Wasm therefore decrypts ciphertexts
+for that VK and signs with the same scheme keys. Stdout signatures stay over stdout; they do not
+bind `code_hash` or `vk_kind`. `public_keys` binds `vk_kind` (`0x00` immutable, `0x01` updatable)
+as the byte after the VK.
+
+The version check is `version > current` after the charge await, on the record read in that
+execution. An authorization for an older version cannot land. The current admin can still approve
+the previous Wasm bytes at a new version. `next_admin` null stores `admin: null`. A later
+`update_updatable` sees that and returns `InvalidArgument` (`updatable module is frozen`) before
+charging. Rotation is `wasm_module` null and a new `next_admin`; the code hash stays, and signatures
+under the previous admin fail.
 
 ## Candid
 

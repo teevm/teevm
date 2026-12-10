@@ -1,6 +1,7 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
-//! stdout under keys bound to the exact Wasm module.
+//! stdout under keys bound to the module VK.
 
+pub mod admin;
 pub mod api;
 mod billing;
 pub mod envelope;
@@ -49,16 +50,19 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
+    admin::{AdminPolicy, AdminSignature},
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
-        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
-        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult,
+        DeployUpdatableRequest, DeployUpdatableResult, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs,
+        MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError,
+        PrepareRequest, PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult,
+        PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
+        UpdateUpdatableRequest, UpdateUpdatableResult, VkKind,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, Vk},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
 };
 
 /// The module VK: BLAKE3 of the raw Wasm bytes.
@@ -697,35 +701,293 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     // module pays the raw-byte deploy price again while skipping vetKD. The first deploy of a
     // module derives and seals its hedged signing seed once via vetKD and returns only `vk`.
     let keys = ready_keys().await?;
-    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+    let wasm = charge_wasm_bytes(caller, bytes).await?;
+    guest::validate(&wasm).map_err(Error::InvalidModule)?;
+    let vk = module_hash(&wasm);
+    let response = DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    };
+    if let Some(existing) = store::get_module(&vk) {
+        return match existing {
+            DeployedModule::V0(_) => Ok(response),
+            DeployedModule::Updatable(_) => Err(updatable_vk_collision()),
+        };
+    }
+    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
+    if !store::insert_module_if_absent(
+        vk,
+        DeployedModule::V0(ModuleV0 {
+            wasm,
+            sealed_signing_seed,
+        }),
+    ) && matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_)))
+    {
+        return Err(updatable_vk_collision());
+    }
+    Ok(response)
+}
+
+fn updatable_vk_collision() -> Error {
+    Error::InvalidArgument("vk collides with an updatable module".to_string())
+}
+
+fn immutable_vk_collision() -> Error {
+    Error::InvalidArgument("vk collides with an immutable module".to_string())
+}
+
+async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    if bytes.starts_with(&GZIP_MAGIC) {
         billing::charge(caller, PRICES.deploy_base).await?;
         let wasm = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule)?;
         let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
         if byte_fee > 0 {
             billing::charge(caller, byte_fee).await?;
         }
-        wasm
+        Ok(wasm)
     } else {
         billing::charge(caller, PRICES.deploy(bytes.len())).await?;
-        bytes
-    };
-    guest::validate(&wasm).map_err(Error::InvalidModule)?;
-    let vk = module_hash(&wasm);
-    let response = DeployResponse {
-        vk: ByteBuf::from(vk.to_vec()),
-    };
-    if store::contains_module(&vk) {
-        return Ok(response);
+        Ok(bytes)
     }
+}
+
+fn require_initial_version(version: u64) -> Result<(), Error> {
+    if version >= 1 {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "version must be at least 1, got {version}"
+        )))
+    }
+}
+
+fn require_newer_version(version: u64, current: u64) -> Result<(), Error> {
+    if version > current {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "version must be greater than {current}, got {version}"
+        )))
+    }
+}
+
+fn validate_policy(policy: &AdminPolicy) -> Result<(), Error> {
+    admin::validate_admin_policy(policy).map_err(Error::InvalidArgument)
+}
+
+fn validate_next_admin(next_admin: Option<&AdminPolicy>) -> Result<(), Error> {
+    match next_admin {
+        None => Ok(()),
+        Some(policy) => validate_policy(policy),
+    }
+}
+
+fn verify_admin_signatures(policy: &AdminPolicy, message: &[u8], signatures: &[AdminSignature]) -> Result<(), Error> {
+    let mut seen = [false; admin::MAX_ADMIN_KEYS];
+    for signature in signatures {
+        let index = usize::from(signature.signer);
+        if index >= policy.keys.len() {
+            return Err(Error::InvalidArgument(format!(
+                "admin signature index {} is out of range",
+                signature.signer
+            )));
+        }
+        if seen[index] {
+            return Err(Error::InvalidArgument(format!(
+                "duplicate admin signature index {}",
+                signature.signer
+            )));
+        }
+        seen[index] = true;
+        let key = policy.keys[index].verifying_key().map_err(Error::InvalidArgument)?;
+        if !signing::verify_deploy_updatable(key, message, signature.signature.as_slice()) {
+            return Err(Error::InvalidArgument(format!(
+                "admin signature {} did not verify",
+                signature.signer
+            )));
+        }
+    }
+    if signatures.len() < usize::from(policy.threshold) {
+        return Err(Error::InvalidArgument(format!(
+            "admin signatures {} are below threshold {}",
+            signatures.len(),
+            policy.threshold
+        )));
+    }
+    Ok(())
+}
+
+fn updatable_approval(
+    canister_id: &[u8],
+    vk: &[u8; 32],
+    version: u64,
+    code_hash: &[u8; 32],
+    next_admin: Option<&AdminPolicy>,
+    policy: &AdminPolicy,
+    signatures: &[AdminSignature],
+) -> Result<(), Error> {
+    let message = admin::deploy_updatable_message(canister_id, vk, version, code_hash, next_admin)
+        .map_err(Error::InvalidArgument)?;
+    verify_admin_signatures(policy, &message, signatures)
+}
+
+#[update]
+async fn deploy_updatable(request: DeployUpdatableRequest) -> DeployUpdatableResult {
+    let caller = billing::caller()?;
+    require_initial_version(request.version)?;
+    validate_policy(&request.initial_policy)?;
+    validate_next_admin(request.next_admin.as_ref())?;
+    let vk = admin::updatable_vk(&request.initial_policy).map_err(Error::InvalidArgument)?;
+    match store::get_module(&vk) {
+        None => {}
+        Some(DeployedModule::V0(_)) => return Err(immutable_vk_collision()),
+        Some(DeployedModule::Updatable(_)) => {
+            return Err(Error::InvalidArgument(
+                "updatable module is already deployed".to_string(),
+            ));
+        }
+    }
+    let keys = ready_keys().await?;
+    let wasm = charge_wasm_bytes(caller, request.wasm_module.into_vec()).await?;
+    guest::validate(&wasm).map_err(Error::InvalidModule)?;
+    match store::get_module(&vk) {
+        None => {}
+        Some(DeployedModule::V0(_)) => return Err(immutable_vk_collision()),
+        Some(DeployedModule::Updatable(_)) => {
+            return Err(Error::InvalidArgument(
+                "updatable module is already deployed".to_string(),
+            ));
+        }
+    }
+    let code_hash = module_hash(&wasm);
+    let canister_id = ic_cdk::api::canister_self();
+    updatable_approval(
+        canister_id.as_slice(),
+        &vk,
+        request.version,
+        &code_hash,
+        request.next_admin.as_ref(),
+        &request.initial_policy,
+        &request.signatures,
+    )?;
     let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
-    store::insert_module_if_absent(
+    let stored = store::insert_module_if_absent(
         vk,
-        DeployedModule::V0(ModuleV0 {
+        DeployedModule::Updatable(UpdatableModule {
+            version: request.version,
+            admin: request.next_admin,
             wasm,
+            code_hash,
             sealed_signing_seed,
         }),
     );
-    Ok(response)
+    if !stored {
+        return match store::get_module(&vk) {
+            Some(DeployedModule::V0(_)) => Err(immutable_vk_collision()),
+            _ => Err(Error::InvalidArgument(
+                "updatable module is already deployed".to_string(),
+            )),
+        };
+    }
+    Ok(DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    })
+}
+
+#[update]
+async fn update_updatable(request: UpdateUpdatableRequest) -> UpdateUpdatableResult {
+    let caller = billing::caller()?;
+    let vk = parse_bytes32("vk", &request.vk)?;
+    validate_next_admin(request.next_admin.as_ref())?;
+    let current = current_updatable(&vk)?;
+    require_newer_version(request.version, current.version)?;
+    let wasm = match request.wasm_module {
+        Some(bytes) => Some(charge_wasm_bytes(caller, bytes.into_vec()).await?),
+        None => {
+            billing::charge(caller, PRICES.deploy_base).await?;
+            None
+        }
+    };
+    if let Some(bytes) = wasm.as_deref() {
+        guest::validate(bytes).map_err(Error::InvalidModule)?;
+    }
+    let current = current_updatable(&vk)?;
+    require_newer_version(request.version, current.version)?;
+    let acting_admin = current
+        .admin
+        .clone()
+        .ok_or_else(|| Error::InvalidArgument("updatable module is frozen".to_string()))?;
+    let (stored_wasm, code_hash, sealed_signing_seed) = match wasm {
+        Some(bytes) => {
+            let code_hash = module_hash(&bytes);
+            (bytes, code_hash, current.sealed_signing_seed)
+        }
+        None => {
+            let code_hash = module_hash(&current.wasm);
+            if code_hash != current.code_hash {
+                return Err(Error::InvalidModule(
+                    "stored code hash does not match the stored wasm".to_string(),
+                ));
+            }
+            (current.wasm, current.code_hash, current.sealed_signing_seed)
+        }
+    };
+    let canister_id = ic_cdk::api::canister_self();
+    updatable_approval(
+        canister_id.as_slice(),
+        &vk,
+        request.version,
+        &code_hash,
+        request.next_admin.as_ref(),
+        &acting_admin,
+        &request.signatures,
+    )?;
+    let replaced = store::replace_module(
+        &vk,
+        DeployedModule::Updatable(UpdatableModule {
+            version: request.version,
+            admin: request.next_admin,
+            wasm: stored_wasm,
+            code_hash,
+            sealed_signing_seed,
+        }),
+    );
+    if !replaced {
+        return Err(Error::ModuleNotFound);
+    }
+    Ok(DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    })
+}
+
+fn current_updatable(vk: &Vk) -> Result<UpdatableModule, Error> {
+    match store::get_module(vk) {
+        None => Err(Error::ModuleNotFound),
+        Some(DeployedModule::V0(_)) => Err(Error::InvalidArgument("module is not updatable".to_string())),
+        Some(DeployedModule::Updatable(module)) => {
+            if module.admin.is_none() {
+                Err(Error::InvalidArgument("updatable module is frozen".to_string()))
+            } else {
+                Ok(module)
+            }
+        }
+    }
+}
+
+#[query]
+fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
+    let vk = parse_bytes32("vk", &request.vk)?;
+    match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
+        DeployedModule::V0(_) => Ok(ModuleMetadata::Immutable),
+        DeployedModule::Updatable(module) => {
+            let frozen = module.admin.is_none();
+            Ok(ModuleMetadata::Updatable {
+                version: module.version,
+                code_hash: ByteBuf::from(module.code_hash.to_vec()),
+                frozen,
+                admin: module.admin,
+            })
+        }
+    }
 }
 
 #[update]
@@ -737,8 +999,9 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
     schemes_argument(&request.schemes)?;
     let key = held_decryption_key()?;
-    let sealed_signing_seed = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
-        DeployedModule::V0(module) => module.sealed_signing_seed,
+    let (sealed_signing_seed, vk_kind) = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
+        DeployedModule::V0(module) => (module.sealed_signing_seed, VkKind::Immutable),
+        DeployedModule::Updatable(module) => (module.sealed_signing_seed, VkKind::Updatable),
     };
 
     let Some(cap) = PRICES.public_keys_reservation(MAX_RUN_INSTRUCTIONS) else {
@@ -772,6 +1035,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         canister_id.as_slice(),
         &request.schemes,
         &signing_rand,
+        vk_kind,
     )?;
     drop(signing_rand);
     refund_unused(
@@ -844,7 +1108,9 @@ async fn run(request: RunRequest) -> RunResult {
     let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
     require_decryption_key()?;
 
-    let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
+    if !store::contains_module(&vk) {
+        return Err(Error::ModuleNotFound);
+    }
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -862,22 +1128,29 @@ async fn run(request: RunRequest) -> RunResult {
     // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
-    ic_cdk::println!("run loading");
-    let committed = match sealed_sign::commit_guest(
-        &module.wasm,
-        &request.schemes,
-        precommitted,
-        GuestInput {
-            stdin: private_input,
-            random_seed,
-        },
-    ) {
-        sealed_sign::GuestOutcome::Committed(committed) => committed,
-        sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
-        sealed_sign::GuestOutcome::Rejected(error) => {
-            refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
-            return Err(error);
-        }
+    let (committed, sealed_signing_seed) = {
+        let (wasm, sealed_signing_seed) = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
+            DeployedModule::V0(module) => (module.wasm, module.sealed_signing_seed),
+            DeployedModule::Updatable(module) => (module.wasm, module.sealed_signing_seed),
+        };
+        ic_cdk::println!("run loading");
+        let committed = match sealed_sign::commit_guest(
+            &wasm,
+            &request.schemes,
+            precommitted,
+            GuestInput {
+                stdin: private_input,
+                random_seed,
+            },
+        ) {
+            sealed_sign::GuestOutcome::Committed(committed) => committed,
+            sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
+            sealed_sign::GuestOutcome::Rejected(error) => {
+                refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+                return Err(error);
+            }
+        };
+        (committed, sealed_signing_seed)
     };
 
     let (prior, signing_rand) = if schemes_use_aux_rand(&request.schemes) {
@@ -905,7 +1178,7 @@ async fn run(request: RunRequest) -> RunResult {
             &request.schemes,
             &key,
             &vk,
-            &module.sealed_signing_seed,
+            &sealed_signing_seed,
             &signing_nonce,
             rand,
         )?
@@ -1006,7 +1279,7 @@ async fn refund_unused(
 mod sealed_sign {
     use super::{
         BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme,
-        Vk, guest, signing,
+        Vk, VkKind, guest, signing,
     };
     use zeroize::Zeroizing;
 
@@ -1103,6 +1376,7 @@ mod sealed_sign {
         canister_id: &[u8],
         schemes: &BTreeSet<SignatureScheme>,
         signing_rand: &[u8; 32],
+        vk_kind: VkKind,
     ) -> Result<PublicKeyResponse, Error> {
         let keys = {
             let seed = unseal_signing_seed(key, vk, sealed_seed)?;
@@ -1114,8 +1388,8 @@ mod sealed_sign {
             }
             out
         };
-        let message =
-            signing::public_keys_attestation_message(vk, signing_nonce, canister_id, &keys).ok_or_else(|| {
+        let message = signing::public_keys_attestation_message(vk, vk_kind, signing_nonce, canister_id, &keys)
+            .ok_or_else(|| {
                 Error::KeyDerivationFailed("failed to encode public_keys attestation message".to_string())
             })?;
         let attestation = {
@@ -1126,6 +1400,7 @@ mod sealed_sign {
         };
         Ok(PublicKeyResponse {
             keys,
+            vk_kind,
             attestation: ByteBuf::from(attestation),
         })
     }
@@ -1254,7 +1529,7 @@ mod tests {
     use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 
     use super::*;
-    use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
+    use crate::api::{Error, RunResponse, RunResult, SignatureScheme, VkKind};
 
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
         use std::task::{Context, Poll, Waker};
@@ -1296,11 +1571,13 @@ mod tests {
             &CANISTER_ID,
             &schemes,
             &signing::FINGERPRINT_RAW_RAND,
+            VkKind::Immutable,
         )
         .unwrap();
         assert!(signing::verify_public_keys_attestation(
             &att_key.public_key,
             &vk,
+            VkKind::Immutable,
             &signing_nonce,
             &CANISTER_ID,
             &response.keys,
@@ -1406,11 +1683,13 @@ mod tests {
             &CANISTER_ID,
             &all_schemes,
             &signing::FINGERPRINT_RAW_RAND,
+            VkKind::Immutable,
         )
         .unwrap();
         assert!(signing::verify_public_keys_attestation(
             &att_key.public_key,
             &vk,
+            VkKind::Immutable,
             &signing_nonce,
             &CANISTER_ID,
             &public_keys_response.keys,
@@ -1996,6 +2275,7 @@ mod tests {
                 &CANISTER_ID,
                 &BTreeSet::from([SignatureScheme::Ed25519]),
                 &signing::FINGERPRINT_RAW_RAND,
+                VkKind::Immutable,
             ),
             Err(Error::KeyDerivationFailed(_))
         ));
