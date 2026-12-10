@@ -47,13 +47,13 @@ use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
-    admin::{self, AdminKey, AdminPolicy, AdminSignature},
+    admin::{self, FROZEN_VERSION},
     api::{
-        Admin, AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error,
-        HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata,
-        ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse,
-        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
-        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme, VkKind,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
+        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureScheme, Signed,
     },
     envelope, hedge, module_hash, signing,
 };
@@ -488,7 +488,7 @@ impl TeeVm {
         let deploy = DeployRequest {
             wasm_module: bytes(&guest),
             vk: bytes(&module_hash(&guest)),
-            admin: None,
+            signed: None,
         };
         let prepare = PrepareRequest {
             vk: bytes(vk),
@@ -551,7 +551,7 @@ impl TeeVm {
         let request = DeployRequest {
             wasm_module: bytes(wasm),
             vk: bytes(vk),
-            admin: None,
+            signed: None,
         };
         update_candid_as::<_, (DeployResult,)>(&self.pic, self.id, sender, "deploy", (request,))
             .unwrap()
@@ -855,15 +855,12 @@ fn assert_same_keys_fresh_attestation(
     right: &PublicKeyResponse,
 ) {
     assert_eq!(left.keys, right.keys);
-    assert_eq!(left.vk_kind, VkKind::Immutable);
-    assert_eq!(right.vk_kind, VkKind::Immutable);
     assert_ne!(left.attestation, right.attestation);
     let att = teevm.attestation_key().unwrap();
     for response in [left, right] {
         assert!(signing::verify_public_keys_attestation(
             &att,
             vk,
-            VkKind::Immutable,
             nonce,
             teevm.id.as_slice(),
             &response.keys,
@@ -1034,7 +1031,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce_a,
         teevm.id.as_slice(),
         &resp_a.keys,
@@ -1046,7 +1042,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce_b,
         teevm.id.as_slice(),
         &resp_b.keys,
@@ -1239,7 +1234,6 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce_a,
         teevm.id.as_slice(),
         &resp_a.keys,
@@ -1248,7 +1242,6 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce_b,
         teevm.id.as_slice(),
         &resp_b.keys,
@@ -1509,12 +1502,7 @@ fn public_keys_return_scheme_map_and_attestation() {
     ];
 
     let before = teevm.credits(teevm.user).unwrap();
-    let PublicKeyResponse {
-        keys,
-        vk_kind,
-        attestation,
-    } = teevm.public_keys(&vk, &schemes).unwrap();
-    assert_eq!(vk_kind, VkKind::Immutable);
+    let PublicKeyResponse { keys, attestation } = teevm.public_keys(&vk, &schemes).unwrap();
     let count = recorded_instructions(&teevm, "public_keys");
     assert_eq!(
         before - teevm.credits(teevm.user).unwrap(),
@@ -1525,7 +1513,6 @@ fn public_keys_return_scheme_map_and_attestation() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &keys,
@@ -1575,7 +1562,6 @@ fn public_keys_return_scheme_map_and_attestation() {
 #[derive(CandidType, Deserialize)]
 struct WirePublicKeyResponse {
     keys: Vec<(SignatureScheme, ByteBuf)>,
-    vk_kind: VkKind,
     attestation: ByteBuf,
 }
 
@@ -4566,11 +4552,10 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
 }
 
 /// Independent offline encoder for the `public_keys` attestation message, matching the wire spec:
-/// `vk (32) || vk_kind (1) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes)...`
+/// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count) || (u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes)...`
 /// with entries sorted by ascending UTF-8 byte order of `scheme_id`.
 fn encode_attestation_message_offline(
     vk: &[u8; 32],
-    vk_kind: VkKind,
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
     keys: &BTreeMap<SignatureScheme, ByteBuf>,
@@ -4591,7 +4576,6 @@ fn encode_attestation_message_offline(
 
     let mut msg = Vec::new();
     msg.extend_from_slice(vk);
-    msg.push(vk_kind.tag());
     msg.extend_from_slice(signing_nonce);
     msg.push(u8::try_from(canister_id.len()).unwrap());
     msg.extend_from_slice(canister_id);
@@ -4769,7 +4753,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
     assert!(signing::verify_public_keys_attestation(
         &pinned,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         fresh.id.as_slice(),
         &resp.keys,
@@ -4835,16 +4818,15 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert_same_keys_fresh_attestation(&teevm, &vk, &nonce, &resp_a, &resp_b);
 
     // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
-    let exact_msg = encode_attestation_message_offline(&vk, VkKind::Immutable, &nonce, canister_id, &resp_a.keys);
+    let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &resp_a.keys);
     assert_eq!(
         Some(exact_msg.clone()),
-        signing::public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, canister_id, &resp_a.keys)
+        signing::public_keys_attestation_message(&vk, &nonce, canister_id, &resp_a.keys)
     );
     assert!(vrfy_key.verify(&resp_a.attestation, &att_domain, &HASH_ID_RAW, &exact_msg));
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &resp_a.keys,
@@ -4859,7 +4841,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
             !signing::verify_public_keys_attestation(
                 &att_key,
                 &bad_vk,
-                VkKind::Immutable,
                 &nonce,
                 canister_id,
                 &resp_a.keys,
@@ -4877,7 +4858,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
             !signing::verify_public_keys_attestation(
                 &att_key,
                 &vk,
-                VkKind::Immutable,
                 &bad_nonce,
                 canister_id,
                 &resp_a.keys,
@@ -4891,7 +4871,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         teevm.ledger.as_slice(),
         &resp_a.keys,
@@ -4902,7 +4881,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         &flipped_canister,
         &resp_a.keys,
@@ -4911,7 +4889,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         &canister_id[..canister_id.len() - 1],
         &resp_a.keys,
@@ -4927,7 +4904,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &swapped_keys,
@@ -4938,7 +4914,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &subset_keys,
@@ -4954,7 +4929,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
                 !signing::verify_public_keys_attestation(
                     &att_key,
                     &vk,
-                    VkKind::Immutable,
                     &nonce,
                     canister_id,
                     &bad_keys,
@@ -4972,7 +4946,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &single_ed.keys,
@@ -4982,7 +4955,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &BTreeMap::from([(SignatureScheme::Schnorr_Secp256k1, ed_bytes.clone())]),
@@ -4992,7 +4964,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &BTreeMap::from([(SignatureScheme::Ecdsa_Secp256k1, ed_bytes)]),
@@ -5005,7 +4976,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Immutable,
         &nonce,
         canister_id,
         &resp_a.keys,
@@ -5025,14 +4995,8 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         .public_keys_for(teevm.user, &vk, &signing_nonce, &schemes)
         .unwrap();
     let module_falcon_pk = &pub_resp.keys[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
-    let att_msg = signing::public_keys_attestation_message(
-        &vk,
-        VkKind::Immutable,
-        &signing_nonce,
-        teevm.id.as_slice(),
-        &pub_resp.keys,
-    )
-    .unwrap();
+    let att_msg =
+        signing::public_keys_attestation_message(&vk, &signing_nonce, teevm.id.as_slice(), &pub_resp.keys).unwrap();
 
     // Have the CAT guest emit the exact attestation message bytes on stdout and sign with Falcon-1024.
     let run_resp = teevm
@@ -5113,7 +5077,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     assert!(signing::verify_public_keys_attestation(
         &att_key_1,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &resp_1.keys,
@@ -5174,7 +5137,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     assert!(signing::verify_public_keys_attestation(
         &att_key_2,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &resp_2.keys,
@@ -5183,7 +5145,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key_1,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &resp_2.keys,
@@ -5192,7 +5153,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key_2,
         &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &resp_1.keys,
@@ -5217,7 +5177,6 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &raw_vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &from_gzip.keys,
@@ -5226,7 +5185,6 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &gzipped_vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &from_gzip.keys,
@@ -5372,41 +5330,52 @@ fn print_guest(text: &str) -> Vec<u8> {
     .unwrap()
 }
 
-struct AdminSigner {
-    key: AdminKey,
+struct Signer {
+    public_key: Vec<u8>,
     secret: Vec<u8>,
 }
 
-fn admin_signer(seed: u8) -> AdminSigner {
+fn signer(seed: u8) -> Signer {
     let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[seed; 32]);
-    AdminSigner {
-        key: AdminKey::FnDsa1024V040(bytes(&pair.public_key)),
+    Signer {
+        public_key: pair.public_key,
         secret: pair.secret_key.to_vec(),
     }
 }
 
-fn admin_policy(threshold: u8, signers: &[&AdminSigner]) -> AdminPolicy {
-    AdminPolicy {
-        threshold,
-        keys: signers.iter().map(|signer| signer.key.clone()).collect(),
+fn approval(signer: &Signer, version: u32, code_hash: &[u8; 32]) -> ByteBuf {
+    let message = admin::signed_message(version, code_hash);
+    let signature = signing::sign_deploy_updatable(&signer.secret, &message, &[0; 32]).unwrap();
+    bytes(&signature)
+}
+
+fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, signature: ByteBuf) -> DeployRequest {
+    DeployRequest {
+        wasm_module: bytes(wasm),
+        vk: bytes(vk),
+        signed: Some(Signed {
+            version,
+            public_key: bytes(&signer.public_key),
+            signature,
+        }),
     }
 }
 
-fn admin_signature(
-    teevm: &TeeVm,
-    index: u8,
-    signer: &AdminSigner,
-    vk: &[u8; 32],
-    version: u64,
-    code_hash: &[u8; 32],
-    next_admin: Option<&AdminPolicy>,
-) -> AdminSignature {
-    let message = admin::deploy_updatable_message(teevm.id.as_slice(), vk, version, code_hash, next_admin).unwrap();
-    let signature = signing::sign_deploy_updatable(&signer.secret, &message, &[0; 32]).unwrap();
-    AdminSignature {
-        signer: index,
-        signature: bytes(&signature),
-    }
+fn deploy_signed(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
+    let vk = admin::updatable_vk(&signer.public_key);
+    let signature = approval(signer, version, &module_hash(wasm));
+    let request = signed_request(signer, &vk, wasm, version, signature);
+    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
+        .unwrap()
+        .0
+}
+
+fn update_signed(teevm: &TeeVm, vk: &[u8; 32], signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
+    let signature = approval(signer, version, &module_hash(wasm));
+    let request = signed_request(signer, vk, wasm, version, signature);
+    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
+        .unwrap()
+        .0
 }
 
 fn module_metadata(teevm: &TeeVm, vk: &[u8]) -> ModuleMetadataResult {
@@ -5420,200 +5389,57 @@ fn module_metadata(teevm: &TeeVm, vk: &[u8]) -> ModuleMetadataResult {
     .0
 }
 
-fn deploy_updatable(
-    teevm: &TeeVm,
-    initial: &AdminPolicy,
-    wasm: &[u8],
-    version: u64,
-    signatures: Vec<AdminSignature>,
-) -> DeployResult {
-    let vk = admin::updatable_vk(initial).unwrap();
-    let request = DeployRequest {
-        wasm_module: bytes(wasm),
-        vk: bytes(&vk),
-        admin: Some(Admin {
-            version,
-            policy: initial.clone(),
-            signatures,
-        }),
-    };
-    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
-        .unwrap()
-        .0
-}
-
-fn update_updatable(
-    teevm: &TeeVm,
-    vk: &[u8; 32],
-    wasm: &[u8],
-    version: u64,
-    next_policy: &AdminPolicy,
-    signatures: Vec<AdminSignature>,
-) -> DeployResult {
-    let request = DeployRequest {
-        wasm_module: bytes(wasm),
-        vk: bytes(vk),
-        admin: Some(Admin {
-            version,
-            policy: next_policy.clone(),
-            signatures,
-        }),
-    };
-    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
-        .unwrap()
-        .0
-}
-
 #[test]
-fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
+fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
     let teevm = TeeVm::install();
-    let alice = admin_signer(0x41);
-    let bob = admin_signer(0x42);
-    let cara = admin_signer(0x43);
-    let dana = admin_signer(0x44);
+    let alice = signer(0x41);
+    let bob = signer(0x42);
     let one = print_guest("one");
     let two = print_guest("two");
     let code_one = module_hash(&one);
     let code_two = module_hash(&two);
-    let policy = admin_policy(1, &[&alice]);
-    let vk = admin::updatable_vk(&policy).unwrap();
+    let vk = admin::updatable_vk(&alice.public_key);
     assert_ne!(vk, code_one);
 
     let balance = teevm.credits(teevm.user);
     assert_eq!(
-        deploy_updatable(&teevm, &policy, &one, 0, Vec::new()),
+        deploy_signed(&teevm, &alice, &one, 0),
         Err(Error::InvalidArgument("version must be at least 1, got 0".to_string()))
     );
     assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
 
-    let deployed = deploy_updatable(
-        &teevm,
-        &policy,
-        &one,
-        1,
-        vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_one, Some(&policy))],
-    )
-    .unwrap();
+    let wrong_vk = signed_request(&alice, &[0xff; 32], &one, 1, approval(&alice, 1, &code_one));
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong_vk,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument("vk does not match the public key".to_string()))
+    );
+    assert_eq!(teevm.credits(teevm.user), balance, "a rejected vk is not charged");
+
+    let deployed = deploy_signed(&teevm, &alice, &one, 1).unwrap();
     assert_eq!(vk_of(&deployed), vk);
     assert_eq!(
-        deploy_updatable(
-            &teevm,
-            &policy,
-            &two,
-            1,
-            vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_two, Some(&policy))],
-        ),
+        deploy_signed(&teevm, &alice, &two, 1),
         Err(Error::InvalidArgument(
             "version must be greater than 1, got 1".to_string()
         ))
     );
+    let signature = approval(&alice, 1, &code_one);
     assert_eq!(
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: 1,
-            code_hash: bytes(&code_one),
-            frozen: false,
-            admin: Some(policy.clone()),
+            public_key: bytes(&alice.public_key),
+            signature: signature.clone(),
         })
     );
 
-    let quorum = admin_policy(2, &[&alice, &bob, &cara]);
-    let quorum_vk = admin::updatable_vk(&quorum).unwrap();
-    let quorum_wasm = print_guest("quorum");
-    let quorum_code = module_hash(&quorum_wasm);
-    assert_eq!(
-        deploy_updatable(
-            &teevm,
-            &quorum,
-            &quorum_wasm,
-            1,
-            vec![admin_signature(
-                &teevm,
-                0,
-                &alice,
-                &quorum_vk,
-                1,
-                &quorum_code,
-                Some(&quorum)
-            )],
-        ),
-        Err(Error::InvalidArgument(
-            "admin signatures 1 are below threshold 2".to_string()
-        ))
-    );
-    assert_eq!(
-        deploy_updatable(
-            &teevm,
-            &quorum,
-            &quorum_wasm,
-            1,
-            vec![
-                admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
-                admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
-            ],
-        ),
-        Err(Error::InvalidArgument("duplicate admin signature index 0".to_string()))
-    );
-    assert_eq!(
-        deploy_updatable(
-            &teevm,
-            &quorum,
-            &quorum_wasm,
-            1,
-            vec![admin_signature(
-                &teevm,
-                3,
-                &alice,
-                &quorum_vk,
-                1,
-                &quorum_code,
-                Some(&quorum)
-            )],
-        ),
-        Err(Error::InvalidArgument(
-            "admin signature index 3 is out of range".to_string()
-        ))
-    );
-    let quorum_deployed = deploy_updatable(
-        &teevm,
-        &quorum,
-        &quorum_wasm,
-        1,
-        vec![
-            admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
-            admin_signature(&teevm, 1, &bob, &quorum_vk, 1, &quorum_code, Some(&quorum)),
-        ],
-    )
-    .unwrap();
-    assert_eq!(vk_of(&quorum_deployed), quorum_vk);
-    let quorum_keys = teevm.public_keys(&quorum_vk, &[SignatureScheme::Ed25519]).unwrap();
-    assert_eq!(quorum_keys.vk_kind, VkKind::Updatable);
-    let quorum_run = teevm
-        .prove(&quorum_vk, &[7; 32], b"", SignatureScheme::Ed25519)
-        .unwrap();
-    assert_eq!(quorum_run.committed.as_slice(), b"quorum");
-    assert_signed(
-        SignatureScheme::Ed25519,
-        &quorum_keys.keys[&SignatureScheme::Ed25519],
-        &quorum_run,
-    );
-
     let keys_v1 = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
-    assert_eq!(keys_v1.vk_kind, VkKind::Updatable);
     let att_key = teevm.attestation_key().unwrap();
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
-        VkKind::Updatable,
-        &SIGNING_NONCE,
-        teevm.id.as_slice(),
-        &keys_v1.keys,
-        &keys_v1.attestation,
-    ));
-    assert!(!signing::verify_public_keys_attestation(
-        &att_key,
-        &vk,
-        VkKind::Immutable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &keys_v1.keys,
@@ -5629,80 +5455,24 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
         &first_run,
     );
 
+    let wrong = signed_request(&alice, &vk, &two, 2, approval(&alice, 2, &code_one));
     assert_eq!(
-        update_updatable(
-            &teevm,
-            &vk,
-            &two,
-            1,
-            &policy,
-            vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_two, Some(&policy))],
-        ),
-        Err(Error::InvalidArgument(
-            "version must be greater than 1, got 1".to_string()
-        ))
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument("signature did not verify".to_string()))
     );
     assert_eq!(
-        update_updatable(
-            &teevm,
-            &vk,
-            &two,
-            0,
-            &policy,
-            vec![admin_signature(&teevm, 0, &alice, &vk, 0, &code_two, Some(&policy))],
-        ),
+        update_signed(&teevm, &vk, &bob, &two, 2),
         Err(Error::InvalidArgument(
-            "version must be greater than 1, got 0".to_string()
+            "public key does not match the stored key".to_string()
         ))
     );
 
-    let wrong_canister = admin::deploy_updatable_message(b"other-canister", &vk, 2, &code_two, Some(&policy)).unwrap();
-    let wrong_canister_sig = signing::sign_deploy_updatable(&alice.secret, &wrong_canister, &[0; 32]).unwrap();
-    assert_eq!(
-        update_updatable(
-            &teevm,
-            &vk,
-            &two,
-            2,
-            &policy,
-            vec![AdminSignature {
-                signer: 0,
-                signature: bytes(&wrong_canister_sig),
-            }],
-        ),
-        Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
-    );
-
-    let wrong_vk_sig = admin_signature(&teevm, 0, &alice, &[0xff; 32], 2, &code_two, Some(&policy));
-    assert_eq!(
-        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_vk_sig]),
-        Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
-    );
-    let wrong_code_sig = admin_signature(&teevm, 0, &alice, &vk, 2, &code_one, Some(&policy));
-    assert_eq!(
-        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_code_sig]),
-        Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
-    );
-    let dana_policy = admin_policy(1, &[&dana]);
-    let wrong_admin_sig = admin_signature(&teevm, 0, &alice, &vk, 2, &code_two, Some(&dana_policy));
-    assert_eq!(
-        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_admin_sig],),
-        Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
-    );
-
-    let upgraded = update_updatable(
-        &teevm,
-        &vk,
-        &two,
-        2,
-        &policy,
-        vec![admin_signature(&teevm, 0, &alice, &vk, 2, &code_two, Some(&policy))],
-    )
-    .unwrap();
+    let upgraded = update_signed(&teevm, &vk, &alice, &two, 2).unwrap();
     assert_eq!(vk_of(&upgraded), vk);
     let keys_v2 = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
     assert_eq!(keys_v2.keys, keys_v1.keys);
-    assert_eq!(keys_v2.vk_kind, VkKind::Updatable);
     assert_eq!(teevm.prepare(&vk, &[9; 32]).unwrap(), prepared);
     let continued = teevm.run(early_run).unwrap();
     assert_eq!(continued.committed.as_slice(), b"two");
@@ -5715,67 +5485,24 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: 2,
-            code_hash: bytes(&code_two),
-            frozen: false,
-            admin: Some(policy.clone()),
+            public_key: bytes(&alice.public_key),
+            signature: approval(&alice, 2, &code_two),
         })
     );
 
-    let rotated = update_updatable(
-        &teevm,
-        &vk,
-        &two,
-        3,
-        &dana_policy,
-        vec![admin_signature(
-            &teevm,
-            0,
-            &alice,
-            &vk,
-            3,
-            &code_two,
-            Some(&dana_policy),
-        )],
-    )
-    .unwrap();
-    assert_eq!(vk_of(&rotated), vk);
+    update_signed(&teevm, &vk, &alice, &two, FROZEN_VERSION).unwrap();
     assert_eq!(
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
-            version: 3,
-            code_hash: bytes(&code_two),
-            frozen: false,
-            admin: Some(dana_policy.clone()),
+            version: FROZEN_VERSION,
+            public_key: bytes(&alice.public_key),
+            signature: approval(&alice, FROZEN_VERSION, &code_two),
         })
     );
     assert_eq!(
-        update_updatable(
-            &teevm,
-            &vk,
-            &two,
-            4,
-            &dana_policy,
-            vec![admin_signature(
-                &teevm,
-                0,
-                &alice,
-                &vk,
-                4,
-                &code_two,
-                Some(&dana_policy)
-            )],
-        ),
-        Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
+        update_signed(&teevm, &vk, &alice, &one, FROZEN_VERSION),
+        Err(Error::InvalidArgument("updatable module is frozen".to_string()))
     );
-    update_updatable(
-        &teevm,
-        &vk,
-        &two,
-        4,
-        &dana_policy,
-        vec![admin_signature(&teevm, 0, &dana, &vk, 4, &code_two, Some(&dana_policy))],
-    )
-    .unwrap();
     assert_eq!(
         teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
         keys_v1.keys
@@ -5784,32 +5511,33 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
     let immutable = teevm.deploy(&one).unwrap();
     let immutable_vk = vk_of(&immutable);
     assert_eq!(immutable_vk, code_one);
-    assert_ne!(immutable_vk, vk);
     assert_eq!(module_metadata(&teevm, &immutable_vk), Ok(ModuleMetadata::Immutable));
     let immutable_keys = teevm.public_keys(&immutable_vk, &[SignatureScheme::Ed25519]).unwrap();
-    assert_eq!(immutable_keys.vk_kind, VkKind::Immutable);
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &immutable_vk,
-        VkKind::Immutable,
-        &SIGNING_NONCE,
-        teevm.id.as_slice(),
-        &immutable_keys.keys,
-        &immutable_keys.attestation,
-    ));
-    assert!(!signing::verify_public_keys_attestation(
-        &att_key,
-        &immutable_vk,
-        VkKind::Updatable,
         &SIGNING_NONCE,
         teevm.id.as_slice(),
         &immutable_keys.keys,
         &immutable_keys.attestation,
     ));
     assert_eq!(
-        update_updatable(&teevm, &immutable_vk, &one, 2, &policy, Vec::new()),
+        update_signed(&teevm, &immutable_vk, &alice, &one, 2),
         Err(Error::InvalidArgument(
-            "vk collides with an immutable module".to_string()
+            "signed is not allowed for an immutable module".to_string()
+        ))
+    );
+    let bare = DeployRequest {
+        wasm_module: bytes(&two),
+        vk: bytes(&vk),
+        signed: None,
+    };
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (bare,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument(
+            "signed is required for an updatable module".to_string()
         ))
     );
     assert_eq!(module_metadata(&teevm, &[0xee; 32]), Err(Error::ModuleNotFound));
@@ -5818,54 +5546,20 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
 #[test]
 fn updatable_records_survive_canister_upgrade() {
     let teevm = TeeVm::install();
-    let alice = admin_signer(0x61);
-    let bob = admin_signer(0x62);
+    let alice = signer(0x61);
+    let bob = signer(0x62);
     let live_wasm = print_guest("live");
     let frozen_wasm = print_guest("cold");
-    let live_policy = admin_policy(1, &[&alice]);
-    let frozen_policy = admin_policy(1, &[&bob]);
     let live_code = module_hash(&live_wasm);
     let frozen_code = module_hash(&frozen_wasm);
-    let live_vk = admin::updatable_vk(&live_policy).unwrap();
-    let frozen_vk = admin::updatable_vk(&frozen_policy).unwrap();
+    let live_vk = admin::updatable_vk(&alice.public_key);
+    let frozen_vk = admin::updatable_vk(&bob.public_key);
 
-    deploy_updatable(
-        &teevm,
-        &live_policy,
-        &live_wasm,
-        1,
-        vec![admin_signature(
-            &teevm,
-            0,
-            &alice,
-            &live_vk,
-            1,
-            &live_code,
-            Some(&live_policy),
-        )],
-    )
-    .unwrap();
-    deploy_updatable(
-        &teevm,
-        &frozen_policy,
-        &frozen_wasm,
-        1,
-        vec![admin_signature(
-            &teevm,
-            0,
-            &bob,
-            &frozen_vk,
-            1,
-            &frozen_code,
-            Some(&frozen_policy),
-        )],
-    )
-    .unwrap();
+    deploy_signed(&teevm, &alice, &live_wasm, 1).unwrap();
+    deploy_signed(&teevm, &bob, &frozen_wasm, FROZEN_VERSION).unwrap();
 
     let live_keys = teevm.public_keys(&live_vk, &[SignatureScheme::Ed25519]).unwrap();
     let frozen_keys = teevm.public_keys(&frozen_vk, &[SignatureScheme::Ed25519]).unwrap();
-    assert_eq!(live_keys.vk_kind, VkKind::Updatable);
-    assert_eq!(frozen_keys.vk_kind, VkKind::Updatable);
 
     teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
 
@@ -5873,18 +5567,16 @@ fn updatable_records_survive_canister_upgrade() {
         module_metadata(&teevm, &live_vk),
         Ok(ModuleMetadata::Updatable {
             version: 1,
-            code_hash: bytes(&live_code),
-            frozen: false,
-            admin: Some(live_policy.clone()),
+            public_key: bytes(&alice.public_key),
+            signature: approval(&alice, 1, &live_code),
         })
     );
     assert_eq!(
         module_metadata(&teevm, &frozen_vk),
         Ok(ModuleMetadata::Updatable {
-            version: 1,
-            code_hash: bytes(&frozen_code),
-            frozen: false,
-            admin: Some(frozen_policy.clone()),
+            version: FROZEN_VERSION,
+            public_key: bytes(&bob.public_key),
+            signature: approval(&bob, FROZEN_VERSION, &frozen_code),
         })
     );
     assert_eq!(
@@ -5896,50 +5588,16 @@ fn updatable_records_survive_canister_upgrade() {
         frozen_keys.keys
     );
     assert_eq!(
-        update_updatable(
-            &teevm,
-            &frozen_vk,
-            &frozen_wasm,
-            1,
-            &frozen_policy,
-            vec![admin_signature(
-                &teevm,
-                0,
-                &bob,
-                &frozen_vk,
-                1,
-                &frozen_code,
-                Some(&frozen_policy),
-            )],
-        ),
-        Err(Error::InvalidArgument(
-            "version must be greater than 1, got 1".to_string()
-        ))
+        update_signed(&teevm, &frozen_vk, &bob, &frozen_wasm, FROZEN_VERSION),
+        Err(Error::InvalidArgument("updatable module is frozen".to_string()))
     );
-    update_updatable(
-        &teevm,
-        &live_vk,
-        &live_wasm,
-        2,
-        &live_policy,
-        vec![admin_signature(
-            &teevm,
-            0,
-            &alice,
-            &live_vk,
-            2,
-            &live_code,
-            Some(&live_policy),
-        )],
-    )
-    .unwrap();
+    update_signed(&teevm, &live_vk, &alice, &live_wasm, 2).unwrap();
     assert_eq!(
         module_metadata(&teevm, &live_vk),
         Ok(ModuleMetadata::Updatable {
             version: 2,
-            code_hash: bytes(&live_code),
-            frozen: false,
-            admin: Some(live_policy),
+            public_key: bytes(&alice.public_key),
+            signature: approval(&alice, 2, &live_code),
         })
     );
     assert_eq!(

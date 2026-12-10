@@ -126,17 +126,16 @@ that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`, distinct fr
 `teevm/v0/stdout`) over:
 
 ```text
-vk (32) || vk_kind (1) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
+vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
   || for each (scheme, key) in ascending UTF-8 byte order of scheme_id:
        u8(len(scheme_id)) || scheme_id || u16be(key_len) || key_bytes
 ```
 
-`vk_kind` is `0x00` when `vk` is `BLAKE3(decompressed wasm)` and `0x01` when `vk` is an updatable
-admin policy. `canister_id` is `Principal::as_slice()`, and `scheme_id` is the UTF-8 official scheme
+`canister_id` is `Principal::as_slice()`, and `scheme_id` is the UTF-8 official scheme
 string (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`, which is also
 the canonical map order). The keys are deterministic and independent of Candid request wire order.
 The attestation signature is hedged with that call's consensus `raw_rand`. Verifiers supply their
-own expected `canister_id`, `vk`, `vk_kind`, and `signing_nonce`, verify that `keys` contains the
+own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
 schemes they expect and that each key's length matches its scheme, and re-check `module_hash` (and
 the controller set) on each release — because the attestation key identifies canister + `S`, not
 code, and survives upgrades. Rust clients call `teevm::signing::verify_public_keys_attestation`. See
@@ -144,29 +143,29 @@ code, and survives upgrades. Rust clients call `teevm::signing::verify_public_ke
 
 ## Updatable programs
 
-`deploy` with `admin` null binds a VK to exact Wasm: `vk` is BLAKE3 of the decompressed module.
-`deploy` with `admin` set binds a VK to an admin policy:
+`deploy` with `signed` null binds a VK to exact Wasm: `vk` is BLAKE3 of the decompressed module.
+`deploy` with `signed` set binds a VK to one `fn-dsa-1024-v0-4-0` verifying key:
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(policy))
+VK = BLAKE3-KDF("teevm/v0/vk/updatable", public_key)
 ```
 
-The same method updates that module. `admin.policy` is the initial policy on first deploy and the
-next policy on an update. The acting admin signs the update. The VK, the sealed signing seed
-`SS'`, and the decryption keys derived from `DK'` and that VK stay the same, so new code opens
-ciphertexts sealed to the old code and signs with the same public keys. That is the trust shift:
-an immutable signature commits to one program; an updatable signature commits to whatever the
-current admin has approved. `public_keys` puts that fact in `vk_kind`.
+The same method updates that module. `signed` carries `version`, that public key, and one signature
+of `u32be(version) || BLAKE3(decompressed wasm)` under context `teevm/v0/deploy-updatable`. The
+public key is immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
+from `DK'` and that VK stay the same, so new code opens ciphertexts sealed to the old code and
+signs with the same public keys. That is the trust shift: an immutable signature commits to one
+program; an updatable signature commits to whatever the key holder has approved. An output
+signature does not carry a module kind. A fixed program is an immutable VK, checked by hashing the
+program binary.
 
-The admin is k-of-n, at most 16 `fn-dsa-1024-v0-4-0` verifying keys, threshold from 1 through the
-key count, no duplicates. Each approval carries a signer index and a signature under context
-`teevm/v0/deploy-updatable`. The version must increase, so an old approval cannot be replayed.
-Publishing the old bytes still takes a new version and a fresh threshold signature. Rotation
-sends the current Wasm with a new policy, and the previous keys stop working. A stored admin of
-null rejects every later update. This request always installs `policy`.
+A group uses its own threshold scheme and publishes the one verifying key. The version must
+increase, so an old approval cannot be replayed. Publishing the old bytes still takes a new
+version and a fresh signature. Version `0xffffffff` freezes updates. There is no separate freeze
+field, and the code hash is not stored.
 
 `module_metadata` is an uncertified query. For an updatable module it returns the version, the
-BLAKE3 code hash, whether the module is frozen, and the acting admin.
+public key, and the signature.
 
 ## Writing a guest
 

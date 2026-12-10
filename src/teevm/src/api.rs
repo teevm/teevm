@@ -9,8 +9,6 @@ use candid::{CandidType, Deserialize};
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
 
-use crate::admin::{AdminPolicy, AdminSignature};
-
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct InitArgs {
     /// vetKD master key name: `key_1` in production, `test_key_1` for testing.
@@ -79,17 +77,18 @@ impl SignatureScheme {
     }
 }
 
-/// One `deploy` covers an immutable module, the first version of an updatable module, and a later
-/// updatable version.
+/// One signature over one immutable public key. A group uses its own threshold scheme and
+/// publishes the single verifying key.
 #[derive(CandidType, Deserialize, Clone, Debug)]
-pub struct Admin {
-    /// Stored version. At least 1 on the first deploy, and greater than the stored version on an update.
-    pub version: u64,
-    /// Initial policy on the first deploy, which also defines the VK. Next acting policy on an update.
-    pub policy: AdminPolicy,
-    /// Approvals. The first deploy verifies them under `policy`. An update verifies them under the
-    /// admin stored before the call.
-    pub signatures: Vec<AdminSignature>,
+pub struct Signed {
+    /// At least 1 on the first deploy, and strictly greater than the stored version on an update.
+    /// [`u32::MAX`] (`0xffffffff`) freezes the module: no later version is greater.
+    pub version: u32,
+    /// 1793-byte `fn-dsa-1024-v0-4-0` verifying key. It defines the VK and never changes.
+    pub public_key: ByteBuf,
+    /// 1280-byte `fn-dsa-1024-v0-4-0` signature, `HASH_ID_RAW`, context `teevm/v0/deploy-updatable`,
+    /// over `u32be(version) || BLAKE3(decompressed wasm)`.
+    pub signature: ByteBuf,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
@@ -99,17 +98,17 @@ pub struct DeployRequest {
     /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
     /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
-    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: the module VK, derived from the
-    /// initial policy and unchanged by later updates.
+    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: BLAKE3-KDF of `signed.public_key`.
     pub vk: ByteBuf,
     /// Absent for an immutable module. Present to deploy or update an updatable module.
-    pub admin: Option<Admin>,
+    /// A VK deployed with `None` can never later be `Some`, and the reverse is forbidden.
+    pub signed: Option<Signed>,
 }
 
 /// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3-KDF of the initial admin policy.
+    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3-KDF of the signing public key.
     pub vk: ByteBuf,
 }
 
@@ -120,37 +119,20 @@ pub struct ModuleMetadataRequest {
     pub vk: ByteBuf,
 }
 
-/// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the
-/// admin-approved record. `frozen` is `admin.is_none()`.
+/// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
+/// signing key, the signature over `version || BLAKE3(wasm)`, and the version. Version
+/// [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
     Immutable,
     Updatable {
-        version: u64,
-        code_hash: ByteBuf,
-        frozen: bool,
-        admin: Option<AdminPolicy>,
+        version: u32,
+        public_key: ByteBuf,
+        signature: ByteBuf,
     },
 }
 
 pub type ModuleMetadataResult = Result<ModuleMetadata, Error>;
-
-/// Whether a VK names immutable Wasm or an admin policy.
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VkKind {
-    Immutable,
-    Updatable,
-}
-
-impl VkKind {
-    /// Wire tag in a `public_keys` attestation: `0x00` immutable, `0x01` updatable.
-    pub const fn tag(self) -> u8 {
-        match self {
-            Self::Immutable => 0x00,
-            Self::Updatable => 0x01,
-        }
-    }
-}
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
@@ -173,12 +155,10 @@ pub struct PublicKeyResponse {
     /// `vec record { SignatureScheme; blob }` ordered by ascending UTF-8 byte order of
     /// [`SignatureScheme::id`].
     pub keys: BTreeMap<SignatureScheme, ByteBuf>,
-    /// `0x00` when `vk` is BLAKE3 of immutable Wasm, `0x01` when `vk` is an updatable admin policy.
-    pub vk_kind: VkKind,
     /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
     /// signature from the canister's attestation key (returned by `attestation_key`) over:
     ///
-    /// `vk (32) || vk_kind (1) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
+    /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
     ///
     /// with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
     /// `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
@@ -188,9 +168,10 @@ pub struct PublicKeyResponse {
     /// signature is hedged with that call's consensus `raw_rand`, so a repeated call signs the
     /// same message with a fresh signature.
     ///
-    /// `vk_kind` is `0x00` for [`VkKind::Immutable`] and `0x01` for [`VkKind::Updatable`].
-    /// Verifiers supply their own expected `canister_id`, `vk`, `vk_kind`, and `signing_nonce`,
+    /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`,
     /// verify that `keys` contains the expected schemes, and check each key's length against its scheme.
+    /// An output signature does not carry a module kind: an immutable program is checked by
+    /// comparing `vk` with BLAKE3 of the program binary.
     /// Before trusting the pinned verifying key from a certified `attestation_key` call, verifiers
     /// pin the canister principal and verify its `module_hash` and controller set.
     ///

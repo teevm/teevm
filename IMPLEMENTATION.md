@@ -447,7 +447,6 @@ verify-after-sign check under `teevm/v0/public-keys`.
 
 ```text
 vk (32 bytes)
-|| vk_kind (1 byte)
 || signing_nonce (32 bytes)
 || u8(len(canister_id))
 || canister_id (Principal::as_slice(), up to 29 bytes)
@@ -458,11 +457,7 @@ vk (32 bytes)
 
 - `vk` is the 32-byte module id. For an immutable module it is BLAKE3 of the raw decompressed Wasm
   (raw or gzipped deploy). For an updatable module it is
-  `BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))`, which is not the Wasm
-  hash.
-- `vk_kind` is one byte supplied by the verifier as the kind they expect: `0x00` immutable,
-  `0x01` updatable. The response field has the same value. A verifier who expects the other kind
-  rejects the attestation.
+  `BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`, which is not the Wasm hash.
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
@@ -481,10 +476,10 @@ vk (32 bytes)
   all share one language-independent order that does not depend on Rust variant declaration order.
 
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
-single-byte change to `vk`, `vk_kind`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`,
+single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`,
 `key_len`, or any `key_bytes` (including swapping keys between two schemes or dropping a scheme)
 changes `message` and invalidates the signature. The attested statement carries no timestamp, key
-id, or epoch: identical `(vk, vk_kind, signing_nonce, canister_id, schemes)` under the same `S`
+id, or epoch: identical `(vk, signing_nonce, canister_id, schemes)` under the same `S`
 always yield the same keys map regardless of Candid request wire order or repeated wire entries.
 The attestation signature is hedged with that call's `aux_rand`, so a repeated call signs the same
 message with a fresh signature.
@@ -506,23 +501,21 @@ message with a fresh signature.
      certified IC state (`/canister/<canister_id>/module_hash` and `/canister/<canister_id>/controllers`).
    Re-check `module_hash` and the controller set on every release, and re-fetch and re-verify the
    pinned verifying key after any `S` rotation.
-2. Supply your own expected `(vk, vk_kind, signing_nonce, canister_id)` (never accept `vk` or
-   `vk_kind` solely from an untrusted response) and, given a
-   `PublicKeyResponse { keys, vk_kind, attestation }`:
+2. Supply your own expected `(vk, signing_nonce, canister_id)` (never accept `vk` solely from an
+   untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
    - check `!keys.is_empty()` and verify `keys` contains every scheme you expect,
    - check each key's length against `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`,
      `ed25519`: `32`, `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`),
    - sort entries by ascending UTF-8 byte order of `scheme_id` and build `message` using the exact
-     byte layout above, with the `vk_kind` byte you expect (`0x00` or `0x01`), and
+     byte layout above, and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
      `DomainContext(b"teevm/v0/public-keys")` against the pinned key.
-   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, passing
-   the expected `vk_kind`. It enforces the non-empty map and per-scheme key-length checks before
-   verifying the signature.
+   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly. It
+   enforces the non-empty map and per-scheme key-length checks before verifying the signature.
 3. Verify guest stdout signatures from `run` against the attested nonce-scoped keys in `keys`.
 
 **Trust assumption.** A valid attestation proves that the canister holding the attestation key
-returned those nonce-scoped keys for `(vk, vk_kind, signing_nonce, canister_id)`. It is not a
+returned those nonce-scoped keys for `(vk, signing_nonce, canister_id)`. It is not a
 cryptographic proof of execution and is only as good as:
 
 - the canister code running on teeVM,
@@ -980,56 +973,42 @@ The `ic-stable-structures` memory manager holds four structures (memory 2 is unu
 
 Memories 0, 1, and 4 hold CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for an immutable module,
-`{"Updatable": {"version": <u64>, "admin": <policy or null>, "wasm": <bytes>, "code_hash": <32 integers>, "sealed_signing_seed": <bytes>}}`
+`{"Updatable": {"version": <u32>, "public_key": <bytes>, "signature": <bytes>, "wasm": <bytes>, "sealed_signing_seed": <bytes>}}`
 for an updatable module, and
 `{"V0": {"public_key": <bytes>, "sealed_secret_key": <bytes>}}` for the attestation key. Binary
-fields are CBOR byte strings. `admin` null is frozen. Deploying an existing immutable VK keeps the
-stored entry and its sealed seed. An immutable `deploy` does not replace an updatable VK, and an
-updatable `deploy` does not replace an immutable VK.
+fields are CBOR byte strings. Version `0xffffffff` is frozen. Deploying an existing immutable VK
+keeps the stored entry and its sealed seed. An immutable `deploy` does not replace an updatable VK,
+and an updatable `deploy` does not replace an immutable VK.
 
 ### Updatable modules
 
-`encode_admin_policy` is:
-
 ```text
-u8(threshold) || u8(keys.len()) || for each key, in vector order:
-  u8(0x00) || u16be(1793) || fn-dsa-1024-v0-4-0 verifying key
+VK = BLAKE3-KDF("teevm/v0/vk/updatable", public_key)
 ```
 
-Key order is the signer index order. The same keys in another order are another policy.
-`1 <= threshold <= keys.len() <= 16`. Duplicate keys and any other length are rejected.
+`public_key` is one 1793-byte `fn-dsa-1024-v0-4-0` verifying key that decodes. The signed bytes,
+under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`, are:
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial policy))
-admin commitment = BLAKE3-KDF("teevm/v0/admin-policy", encode_admin_policy(policy))
+u32be(version) || code_hash (32)
 ```
 
-The signed bytes, under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`, are:
-
-```text
-u8(canister_id.len()) || canister_id || vk (32) || u64be(version) || code_hash (32) || tag
-```
-
-`tag` is `0x00` when the next policy is absent, or `0x01 || admin commitment` (33 bytes) when it is
-present. `deploy` always supplies `admin.policy`, so the tag it signs is `0x01`. `canister_id` is
-this canister's `Principal::as_slice()`, not a field of the request.
-Each signature carries a signer index. Out-of-range and duplicate indices are rejected. Every
-supplied signature is verified, and the count must be at least `threshold`. The helper
+`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. The helper
 `signing::sign_deploy_updatable` takes the fn-dsa aux the signer chooses. Verification does not.
 
 `SS'` is still `vetKey("teevm:signing-key", "v0/<VK hex>")` hedged with S and sealed under `DK'`.
 It is derived once, at the initial deploy, and kept across updates. Input keys and guest randomness
 still mix `DK'`, the VK, and the nonce or private input. New Wasm therefore decrypts ciphertexts
 for that VK and signs with the same scheme keys. Stdout signatures stay over stdout; they do not
-bind `code_hash` or `vk_kind`. `public_keys` binds `vk_kind` (`0x00` immutable, `0x01` updatable)
-as the byte after the VK.
+bind the code hash or a module kind. An output signature is verified from the attested keys.
+An immutable program is checked by comparing the VK with BLAKE3 of the program binary.
 
 The version check is `version > current` before the charge and again after the charge await, on
-the record read in that execution. An authorization for an older version cannot land. The current
-admin can still approve the previous Wasm bytes at a new version by sending those bytes again.
-`deploy` stores `admin: Some(policy)` on both the first deploy and an update. A stored admin of
-null returns `InvalidArgument` (`updatable module is frozen`) before charging. Rotation sends the
-current Wasm with a new `policy`; the code hash stays, and signatures under the previous admin fail.
+the record read in that execution. An authorization for an older version cannot land. The key
+holder can still approve the previous Wasm bytes at a new version by sending those bytes again.
+`deploy` stores the public key and the new signature. Version `0xffffffff` returns
+`InvalidArgument` (`updatable module is frozen`) before charging. A different public key is
+rejected. The stored key does not change.
 
 ## Candid
 

@@ -25,10 +25,7 @@ use rand_chacha::{
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    api::{SignatureScheme, VkKind},
-    store::Vk,
-};
+use crate::{api::SignatureScheme, store::Vk};
 
 pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// fn-dsa release bound into the signing salt.
@@ -46,7 +43,7 @@ const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTE
 /// verify as an attestation or vice versa.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
-/// Domain separation for admin approvals of an updatable deploy, upgrade, rotation, or freeze.
+/// Domain separation for the signature on an updatable deploy or update.
 pub const FN_DSA_DEPLOY_UPDATABLE_CONTEXT: &[u8] = b"teevm/v0/deploy-updatable";
 const FN_DSA_DEPLOY_UPDATABLE_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_DEPLOY_UPDATABLE_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
@@ -352,21 +349,19 @@ pub fn certified_attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
 /// Encodes the signed message for a `public_keys` attestation:
 ///
 /// ```text
-/// vk (32) || vk_kind (1) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count)
+/// vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(key_count)
 ///   || for each (scheme, key) in ascending UTF-8 byte order of `scheme_id`:
 ///        u8(scheme_id.len()) || scheme_id || u16be(key_len) || key_bytes
 /// ```
 ///
-/// `vk_kind` is [`VkKind::tag`]: `0x00` immutable, `0x01` updatable. `canister_id` is the canister
-/// principal's canonical bytes (`Principal::as_slice()`). `scheme_id` is the UTF-8 bytes of
-/// [`SignatureScheme::id`]. Because [`SignatureScheme`] orders by `id()` in ascending UTF-8 byte
-/// order (`ecdsa-secp256k1` < `ed25519` < `fn-dsa-1024-v0-4-0` < `schnorr-secp256k1`), iterating
-/// `keys` directly emits entries in canonical order. Returns `None` if `canister_id.len() > u8::MAX`,
-/// if `keys.len() > u8::MAX`, if any scheme id exceeds `u8::MAX` bytes, or if any key exceeds
-/// `u16::MAX` bytes.
+/// `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`).
+/// `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. Because [`SignatureScheme`] orders
+/// by `id()` in ascending UTF-8 byte order (`ecdsa-secp256k1` < `ed25519` < `fn-dsa-1024-v0-4-0`
+/// < `schnorr-secp256k1`), iterating `keys` directly emits entries in canonical order. Returns
+/// `None` if `canister_id.len() > u8::MAX`, if `keys.len() > u8::MAX`, if any scheme id exceeds
+/// `u8::MAX` bytes, or if any key exceeds `u16::MAX` bytes.
 pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
     vk: &Vk,
-    vk_kind: VkKind,
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
     keys: &BTreeMap<SignatureScheme, K>,
@@ -378,9 +373,8 @@ pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
         let key_len = u16::try_from(key.as_ref().len()).ok()?;
         acc.checked_add(1 + usize::from(scheme_len) + 2 + usize::from(key_len))
     })?;
-    let mut msg = Vec::with_capacity(32 + 1 + 32 + 1 + canister_id.len() + 1 + entries_len);
+    let mut msg = Vec::with_capacity(32 + 32 + 1 + canister_id.len() + 1 + entries_len);
     msg.extend_from_slice(vk);
-    msg.push(vk_kind.tag());
     msg.extend_from_slice(signing_nonce);
     msg.push(canister_id_len);
     msg.extend_from_slice(canister_id);
@@ -427,14 +421,13 @@ pub fn verify_public_keys_attestation_message(attestation_key: &[u8], message: &
 /// Verifies a `public_keys` attestation signature for `(vk, signing_nonce, canister_id, keys)`
 /// against the pinned canister `attestation_key` returned by `attestation_key()`.
 ///
-/// Verifiers must supply their own expected `canister_id`, `vk`, `vk_kind`, and `signing_nonce`
+/// Verifiers must supply their own expected `canister_id`, `vk`, and `signing_nonce`
 /// rather than accepting them from an untrusted response, and verify that `keys` contains the
 /// schemes they expect. Returns `false` if `keys` is empty or if any key's length does not match
 /// [`public_key_len`] for its `scheme_id`.
 pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     attestation_key: &[u8],
     vk: &Vk,
-    vk_kind: VkKind,
     signing_nonce: &[u8; 32],
     canister_id: &[u8],
     keys: &BTreeMap<SignatureScheme, K>,
@@ -449,7 +442,7 @@ pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     {
         return false;
     }
-    let Some(message) = public_keys_attestation_message(vk, vk_kind, signing_nonce, canister_id, keys) else {
+    let Some(message) = public_keys_attestation_message(vk, signing_nonce, canister_id, keys) else {
         return false;
     };
     verify_public_keys_attestation_message(attestation_key, &message, attestation)
@@ -468,7 +461,7 @@ pub fn sign_deploy_updatable(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 
     )
 }
 
-/// Verifies an admin signature over `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
+/// Verifies a deploy signature over `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
 pub fn verify_deploy_updatable(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     verify_fn_dsa_with_domain(public_key, &FN_DSA_DEPLOY_UPDATABLE_DOMAIN, message, signature)
 }
@@ -539,7 +532,7 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
 }
 
 pub const DETERMINISTIC_ATTESTATION_FINGERPRINT: &str =
-    "ad4bd20de4fb20177099009bed80f03a98f41775432a5d91948fdad2ba8057b8";
+    "e97d32b75104c4ec0e52f3c941b7d6b7c2e4cf622852bf76f132ff93c0e6e82d";
 
 /// Computes [`DETERMINISTIC_ATTESTATION_FINGERPRINT`]. The wasm32 job calls this so attestation
 /// signing determinism is verified across x86_64 and wasm32.
@@ -557,15 +550,13 @@ pub fn deterministic_attestation_fingerprint() -> String {
             (scheme, derive(scheme, &mixed).public_key)
         })
         .collect();
-    let message =
-        public_keys_attestation_message(&VK, VkKind::Immutable, &FINGERPRINT_SIGNING_NONCE, &CANISTER_ID, &keys)
-            .expect("four schemes fit");
+    let message = public_keys_attestation_message(&VK, &FINGERPRINT_SIGNING_NONCE, &CANISTER_ID, &keys)
+        .expect("four schemes fit");
     let aux = signing_aux(&FINGERPRINT_RAW_RAND, SignatureScheme::Fn_Dsa_1024_V0_4_0);
     let signature = sign_public_keys_attestation(&att_pair.secret_key, &message, &aux).expect("attestation signs");
     assert!(verify_public_keys_attestation(
         &att_pair.public_key,
         &VK,
-        VkKind::Immutable,
         &FINGERPRINT_SIGNING_NONCE,
         &CANISTER_ID,
         &keys,
@@ -1381,10 +1372,9 @@ mod tests {
             (SignatureScheme::Ecdsa_Secp256k1, ecdsa_key.clone()),
         ]);
 
-        let encoded = public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, &canister_id, &keys).unwrap();
+        let encoded = public_keys_attestation_message(&vk, &nonce, &canister_id, &keys).unwrap();
         let mut expected = Vec::new();
         expected.extend_from_slice(&vk);
-        expected.push(VkKind::Immutable.tag());
         expected.extend_from_slice(&nonce);
         expected.push(10u8);
         expected.extend_from_slice(&canister_id);
@@ -1401,19 +1391,12 @@ mod tests {
             expected.extend_from_slice(key);
         }
         assert_eq!(encoded, expected);
-        let updatable = public_keys_attestation_message(&vk, VkKind::Updatable, &nonce, &canister_id, &keys).unwrap();
-        assert_eq!(updatable[32], VkKind::Updatable.tag());
-        assert_ne!(updatable, encoded);
 
         // Oversized fields are rejected cleanly.
-        assert_eq!(
-            public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, &[0u8; 256], &keys),
-            None
-        );
+        assert_eq!(public_keys_attestation_message(&vk, &nonce, &[0u8; 256], &keys), None);
         assert_eq!(
             public_keys_attestation_message(
                 &vk,
-                VkKind::Immutable,
                 &nonce,
                 &canister_id,
                 &BTreeMap::from([(SignatureScheme::Ed25519, vec![0u8; 65_536])]),
@@ -1461,7 +1444,7 @@ mod tests {
         })
         .collect();
 
-        let message = public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, &canister_id, &keys).unwrap();
+        let message = public_keys_attestation_message(&vk, &nonce, &canister_id, &keys).unwrap();
         let attestation = attest_fixed(&att_pair.secret_key, &message).unwrap();
         assert_eq!(attestation.len(), 1280);
         assert_eq!(attestation[0], 0x3A);
@@ -1471,7 +1454,6 @@ mod tests {
         assert!(verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &keys,
@@ -1485,7 +1467,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &other_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &keys,
@@ -1498,7 +1479,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &other_canister,
             &keys,
@@ -1507,7 +1487,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id[..9],
             &keys,
@@ -1534,7 +1513,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &swapped_keys,
@@ -1545,7 +1523,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &subset_keys,
@@ -1558,7 +1535,6 @@ mod tests {
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &keys,
@@ -1574,8 +1550,7 @@ mod tests {
             (SignatureScheme::Fn_Dsa_1024_V0_4_0, 1792),
         ] {
             let bad_keys = BTreeMap::from([(scheme, vec![0x55; bad_len])]);
-            let bad_msg =
-                public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, &canister_id, &bad_keys).unwrap();
+            let bad_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &bad_keys).unwrap();
             let valid_raw_sig = attest_fixed(&att_pair.secret_key, &bad_msg).unwrap();
             assert!(verify_public_keys_attestation_message(
                 &att_pair.public_key,
@@ -1586,7 +1561,6 @@ mod tests {
                 !verify_public_keys_attestation(
                     &att_pair.public_key,
                     &vk,
-                    VkKind::Immutable,
                     &nonce,
                     &canister_id,
                     &bad_keys,
@@ -1596,13 +1570,11 @@ mod tests {
             );
         }
         let empty_keys: BTreeMap<SignatureScheme, Vec<u8>> = BTreeMap::new();
-        let empty_msg =
-            public_keys_attestation_message(&vk, VkKind::Immutable, &nonce, &canister_id, &empty_keys).unwrap();
+        let empty_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &empty_keys).unwrap();
         let empty_sig = attest_fixed(&att_pair.secret_key, &empty_msg).unwrap();
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
-            VkKind::Immutable,
             &nonce,
             &canister_id,
             &empty_keys,

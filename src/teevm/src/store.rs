@@ -11,10 +11,8 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::admin::AdminPolicy;
-
 /// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
-/// `BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))`.
+/// `BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`.
 pub type Vk = [u8; 32];
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -40,14 +38,17 @@ pub struct ModuleV0 {
     pub sealed_signing_seed: Vec<u8>,
 }
 
-/// An admin-approved module. `code_hash` is BLAKE3 of `wasm`. `admin` `None` is frozen.
+/// A module whose VK is its signing public key. `version` [`u32::MAX`] accepts no later update.
+/// The signature is over `u32be(version) || BLAKE3(wasm)`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
-    pub version: u64,
-    pub admin: Option<AdminPolicy>,
+    pub version: u32,
+    #[serde(with = "serde_bytes")]
+    pub public_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
-    pub code_hash: [u8; 32],
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
@@ -407,9 +408,9 @@ mod tests {
         let vk = [0x91; 32];
         let module = DeployedModule::Updatable(UpdatableModule {
             version: 1,
-            admin: None,
+            public_key: vec![0x21; 8],
+            signature: vec![0x31; 8],
             wasm: vec![0x01, 0x02],
-            code_hash: [0x33; 32],
             sealed_signing_seed: vec![0x44; 8],
         });
         assert_eq!(module.to_bytes().len(), module.clone().into_bytes().len());
@@ -417,9 +418,9 @@ mod tests {
         assert!(insert_module_if_absent(vk, module.clone()));
         let replaced = DeployedModule::Updatable(UpdatableModule {
             version: 2,
-            admin: None,
+            public_key: vec![0x21; 8],
+            signature: vec![0x32; 8],
             wasm: vec![0x09],
-            code_hash: [0x55; 32],
             sealed_signing_seed: vec![0x44; 8],
         });
         assert!(replace_module(&vk, replaced.clone()));
