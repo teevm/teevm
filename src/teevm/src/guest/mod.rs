@@ -23,7 +23,7 @@ pub struct GuestInput {
     /// `fd_read` copies these bytes into the guest's Wasmi linear memory. That copy is not wiped.
     /// Wasmi does not zero a memory when the store is dropped, and this host does not either.
     pub stdin: Zeroizing<Vec<u8>>,
-    pub random_seed: [u8; 32],
+    pub random_seed: Zeroizing<[u8; 32]>,
 }
 
 /// A guest that started: its stdout, or how it failed.
@@ -112,12 +112,13 @@ fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
         },
     };
 
-    let ctx = store.into_data();
+    let mut ctx = store.into_data();
+    let stdout_bytes = std::mem::take(&mut ctx.stdout);
     let stdout = match result {
-        Ok(()) => Ok(ctx.stdout),
+        Ok(()) => Ok(stdout_bytes),
         Err(_) if ctx.stdout_overflow => Err(GuestError::OutputTooLarge),
         Err(error) => match error.i32_exit_status() {
-            Some(0) => Ok(ctx.stdout),
+            Some(0) => Ok(stdout_bytes),
             Some(code) => Err(GuestError::Exit(code)),
             None => Err(GuestError::Trap(error.to_string())),
         },
@@ -139,6 +140,7 @@ pub fn run(wasm: &[u8], input: GuestInput) -> Result<Ran, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     /// A WASI command that copies stdin to stdout, then exits with status `$exit`.
     fn cat(exit: i32) -> Vec<u8> {
@@ -182,7 +184,7 @@ mod tests {
     fn input(stdin: &[u8]) -> GuestInput {
         GuestInput {
             stdin: Zeroizing::new(stdin.to_vec()),
-            random_seed: [7; 32],
+            random_seed: Zeroizing::new([7; 32]),
         }
     }
 

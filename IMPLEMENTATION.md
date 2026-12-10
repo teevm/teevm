@@ -145,9 +145,10 @@ burn canister cycles on repeated update reads while still letting verifiers cryp
 authenticate `public_key` against the IC root public key. While `S` is unset or `ATTESTATION_KEY`
 is not yet stored, `attestation_key` returns `NotReady` without starting vetKD; calling it as a
 replicated update (where no data certificate is supplied) returns `InvalidArgument`. Neither
-`public_keys` nor `run` ever calls vetKD or `vetkd_public_key`. Each draws one consensus
+`public_keys` nor `run` ever calls vetKD or `vetkd_public_key`. `public_keys` draws one consensus
 `raw_rand` after its charge returns, before any signing secret is unsealed, and drops that tape
-before the refund await. They unseal `SS'` (and, in `public_keys`, the attestation secret key)
+before the refund await. `run` draws it only after decryption, the guest, and the output checks
+succeed, and only when the request includes `Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0`. They unseal `SS'` (and, in `public_keys`, the attestation secret key)
 locally, derive each requested scheme key pair locally, sign, and drop the secrets immediately.
 
 The vetKD key name (`test_key_1` locally and in tests, `key_1` on mainnet) and stable-memory
@@ -284,9 +285,9 @@ is that caller for every user behind it, so seal to the principal that actually 
 `run` charges the reservation before decrypting, then opens the ciphertext once for the guest.
 Any open failure, including an off-curve uncompressed P-384 point that passes
 `EncappedKey::from_bytes` and fails in `decap`, maps to `DecryptionFailed`.
-Because the decrypt runs after the charge await and the guest context is dropped before the
-`credit_unused` await, no plaintext lives across any await (an await checkpoints the Wasm heap,
-including live `Zeroizing` buffers). Charging first also stops callers from forcing free HPKE work
+Because the decrypt runs after the charge await, and the plaintext and guest scratch are dropped
+before `raw_rand` and before the `credit_unused` await, no plaintext lives across either await
+(an await checkpoints the Wasm heap, including live `Zeroizing` buffers). Charging first also stops callers from forcing free HPKE work
 at teeVM's cost: a bad ciphertext is charged and the unused part of the reservation is credited
 back, so the caller pays the base fee plus the instructions used. The per-run HPKE private key is
 dropped before the guest starts.
@@ -309,10 +310,16 @@ output / `committed` check has passed.
 
 ## Hedged signing
 
-Every replica of one update must return identical bytes. `public_keys` and `run` each draw one
-32-byte ICP consensus `raw_rand` after `charge` returns and before any signing secret is unsealed,
-then drop that tape before the refund await. An await checkpoints the Wasm heap, so the tape and
-the unsealed secrets do not live across one. The tape is the same on every replica and fresh on
+Every replica of one update must return identical bytes. `public_keys` draws one 32-byte ICP
+consensus `raw_rand` after `charge` returns and before any signing secret is unsealed, then drops
+that tape before the refund await. `run` draws that tape only when the request includes
+`Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0`, and only after decryption, the guest, and the output
+checks succeed, including an ECDSA digest that is zero modulo the secp256k1 order. A request
+whose schemes are only `Ecdsa_Secp256k1` and `Ed25519` does not draw it. A failed decryption, a
+rejected output, or a guest trap does not. `run` drops its `DK'` handle, the plaintext, and the
+guest scratch before any later await. When it draws a tape, it unseals `SS'` only after that tape
+returns, and it drops the tape before the refund await. The resident `DK'` cache stays on the heap. An await checkpoints the Wasm
+heap, so the tape and the unsealed signing secrets do not live across one. The tape is the same on every replica and fresh on
 every call. teeVM expands it with
 BLAKE3-KDF(`"teevm/v0/signing-aux"`, raw_rand ‖ scheme id) into an independent 32-byte `aux_rand`
 per scheme. Falcon and BIP-340 mix that `aux_rand` in and keep the key and the message. ECDSA and
@@ -648,11 +655,14 @@ price as a `u64`. The ledger still refuses the amount, where it converts `Nat` t
 amount does not fit in a 64-bit balance.
 
 The instructions are `performance_counter(0)` at the moment above. A new message execution starts
-after an await, and the counter counts only that execution. For `public_keys` and `run` the priced
-execution is the one after `raw_rand`, which follows `charge`. The subnet stops an execution
-at 40 billion instructions, so the read cannot be higher than that: exceeding the limit rejects
-the message before the read. `MAX_RUN_INSTRUCTIONS` is 40 billion, not the sum of the earlier
-awaits. The reservation is both terms at 40 billion: $0.10 plus exactly $10.00, 1,010,000,000
+after an await, and the counter counts only that execution. For `public_keys` the priced execution
+is the one after `raw_rand`, which follows `charge`. For a `run` that does not draw `raw_rand`, the
+priced execution is the one after `charge`. For a hedged `run`, the priced count is that guest
+execution plus the execution after `raw_rand`. The subnet stops an execution at 40 billion
+instructions, so one read cannot be higher than that: exceeding the limit rejects the message
+before the read. A hedged sum can exceed one execution. `MAX_RUN_INSTRUCTIONS` is 40 billion, and
+the reservation is still one execution at that limit. A sum above the reservation credits nothing.
+The reservation is both terms at 40 billion: $0.10 plus exactly $10.00, 1,010,000,000
 microcents ($10.10), and
 it is what teeVM debits before the guest. A compile-time assertion checks that
 this fits in an `i64`. If a build's reservation would not, `run` returns `BillingFailed` and does
@@ -1005,11 +1015,12 @@ module when first deployed. `attestation_key` (a query), `public_keys`, and `run
   rejecting trailing non-gzip bytes); gzipped input charges `deploy_base` before
   streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`), then charges the remaining
   raw-byte fee before validating, hashing, and storing the raw Wasm.
-  The 40 billion instruction limit bounds the single message execution after `charge`, and it is
-  what instruction-billed calls are measured with. In `run`, decryption, module load, guest
-  execution, key derivation, and signing all share the one 40 billion instruction budget in the
-  `charge` callback, followed by a single `credit_unused` refund afterward.   In `public_keys`, key derivation and Falcon-1024 attestation signing run under one 40 billion
-  instruction budget in the `charge` callback, followed by `credit_unused` crediting back down to
+  The 40 billion instruction limit bounds each message execution. In a `run` that does not draw
+  `raw_rand`, decryption, module load, guest execution, key derivation, and signing share the one
+  execution after `charge`. A hedged `run` does the guest work in that execution and signing in
+  the execution after `raw_rand`, and prices the sum, then makes one `credit_unused` refund. In
+  `public_keys`, key derivation and Falcon-1024 attestation signing run under one 40 billion
+  instruction budget in the execution after `raw_rand`, followed by `credit_unused` crediting back down to
   `max($0.01, instruction term)`.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken

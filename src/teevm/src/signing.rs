@@ -147,7 +147,7 @@ impl CryptoRng for WipedChaCha {}
 /// Safety: `ChaCha20Rng` in rand_chacha 0.3 is a `BlockRng` of plain words, the ChaCha state and
 /// a 64-word keystream buffer. It owns no allocation and its drop is trivial, so filling the
 /// object with zeros does not free a pointer. The RNG is not used after this returns.
-fn wipe_chacha20(rng: &mut ChaCha20Rng) {
+pub(crate) fn wipe_chacha20(rng: &mut ChaCha20Rng) {
     let len = std::mem::size_of_val(rng);
     // SAFETY: `rng` points at one `ChaCha20Rng` and `len` is that object's size. The type owns no
     // allocation, so writing zeros through this byte slice does not free a pointer. Callers do

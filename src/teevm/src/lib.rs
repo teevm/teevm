@@ -14,7 +14,6 @@ mod vetkd;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    future::Future,
     io::Read,
     rc::Rc,
     time::Duration,
@@ -216,6 +215,10 @@ fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
         HedgeRecord::Unset => return Err(Error::NotReady),
     };
     hedge_decryption_key(hedge).ok_or(Error::NotReady)
+}
+
+fn require_decryption_key() -> Result<(), Error> {
+    held_decryption_key().map(|_| ())
 }
 
 /// `DK'`. Returns `NotReady` before any charge until both `DK₀` and S are held.
@@ -748,7 +751,14 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let signing_rand = match consensus_signing_rand().await {
         Ok(tape) => tape,
         Err(error) => {
-            refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
+            refund_unused(
+                caller,
+                cap,
+                "public_keys",
+                |n| PRICES.public_keys(n),
+                PriorInstructions::NONE,
+            )
+            .await;
             return Err(error);
         }
     };
@@ -764,7 +774,14 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         &signing_rand,
     )?;
     drop(signing_rand);
-    refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
+    refund_unused(
+        caller,
+        cap,
+        "public_keys",
+        |n| PRICES.public_keys(n),
+        PriorInstructions::NONE,
+    )
+    .await;
     Ok(response)
 }
 
@@ -825,7 +842,7 @@ async fn run(request: RunRequest) -> RunResult {
     let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
     schemes_argument(&request.schemes)?;
     let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
-    let key = held_decryption_key()?;
+    require_decryption_key()?;
 
     let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
 
@@ -835,23 +852,18 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    let signing_rand = match consensus_signing_rand().await {
-        Ok(tape) => tape,
-        Err(error) => {
-            refund_unused(caller, cap, "run", |n| PRICES.run(n)).await;
-            return Err(error);
-        }
-    };
+    let key = held_decryption_key()?;
     let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
-        drop(signing_rand);
-        refund_unused(caller, cap, "run", |n| PRICES.run(n)).await;
+        drop(key);
+        refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
         return Err(Error::DecryptionFailed);
     };
     // The prepare nonce and `committed` are not inputs. The guest seed follows the module and the
     // private input only, so identical guest inputs repeat the same random bytes.
-    let random_seed = key.guest_random_seed(&vk, &private_input);
+    let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
+    drop(key);
     ic_cdk::println!("run loading");
-    sealed_sign::finish_run(
+    let committed = match sealed_sign::commit_guest(
         &module.wasm,
         &request.schemes,
         precommitted,
@@ -859,14 +871,48 @@ async fn run(request: RunRequest) -> RunResult {
             stdin: private_input,
             random_seed,
         },
-        || refund_unused(caller, cap, "run", |n| PRICES.run(n)),
-        &key,
-        &vk,
-        &module.sealed_signing_seed,
-        &signing_nonce,
-        signing_rand,
-    )
-    .await
+    ) {
+        sealed_sign::GuestOutcome::Committed(committed) => committed,
+        sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
+        sealed_sign::GuestOutcome::Rejected(error) => {
+            refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+            return Err(error);
+        }
+    };
+
+    let (prior, signing_rand) = if schemes_use_aux_rand(&request.schemes) {
+        ic_cdk::println!("run raw_rand");
+        let earlier = execution_instructions();
+        match consensus_signing_rand().await {
+            Ok(tape) => (PriorInstructions(earlier), Some(tape)),
+            Err(error) => {
+                refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(earlier)).await;
+                return Err(error);
+            }
+        }
+    } else {
+        (PriorInstructions::NONE, None)
+    };
+
+    let response = {
+        let key = held_decryption_key()?;
+        let rand = match signing_rand.as_deref() {
+            Some(tape) => sealed_sign::SigningRand::Tape(tape),
+            None => sealed_sign::SigningRand::Absent,
+        };
+        sealed_sign::sign_committed(
+            committed,
+            &request.schemes,
+            &key,
+            &vk,
+            &module.sealed_signing_seed,
+            &signing_nonce,
+            rand,
+        )?
+    };
+    drop(signing_rand);
+    refund_unused(caller, cap, "run", |n| PRICES.run(n), prior).await;
+    Ok(response)
 }
 
 /// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not zero
@@ -923,10 +969,26 @@ async fn consensus_signing_rand() -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(Zeroizing::new(tape))
 }
 
-async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnOnce(u64) -> u64) {
+fn execution_instructions() -> u64 {
+    ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter)
+}
+
+struct PriorInstructions(u64);
+
+impl PriorInstructions {
+    const NONE: Self = Self(0);
+}
+
+async fn refund_unused(
+    caller: Principal,
+    cap: u64,
+    label: &str,
+    price: impl FnOnce(u64) -> u64,
+    prior: PriorInstructions,
+) {
     // Counter 0 counts the execution that started when the previous await returned. An await
     // resets it.
-    let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
+    let instructions = execution_instructions().saturating_add(prior.0);
     ic_cdk::println!("{label} instructions {instructions}");
     let refund = cap.saturating_sub(price(instructions));
     if refund > 0
@@ -938,18 +1000,18 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
 
 /// Guest commit, and the only path that unseals a module's signing seed for signing.
 ///
-/// [`Committed`] is private. Nothing outside this module can construct it, and
+/// Nothing outside this module can construct [`Committed`], and
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
 /// not compile. [`public_keys`] returns only public halves and the canister attestation.
 mod sealed_sign {
     use super::{
-        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse,
-        SignatureScheme, Vk, guest, signing,
+        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme,
+        Vk, guest, signing,
     };
     use zeroize::Zeroizing;
 
     /// Stdout the guest committed, after it passes the output checks for the requested schemes.
-    struct Committed {
+    pub(super) struct Committed {
         stdout: Vec<u8>,
     }
 
@@ -1068,67 +1130,90 @@ mod sealed_sign {
         })
     }
 
-    /// Runs the guest, checks the committed output, unseals the module's signing seed to derive
-    /// each scheme key and sign stdout locally, and only then runs `after` (the credit-unused
-    /// refund await) so derivation and signing instructions are billed in the same message
-    /// execution.
-    ///
-    /// A module load failure (`InvalidModule`) or an internal unseal/signing failure returns
-    /// before `after`, keeping the reservation. A guest trap, non-zero exit, oversized output,
-    /// ECDSA length mismatch, or `committed` mismatch never unseals the signing seed and runs
-    /// `after` before returning its error.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn finish_run<F, Fut>(
+    pub(super) enum GuestOutcome {
+        Committed(Committed),
+        NotStarted(Error),
+        Rejected(Error),
+    }
+
+    impl GuestOutcome {
+        #[cfg(test)]
+        pub(super) fn into_result(self) -> Result<Committed, Error> {
+            match self {
+                Self::Committed(committed) => Ok(committed),
+                Self::NotStarted(error) | Self::Rejected(error) => Err(error),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum SigningRand<'a> {
+        Absent,
+        Tape(&'a [u8; 32]),
+    }
+
+    pub(super) fn commit_guest(
         wasm: &[u8],
         schemes: &BTreeSet<SignatureScheme>,
         precommitted: Option<&[u8]>,
         input: GuestInput,
-        after: F,
-        key: &DecryptionKey,
-        vk: &Vk,
-        sealed_seed: &[u8],
-        signing_nonce: &[u8; 32],
-        signing_rand: Zeroizing<[u8; 32]>,
-    ) -> Result<RunResponse, Error>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = ()>,
-    {
+    ) -> GuestOutcome {
         #[cfg(test)]
         let unsealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
-        let ran = guest::run(wasm, input).map_err(Error::InvalidModule)?;
+        let ran = match guest::run(wasm, input) {
+            Ok(ran) => ran,
+            Err(error) => return GuestOutcome::NotStarted(Error::InvalidModule(error)),
+        };
         #[cfg(test)]
         assert_eq!(
             super::UNSEAL_COUNT.with(std::cell::Cell::get),
             unsealed,
             "signing seed stays sealed while the guest runs"
         );
-        let committed = match Committed::from_ran(ran, schemes, precommitted) {
-            Ok(committed) => committed,
-            Err(error) => {
-                drop(signing_rand);
-                after().await;
-                return Err(error);
-            }
-        };
-        let response = {
-            let seed = committed.unseal_seed(key, vk, sealed_seed)?;
-            let mut signatures = BTreeMap::new();
-            for &scheme in schemes {
-                let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
-                let pair = signing::derive(scheme, &mixed);
-                let aux = signing::signing_aux(&signing_rand, scheme);
-                let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout, &aux)?;
-                signatures.insert(scheme, ByteBuf::from(signature));
-            }
-            RunResponse {
-                committed: ByteBuf::from(committed.stdout),
-                signatures,
-            }
-        };
-        drop(signing_rand);
-        after().await;
-        Ok(response)
+        match Committed::from_ran(ran, schemes, precommitted) {
+            Ok(committed) => GuestOutcome::Committed(committed),
+            Err(error) => GuestOutcome::Rejected(error),
+        }
+    }
+
+    pub(super) fn sign_committed(
+        committed: Committed,
+        schemes: &BTreeSet<SignatureScheme>,
+        key: &DecryptionKey,
+        vk: &Vk,
+        sealed_seed: &[u8],
+        signing_nonce: &[u8; 32],
+        signing_rand: SigningRand<'_>,
+    ) -> Result<RunResponse, Error> {
+        if let SigningRand::Absent = signing_rand
+            && super::schemes_use_aux_rand(schemes)
+        {
+            return Err(Error::KeyDerivationFailed("missing signing tape".to_string()));
+        }
+        let seed = committed.unseal_seed(key, vk, sealed_seed)?;
+        let mut signatures = BTreeMap::new();
+        for &scheme in schemes {
+            let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
+            let pair = signing::derive(scheme, &mixed);
+            let aux = scheme_aux(scheme, signing_rand)?;
+            let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout, &aux)?;
+            signatures.insert(scheme, ByteBuf::from(signature));
+        }
+        Ok(RunResponse {
+            committed: ByteBuf::from(committed.stdout),
+            signatures,
+        })
+    }
+
+    fn scheme_aux(scheme: SignatureScheme, signing_rand: SigningRand<'_>) -> Result<Zeroizing<[u8; 32]>, Error> {
+        match (scheme.uses_aux_rand(), signing_rand) {
+            (false, _) => Ok(Zeroizing::new([0u8; 32])),
+            (true, SigningRand::Tape(tape)) => Ok(signing::signing_aux(tape, scheme)),
+            (true, SigningRand::Absent) => Err(Error::KeyDerivationFailed(format!(
+                "{} signing requires a consensus tape",
+                scheme.id()
+            ))),
+        }
     }
 
     fn sign_stdout(
@@ -1142,6 +1227,10 @@ mod sealed_sign {
             signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
         })
     }
+}
+
+fn schemes_use_aux_rand(schemes: &BTreeSet<SignatureScheme>) -> bool {
+    schemes.iter().any(|scheme| scheme.uses_aux_rand())
 }
 
 /// `InvalidArgument` when `schemes` is empty.
@@ -1167,7 +1256,6 @@ mod tests {
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
 
-    /// `finish_run`'s between-hook is ready immediately in this test. No IC await.
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
         use std::task::{Context, Poll, Waker};
 
@@ -1176,7 +1264,7 @@ mod tests {
         let mut fut = std::pin::pin!(fut);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(value) => value,
-            Poll::Pending => panic!("finish_run waited"),
+            Poll::Pending => panic!("the future waited"),
         }
     }
 
@@ -1246,33 +1334,31 @@ mod tests {
                     (call $exit (i32.const 0))))"#
         ))
         .unwrap();
-        let refunds = Cell::new(0u32);
-        let unseals_at_refund = Cell::new(0u32);
         let drive = |wasm: &[u8], sealed: &[u8]| {
-            ready(super::sealed_sign::finish_run(
+            let committed = super::sealed_sign::commit_guest(
                 wasm,
                 &schemes,
                 None,
                 guest::GuestInput {
                     stdin: Zeroizing::new(Vec::new()),
-                    random_seed: [0; 32],
+                    random_seed: Zeroizing::new([0; 32]),
                 },
-                || async {
-                    unseals_at_refund.set(super::UNSEAL_COUNT.with(Cell::get));
-                    refunds.set(refunds.get() + 1);
-                },
+            )
+            .into_result()?;
+            super::sealed_sign::sign_committed(
+                committed,
+                &schemes,
                 &dk,
                 &vk,
                 sealed,
                 &signing_nonce,
-                Zeroizing::new(signing::FINGERPRINT_RAW_RAND),
-            ))
+                super::sealed_sign::SigningRand::Tape(&signing::FINGERPRINT_RAW_RAND),
+            )
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
         let invalid = drive(b"not wasm", &sealed_seed);
         assert!(matches!(invalid, Err(Error::InvalidModule(_))), "{invalid:?}");
-        assert_eq!(refunds.get(), 0, "InvalidModule keeps the reservation");
 
         let trapped = drive(&trap, &sealed_seed);
         assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
@@ -1280,7 +1366,6 @@ mod tests {
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
         let too_big = drive(&flood, &sealed_seed);
         assert_eq!(too_big, Err(Error::OutputTooLarge));
-        assert_eq!(refunds.get(), 3, "failed committed guests still refund once");
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
             0,
@@ -1289,18 +1374,11 @@ mod tests {
 
         let bad_seed = drive(&ok, b"corrupt sealed seed");
         assert!(matches!(bad_seed, Err(Error::KeyDerivationFailed(_))), "{bad_seed:?}");
-        assert_eq!(
-            refunds.get(),
-            3,
-            "a signing failure before the refund keeps the reservation"
-        );
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
         let response = drive(&ok, &sealed_seed).unwrap();
         assert_eq!(response.committed.as_slice(), b"");
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
-        assert_eq!(refunds.get(), 4);
-        assert_eq!(unseals_at_refund.get(), 1, "refund runs after unsealing and signing");
         assert_eq!(response.signatures.len(), 1);
         assert!(signing::verify(
             scheme,
@@ -1361,21 +1439,25 @@ mod tests {
         .unwrap();
 
         let drive = |payload: &[u8], schemes: &BTreeSet<SignatureScheme>, precommitted: Option<&[u8]>| {
-            ready(super::sealed_sign::finish_run(
+            let committed = super::sealed_sign::commit_guest(
                 &cat,
                 schemes,
                 precommitted,
                 guest::GuestInput {
                     stdin: Zeroizing::new(payload.to_vec()),
-                    random_seed: [0; 32],
+                    random_seed: Zeroizing::new([0; 32]),
                 },
-                || async {},
+            )
+            .into_result()?;
+            super::sealed_sign::sign_committed(
+                committed,
+                schemes,
                 &dk,
                 &vk,
                 &sealed_seed,
                 &signing_nonce,
-                Zeroizing::new(signing::FINGERPRINT_RAW_RAND),
-            ))
+                super::sealed_sign::SigningRand::Tape(&signing::FINGERPRINT_RAW_RAND),
+            )
         };
 
         let bad_payloads: [&[u8]; 3] = [&[], &[0xaa; 31], &[0xaa; 33]];
@@ -1512,6 +1594,86 @@ mod tests {
         assert_eq!(mixed.signatures.len(), SignatureScheme::ALL.len());
         for (&scheme, sig) in &mixed.signatures {
             assert!(signing::verify(scheme, &public_keys[&scheme], &valid, sig));
+        }
+    }
+
+    #[test]
+    fn aux_schemes_need_a_tape_and_the_others_ignore_it() {
+        let dk = DecryptionKey::from_bytes([3; 32]);
+        let vk = [0xcd; 32];
+        let seed = [9; 32];
+        let signing_nonce = [0x24; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
+        let stdout = [b'.'; 32];
+        let wasm = wat::parse_str(&format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 64) "{dots}")
+                (func (export "_start")
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 32))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
+            dots = ".".repeat(32),
+        ))
+        .unwrap();
+        let sign = |scheme: SignatureScheme, tape: Option<&[u8; 32]>| {
+            let schemes = BTreeSet::from([scheme]);
+            let committed = super::sealed_sign::commit_guest(
+                &wasm,
+                &schemes,
+                Some(&stdout),
+                guest::GuestInput {
+                    stdin: Zeroizing::new(Vec::new()),
+                    random_seed: Zeroizing::new([0; 32]),
+                },
+            )
+            .into_result()
+            .unwrap();
+            let rand = match tape {
+                Some(bytes) => super::sealed_sign::SigningRand::Tape(bytes),
+                None => super::sealed_sign::SigningRand::Absent,
+            };
+            super::sealed_sign::sign_committed(committed, &schemes, &dk, &vk, &sealed_seed, &signing_nonce, rand)
+        };
+        for scheme in SignatureScheme::ALL {
+            let hedged = match scheme {
+                SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Fn_Dsa_1024_V0_4_0 => true,
+                SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Ed25519 => false,
+            };
+            let mixed = signing::mix_signing_nonce(&seed, scheme, &signing_nonce);
+            let pair = signing::derive(scheme, &mixed);
+            let first = sign(scheme, Some(&[0x10; 32])).unwrap();
+            let second = sign(scheme, Some(&[0x11; 32])).unwrap();
+            assert!(signing::verify(
+                scheme,
+                &pair.public_key,
+                &stdout,
+                &first.signatures[&scheme]
+            ));
+            assert!(signing::verify(
+                scheme,
+                &pair.public_key,
+                &stdout,
+                &second.signatures[&scheme]
+            ));
+            if hedged {
+                assert_ne!(first.signatures[&scheme], second.signatures[&scheme], "{scheme:?}");
+                super::UNSEAL_COUNT.with(|count| count.set(0));
+                assert!(
+                    matches!(sign(scheme, None), Err(Error::KeyDerivationFailed(_))),
+                    "{scheme:?}"
+                );
+                assert_eq!(
+                    super::UNSEAL_COUNT.with(Cell::get),
+                    0,
+                    "{scheme:?} missing tape does not unseal"
+                );
+            } else {
+                assert_eq!(first.signatures[&scheme], second.signatures[&scheme], "{scheme:?}");
+                let bare = sign(scheme, None).unwrap();
+                assert_eq!(first.signatures[&scheme], bare.signatures[&scheme], "{scheme:?}");
+            }
         }
     }
 
