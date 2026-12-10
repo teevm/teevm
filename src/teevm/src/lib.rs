@@ -1,12 +1,12 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
 //! stdout under keys bound to the module VK.
 
-pub mod program;
 pub mod api;
 mod billing;
 pub mod envelope;
 mod guest;
 pub mod hedge;
+pub mod program;
 mod secrets;
 pub mod signing;
 mod store;

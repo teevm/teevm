@@ -47,7 +47,6 @@ use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
-    program::{self, FROZEN_VERSION},
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
         HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
@@ -55,7 +54,9 @@ use teevm::{
         ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
         RunResponse, RunResult, SignatureScheme, Signed,
     },
-    envelope, hedge, module_hash, signing,
+    envelope, hedge, module_hash,
+    program::{self, FROZEN_VERSION},
+    signing,
 };
 use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
