@@ -5331,13 +5331,15 @@ fn print_guest(text: &str) -> Vec<u8> {
 }
 
 struct Signer {
+    scheme: SignatureScheme,
     public_key: Vec<u8>,
     secret: Vec<u8>,
 }
 
-fn signer(seed: u8) -> Signer {
-    let pair = signing::derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[seed; 32]);
+fn signer(scheme: SignatureScheme, seed: u8) -> Signer {
+    let pair = signing::derive(scheme, &[seed; 32]);
     Signer {
+        scheme,
         public_key: pair.public_key,
         secret: pair.secret_key.to_vec(),
     }
@@ -5345,7 +5347,7 @@ fn signer(seed: u8) -> Signer {
 
 fn approval(signer: &Signer, version: u32, code_hash: &[u8; 32]) -> ByteBuf {
     let message = admin::signed_message(version, code_hash);
-    let signature = signing::sign_deploy_updatable(&signer.secret, &message, &[0; 32]).unwrap();
+    let signature = signing::sign_deploy(signer.scheme, &signer.secret, &message, &[0; 32]).unwrap();
     bytes(&signature)
 }
 
@@ -5355,6 +5357,7 @@ fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, sig
         vk: bytes(vk),
         signed: Some(Signed {
             version,
+            signature_scheme: signer.scheme,
             public_key: bytes(&signer.public_key),
             signature,
         }),
@@ -5362,7 +5365,7 @@ fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, sig
 }
 
 fn deploy_signed(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
-    let vk = admin::updatable_vk(&signer.public_key);
+    let vk = admin::updatable_vk(signer.scheme, &signer.public_key);
     let signature = approval(signer, version, &module_hash(wasm));
     let request = signed_request(signer, &vk, wasm, version, signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
@@ -5392,13 +5395,14 @@ fn module_metadata(teevm: &TeeVm, vk: &[u8]) -> ModuleMetadataResult {
 #[test]
 fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
     let teevm = TeeVm::install();
-    let alice = signer(0x41);
-    let bob = signer(0x42);
+    let alice = signer(SignatureScheme::Fn_Dsa_1024_V0_4_0, 0x41);
+    let bob = signer(SignatureScheme::Fn_Dsa_1024_V0_4_0, 0x42);
+    let carol = signer(SignatureScheme::Ed25519, 0x43);
     let one = print_guest("one");
     let two = print_guest("two");
     let code_one = module_hash(&one);
     let code_two = module_hash(&two);
-    let vk = admin::updatable_vk(&alice.public_key);
+    let vk = admin::updatable_vk(alice.scheme, &alice.public_key);
     assert_ne!(vk, code_one);
 
     let balance = teevm.credits(teevm.user);
@@ -5413,7 +5417,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong_vk,))
             .unwrap()
             .0,
-        Err(Error::InvalidArgument("vk does not match the public key".to_string()))
+        Err(Error::InvalidArgument("vk does not match the signing key".to_string()))
     );
     assert_eq!(teevm.credits(teevm.user), balance, "a rejected vk is not charged");
 
@@ -5430,6 +5434,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: 1,
+            signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             signature: signature.clone(),
         })
@@ -5468,6 +5473,12 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             "public key does not match the stored key".to_string()
         ))
     );
+    assert_eq!(
+        update_signed(&teevm, &vk, &carol, &two, 2),
+        Err(Error::InvalidArgument(
+            "signature scheme does not match the stored scheme".to_string()
+        ))
+    );
 
     let upgraded = update_signed(&teevm, &vk, &alice, &two, 2).unwrap();
     assert_eq!(vk_of(&upgraded), vk);
@@ -5485,6 +5496,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: 2,
+            signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             signature: approval(&alice, 2, &code_two),
         })
@@ -5495,6 +5507,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: FROZEN_VERSION,
+            signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             signature: approval(&alice, FROZEN_VERSION, &code_two),
         })
@@ -5546,14 +5559,14 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
 #[test]
 fn updatable_records_survive_canister_upgrade() {
     let teevm = TeeVm::install();
-    let alice = signer(0x61);
-    let bob = signer(0x62);
+    let alice = signer(SignatureScheme::Fn_Dsa_1024_V0_4_0, 0x61);
+    let bob = signer(SignatureScheme::Fn_Dsa_1024_V0_4_0, 0x62);
     let live_wasm = print_guest("live");
     let frozen_wasm = print_guest("cold");
     let live_code = module_hash(&live_wasm);
     let frozen_code = module_hash(&frozen_wasm);
-    let live_vk = admin::updatable_vk(&alice.public_key);
-    let frozen_vk = admin::updatable_vk(&bob.public_key);
+    let live_vk = admin::updatable_vk(alice.scheme, &alice.public_key);
+    let frozen_vk = admin::updatable_vk(bob.scheme, &bob.public_key);
 
     deploy_signed(&teevm, &alice, &live_wasm, 1).unwrap();
     deploy_signed(&teevm, &bob, &frozen_wasm, FROZEN_VERSION).unwrap();
@@ -5567,6 +5580,7 @@ fn updatable_records_survive_canister_upgrade() {
         module_metadata(&teevm, &live_vk),
         Ok(ModuleMetadata::Updatable {
             version: 1,
+            signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             signature: approval(&alice, 1, &live_code),
         })
@@ -5575,6 +5589,7 @@ fn updatable_records_survive_canister_upgrade() {
         module_metadata(&teevm, &frozen_vk),
         Ok(ModuleMetadata::Updatable {
             version: FROZEN_VERSION,
+            signature_scheme: bob.scheme,
             public_key: bytes(&bob.public_key),
             signature: approval(&bob, FROZEN_VERSION, &frozen_code),
         })
@@ -5596,6 +5611,7 @@ fn updatable_records_survive_canister_upgrade() {
         module_metadata(&teevm, &live_vk),
         Ok(ModuleMetadata::Updatable {
             version: 2,
+            signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             signature: approval(&alice, 2, &live_code),
         })
@@ -5604,4 +5620,28 @@ fn updatable_records_survive_canister_upgrade() {
         teevm.public_keys(&live_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
         live_keys.keys
     );
+}
+
+#[test]
+fn every_scheme_can_sign_an_updatable_deploy() {
+    let teevm = TeeVm::install();
+    for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+        let who = signer(scheme, 0x80 + u8::try_from(index).unwrap());
+        let wasm = print_guest(&format!("s{index}"));
+        let mut prefixed = scheme.id().as_bytes().to_vec();
+        prefixed.extend_from_slice(&who.public_key);
+        let vk = admin::updatable_vk(scheme, &who.public_key);
+        assert_eq!(vk, *blake3::hash(&prefixed).as_bytes());
+        assert_eq!(vk_of(&deploy_signed(&teevm, &who, &wasm, 1).unwrap()), vk);
+        update_signed(&teevm, &vk, &who, &wasm, 2).unwrap();
+        assert_eq!(
+            module_metadata(&teevm, &vk),
+            Ok(ModuleMetadata::Updatable {
+                version: 2,
+                signature_scheme: scheme,
+                public_key: bytes(&who.public_key),
+                signature: approval(&who, 2, &module_hash(&wasm)),
+            })
+        );
+    }
 }

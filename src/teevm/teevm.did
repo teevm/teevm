@@ -2,10 +2,13 @@ type Signed = record {
   // First deploy: at least 1. Update: strictly greater than the stored version.
   // 0xffffffff freezes the module.
   version : nat32;
-  // 1793-byte fn-dsa-1024-v0-4-0 verifying key. Immutable for this VK.
+  // Immutable for this VK, the same way `public_key` is.
+  signature_scheme : SignatureScheme;
+  // Verifying key for `signature_scheme`. Immutable for this VK.
   public_key : blob;
-  // 1280-byte fn-dsa-1024-v0-4-0 signature, HASH_ID_RAW, context teevm/v0/deploy-updatable,
-  // over u32be(version) || BLAKE3(decompressed wasm).
+  // Signature of u32be(version) || BLAKE3(decompressed wasm).
+  // ecdsa-secp256k1 signs SHA-256 of those bytes. The other schemes sign the bytes.
+  // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and context teevm/v0/deploy-updatable.
   signature : blob;
 };
 type DeployRequest = record {
@@ -14,14 +17,14 @@ type DeployRequest = record {
   // An update sends the Wasm to keep or the Wasm to install.
   wasm_module : blob;
   // 32 bytes. Immutable: BLAKE3 of the decompressed Wasm.
-  // Updatable: BLAKE3 of the signing public key.
+  // Updatable: BLAKE3(scheme_id || public_key). scheme_id is the UTF-8 scheme string.
   vk : blob;
   // null deploys an immutable module. Some deploys or updates an updatable module.
   // A VK deployed with null can never later be Some, and the reverse is forbidden.
   signed : opt Signed;
 };
 type DeployResponse = record {
-  // Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3 of the signing public key.
+  // Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3(scheme_id || public_key).
   // Deploy derives and seals the module's signing seed once and returns no public keys.
   vk : blob;
 };
@@ -29,6 +32,7 @@ type ModuleMetadata = variant {
   Immutable;
   Updatable : record {
     version : nat32;
+    signature_scheme : SignatureScheme;
     public_key : blob;
     signature : blob;
   };

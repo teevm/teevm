@@ -11,8 +11,10 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use BLAKE3 of the
-/// signing public key.
+use crate::api::SignatureScheme;
+
+/// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
+/// `BLAKE3(scheme_id || public_key)`.
 pub type Vk = [u8; 32];
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -38,11 +40,12 @@ pub struct ModuleV0 {
     pub sealed_signing_seed: Vec<u8>,
 }
 
-/// A module whose VK is its signing public key. `version` [`u32::MAX`] accepts no later update.
-/// The signature is over `u32be(version) || BLAKE3(wasm)`.
+/// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
+/// later update. The signature is over `u32be(version) || BLAKE3(wasm)`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
     pub version: u32,
+    pub signature_scheme: SignatureScheme,
     #[serde(with = "serde_bytes")]
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
@@ -408,6 +411,7 @@ mod tests {
         let vk = [0x91; 32];
         let module = DeployedModule::Updatable(UpdatableModule {
             version: 1,
+            signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x31; 8],
             wasm: vec![0x01, 0x02],
@@ -418,6 +422,7 @@ mod tests {
         assert!(insert_module_if_absent(vk, module.clone()));
         let replaced = DeployedModule::Updatable(UpdatableModule {
             version: 2,
+            signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x32; 8],
             wasm: vec![0x09],

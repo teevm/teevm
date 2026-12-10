@@ -1,4 +1,6 @@
-use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_size};
+use fn_dsa::{FN_DSA_LOGN_1024, vrfy_key_size};
+
+use crate::api::SignatureScheme;
 
 pub const FN_DSA_1024_V040_VERIFYING_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 const _: () = assert!(FN_DSA_1024_V040_VERIFYING_KEY_LEN == 1793);
@@ -6,23 +8,29 @@ const _: () = assert!(FN_DSA_1024_V040_VERIFYING_KEY_LEN == 1793);
 /// No `u32` version is greater, so a module stored at this version accepts no later update.
 pub const FROZEN_VERSION: u32 = u32::MAX;
 
-pub fn validate_public_key(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() != FN_DSA_1024_V040_VERIFYING_KEY_LEN {
+pub fn validate_public_key(scheme: SignatureScheme, bytes: &[u8]) -> Result<(), String> {
+    let expected = crate::signing::public_key_len(scheme);
+    if bytes.len() != expected {
         return Err(format!(
-            "fn-dsa-1024-v0-4-0 public key must be {FN_DSA_1024_V040_VERIFYING_KEY_LEN} bytes, got {}",
+            "{} public key must be {expected} bytes, got {}",
+            scheme.id(),
             bytes.len()
         ));
     }
-    if VerifyingKey1024::decode(bytes).is_none() {
-        return Err("fn-dsa-1024-v0-4-0 public key does not decode".to_string());
+    if !crate::signing::public_key_decodes(scheme, bytes) {
+        return Err(format!("{} public key does not decode", scheme.id()));
     }
     Ok(())
 }
 
-/// Plain BLAKE3 of the signing public key. The key is the whole input, so the VK does not
-/// change when the code changes.
-pub fn updatable_vk(public_key: &[u8]) -> [u8; 32] {
-    *blake3::hash(public_key).as_bytes()
+/// `BLAKE3(scheme_id || public_key)`. `scheme_id` is the UTF-8 of [`SignatureScheme::id`].
+/// The scheme and the key are the whole input, so the VK does not change when the code changes.
+pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
+    let id = scheme.id().as_bytes();
+    let mut input = Vec::with_capacity(id.len() + public_key.len());
+    input.extend_from_slice(id);
+    input.extend_from_slice(public_key);
+    *blake3::hash(&input).as_bytes()
 }
 
 /// Bytes signed under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`:
@@ -45,26 +53,34 @@ mod tests {
 
     #[test]
     fn a_public_key_must_decode() {
+        let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
         let key = real_key(1);
-        assert!(validate_public_key(&key).is_ok());
+        assert!(validate_public_key(scheme, &key).is_ok());
         assert_eq!(
-            validate_public_key(&[1, 2, 3]).unwrap_err(),
-            format!("fn-dsa-1024-v0-4-0 public key must be {FN_DSA_1024_V040_VERIFYING_KEY_LEN} bytes, got 3")
+            validate_public_key(scheme, &[1, 2, 3]).unwrap_err(),
+            format!(
+                "{scheme_id} public key must be {FN_DSA_1024_V040_VERIFYING_KEY_LEN} bytes, got 3",
+                scheme_id = scheme.id()
+            )
         );
         let mut bad = vec![0x11; FN_DSA_1024_V040_VERIFYING_KEY_LEN];
         bad[0] = 0x00;
         assert_eq!(
-            validate_public_key(&bad).unwrap_err(),
-            "fn-dsa-1024-v0-4-0 public key does not decode"
+            validate_public_key(scheme, &bad).unwrap_err(),
+            format!("{} public key does not decode", scheme.id())
         );
     }
 
     #[test]
-    fn the_vk_is_the_public_key_and_the_message_is_version_and_code_hash() {
+    fn the_vk_is_the_scheme_id_and_public_key() {
+        let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
         let key = real_key(2);
         let other = real_key(3);
-        assert_eq!(updatable_vk(&key), *blake3::hash(&key).as_bytes());
-        assert_ne!(updatable_vk(&key), updatable_vk(&other));
+        let mut prefixed = scheme.id().as_bytes().to_vec();
+        prefixed.extend_from_slice(&key);
+        assert_eq!(updatable_vk(scheme, &key), *blake3::hash(&prefixed).as_bytes());
+        assert_ne!(updatable_vk(scheme, &key), updatable_vk(scheme, &other));
+        assert_ne!(updatable_vk(scheme, &key), updatable_vk(SignatureScheme::Ed25519, &key));
         let code = [0x44; 32];
         let message = signed_message(4, &code);
         assert_eq!(&message[..4], &4u32.to_be_bytes());

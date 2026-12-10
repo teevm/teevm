@@ -196,17 +196,21 @@ call is charged (the same raw-byte total for raw or gzipped input). Deploying th
 again validates it and returns the same VK without calling vetKD again. If that VK is already an
 updatable module, deploy returns `InvalidArgument` and does not replace it.
 
-`signed` `Some { version, public_key, signature }` with no module at `vk` is the first updatable
-deploy. `public_key` is one 1793-byte `fn-dsa-1024-v0-4-0` verifying key. A group uses its own
-threshold scheme and publishes that one key. `vk` must equal
-BLAKE3 of `public_key`, checked before the charge. `version` is a `u32`
-of at least 1. The signature is over `u32be(version) || BLAKE3(decompressed wasm)` under fn-dsa
-domain `teevm/v0/deploy-updatable`. The stored record is `(version, public_key, signature, wasm)`
-plus the sealed signing seed derived once from the VK. `code_hash` is not stored. If `vk` is
-already an immutable module, deploy is rejected, and the reverse is rejected too.
+`signed` `Some { version, signature_scheme, public_key, signature }` with no module at `vk` is
+the first updatable deploy. `signature_scheme` is any supported scheme. `public_key` is one
+verifying key for that scheme. A group uses its own threshold scheme and publishes that one key.
+`vk` must equal `BLAKE3(scheme_id || public_key)`, where `scheme_id` is the UTF-8 scheme string,
+checked before the charge. `signature_scheme` and `public_key` are immutable. `version` is a `u32`
+of at least 1. The signature is over `u32be(version) || BLAKE3(decompressed wasm)`.
+`ecdsa-secp256k1` signs SHA-256 of those bytes. The other schemes sign the bytes.
+`fn-dsa-1024-v0-4-0` uses domain `teevm/v0/deploy-updatable`. The stored record is
+`(version, signature_scheme, public_key, signature, wasm)` plus the sealed signing seed derived
+once from the VK. `code_hash` is not stored. If `vk` is already an immutable module, deploy is
+rejected, and the reverse is rejected too.
 
-The same `Some` on an existing updatable module is an update. `public_key` must equal the stored
-key. `version` must be strictly greater than the stored version, so an old approval cannot be
+The same `Some` on an existing updatable module is an update. `signature_scheme` and `public_key`
+must equal the stored pair. `version` must be strictly greater than the stored version, so an old
+approval cannot be
 replayed. `version` `0xffffffff` freezes the module: no later version is greater, and there is no
 separate freeze field. `wasm` is required: it is validated like deploy, charged the deploy price,
 and replaces the bytes. Keeping the program means sending the current Wasm again. The new signature
@@ -221,7 +225,8 @@ output signature does not carry a module kind. `module_metadata` is advisory and
 single node answers it and can lie. The version counter blocks replay of an old authorization. It
 does not stop the key holder from signing old bytes as a new version.
 
-`module_metadata(vk)` returns `Immutable`, or `Updatable { version, public_key, signature }`.
+`module_metadata(vk)` returns `Immutable`, or
+`Updatable { version, signature_scheme, public_key, signature }`.
 
 **attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC

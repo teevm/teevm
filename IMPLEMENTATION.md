@@ -457,7 +457,8 @@ vk (32 bytes)
 
 - `vk` is the 32-byte module id. For an immutable module it is BLAKE3 of the raw decompressed Wasm
   (raw or gzipped deploy). For an updatable module it is
-  BLAKE3 of the signing public key, which is not the Wasm hash.
+  `BLAKE3(scheme_id || public_key)`, which is not the Wasm hash. `scheme_id` is the UTF-8 scheme
+  string.
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
@@ -973,7 +974,7 @@ The `ic-stable-structures` memory manager holds four structures (memory 2 is unu
 
 Memories 0, 1, and 4 hold CBOR (ciborium with serde) in externally tagged form:
 `{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for an immutable module,
-`{"Updatable": {"version": <u32>, "public_key": <bytes>, "signature": <bytes>, "wasm": <bytes>, "sealed_signing_seed": <bytes>}}`
+`{"Updatable": {"version": <u32>, "signature_scheme": <scheme>, "public_key": <bytes>, "signature": <bytes>, "wasm": <bytes>, "sealed_signing_seed": <bytes>}}`
 for an updatable module, and
 `{"V0": {"public_key": <bytes>, "sealed_secret_key": <bytes>}}` for the attestation key. Binary
 fields are CBOR byte strings. Version `0xffffffff` is frozen. Deploying an existing immutable VK
@@ -983,18 +984,22 @@ and an updatable `deploy` does not replace an immutable VK.
 ### Updatable modules
 
 ```text
-VK = BLAKE3(public_key)
+scheme_id = UTF-8(SignatureScheme::id())
+VK = BLAKE3(scheme_id || public_key)
 ```
 
-`public_key` is one 1793-byte `fn-dsa-1024-v0-4-0` verifying key that decodes. The signed bytes,
-under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`, are:
+`public_key` is one verifying key for `signature_scheme` and must decode. The signed bytes are:
 
 ```text
 u32be(version) || code_hash (32)
 ```
 
-`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. The helper
-`signing::sign_deploy_updatable` takes the fn-dsa aux the signer chooses. Verification does not.
+`ecdsa-secp256k1` signs `SHA-256` of those bytes as a 32-byte prehash. Ed25519 and
+`schnorr-secp256k1` sign the bytes. `fn-dsa-1024-v0-4-0` signs the bytes under domain
+`teevm/v0/deploy-updatable` and `HASH_ID_RAW`.
+
+`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `signing::sign_deploy` takes the
+aux the signer chooses. Ed25519 and ECDSA ignore it. Verification does not use it.
 
 `SS'` is still `vetKey("teevm:signing-key", "v0/<VK hex>")` hedged with S and sealed under `DK'`.
 It is derived once, at the initial deploy, and kept across updates. Input keys and guest randomness
@@ -1006,7 +1011,7 @@ An immutable program is checked by comparing the VK with BLAKE3 of the program b
 The version check is `version > current` before the charge and again after the charge await, on
 the record read in that execution. An authorization for an older version cannot land. The key
 holder can still approve the previous Wasm bytes at a new version by sending those bytes again.
-`deploy` stores the public key and the new signature. Version `0xffffffff` returns
+`deploy` stores the scheme, the public key, and the new signature. Version `0xffffffff` returns
 `InvalidArgument` (`updatable module is frozen`) before charging. A different public key is
 rejected. The stored key does not change.
 

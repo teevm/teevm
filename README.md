@@ -144,15 +144,18 @@ code, and survives upgrades. Rust clients call `teevm::signing::verify_public_ke
 ## Updatable programs
 
 `deploy` with `signed` null binds a VK to exact Wasm: `vk` is BLAKE3 of the decompressed module.
-`deploy` with `signed` set binds a VK to one `fn-dsa-1024-v0-4-0` verifying key:
+`deploy` with `signed` set binds a VK to one verifying key and its scheme:
 
 ```text
-VK = BLAKE3(public_key)
+VK = BLAKE3(scheme_id || public_key)
 ```
 
-The same method updates that module. `signed` carries `version`, that public key, and one signature
-of `u32be(version) || BLAKE3(decompressed wasm)` under context `teevm/v0/deploy-updatable`. The
-public key is immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
+`scheme_id` is the UTF-8 scheme string (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or
+`schnorr-secp256k1`). The same method updates that module. `signed` carries `version`, the scheme,
+that public key, and one signature of `u32be(version) || BLAKE3(decompressed wasm)`.
+`ecdsa-secp256k1` signs SHA-256 of those bytes. The other schemes sign the bytes.
+`fn-dsa-1024-v0-4-0` uses context `teevm/v0/deploy-updatable`. The scheme and the public key are
+immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
 from `DK'` and that VK stay the same, so new code opens ciphertexts sealed to the old code and
 signs with the same public keys. That is the trust shift: an immutable signature commits to one
 program; an updatable signature commits to whatever the key holder has approved. An output
@@ -165,7 +168,7 @@ version and a fresh signature. Version `0xffffffff` freezes updates. There is no
 field, and the code hash is not stored.
 
 `module_metadata` is an uncertified query. For an updatable module it returns the version, the
-public key, and the signature.
+signature scheme, the public key, and the signature.
 
 ## Writing a guest
 

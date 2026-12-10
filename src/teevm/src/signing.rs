@@ -273,6 +273,51 @@ pub const fn public_key_len(scheme: SignatureScheme) -> usize {
     }
 }
 
+/// Whether `bytes` is a public key [`derive`] could return for `scheme`.
+pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => ecdsa::VerifyingKey::from_sec1_bytes(bytes).is_ok(),
+        SignatureScheme::Schnorr_Secp256k1 => schnorr::VerifyingKey::from_slice(bytes).is_ok(),
+        SignatureScheme::Ed25519 => <[u8; 32]>::try_from(bytes)
+            .ok()
+            .and_then(|key| ed25519_dalek::VerifyingKey::from_bytes(&key).ok())
+            .is_some(),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => VerifyingKey1024::decode(bytes).is_some(),
+    }
+}
+
+/// Signs a deploy approval. `message` is `u32be(version) || code_hash`.
+///
+/// `ecdsa-secp256k1` signs `SHA-256(message)` as a 32-byte prehash. Ed25519 and BIP-340 sign
+/// `message`. `fn-dsa-1024-v0-4-0` signs `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
+pub fn sign_deploy(
+    scheme: SignatureScheme,
+    secret_key: &[u8],
+    message: &[u8],
+    aux_rand: &[u8; 32],
+) -> Result<Vec<u8>, SignError> {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => {
+            let digest: [u8; 32] = Sha256::digest(message).into();
+            sign(scheme, secret_key, &digest, aux_rand)
+        }
+        SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => sign(scheme, secret_key, message, aux_rand),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_deploy_updatable(secret_key, message, aux_rand),
+    }
+}
+
+/// Verifies a signature produced by [`sign_deploy`].
+pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => {
+            let digest: [u8; 32] = Sha256::digest(message).into();
+            verify(scheme, public_key, &digest, signature)
+        }
+        SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => verify(scheme, public_key, message, signature),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_deploy_updatable(public_key, message, signature),
+    }
+}
+
 /// The length, in bytes, of a signature [`sign`] returns for `scheme`.
 pub const fn signature_len(scheme: SignatureScheme) -> usize {
     match scheme {

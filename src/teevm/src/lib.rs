@@ -739,19 +739,20 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
 }
 
 async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
+    let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
-    admin::validate_public_key(public_key).map_err(Error::InvalidArgument)?;
+    admin::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
     let updating = match store::get_module(&vk) {
         None => {
-            if vk != admin::updatable_vk(public_key) {
-                return Err(Error::InvalidArgument("vk does not match the public key".to_string()));
+            if vk != admin::updatable_vk(scheme, public_key) {
+                return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
             }
             require_initial_version(signed.version)?;
             false
         }
         Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
         Some(DeployedModule::Updatable(module)) => {
-            reject_stale_update(&module, public_key, signed.version)?;
+            reject_stale_update(&module, scheme, public_key, signed.version)?;
             true
         }
     };
@@ -759,14 +760,21 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     let wasm = charge_wasm_bytes(caller, bytes).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let code_hash = module_hash(&wasm);
-    verify_signed(public_key, signed.version, &code_hash, signed.signature.as_slice())?;
+    verify_signed(
+        scheme,
+        public_key,
+        signed.version,
+        &code_hash,
+        signed.signature.as_slice(),
+    )?;
     if updating {
         let current = current_updatable(&vk)?;
-        reject_stale_update(&current, public_key, signed.version)?;
+        reject_stale_update(&current, scheme, public_key, signed.version)?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
                 version: signed.version,
+                signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 wasm,
@@ -796,6 +804,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             vk,
             DeployedModule::Updatable(UpdatableModule {
                 version: signed.version,
+                signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 wasm,
@@ -863,9 +872,19 @@ fn require_newer_version(version: u32, current: u32) -> Result<(), Error> {
     }
 }
 
-fn reject_stale_update(module: &UpdatableModule, public_key: &[u8], version: u32) -> Result<(), Error> {
+fn reject_stale_update(
+    module: &UpdatableModule,
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    version: u32,
+) -> Result<(), Error> {
     if module.version == admin::FROZEN_VERSION {
         return Err(frozen_module());
+    }
+    if module.signature_scheme != scheme {
+        return Err(Error::InvalidArgument(
+            "signature scheme does not match the stored scheme".to_string(),
+        ));
     }
     if module.public_key.as_slice() != public_key {
         return Err(Error::InvalidArgument(
@@ -875,9 +894,15 @@ fn reject_stale_update(module: &UpdatableModule, public_key: &[u8], version: u32
     require_newer_version(version, module.version)
 }
 
-fn verify_signed(public_key: &[u8], version: u32, code_hash: &[u8; 32], signature: &[u8]) -> Result<(), Error> {
+fn verify_signed(
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    version: u32,
+    code_hash: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), Error> {
     let message = admin::signed_message(version, code_hash);
-    if signing::verify_deploy_updatable(public_key, &message, signature) {
+    if signing::verify_deploy(scheme, public_key, &message, signature) {
         Ok(())
     } else {
         Err(Error::InvalidArgument("signature did not verify".to_string()))
@@ -899,6 +924,7 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
         DeployedModule::V0(_) => Ok(ModuleMetadata::Immutable),
         DeployedModule::Updatable(module) => Ok(ModuleMetadata::Updatable {
             version: module.version,
+            signature_scheme: module.signature_scheme,
             public_key: ByteBuf::from(module.public_key),
             signature: ByteBuf::from(module.signature),
         }),
