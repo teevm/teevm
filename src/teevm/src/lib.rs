@@ -745,6 +745,13 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     };
     let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
     billing::charge(caller, cap).await?;
+    let signing_rand = match consensus_signing_rand().await {
+        Ok(tape) => tape,
+        Err(error) => {
+            refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
+            return Err(error);
+        }
+    };
     let canister_id = ic_cdk::api::canister_self();
     let response = sealed_sign::public_keys(
         &key,
@@ -754,7 +761,9 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         &signing_nonce,
         canister_id.as_slice(),
         &request.schemes,
+        &signing_rand,
     )?;
+    drop(signing_rand);
     refund_unused(caller, cap, "public_keys", |n| PRICES.public_keys(n)).await;
     Ok(response)
 }
@@ -826,7 +835,15 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
+    let signing_rand = match consensus_signing_rand().await {
+        Ok(tape) => tape,
+        Err(error) => {
+            refund_unused(caller, cap, "run", |n| PRICES.run(n)).await;
+            return Err(error);
+        }
+    };
     let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
+        drop(signing_rand);
         refund_unused(caller, cap, "run", |n| PRICES.run(n)).await;
         return Err(Error::DecryptionFailed);
     };
@@ -847,6 +864,7 @@ async fn run(request: RunRequest) -> RunResult {
         &vk,
         &module.sealed_signing_seed,
         &signing_nonce,
+        signing_rand,
     )
     .await
 }
@@ -892,12 +910,22 @@ fn parse_committed<'a>(
     }
 }
 
+async fn consensus_signing_rand() -> Result<Zeroizing<[u8; 32]>, Error> {
+    let bytes = Zeroizing::new(
+        raw_rand()
+            .await
+            .map_err(|error| Error::KeyDerivationFailed(format!("raw_rand: {error}")))?,
+    );
+    let tape: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::KeyDerivationFailed(format!("raw_rand returned {} bytes", bytes.len())))?;
+    Ok(Zeroizing::new(tape))
+}
+
 async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnOnce(u64) -> u64) {
-    // Counter 0: instructions since this message execution started, which is the charge reply. It
-    // resets at that await, so this covers every step between `charge` and here in one execution
-    // (for `run`, decrypt, module load, guest execution, key derivation, and signing; for
-    // `public_keys`, key derivation and attestation signing). A failure before this point never
-    // gets here, so there is no credit and the reservation stands.
+    // Counter 0 counts the execution that started when the previous await returned. An await
+    // resets it.
     let instructions = ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter);
     ic_cdk::println!("{label} instructions {instructions}");
     let refund = cap.saturating_sub(price(instructions));
@@ -912,8 +940,7 @@ async fn refund_unused(caller: Principal, cap: u64, label: &str, price: impl FnO
 ///
 /// [`Committed`] is private. Nothing outside this module can construct it, and
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
-/// not compile. [`public_keys`] returns only public halves and the canister attestation. Neither
-/// path calls vetKD, `raw_rand`, or `vetkd_public_key`.
+/// not compile. [`public_keys`] returns only public halves and the canister attestation.
 mod sealed_sign {
     use super::{
         BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, Future, GuestInput, PublicKeyResponse, RunResponse,
@@ -1013,6 +1040,7 @@ mod sealed_sign {
         signing_nonce: &[u8; 32],
         canister_id: &[u8],
         schemes: &BTreeSet<SignatureScheme>,
+        signing_rand: &[u8; 32],
     ) -> Result<PublicKeyResponse, Error> {
         let keys = {
             let seed = unseal_signing_seed(key, vk, sealed_seed)?;
@@ -1030,7 +1058,8 @@ mod sealed_sign {
             })?;
         let attestation = {
             let secret = unseal_attestation_secret_key(key, sealed_attestation_secret_key)?;
-            signing::sign_public_keys_attestation(&secret, &message)
+            let aux = signing::signing_aux(signing_rand, SignatureScheme::Fn_Dsa_1024_V0_4_0);
+            signing::sign_public_keys_attestation(&secret, &message, &aux)
                 .map_err(|error| Error::KeyDerivationFailed(error.to_string()))?
         };
         Ok(PublicKeyResponse {
@@ -1059,6 +1088,7 @@ mod sealed_sign {
         vk: &Vk,
         sealed_seed: &[u8],
         signing_nonce: &[u8; 32],
+        signing_rand: Zeroizing<[u8; 32]>,
     ) -> Result<RunResponse, Error>
     where
         F: FnOnce() -> Fut,
@@ -1076,6 +1106,7 @@ mod sealed_sign {
         let committed = match Committed::from_ran(ran, schemes, precommitted) {
             Ok(committed) => committed,
             Err(error) => {
+                drop(signing_rand);
                 after().await;
                 return Err(error);
             }
@@ -1086,7 +1117,8 @@ mod sealed_sign {
             for &scheme in schemes {
                 let mixed = signing::mix_signing_nonce(&seed, scheme, signing_nonce);
                 let pair = signing::derive(scheme, &mixed);
-                let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout)?;
+                let aux = signing::signing_aux(&signing_rand, scheme);
+                let signature = sign_stdout(scheme, &pair.secret_key, &committed.stdout, &aux)?;
                 signatures.insert(scheme, ByteBuf::from(signature));
             }
             RunResponse {
@@ -1094,12 +1126,18 @@ mod sealed_sign {
                 signatures,
             }
         };
+        drop(signing_rand);
         after().await;
         Ok(response)
     }
 
-    fn sign_stdout(scheme: SignatureScheme, secret: &[u8], stdout: &[u8]) -> Result<Vec<u8>, Error> {
-        signing::sign(scheme, secret, stdout).map_err(|error| match error {
+    fn sign_stdout(
+        scheme: SignatureScheme,
+        secret: &[u8],
+        stdout: &[u8],
+        aux_rand: &[u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        signing::sign(scheme, secret, stdout, aux_rand).map_err(|error| match error {
             signing::SignError::InvalidOutput(reason) => Error::InvalidOutput(reason),
             signing::SignError::SigningFailed(reason) => Error::KeyDerivationFailed(reason),
         })
@@ -1169,6 +1207,7 @@ mod tests {
             &signing_nonce,
             &CANISTER_ID,
             &schemes,
+            &signing::FINGERPRINT_RAW_RAND,
         )
         .unwrap();
         assert!(signing::verify_public_keys_attestation(
@@ -1226,6 +1265,7 @@ mod tests {
                 &vk,
                 sealed,
                 &signing_nonce,
+                Zeroizing::new(signing::FINGERPRINT_RAW_RAND),
             ))
         };
 
@@ -1287,6 +1327,7 @@ mod tests {
             &signing_nonce,
             &CANISTER_ID,
             &all_schemes,
+            &signing::FINGERPRINT_RAW_RAND,
         )
         .unwrap();
         assert!(signing::verify_public_keys_attestation(
@@ -1333,6 +1374,7 @@ mod tests {
                 &vk,
                 &sealed_seed,
                 &signing_nonce,
+                Zeroizing::new(signing::FINGERPRINT_RAW_RAND),
             ))
         };
 
@@ -1791,6 +1833,7 @@ mod tests {
                 &[0x24; 32],
                 &CANISTER_ID,
                 &BTreeSet::from([SignatureScheme::Ed25519]),
+                &signing::FINGERPRINT_RAW_RAND,
             ),
             Err(Error::KeyDerivationFailed(_))
         ));

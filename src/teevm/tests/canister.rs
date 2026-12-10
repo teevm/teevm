@@ -819,6 +819,45 @@ fn scheme_key(teevm: &TeeVm, vk: &[u8], scheme: SignatureScheme) -> ByteBuf {
     teevm.public_key(vk, scheme).expect("public key")
 }
 
+fn signature_follows_aux(scheme: SignatureScheme) -> bool {
+    match scheme {
+        SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Fn_Dsa_1024_V0_4_0 => true,
+        SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Ed25519 => false,
+    }
+}
+
+fn assert_repeated_signature(scheme: SignatureScheme, public_key: &[u8], message: &[u8], first: &[u8], again: &[u8]) {
+    assert!(signing::verify(scheme, public_key, message, first), "{scheme:?}");
+    assert!(signing::verify(scheme, public_key, message, again), "{scheme:?}");
+    if signature_follows_aux(scheme) {
+        assert_ne!(first, again, "{scheme:?}");
+    } else {
+        assert_eq!(first, again, "{scheme:?}");
+    }
+}
+
+fn assert_same_keys_fresh_attestation(
+    teevm: &TeeVm,
+    vk: &[u8; 32],
+    nonce: &[u8; 32],
+    left: &PublicKeyResponse,
+    right: &PublicKeyResponse,
+) {
+    assert_eq!(left.keys, right.keys);
+    assert_ne!(left.attestation, right.attestation);
+    let att = teevm.attestation_key().unwrap();
+    for response in [left, right] {
+        assert!(signing::verify_public_keys_attestation(
+            &att,
+            vk,
+            nonce,
+            teevm.id.as_slice(),
+            &response.keys,
+            &response.attestation,
+        ));
+    }
+}
+
 fn assert_signed(scheme: SignatureScheme, public_key: impl AsRef<[u8]>, response: &RunResponse) {
     let public_key = public_key.as_ref();
     assert_eq!(
@@ -974,10 +1013,10 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
     let resp_a = teevm
         .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
         .unwrap();
-    assert_eq!(
-        teevm.public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL),
-        Ok(resp_a.clone())
-    );
+    let resp_a_again = teevm
+        .public_keys_for(teevm.user, &vk, &nonce_a, &SignatureScheme::ALL)
+        .unwrap();
+    assert_same_keys_fresh_attestation(&teevm, &vk, &nonce_a, &resp_a, &resp_a_again);
     assert!(signing::verify_public_keys_attestation(
         &att_key,
         &vk,
@@ -1304,8 +1343,13 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
             teevm.prove(&vk, &[4; 32], SECRET, scheme).unwrap()
         };
         assert_eq!(again.committed, response.committed);
-        assert_eq!(again.signatures, response.signatures, "{scheme:?}");
-        assert_signed(scheme, &public_key, &again);
+        assert_repeated_signature(
+            scheme,
+            &public_key,
+            &response.committed,
+            &response.signatures[&scheme],
+            &again.signatures[&scheme],
+        );
     }
 }
 
@@ -1545,10 +1589,7 @@ fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
         )
         .unwrap();
     let pk_result = decode_one::<PublicKeyResult>(&pk_reply).unwrap().unwrap();
-    assert_eq!(
-        pk_result, canonical_pk,
-        "wire order and duplicates produce the exact same keys map and attestation"
-    );
+    assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &canonical_pk, &pk_result);
 
     // 4,000 repeated entries on the wire collapse to one entry and derive once.
     let single_ed_pk = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
@@ -1566,7 +1607,8 @@ fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
             .unwrap(),
         )
         .unwrap();
-    assert_eq!(decode_one::<PublicKeyResult>(&many_dup_pk).unwrap(), Ok(single_ed_pk));
+    let many_dup_result = decode_one::<PublicKeyResult>(&many_dup_pk).unwrap().unwrap();
+    assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &single_ed_pk, &many_dup_result);
 
     // All four schemes serialize on the Candid wire in ascending `scheme_id` UTF-8 byte order.
     let all_pk_reply = teevm
@@ -1626,10 +1668,17 @@ fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
         .update_call(teevm.id, teevm.user, "run", encode_one(reversed_and_dup_run).unwrap())
         .unwrap();
     let run_result = decode_one::<RunResult>(&run_reply).unwrap().unwrap();
-    assert_eq!(
-        run_result, canonical_run,
-        "wire order and duplicates produce the exact same signatures map"
-    );
+    assert_eq!(run_result.committed, canonical_run.committed);
+    let keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap().keys;
+    for scheme in SignatureScheme::ALL {
+        assert_repeated_signature(
+            scheme,
+            &keys[&scheme],
+            &canonical_run.committed,
+            &canonical_run.signatures[&scheme],
+            &run_result.signatures[&scheme],
+        );
+    }
     let wire_run = decode_one::<Result<WireRunResponse, Error>>(&run_reply)
         .unwrap()
         .unwrap();
@@ -1776,8 +1825,14 @@ fn modules_keys_and_encryption_keys_survive_upgrade() {
     }
     for (scheme, before) in SignatureScheme::ALL.into_iter().zip(before) {
         let after = teevm.prove_digest(&vk, &nonce, SECRET, scheme, &digest).unwrap();
-        assert_eq!(after.signatures, before.signatures, "{scheme:?}");
-        assert_signed(scheme, scheme_key(&teevm, &vk, scheme), &after);
+        let public_key = scheme_key(&teevm, &vk, scheme);
+        assert_repeated_signature(
+            scheme,
+            &public_key,
+            &before.committed,
+            &before.signatures[&scheme],
+            &after.signatures[&scheme],
+        );
     }
 
     let other_key = InitArgs {
@@ -1818,7 +1873,8 @@ fn nothing_is_served_or_charged_while_dk0_is_missing() {
         .unwrap();
     teevm.assert_refused_before_charge(&vk, &Error::NotReady);
     teevm.wait_until_ready();
-    assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(public_keys));
+    let again = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+    assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &public_keys, &again);
 }
 
 #[test]
@@ -2088,7 +2144,18 @@ fn a_reinstall_with_the_same_s_reproduces_every_key() {
 
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
-    assert_eq!(keys(&teevm), first);
+    let (encryption_key, public_keys, signatures) = keys(&teevm);
+    assert_eq!(encryption_key, first.0);
+    assert_eq!(public_keys, first.1);
+    for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+        assert_repeated_signature(
+            scheme,
+            &public_keys[index],
+            &digest,
+            &first.2[index][&scheme],
+            &signatures[index][&scheme],
+        );
+    }
 
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     let other = teevm.provision_and_wait(&OTHER_HEDGE_SECRET);
@@ -4608,10 +4675,7 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     let resp_b = decode_one::<PublicKeyResult>(&wire_b).unwrap().unwrap();
     assert_eq!(resp_a.attestation.len(), 1280);
     assert_eq!(resp_a.attestation[0], 0x3A);
-    assert_eq!(
-        resp_a, resp_b,
-        "different Candid wire orders for the same scheme set yield identical keys and attestation"
-    );
+    assert_same_keys_fresh_attestation(&teevm, &vk, &nonce, &resp_a, &resp_b);
 
     // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
     let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &resp_a.keys);
@@ -4899,15 +4963,15 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
             "upgraded canister reads attestation_key query from certified data at zero cycle cost"
         );
         let before_pk = teevm.pic.cycle_balance(teevm.id);
-        assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
+        let after_upgrade = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+        assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &resp_1, &after_upgrade);
         assert!(
             before_pk - teevm.pic.cycle_balance(teevm.id) < ONE_VETKD_CALL_CYCLES / 10,
             "upgraded canister signs attestations without calling vetKD"
         );
     }
 
-    // Reinstall with the same S and upgrade before any getter call: the attestation key derived
-    // during hedging survives the upgrade and reproduces the identical key and attestation.
+    // Reinstall with the same S and upgrade before any getter call.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
@@ -4917,7 +4981,8 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     teevm.wait_until_ready();
     assert_eq!(teevm.attestation_key(), Ok(att_key_1.clone()));
     assert_eq!(deployed_vk(&teevm, &guest), vk);
-    assert_eq!(teevm.public_keys(&vk, &SignatureScheme::ALL), Ok(resp_1.clone()));
+    let after_reinstall = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
+    assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &resp_1, &after_reinstall);
 
     // Rotating S via reinstall produces a new attestation key; old and new attestations do not cross-verify.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
@@ -4990,9 +5055,9 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
         Err(Error::ModuleNotFound)
     );
 
-    // Deploying the raw Wasm produces the exact same VK, keys, and attestation.
     assert_eq!(teevm.deploy(&raw).unwrap(), deployed);
-    assert_eq!(teevm.public_keys(&raw_vk, &SignatureScheme::ALL), Ok(from_gzip));
+    let from_raw = teevm.public_keys(&raw_vk, &SignatureScheme::ALL).unwrap();
+    assert_same_keys_fresh_attestation(&teevm, &raw_vk, &SIGNING_NONCE, &from_gzip, &from_raw);
 }
 
 #[test]

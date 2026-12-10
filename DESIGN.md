@@ -142,8 +142,10 @@ vetKD master key (subnet)
 - **Signing keys** come from one vetKey per module, derived once at `deploy` on the path
   `v0/<wasm_hash>`. vetKD only produces BLS-based key material, so `deploy` turns that vetKey
   into a 32-byte seed `SS₀`, combines it with S into `SS'`, and stores `SS'` sealed under `DK'`.
-  `deploy` returns only the VK and no public keys. `public_keys` and `run` never call vetKD,
-  `raw_rand`, or `vetkd_public_key`. Instead they unseal `SS'` locally, mix the caller's 32-byte
+  `deploy` returns only the VK and no public keys. `public_keys` and `run` never call vetKD or
+  `vetkd_public_key`. Each signing update draws one ICP consensus `raw_rand` after its charge
+  returns and before any signing secret is unsealed, then drops that tape before the refund
+  await. They unseal `SS'` locally, mix the caller's 32-byte
   `signing_nonce` and `<scheme>` (`ecdsa-secp256k1`, `schnorr-secp256k1`, `ed25519`, or
   `fn-dsa-1024-v0-4-0`) via `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' ‖ signing_nonce ‖ scheme)`,
   derive the scheme key pair locally (including local fn-dsa 0.4.0 keygen), use it, and drop the
@@ -216,17 +218,21 @@ charged. An empty set is `InvalidArgument` (`schemes must name at least one`) be
 key is derived, and the caller is not charged. Otherwise
 load the module and the stored attestation key. If no module is stored under the VK, return an
 error. Then reserve the maximum instruction price ($10.00, the instruction term at 40 billion
-instructions) with `charge`, unseal `SS'` locally, mix `signing_nonce` and each scheme via
+instructions) with `charge`, draw one 32-byte consensus `raw_rand` (no signing secret is live
+across that await), unseal `SS'` locally, mix `signing_nonce` and each scheme via
 BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
 Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
 u8(len(canister_id)) || canister_id || u8(key_count) || (u8(len(scheme_id)) || scheme_id || u16be(key_len) ||
 key_bytes)...` with map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
-`ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`) under FN-DSA context `teevm/v0/public-keys`, drop the secret, read
+`ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`) under FN-DSA context `teevm/v0/public-keys`, mixing that call's Falcon `aux_rand` into the
+signing seed, drop the secret and the tape, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of
 $0.01 (`public_key`) and the instruction term, and return `{ keys, attestation }`. Because
 Falcon-1024 attestation signing takes ~128 million instructions on wasm32, every call bills its
-instruction term above the $0.01 floor. If the call traps or fails before the refund, the
-reservation stands.
+instruction term above the $0.01 floor. A `raw_rand` failure credits the unused reservation
+and returns `KeyDerivationFailed`. If the call traps, or fails before the refund for another
+reason, the reservation stands. The keys do not depend on the tape. A repeated call returns the
+same keys and a fresh attestation.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
 the 1665-byte public key. If no module is stored under the VK, return an error that still carries
@@ -274,16 +280,18 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not decrypt the input
    or compile the module.
-   The charge is an await, so that counter then counts the execution that decrypts the input,
-   loads and runs the guest, derives the signing keys, and signs.
+   The charge is an await. `run` then awaits `raw_rand`, and that reply starts the execution the
+   counter counts: decrypt the input, load and run the guest, derive the signing keys, and sign.
    `deploy`, `public_keys`, and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
    again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
    guest unless the charge succeeds.
-   After the charge succeeds, open the ciphertext once for this caller. Charging before decrypting
+   After the charge succeeds, draw one consensus `raw_rand`. A failure there credits the unused
+   reservation and returns `KeyDerivationFailed` without opening the ciphertext. Then open the
+   ciphertext once for this caller. Charging before decrypting
    stops callers from forcing free HPKE work at teeVM's cost, and because the decrypt runs after
-   the charge await and the guest context and signing secrets are dropped before the `credit_unused`
+   the `raw_rand` await and the guest context, signing tape, and signing secrets are dropped before the `credit_unused`
    await, no plaintext or signing secret lives across any await (an await checkpoints the Wasm heap,
    including live `Zeroizing` buffers). The P-384 basepoint table is built once per Wasm instance.
    On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
@@ -310,7 +318,8 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    base fee plus the instructions used.
 4. Otherwise, in the same message execution, unseal the module's stored `SS'` locally (no vetKD),
    mix `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, sign the
-   raw stdout for each requested scheme, and drop the secrets. An internal unseal or signing
+   raw stdout for each requested scheme with that scheme's `aux_rand` from the tape drawn before
+   decrypt, and drop the secrets and the tape. An internal unseal or signing
    failure returns before the refund and keeps the reservation. After signing finishes, read
    `performance_counter(0)` once and credit back the reservation above the price of that count so
    decryption, module load, guest execution, key derivation, and signing are all billed in the single
@@ -320,7 +329,9 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
 make those ciphertexts replayable again. The guest is a function of the module and the input,
-so the second run prints the same stdout and produces the same signatures. Another principal
+so the second run prints the same stdout. ECDSA and Ed25519 sign that stdout deterministically,
+so those signatures match. Falcon and BIP-340 mix a fresh `aux_rand`, so those signatures differ
+and both verify. Replicas of one call share the tape and return the same bytes. Another principal
 cannot use that ciphertext. Their `run` opens with their own principal, and the HPKE `info` does
 not match.
 
@@ -348,9 +359,9 @@ What each scheme does with raw `stdout`:
 | Scheme | Signed bytes | How to check |
 | --- | --- | --- |
 | ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and that stdout is rejected before signing | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
-| BIP-340 | raw `stdout` of any length, zero aux randomness | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
+| BIP-340 | raw `stdout` of any length, auxiliary randomness from this call's consensus tape | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
-| `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
+| `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout`, hedged with this call's `aux_rand` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
 
 The module vetKD path is `v0/<VK hex>`, and the hedge label stays `teevm/v0/signing-seed`.
 `public_keys` and `run` mix `signing_nonce` and the scheme name locally under

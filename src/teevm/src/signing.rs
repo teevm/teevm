@@ -27,16 +27,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{api::SignatureScheme, store::Vk};
 
-/// BIP-340 auxiliary randomness. Fixed so every replica produces the same signature, which
-/// BIP-340 permits; the nonce still depends on the secret key and the message.
-const BIP340_AUX_RAND: [u8; 32] = [0; 32];
+pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// fn-dsa release bound into the signing salt.
 ///
-/// Bumping the `fn-dsa` crate requires bumping this tag. The salt is
-/// BLAKE3-KDF of the secret key and the message under [`FALCON_SIGNING_SEED_CONTEXT`],
-/// which contains the tag, so a new implementation does not reuse a salt for the same
-/// key and message. Two signatures of one GPV hash point leak the secret
-/// (ePrint 2007/432).
+/// Two signatures of one GPV hash point leak the secret (ePrint 2007/432). fn-dsa turns the 40
+/// bytes it reads from this RNG into `SHAKE256(hashed signing key ‖ mu ‖ seed40)`, so the salt
+/// and the Gaussian sampler move together.
 pub const FN_DSA_IMPL_TAG: &str = "fn-dsa-0.4.0";
 pub const FALCON_SIGNING_SEED_CONTEXT: &str = "teevm/v0/fn-dsa-0.4.0/signing-seed";
 /// Domain separation for `fn-dsa-1024-v0-4-0`. fn-dsa hashes this into `mu`.
@@ -200,6 +196,24 @@ pub fn mix_signing_nonce(seed: &[u8; 32], scheme: SignatureScheme, signing_nonce
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
+pub fn signing_aux(raw_rand: &[u8; 32], scheme: SignatureScheme) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key(SIGNING_AUX_DOMAIN);
+    hasher.update(raw_rand);
+    hasher.update(scheme.id().as_bytes());
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+fn fn_dsa_rng_seed(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32], domain: &[u8]) -> Zeroizing<[u8; 32]> {
+    let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_SEED_CONTEXT)
+        .update(secret_key)
+        .update(message)
+        .update(aux_rand)
+        .update(domain)
+        .finalize()
+        .into();
+    Zeroizing::new(digest)
+}
+
 pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
@@ -266,14 +280,22 @@ pub const fn signature_len(scheme: SignatureScheme) -> usize {
 
 /// Signs raw `message` with a secret key produced by [`derive`].
 ///
-/// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; RFC 6979, low-S,
-/// 64-byte `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
+/// `aux_rand` hedges Falcon and BIP-340. The same `aux_rand` yields the same signature. ECDSA
+/// ignores it and uses RFC 6979 with empty additional data. Ed25519 ignores it and stays RFC 8032.
+///
+/// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; low-S, 64-byte
+/// `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
 /// Ed25519, and `fn-dsa-1024-v0-4-0` sign raw `message` of any length. `fn-dsa-1024-v0-4-0`
 /// uses [`FN_DSA_SIGNING_CONTEXT`] and `HASH_ID_RAW`. A signature is returned only after
 /// `sign` succeeds and the signature verifies under the signing key's public key.
 ///
 /// The parsed key is `ZeroizeOnDrop` and does not outlive this call.
-pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
+pub fn sign(
+    scheme: SignatureScheme,
+    secret_key: &[u8],
+    message: &[u8],
+    aux_rand: &[u8; 32],
+) -> Result<Vec<u8>, SignError> {
     let invalid = || SignError::SigningFailed(format!("stored {} secret key is malformed", scheme.id()));
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
@@ -292,7 +314,7 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
         SignatureScheme::Schnorr_Secp256k1 => {
             let key = schnorr::SigningKey::from_slice(secret_key).map_err(|_| invalid())?;
             let signature = key
-                .sign_raw(message, &BIP340_AUX_RAND)
+                .sign_raw(message, aux_rand)
                 .map_err(|e| SignError::SigningFailed(e.to_string()))?;
             Ok(signature.to_bytes().to_vec())
         }
@@ -302,7 +324,7 @@ pub fn sign(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Resul
             Ok(key.sign(message).to_bytes().to_vec())
         }
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-            sign_fn_dsa_with(secret_key, &FN_DSA_DOMAIN, message, |key, rng, signature| {
+            sign_fn_dsa_with(secret_key, &FN_DSA_DOMAIN, message, aux_rand, |key, rng, signature| {
                 key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, signature)
             })
         }
@@ -373,11 +395,16 @@ pub fn public_keys_attestation_message<K: AsRef<[u8]>>(
 ///
 /// Returns the 1280-byte signature only after `sign` succeeds and the signature verifies under
 /// the signing key's public key and [`FN_DSA_PUBLIC_KEYS_CONTEXT`].
-pub fn sign_public_keys_attestation(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
+pub fn sign_public_keys_attestation(
+    secret_key: &[u8],
+    message: &[u8],
+    aux_rand: &[u8; 32],
+) -> Result<Vec<u8>, SignError> {
     sign_fn_dsa_with(
         secret_key,
         &FN_DSA_PUBLIC_KEYS_DOMAIN,
         message,
+        aux_rand,
         |key, rng, signature| key.sign(rng, &FN_DSA_PUBLIC_KEYS_DOMAIN, &HASH_ID_RAW, message, signature),
     )
 }
@@ -422,28 +449,17 @@ fn verify_fn_dsa_with_domain(public_key: &[u8], domain: &DomainContext<'_>, mess
     VerifyingKey1024::decode(public_key).is_some_and(|key| key.verify(signature, domain, &HASH_ID_RAW, message))
 }
 
-/// Decodes `secret_key`, derives the deterministic signing RNG seed, runs `signer`, and returns
-/// the signature only if `signer` succeeds and the signature verifies under the signing key's
-/// public key and `domain`. Either failure drops the signature buffer and returns
-/// [`SignError::SigningFailed`].
 fn sign_fn_dsa_with(
     secret_key: &[u8],
     domain: &DomainContext<'_>,
     message: &[u8],
+    aux_rand: &[u8; 32],
     signer: impl FnOnce(&mut SigningKey1024, &mut WipedChaCha, &mut [u8]) -> Option<()>,
 ) -> Result<Vec<u8>, SignError> {
     let id = SignatureScheme::Fn_Dsa_1024_V0_4_0.id();
     let mut key = SigningKey1024::decode(secret_key)
         .ok_or_else(|| SignError::SigningFailed(format!("stored {id} secret key is malformed")))?;
-    // Deterministic across replicas. `FALCON_SIGNING_SEED_CONTEXT` includes `FN_DSA_IMPL_TAG`.
-    let rng_seed = Zeroizing::new({
-        let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_SEED_CONTEXT)
-            .update(secret_key)
-            .update(message)
-            .finalize()
-            .into();
-        digest
-    });
+    let rng_seed = fn_dsa_rng_seed(secret_key, message, aux_rand, domain.0);
     let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
     let mut rng = WipedChaCha::from_seed(*rng_seed);
     signer(&mut key, &mut rng, &mut signature)
@@ -458,6 +474,8 @@ fn sign_fn_dsa_with(
     Ok(signature)
 }
 
+pub const FINGERPRINT_RAW_RAND: [u8; 32] = [0x58; 32];
+
 /// SHA-256 of each scheme's signature over `SHA-256(b"committed stdout")`.
 ///
 /// The signing seed for each scheme is
@@ -465,13 +483,13 @@ fn sign_fn_dsa_with(
 /// mixed locally with a fixed signing nonce and scheme, the same step a canister key takes after
 /// the vetKD hedge. Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature
 /// byte: fn-dsa signing uses floating point (native on x86_64 and emulated on wasm32), and these
-/// values must match on native and `wasm32-wasip1`. The fn-dsa value is for [`FN_DSA_IMPL_TAG`]
-/// and [`FN_DSA_SIGNING_CONTEXT`].
+/// values must match on native and `wasm32-wasip1`. The fn-dsa value is for
+/// [`FN_DSA_IMPL_TAG`] and [`FN_DSA_SIGNING_CONTEXT`].
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "02a6a665d4d36342520a67090813bbca4412c8b681fc907857420ab0be043e3a",
-    "811a754df7ed190461e738bdf7df4356ff9944bbacbbc3f407ddcd5f6dbbceba",
+    "4f6f7a7b67302997207c2172ab0ccfb64f1aa7e977fff17900c83f29afbe09d8",
     "04edc1a79f3bf9fb42e393c58fd2cea38f6dd46b3f673044078739ac5a49afdd",
-    "fe83ddc15fcce89763a2724903ca3be18b8d8b3c84817298a0f8a42f85b917de",
+    "dc0b52a608e92bb95cab7d038232b4b3332d69f19a4cf3f64822e238ca8ff131",
 ];
 
 /// The signing nonce mixed into [`deterministic_signing_fingerprints`].
@@ -485,17 +503,15 @@ pub fn deterministic_signing_fingerprints() -> [String; 4] {
     SignatureScheme::ALL.map(|scheme| {
         let mixed = mix_signing_nonce(&SEED, scheme, &FINGERPRINT_SIGNING_NONCE);
         let pair = derive(scheme, &mixed);
+        let aux = signing_aux(&FINGERPRINT_RAW_RAND, scheme);
         hex::encode(Sha256::digest(
-            sign(scheme, &pair.secret_key, &message).expect("derived key signs"),
+            sign(scheme, &pair.secret_key, &message, &aux).expect("derived key signs"),
         ))
     })
 }
 
-/// SHA-256 of the Falcon-1024 `public_keys` attestation signature for a fixed seed, hedge, VK,
-/// signing nonce, canister principal, and all four schemes in ascending `scheme_id` UTF-8 byte
-/// order. Must match on native and `wasm32-wasip1`.
 pub const DETERMINISTIC_ATTESTATION_FINGERPRINT: &str =
-    "f9ac913cd681d89bb89d3f6cfe0e7fecb2f176129a255689284ee8c434e7360b";
+    "e97d32b75104c4ec0e52f3c941b7d6b7c2e4cf622852bf76f132ff93c0e6e82d";
 
 /// Computes [`DETERMINISTIC_ATTESTATION_FINGERPRINT`]. The wasm32 job calls this so attestation
 /// signing determinism is verified across x86_64 and wasm32.
@@ -515,7 +531,8 @@ pub fn deterministic_attestation_fingerprint() -> String {
         .collect();
     let message = public_keys_attestation_message(&VK, &FINGERPRINT_SIGNING_NONCE, &CANISTER_ID, &keys)
         .expect("four schemes fit");
-    let signature = sign_public_keys_attestation(&att_pair.secret_key, &message).expect("attestation signs");
+    let aux = signing_aux(&FINGERPRINT_RAW_RAND, SignatureScheme::Fn_Dsa_1024_V0_4_0);
+    let signature = sign_public_keys_attestation(&att_pair.secret_key, &message, &aux).expect("attestation signs");
     assert!(verify_public_keys_attestation(
         &att_pair.public_key,
         &VK,
@@ -581,6 +598,16 @@ mod tests {
     use super::*;
 
     const SEED: [u8; 32] = [0x42; 32];
+    const FIXED_AUX: [u8; 32] = [0; 32];
+
+    fn sign_fixed(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
+        sign(scheme, secret_key, message, &FIXED_AUX)
+    }
+
+    fn attest_fixed(secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
+        sign_public_keys_attestation(secret_key, message, &FIXED_AUX)
+    }
+
     /// floor(n / 2) for secp256k1, where n = FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141.
     const SECP256K1_HALF_ORDER: [u8; 32] = [
         0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5d, 0x57,
@@ -716,7 +743,7 @@ mod tests {
             let mixed = mix_signing_nonce(&hedged, scheme, &FINGERPRINT_SIGNING_NONCE);
             assert_ne!(*mixed, *hedged);
             let pair = derive(scheme, &mixed);
-            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            let signature = sign_fixed(scheme, &pair.secret_key, &message).unwrap();
             (
                 hex::encode(Sha256::digest(&pair.public_key)),
                 hex::encode(Sha256::digest(&signature)),
@@ -737,7 +764,7 @@ mod tests {
                 "152aade9e99ca41ae3f2e809771f4752d1fccb88de7589f3e0c00ac792c5f308",
                 "9a7e3a4e9cc8091281f4f3a34c197955cd88a8c3749b1b951419734715f39cf3",
                 "35e1b7377121d6d19f30853c41d14c7ce1a7e08888f294a79e836ad4cdb17589",
-                "2fe09745b1649291f39e925ef03f16bf482785018b29e1001021960e8b5bd877",
+                "536d2d6870f85f3bf8627facdacbad0f0afb1dac86321cc76a33cd730ca7c9b9",
             ]
         );
     }
@@ -777,7 +804,7 @@ mod tests {
             let pubkey = hex::decode(pubkey_hex).unwrap();
             let sighash: [u8; 32] = hex::decode(sighash_hex).unwrap().try_into().unwrap();
 
-            let sig = sign(SignatureScheme::Ecdsa_Secp256k1, &secret, &sighash).unwrap();
+            let sig = sign_fixed(SignatureScheme::Ecdsa_Secp256k1, &secret, &sighash).unwrap();
             assert_eq!(hex::encode(&sig), expected_sig_hex);
             assert!(verify(SignatureScheme::Ecdsa_Secp256k1, &pubkey, &sighash, &sig));
 
@@ -803,7 +830,7 @@ mod tests {
 
         for i in 0u32..128 {
             let prehash: [u8; 32] = Sha256::digest(i.to_le_bytes()).into();
-            let sig = sign(SignatureScheme::Ecdsa_Secp256k1, &pair.secret_key, &prehash).unwrap();
+            let sig = sign_fixed(SignatureScheme::Ecdsa_Secp256k1, &pair.secret_key, &prehash).unwrap();
             let s = &sig[32..64];
             assert!(
                 s <= SECP256K1_HALF_ORDER.as_slice(),
@@ -830,13 +857,13 @@ mod tests {
     fn ecdsa_rejects_non_32_byte_messages_while_other_schemes_sign_them() {
         let ecdsa_pair = derive(SignatureScheme::Ecdsa_Secp256k1, &SEED);
         let valid_32 = [0x11u8; 32];
-        let valid_sig = sign(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, &valid_32).unwrap();
+        let valid_sig = sign_fixed(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, &valid_32).unwrap();
 
         let bad_payloads: [&[u8]; 3] = [&[], &[0x11u8; 31], &[0x11u8; 33]];
         for payload in bad_payloads {
             assert!(
                 matches!(
-                    sign(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, payload),
+                    sign_fixed(SignatureScheme::Ecdsa_Secp256k1, &ecdsa_pair.secret_key, payload),
                     Err(SignError::InvalidOutput(_))
                 ),
                 "ECDSA must reject {}-byte message",
@@ -861,7 +888,7 @@ mod tests {
         ] {
             let pair = derive(scheme, &SEED);
             for payload in bad_payloads {
-                let sig = sign(scheme, &pair.secret_key, payload)
+                let sig = sign_fixed(scheme, &pair.secret_key, payload)
                     .unwrap_or_else(|e| panic!("{scheme:?} failed on {}-byte payload: {e}", payload.len()));
                 assert!(
                     verify(scheme, &pair.public_key, payload, &sig),
@@ -906,7 +933,7 @@ mod tests {
             let secret = hex::decode(secret_hex).unwrap();
             let pubkey = hex::decode(pubkey_hex).unwrap();
             let msg = hex::decode(msg_hex).unwrap();
-            let sig = sign(SignatureScheme::Schnorr_Secp256k1, &secret, &msg).unwrap();
+            let sig = sign_fixed(SignatureScheme::Schnorr_Secp256k1, &secret, &msg).unwrap();
             assert_eq!(hex::encode(&sig), expected_sig_hex);
             assert!(verify(SignatureScheme::Schnorr_Secp256k1, &pubkey, &msg, &sig));
         }
@@ -958,16 +985,77 @@ mod tests {
         let other: [u8; 32] = Sha256::digest(b"other stdout").into();
         for scheme in SignatureScheme::ALL {
             let pair = derive(scheme, &SEED);
-            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            let signature = sign_fixed(scheme, &pair.secret_key, &message).unwrap();
 
             assert!(verify(scheme, &pair.public_key, &message, &signature), "{scheme:?}");
             assert!(!verify(scheme, &pair.public_key, &other, &signature), "{scheme:?}");
             assert_eq!(
                 signature,
-                sign(scheme, &pair.secret_key, &message).unwrap(),
+                sign_fixed(scheme, &pair.secret_key, &message).unwrap(),
                 "{scheme:?}"
             );
         }
+    }
+
+    #[test]
+    fn aux_rand_is_per_scheme_and_hedges_falcon_and_bip340() {
+        let tape_a = [0x58; 32];
+        let tape_b = [0x59; 32];
+        let mut derived = Vec::new();
+        for scheme in SignatureScheme::ALL {
+            let aux = signing_aux(&tape_a, scheme);
+            assert_eq!(*aux, *signing_aux(&tape_a, scheme), "{scheme:?}");
+            assert_ne!(*aux, *signing_aux(&tape_b, scheme), "{scheme:?}");
+            assert_ne!(*aux, tape_a);
+            derived.push(*aux);
+        }
+        assert_eq!(
+            derived.len(),
+            derived.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            "each scheme gets its own aux_rand"
+        );
+
+        let message: [u8; 32] = Sha256::digest(b"committed stdout").into();
+        let other_aux = [0x22; 32];
+        for scheme in SignatureScheme::ALL {
+            let pair = derive(scheme, &SEED);
+            let first = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
+            let again = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
+            let other = sign(scheme, &pair.secret_key, &message, &other_aux).unwrap();
+            assert_eq!(first, again, "{scheme:?} is deterministic for a fixed aux_rand");
+            assert!(verify(scheme, &pair.public_key, &message, &first), "{scheme:?}");
+            assert!(verify(scheme, &pair.public_key, &message, &other), "{scheme:?}");
+            match scheme {
+                SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
+                    assert_ne!(first, other, "{scheme:?} must change with aux_rand");
+                }
+                SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Ed25519 => {
+                    assert_eq!(first, other, "{scheme:?} does not take aux_rand");
+                }
+            }
+        }
+
+        let pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &SEED);
+        let stdout_seed = fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_SIGNING_CONTEXT);
+        assert_eq!(
+            *stdout_seed,
+            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_SIGNING_CONTEXT)
+        );
+        assert_ne!(
+            *stdout_seed,
+            *fn_dsa_rng_seed(&pair.secret_key, &message, &other_aux, FN_DSA_SIGNING_CONTEXT)
+        );
+        assert_ne!(
+            *stdout_seed,
+            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_PUBLIC_KEYS_CONTEXT)
+        );
+        assert_ne!(
+            *stdout_seed,
+            *fn_dsa_rng_seed(&pair.secret_key, b"other", &FIXED_AUX, FN_DSA_SIGNING_CONTEXT)
+        );
+        let attestation = attest_fixed(&pair.secret_key, &message).unwrap();
+        let stdout = sign_fixed(SignatureScheme::Fn_Dsa_1024_V0_4_0, &pair.secret_key, &message).unwrap();
+        assert_ne!(attestation, stdout);
     }
 
     #[test]
@@ -975,7 +1063,7 @@ mod tests {
         let message = [0xaa; 32];
         let sizes = |scheme| {
             let pair = derive(scheme, &SEED);
-            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            let signature = sign_fixed(scheme, &pair.secret_key, &message).unwrap();
             (pair.public_key.len(), signature.len())
         };
         assert_eq!(sizes(SignatureScheme::Ecdsa_Secp256k1), (33, 64));
@@ -1017,6 +1105,7 @@ mod tests {
             SIGNING_NONCE_DOMAIN,
             SECP256K1_SCALAR_CONTEXT,
             FALCON_SIGNING_SEED_CONTEXT,
+            SIGNING_AUX_DOMAIN,
             std::str::from_utf8(FN_DSA_SIGNING_CONTEXT).unwrap(),
             std::str::from_utf8(FN_DSA_PUBLIC_KEYS_CONTEXT).unwrap(),
         ];
@@ -1103,7 +1192,7 @@ mod tests {
         let mixed = mix_signing_nonce(&SEED, scheme, &nonce);
         let pair = derive(scheme, &mixed);
         let message = b"committed stdout";
-        let signature = sign(scheme, &pair.secret_key, message).unwrap();
+        let signature = sign_fixed(scheme, &pair.secret_key, message).unwrap();
         assert_eq!(signature.len(), 1280);
         assert_ne!(signature, vec![0u8; 1280]);
         assert!(verify(scheme, &pair.public_key, message, &signature));
@@ -1126,7 +1215,7 @@ mod tests {
             SigningKey1024::decode(&wrong_hvk).is_some(),
             "corrupted hashed_vrfy_key must still decode so sign() reaches verify-after-sign"
         );
-        match sign(scheme, &wrong_hvk, message) {
+        match sign_fixed(scheme, &wrong_hvk, message) {
             Err(SignError::SigningFailed(reason)) => assert!(reason.contains("did not verify"), "{reason}"),
             other => panic!("expected verify-after-sign failure, got {other:?}"),
         }
@@ -1134,23 +1223,35 @@ mod tests {
         // Single code path: `sign()` delegates to `sign_fn_dsa_with`, which rejects both `None`
         // (leaving the 1280-byte buffer zeroed) and a corrupted signature buffer.
         assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &FN_DSA_DOMAIN, message, |_, _, _| None),
+            sign_fn_dsa_with(&pair.secret_key, &FN_DSA_DOMAIN, message, &FIXED_AUX, |_, _, _| None),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &FN_DSA_DOMAIN, message, |_, _, _| Some(())),
+            sign_fn_dsa_with(
+                &pair.secret_key,
+                &FN_DSA_DOMAIN,
+                message,
+                &FIXED_AUX,
+                |_, _, _| Some(())
+            ),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &FN_DSA_DOMAIN, message, |key, rng, sig| {
-                key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)?;
-                sig[1] ^= 0x01;
-                Some(())
-            }),
+            sign_fn_dsa_with(
+                &pair.secret_key,
+                &FN_DSA_DOMAIN,
+                message,
+                &FIXED_AUX,
+                |key, rng, sig| {
+                    key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)?;
+                    sig[1] ^= 0x01;
+                    Some(())
+                }
+            ),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
-            sign_public_keys_attestation(&wrong_hvk, message),
+            attest_fixed(&wrong_hvk, message),
             Err(SignError::SigningFailed(reason)) if reason.contains("did not verify")
         ));
         assert!(matches!(
@@ -1158,6 +1259,7 @@ mod tests {
                 &pair.secret_key,
                 &FN_DSA_PUBLIC_KEYS_DOMAIN,
                 message,
+                &FIXED_AUX,
                 |key, rng, sig| {
                     // Wrong domain: stdout signature must fail verify-after-sign for public-keys domain.
                     key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)
@@ -1168,7 +1270,7 @@ mod tests {
 
         let malformed = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
         assert!(matches!(
-            sign(scheme, &malformed, message),
+            sign_fixed(scheme, &malformed, message),
             Err(SignError::SigningFailed(_))
         ));
     }
@@ -1184,7 +1286,9 @@ mod tests {
         assert_eq!(header["scheme"], SignatureScheme::Fn_Dsa_1024_V0_4_0.id());
         assert_eq!(header["context"], std::str::from_utf8(FN_DSA_SIGNING_CONTEXT).unwrap());
         assert_eq!(header["salt-context"], FALCON_SIGNING_SEED_CONTEXT);
+        assert_eq!(header["aux-rand"], hex::encode(FIXED_AUX));
         assert!(FALCON_SIGNING_SEED_CONTEXT.contains(FN_DSA_IMPL_TAG));
+        let aux: [u8; 32] = decode_hex(header["aux-rand"]).try_into().unwrap();
 
         let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
         let vectors: Vec<_> = blocks.map(golden_fields).collect();
@@ -1197,7 +1301,7 @@ mod tests {
             let message = decode_hex(fields["message"]);
             lengths.push(message.len());
             let pair = derive(scheme, &seed);
-            let signature = sign(scheme, &pair.secret_key, &message).unwrap();
+            let signature = sign(scheme, &pair.secret_key, &message, &aux).unwrap();
             assert_eq!(hex::encode(&pair.public_key), fields["vk"], "{name}");
             assert_eq!(hex::encode(&signature), fields["sig"], "{name}");
             assert_eq!(signature.len(), 1280, "{name}");
@@ -1302,7 +1406,7 @@ mod tests {
         .collect();
 
         let message = public_keys_attestation_message(&vk, &nonce, &canister_id, &keys).unwrap();
-        let attestation = sign_public_keys_attestation(&att_pair.secret_key, &message).unwrap();
+        let attestation = attest_fixed(&att_pair.secret_key, &message).unwrap();
         assert_eq!(attestation.len(), 1280);
         assert_eq!(attestation[0], 0x3A);
         assert_eq!(att_pair.public_key.len(), 1793);
@@ -1408,7 +1512,7 @@ mod tests {
         ] {
             let bad_keys = BTreeMap::from([(scheme, vec![0x55; bad_len])]);
             let bad_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &bad_keys).unwrap();
-            let valid_raw_sig = sign_public_keys_attestation(&att_pair.secret_key, &bad_msg).unwrap();
+            let valid_raw_sig = attest_fixed(&att_pair.secret_key, &bad_msg).unwrap();
             assert!(verify_public_keys_attestation_message(
                 &att_pair.public_key,
                 &bad_msg,
@@ -1428,7 +1532,7 @@ mod tests {
         }
         let empty_keys: BTreeMap<SignatureScheme, Vec<u8>> = BTreeMap::new();
         let empty_msg = public_keys_attestation_message(&vk, &nonce, &canister_id, &empty_keys).unwrap();
-        let empty_sig = sign_public_keys_attestation(&att_pair.secret_key, &empty_msg).unwrap();
+        let empty_sig = attest_fixed(&att_pair.secret_key, &empty_msg).unwrap();
         assert!(!verify_public_keys_attestation(
             &att_pair.public_key,
             &vk,
@@ -1441,7 +1545,7 @@ mod tests {
         // Domain separation with the EXACT SAME Falcon-1024 key and EXACT SAME message bytes:
         // a stdout signature never verifies as an attestation, and an attestation never verifies
         // as a stdout signature or under DOMAIN_NONE.
-        let stdout_sig = sign(SignatureScheme::Fn_Dsa_1024_V0_4_0, &att_pair.secret_key, &message).unwrap();
+        let stdout_sig = sign_fixed(SignatureScheme::Fn_Dsa_1024_V0_4_0, &att_pair.secret_key, &message).unwrap();
         assert_ne!(stdout_sig, attestation);
         assert!(verify(
             SignatureScheme::Fn_Dsa_1024_V0_4_0,

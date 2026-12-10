@@ -117,8 +117,10 @@ pub struct PublicKeyResponse {
     /// with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
     /// `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
     /// `Principal::as_slice()` and `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. The
-    /// statement is deterministic: identical `(canister_id, vk, signing_nonce, schemes)` under the
-    /// same `S` always yield the same keys map and attestation regardless of Candid wire order.
+    /// keys are deterministic: identical `(canister_id, vk, signing_nonce, schemes)` under the
+    /// same `S` always yield the same keys map regardless of Candid wire order. The attestation
+    /// signature is hedged with that call's consensus `raw_rand`, so a repeated call signs the
+    /// same message with a fresh signature.
     ///
     /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`, verify that
     /// `keys` contains the expected schemes, and check each key's length against its scheme.
