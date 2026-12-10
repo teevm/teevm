@@ -447,6 +447,7 @@ verify-after-sign check under `teevm/v0/public-keys`.
 
 ```text
 vk (32 bytes)
+|| vk_kind (1 byte)
 || signing_nonce (32 bytes)
 || u8(len(canister_id))
 || canister_id (Principal::as_slice(), up to 29 bytes)
@@ -455,8 +456,13 @@ vk (32 bytes)
      u8(len(scheme_id)) || scheme_id (UTF-8 bytes) || u16be(key_len) || key_bytes
 ```
 
-- `vk` is the 32-byte BLAKE3 hash of the raw decompressed Wasm module (for both raw and gzipped
-  deploys).
+- `vk` is the 32-byte module id. For an immutable module it is BLAKE3 of the raw decompressed Wasm
+  (raw or gzipped deploy). For an updatable module it is
+  `BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))`, which is not the Wasm
+  hash.
+- `vk_kind` is one byte supplied by the verifier as the kind they expect: `0x00` immutable,
+  `0x01` updatable. The response field has the same value. A verifier who expects the other kind
+  rejects the attestation.
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
@@ -475,13 +481,13 @@ vk (32 bytes)
   all share one language-independent order that does not depend on Rust variant declaration order.
 
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
-single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, `key_len`, or
-any `key_bytes` (including swapping keys between two schemes or dropping a scheme) changes
-`message` and invalidates the signature. The attested statement carries no timestamp, key id, or
-epoch: identical `(vk, signing_nonce, canister_id, schemes)` under the same `S` always yield the
-same keys map regardless of Candid request wire order or repeated wire entries. The attestation
-signature is hedged with that call's `aux_rand`, so a repeated call signs the same message with a
-fresh signature.
+single-byte change to `vk`, `vk_kind`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`,
+`key_len`, or any `key_bytes` (including swapping keys between two schemes or dropping a scheme)
+changes `message` and invalidates the signature. The attested statement carries no timestamp, key
+id, or epoch: identical `(vk, vk_kind, signing_nonce, canister_id, schemes)` under the same `S`
+always yield the same keys map regardless of Candid request wire order or repeated wire entries.
+The attestation signature is hedged with that call's `aux_rand`, so a repeated call signs the same
+message with a fresh signature.
 
 **How to verify offline.**
 
@@ -500,21 +506,23 @@ fresh signature.
      certified IC state (`/canister/<canister_id>/module_hash` and `/canister/<canister_id>/controllers`).
    Re-check `module_hash` and the controller set on every release, and re-fetch and re-verify the
    pinned verifying key after any `S` rotation.
-2. Supply your own expected `(vk, signing_nonce, canister_id)` (never accept `vk` solely from an
-   untrusted response) and, given a `PublicKeyResponse { keys, attestation }`:
+2. Supply your own expected `(vk, vk_kind, signing_nonce, canister_id)` (never accept `vk` or
+   `vk_kind` solely from an untrusted response) and, given a
+   `PublicKeyResponse { keys, vk_kind, attestation }`:
    - check `!keys.is_empty()` and verify `keys` contains every scheme you expect,
    - check each key's length against `signing::public_key_len(scheme)` (`ecdsa-secp256k1`: `33`,
      `ed25519`: `32`, `fn-dsa-1024-v0-4-0`: `1793`, `schnorr-secp256k1`: `32`),
    - sort entries by ascending UTF-8 byte order of `scheme_id` and build `message` using the exact
-     byte layout above, and
+     byte layout above, with the `vk_kind` byte you expect (`0x00` or `0x01`), and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
      `DomainContext(b"teevm/v0/public-keys")` against the pinned key.
-   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, which
-   enforces the non-empty map and per-scheme key-length checks before verifying the signature.
+   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, passing
+   the expected `vk_kind`. It enforces the non-empty map and per-scheme key-length checks before
+   verifying the signature.
 3. Verify guest stdout signatures from `run` against the attested nonce-scoped keys in `keys`.
 
 **Trust assumption.** A valid attestation proves that the canister holding the attestation key
-returned those nonce-scoped keys for `(vk, signing_nonce, canister_id)`. It is not a
+returned those nonce-scoped keys for `(vk, vk_kind, signing_nonce, canister_id)`. It is not a
 cryptographic proof of execution and is only as good as:
 
 - the canister code running on teeVM,

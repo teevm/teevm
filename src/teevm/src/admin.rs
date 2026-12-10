@@ -1,5 +1,5 @@
 use candid::{CandidType, Deserialize};
-use fn_dsa::{FN_DSA_LOGN_1024, vrfy_key_size};
+use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_size};
 use serde::Serialize;
 use serde_bytes::ByteBuf;
 
@@ -30,6 +30,9 @@ impl AdminKey {
                         "fn-dsa-1024-v0-4-0 admin key must be {FN_DSA_1024_V040_VERIFYING_KEY_LEN} bytes, got {}",
                         bytes.len()
                     ));
+                }
+                if VerifyingKey1024::decode(bytes.as_slice()).is_none() {
+                    return Err("fn-dsa-1024-v0-4-0 admin key does not decode".to_string());
                 }
                 Ok(bytes.as_slice())
             }
@@ -170,11 +173,13 @@ mod tests {
         AdminKey::FnDsa1024V040(ByteBuf::from(vec![byte; FN_DSA_1024_V040_VERIFYING_KEY_LEN]))
     }
 
-    fn policy_of(threshold: u8, bytes: &[u8]) -> AdminPolicy {
-        AdminPolicy {
-            threshold,
-            keys: bytes.iter().copied().map(key).collect(),
-        }
+    fn real_key(seed: u8) -> AdminKey {
+        let pair = crate::signing::derive(crate::api::SignatureScheme::Fn_Dsa_1024_V0_4_0, &[seed; 32]);
+        AdminKey::FnDsa1024V040(ByteBuf::from(pair.public_key))
+    }
+
+    fn policy_of(threshold: u8, keys: Vec<AdminKey>) -> AdminPolicy {
+        AdminPolicy { threshold, keys }
     }
 
     #[test]
@@ -186,47 +191,55 @@ mod tests {
             }),
             Err("admin policy needs at least one key".to_string())
         );
-        let mut too_many = policy_of(1, &[1]);
+        let mut too_many = policy_of(1, vec![key(1)]);
         too_many.keys = (0..17).map(key).collect();
         too_many.threshold = 1;
         assert_eq!(
             validate_admin_policy(&too_many).unwrap_err(),
             "admin policy accepts at most 16 keys, got 17"
         );
+        let one = real_key(1);
         assert_eq!(
-            validate_admin_policy(&policy_of(1, &[7, 7])),
+            validate_admin_policy(&policy_of(1, vec![one.clone(), one.clone()])),
             Err("duplicate admin key".to_string())
         );
-        let mut short = policy_of(1, &[1]);
+        let mut short = policy_of(1, vec![one.clone()]);
         short.keys = vec![AdminKey::FnDsa1024V040(ByteBuf::from(vec![1, 2, 3]))];
         assert_eq!(
             validate_admin_policy(&short).unwrap_err(),
             "fn-dsa-1024-v0-4-0 admin key must be 1793 bytes, got 3"
         );
         assert_eq!(
-            validate_admin_policy(&policy_of(0, &[1])).unwrap_err(),
+            validate_admin_policy(&policy_of(1, vec![key(0x11)])).unwrap_err(),
+            "fn-dsa-1024-v0-4-0 admin key does not decode"
+        );
+        assert_eq!(
+            validate_admin_policy(&policy_of(0, vec![one.clone()])).unwrap_err(),
             "admin threshold must be from 1 to 1, got 0"
         );
         assert_eq!(
-            validate_admin_policy(&policy_of(2, &[1])).unwrap_err(),
+            validate_admin_policy(&policy_of(2, vec![one.clone()])).unwrap_err(),
             "admin threshold must be from 1 to 1, got 2"
         );
-        validate_admin_policy(&policy_of(2, &[1, 2, 3])).unwrap();
+        validate_admin_policy(&policy_of(2, vec![one, real_key(2)])).unwrap();
     }
 
     #[test]
     fn encoding_is_length_prefixed_and_order_sensitive() {
-        let policy = policy_of(2, &[0x11, 0x22]);
+        let first = real_key(0x11);
+        let second = real_key(0x22);
+        let policy = policy_of(2, vec![first.clone(), second.clone()]);
         let encoded = encode_admin_policy(&policy).unwrap();
-        let mut expected = vec![2, 2, ADMIN_KEY_TAG_FN_DSA_1024_V040];
-        expected.extend_from_slice(&u16::try_from(FN_DSA_1024_V040_VERIFYING_KEY_LEN).unwrap().to_be_bytes());
-        expected.extend_from_slice(&[0x11; FN_DSA_1024_V040_VERIFYING_KEY_LEN]);
-        expected.push(ADMIN_KEY_TAG_FN_DSA_1024_V040);
-        expected.extend_from_slice(&u16::try_from(FN_DSA_1024_V040_VERIFYING_KEY_LEN).unwrap().to_be_bytes());
-        expected.extend_from_slice(&[0x22; FN_DSA_1024_V040_VERIFYING_KEY_LEN]);
+        let mut expected = vec![2, 2];
+        for key in [&first, &second] {
+            let AdminKey::FnDsa1024V040(bytes) = key;
+            expected.push(ADMIN_KEY_TAG_FN_DSA_1024_V040);
+            expected.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_be_bytes());
+            expected.extend_from_slice(bytes);
+        }
         assert_eq!(encoded, expected);
 
-        let swapped = policy_of(2, &[0x22, 0x11]);
+        let swapped = policy_of(2, vec![second, first]);
         assert_ne!(encode_admin_policy(&swapped).unwrap(), encoded);
         assert_ne!(updatable_vk(&policy).unwrap(), updatable_vk(&swapped).unwrap());
         assert_ne!(
@@ -248,7 +261,7 @@ mod tests {
         let canister = [0x07, 0x01];
         let vk = [0xab; 32];
         let code = [0xcd; 32];
-        let next = policy_of(1, &[9]);
+        let next = policy_of(1, vec![real_key(9)]);
         let message = deploy_updatable_message(&canister, &vk, 4, &code, Some(&next)).unwrap();
         let commitment = admin_policy_commitment(&next).unwrap();
         let mut expected = vec![2];
@@ -272,7 +285,7 @@ mod tests {
             deploy_updatable_message(&[0x08, 0x01], &vk, 4, &code, Some(&next)).unwrap(),
             message
         );
-        let other = policy_of(1, &[8]);
+        let other = policy_of(1, vec![real_key(8)]);
         assert_ne!(
             deploy_updatable_message(&canister, &vk, 4, &code, Some(&other)).unwrap(),
             message

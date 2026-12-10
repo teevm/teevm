@@ -898,8 +898,11 @@ async fn update_updatable(request: UpdateUpdatableRequest) -> UpdateUpdatableRes
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     validate_next_admin(request.next_admin.as_ref())?;
-    let current = current_updatable(&vk)?;
-    require_newer_version(request.version, current.version)?;
+    let current_version = {
+        let current = current_updatable(&vk)?;
+        current.version
+    };
+    require_newer_version(request.version, current_version)?;
     let wasm = match request.wasm_module {
         Some(bytes) => Some(charge_wasm_bytes(caller, bytes.into_vec()).await?),
         None => {

@@ -5831,3 +5831,128 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
     );
     assert_eq!(module_metadata(&teevm, &[0xee; 32]), Err(Error::ModuleNotFound));
 }
+
+#[test]
+fn updatable_records_survive_canister_upgrade() {
+    let teevm = TeeVm::install();
+    let alice = admin_signer(0x61);
+    let bob = admin_signer(0x62);
+    let live_wasm = print_guest("live");
+    let frozen_wasm = print_guest("cold");
+    let live_policy = admin_policy(1, &[&alice]);
+    let frozen_policy = admin_policy(1, &[&bob]);
+    let live_code = module_hash(&live_wasm);
+    let frozen_code = module_hash(&frozen_wasm);
+    let live_vk = admin::updatable_vk(&live_policy).unwrap();
+    let frozen_vk = admin::updatable_vk(&frozen_policy).unwrap();
+
+    deploy_updatable(
+        &teevm,
+        &live_policy,
+        &live_wasm,
+        1,
+        Some(live_policy.clone()),
+        vec![admin_signature(
+            &teevm,
+            0,
+            &alice,
+            &live_vk,
+            1,
+            &live_code,
+            Some(&live_policy),
+        )],
+    )
+    .unwrap();
+    deploy_updatable(
+        &teevm,
+        &frozen_policy,
+        &frozen_wasm,
+        1,
+        None,
+        vec![admin_signature(&teevm, 0, &bob, &frozen_vk, 1, &frozen_code, None)],
+    )
+    .unwrap();
+
+    let live_keys = teevm.public_keys(&live_vk, &[SignatureScheme::Ed25519]).unwrap();
+    let frozen_keys = teevm.public_keys(&frozen_vk, &[SignatureScheme::Ed25519]).unwrap();
+    assert_eq!(live_keys.vk_kind, VkKind::Updatable);
+    assert_eq!(frozen_keys.vk_kind, VkKind::Updatable);
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+
+    assert_eq!(
+        module_metadata(&teevm, &live_vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            code_hash: bytes(&live_code),
+            frozen: false,
+            admin: Some(live_policy.clone()),
+        })
+    );
+    assert_eq!(
+        module_metadata(&teevm, &frozen_vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            code_hash: bytes(&frozen_code),
+            frozen: true,
+            admin: None,
+        })
+    );
+    assert_eq!(
+        teevm.public_keys(&live_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        live_keys.keys
+    );
+    assert_eq!(
+        teevm.public_keys(&frozen_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        frozen_keys.keys
+    );
+    assert_eq!(
+        update_updatable(
+            &teevm,
+            &frozen_vk,
+            None,
+            2,
+            Some(frozen_policy.clone()),
+            vec![admin_signature(
+                &teevm,
+                0,
+                &bob,
+                &frozen_vk,
+                2,
+                &frozen_code,
+                Some(&frozen_policy),
+            )],
+        ),
+        Err(Error::InvalidArgument("updatable module is frozen".to_string()))
+    );
+    update_updatable(
+        &teevm,
+        &live_vk,
+        None,
+        2,
+        Some(live_policy.clone()),
+        vec![admin_signature(
+            &teevm,
+            0,
+            &alice,
+            &live_vk,
+            2,
+            &live_code,
+            Some(&live_policy),
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &live_vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            code_hash: bytes(&live_code),
+            frozen: false,
+            admin: Some(live_policy),
+        })
+    );
+    assert_eq!(
+        teevm.public_keys(&live_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        live_keys.keys
+    );
+}
