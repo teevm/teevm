@@ -91,7 +91,7 @@ pub struct Signed {
     pub public_key: ByteBuf,
     /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
     /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and context
-    /// `teevm/v0/deploy-updatable`.
+    /// `teevm/v0/program`.
     pub signature: ByteBuf,
 }
 

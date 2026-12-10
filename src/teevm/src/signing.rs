@@ -44,8 +44,8 @@ const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTE
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
 /// Domain separation for the signature on an updatable deploy or update.
-pub const FN_DSA_DEPLOY_UPDATABLE_CONTEXT: &[u8] = b"teevm/v0/deploy-updatable";
-const FN_DSA_DEPLOY_UPDATABLE_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_DEPLOY_UPDATABLE_CONTEXT);
+pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = b"teevm/v0/program";
+const FN_DSA_PROGRAM_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PROGRAM_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 /// Domain for taking the raw canister attestation seed `AS₀` from the existing canister
@@ -289,7 +289,7 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
 /// Signs a deploy approval. `message` is the 32-byte [`crate::program::signed_message`].
 ///
 /// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
-/// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
+/// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_PROGRAM_CONTEXT`].
 pub fn sign_deploy(
     scheme: SignatureScheme,
     secret_key: &[u8],
@@ -300,7 +300,7 @@ pub fn sign_deploy(
         SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
             sign(scheme, secret_key, message, aux_rand)
         }
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_deploy_updatable(secret_key, message, aux_rand),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_program(secret_key, message, aux_rand),
     }
 }
 
@@ -310,7 +310,7 @@ pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8],
         SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
             verify(scheme, public_key, message, signature)
         }
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_deploy_updatable(public_key, message, signature),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_program(public_key, message, signature),
     }
 }
 
@@ -489,22 +489,22 @@ pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     verify_public_keys_attestation_message(attestation_key, &message, attestation)
 }
 
-/// Signs `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`] and `HASH_ID_RAW`.
+/// Signs `message` under [`FN_DSA_PROGRAM_CONTEXT`] and `HASH_ID_RAW`.
 ///
 /// `aux_rand` is the fn-dsa salt input. The same key, message, and aux produce the same signature.
-pub fn sign_deploy_updatable(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32]) -> Result<Vec<u8>, SignError> {
+pub fn sign_program(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32]) -> Result<Vec<u8>, SignError> {
     sign_fn_dsa_with(
         secret_key,
-        &FN_DSA_DEPLOY_UPDATABLE_DOMAIN,
+        &FN_DSA_PROGRAM_DOMAIN,
         message,
         aux_rand,
-        |key, rng, signature| key.sign(rng, &FN_DSA_DEPLOY_UPDATABLE_DOMAIN, &HASH_ID_RAW, message, signature),
+        |key, rng, signature| key.sign(rng, &FN_DSA_PROGRAM_DOMAIN, &HASH_ID_RAW, message, signature),
     )
 }
 
-/// Verifies a deploy signature over `message` under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
-pub fn verify_deploy_updatable(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    verify_fn_dsa_with_domain(public_key, &FN_DSA_DEPLOY_UPDATABLE_DOMAIN, message, signature)
+/// Verifies a program signature over `message` under [`FN_DSA_PROGRAM_CONTEXT`].
+pub fn verify_program(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    verify_fn_dsa_with_domain(public_key, &FN_DSA_PROGRAM_DOMAIN, message, signature)
 }
 
 fn verify_fn_dsa_with_domain(public_key: &[u8], domain: &DomainContext<'_>, message: &[u8], signature: &[u8]) -> bool {
@@ -1447,15 +1447,15 @@ mod tests {
     }
 
     #[test]
-    fn deploy_updatable_signature_is_bound_to_its_domain() {
+    fn program_signature_is_bound_to_its_domain() {
         let pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[0x42; 32]);
-        let message = b"deploy-updatable";
-        let signature = sign_deploy_updatable(&pair.secret_key, message, &[0; 32]).unwrap();
+        let message = b"program";
+        let signature = sign_program(&pair.secret_key, message, &[0; 32]).unwrap();
         assert_eq!(signature.len(), 1280);
-        assert!(verify_deploy_updatable(&pair.public_key, message, &signature));
-        assert!(!verify_deploy_updatable(&pair.public_key, b"other", &signature));
+        assert!(verify_program(&pair.public_key, message, &signature));
+        assert!(!verify_program(&pair.public_key, b"other", &signature));
         let stdout = sign(SignatureScheme::Fn_Dsa_1024_V0_4_0, &pair.secret_key, message, &[0; 32]).unwrap();
-        assert!(!verify_deploy_updatable(&pair.public_key, message, &stdout));
+        assert!(!verify_program(&pair.public_key, message, &stdout));
         assert!(!verify(
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &pair.public_key,

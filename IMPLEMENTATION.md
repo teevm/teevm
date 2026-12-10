@@ -995,7 +995,7 @@ BLAKE3(u32be(version) || code_hash)
 ```
 
 `code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `fn-dsa-1024-v0-4-0` signs that
-32-byte hash under domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`. The other schemes sign
+32-byte hash under domain `teevm/v0/program` and `HASH_ID_RAW`. The other schemes sign
 the same hash. `signing::sign_deploy` takes the aux the signer chooses. Ed25519 and ECDSA ignore
 it. Verification does not use it.
 
