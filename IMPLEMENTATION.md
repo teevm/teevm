@@ -984,8 +984,8 @@ Memories 0, 1, and 4 hold CBOR (ciborium with serde) in externally tagged form:
 for an updatable module, and
 `{"V0": {"public_key": <bytes>, "sealed_secret_key": <bytes>}}` for the attestation key. Binary
 fields are CBOR byte strings. `admin` null is frozen. Deploying an existing immutable VK keeps the
-stored entry and its sealed seed. An updatable VK is not replaced by `deploy`, and an immutable VK
-is not replaced by `deploy_updatable`.
+stored entry and its sealed seed. An immutable `deploy` does not replace an updatable VK, and an
+updatable `deploy` does not replace an immutable VK.
 
 ### Updatable modules
 
@@ -1000,7 +1000,7 @@ Key order is the signer index order. The same keys in another order are another 
 `1 <= threshold <= keys.len() <= 16`. Duplicate keys and any other length are rejected.
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))
+VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial policy))
 admin commitment = BLAKE3-KDF("teevm/v0/admin-policy", encode_admin_policy(policy))
 ```
 
@@ -1010,8 +1010,9 @@ The signed bytes, under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_R
 u8(canister_id.len()) || canister_id || vk (32) || u64be(version) || code_hash (32) || tag
 ```
 
-`tag` is `0x00` when `next_admin` is absent, or `0x01 || admin commitment` (33 bytes) when it is
-present. `canister_id` is this canister's `Principal::as_slice()`, not a field of the request.
+`tag` is `0x00` when the next policy is absent, or `0x01 || admin commitment` (33 bytes) when it is
+present. `deploy` always supplies `admin.policy`, so the tag it signs is `0x01`. `canister_id` is
+this canister's `Principal::as_slice()`, not a field of the request.
 Each signature carries a signer index. Out-of-range and duplicate indices are rejected. Every
 supplied signature is verified, and the count must be at least `threshold`. The helper
 `signing::sign_deploy_updatable` takes the fn-dsa aux the signer chooses. Verification does not.
@@ -1023,12 +1024,12 @@ for that VK and signs with the same scheme keys. Stdout signatures stay over std
 bind `code_hash` or `vk_kind`. `public_keys` binds `vk_kind` (`0x00` immutable, `0x01` updatable)
 as the byte after the VK.
 
-The version check is `version > current` after the charge await, on the record read in that
-execution. An authorization for an older version cannot land. The current admin can still approve
-the previous Wasm bytes at a new version. `next_admin` null stores `admin: null`. A later
-`update_updatable` sees that and returns `InvalidArgument` (`updatable module is frozen`) before
-charging. Rotation is `wasm_module` null and a new `next_admin`; the code hash stays, and signatures
-under the previous admin fail.
+The version check is `version > current` before the charge and again after the charge await, on
+the record read in that execution. An authorization for an older version cannot land. The current
+admin can still approve the previous Wasm bytes at a new version by sending those bytes again.
+`deploy` stores `admin: Some(policy)` on both the first deploy and an update. A stored admin of
+null returns `InvalidArgument` (`updatable module is frozen`) before charging. Rotation sends the
+current Wasm with a new `policy`; the code hash stays, and signatures under the previous admin fail.
 
 ## Candid
 

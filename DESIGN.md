@@ -179,38 +179,39 @@ is credited back. `public_keys` likewise reserves the maximum instruction price 
 credits back down to the greater of $0.01 and the instruction term.
 IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK.** `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For raw Wasm,
-charge the deploy price once; for gzipped input, charge `deploy_base` ($0.70) before
+**deploy(wasm, vk, admin) → VK.** One method covers an immutable deploy, a first updatable deploy,
+and an update of an updatable module. `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For
+raw Wasm, charge the deploy price once; for gzipped input, charge `deploy_base` ($0.70) before
 streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`) and then charge the remaining
 raw-byte fee. Corrupt, truncated, trailing-garbage, or oversized gzip returns `InvalidModule` with
 `deploy_base` kept charged, and an insufficient balance for the second charge returns
 `BillingFailed` with `deploy_base` kept charged. Then validate that the raw bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
-`memory` exports. An invalid module stays charged and is not stored. Hash a valid raw module with
-BLAKE3. If the module is new, call vetKD once for the module, hedge the seed with S into `SS'`,
-seal `SS'` under `DK'`, and store the raw module and sealed seed under the hash. Deploy returns
-only the VK and no public keys. Every `deploy` call is charged (paying the same raw-byte total for
-raw or gzipped input); deploying the same module again validates it and returns the same VK
-without calling vetKD again. If that BLAKE3 value is already an updatable module, `deploy` returns
-`InvalidArgument` and does not replace it.
+`memory` exports. An invalid module stays charged and is not stored.
 
-**deploy_updatable(initial_policy, wasm, version, next_admin, signatures) → VK.** The VK is
-`BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))`. It does not change when
-the acting admin rotates or the module freezes. `version` is at least 1. `next_admin` is normally
-`Some(initial_policy)`; `None` stores the module frozen. Wasm is validated like `deploy`, including
-gzip, and charged the same `deploy` price. Signatures are checked under `initial_policy`, not under
-`next_admin`. The stored record is `(version, admin = next_admin, wasm, code_hash = BLAKE3(wasm))`
-plus the sealed signing seed derived once from the VK. A second deploy of the same policy is
-rejected. If the VK is already an immutable module, deploy is rejected, and the reverse is rejected
-too.
+`admin` null is an immutable deploy. `vk` must be BLAKE3 of the decompressed Wasm. If the module
+is new, call vetKD once, hedge the seed with S into `SS'`, seal `SS'` under `DK'`, and store the
+raw module and sealed seed under that hash. Deploy returns only the VK and no public keys. Every
+call is charged (the same raw-byte total for raw or gzipped input). Deploying the same module
+again validates it and returns the same VK without calling vetKD again. If that BLAKE3 value is
+already an updatable module, deploy returns `InvalidArgument` and does not replace it.
 
-**update_updatable(vk, wasm, version, next_admin, signatures).** Rejects a missing updatable module
-and a frozen one (`admin` is `None`). `version` must be strictly greater than the stored version, so
-an old approval cannot be replayed. `wasm` `Some` is validated like `deploy` and replaces the bytes
-and `code_hash`. `wasm` `None` keeps both and is charged `deploy_base`. `next_admin` `Some` is
-validated; `None` freezes the module. That freeze is irreversible. Signatures are checked under the
-admin stored before the call. The new tuple replaces the old one in one stable write. The sealed
-signing seed stays, so `SS'`, `DK'` input keys, and stdout keys for this VK stay the same.
+`admin` `Some { version, policy, signatures }` with no module at `vk` is the first updatable
+deploy. `vk` must equal `BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(policy))`, checked
+before the charge. `version` is at least 1. Wasm is validated and charged like an immutable deploy.
+Signatures are checked under `policy`. The stored record is
+`(version, admin = policy, wasm, code_hash = BLAKE3(wasm))` plus the sealed signing seed derived
+once from the VK. A second first-deploy of the same policy is rejected. If `vk` is already an
+immutable module, deploy is rejected, and the reverse is rejected too.
+
+The same `Some` on an existing updatable module is an update. A stored admin of null is frozen and
+is rejected before the charge. `version` must be strictly greater than the stored version, so an
+old approval cannot be replayed. `wasm` is required: it is validated like deploy, charged the
+deploy price, and replaces the bytes and `code_hash`. Keeping the program means sending the current
+Wasm again. `policy` is the next admin and replaces the stored one. Signatures are checked under
+the admin stored before the call, not under `policy`. The new tuple replaces the old one in one
+stable write. The sealed signing seed stays, so `SS'`, `DK'` input keys, and stdout keys for this
+VK stay the same. The VK does not change when the acting admin rotates.
 
 An updatable VK is a trust shift. An immutable VK commits to exact Wasm. An updatable VK commits to
 the initial admin policy: whoever meets its threshold can approve new Wasm, and that Wasm decrypts
@@ -219,8 +220,8 @@ immutable VK, checked as `vk_kind` `0x00` in the signed `public_keys` attestatio
 `module_metadata` is advisory and uncertified: a single node answers it and can lie, and even a
 truthful `code_hash` holds only until the next upgrade. The version counter blocks replay of an
 old authorization. It does not stop the current admin from signing old bytes as a new version.
-Rotation replaces the acting policy; the previous keys stop authorizing. Freeze clears the admin.
-Later upgrades, rotations, and freezes fail.
+Rotation replaces the acting policy; the previous keys stop authorizing. A stored admin of null
+rejects every later update. This request always installs `policy`, so it does not clear the admin.
 
 `module_metadata(vk)` returns `Immutable`, or `Updatable { version, code_hash, frozen, admin }`.
 `frozen` is true exactly when `admin` is null.

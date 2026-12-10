@@ -49,12 +49,11 @@ use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
     admin::{self, AdminKey, AdminPolicy, AdminSignature},
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult,
-        DeployUpdatableRequest, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS,
-        ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
-        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
-        UpdateUpdatableRequest, VkKind,
+        Admin, AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error,
+        HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata,
+        ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse,
+        PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse,
+        PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme, VkKind,
     },
     envelope, hedge, module_hash, signing,
 };
@@ -485,8 +484,11 @@ impl TeeVm {
     /// They run in one round, so no key arrives between them.
     fn assert_refused_before_charge(&self, vk: &[u8; 32], error: &Error) {
         let nonce = [0x5a; 32];
+        let guest = sha256_guest();
         let deploy = DeployRequest {
-            wasm_module: bytes(&sha256_guest()),
+            wasm_module: bytes(&guest),
+            vk: bytes(&module_hash(&guest)),
+            admin: None,
         };
         let prepare = PrepareRequest {
             vk: bytes(vk),
@@ -538,12 +540,18 @@ impl TeeVm {
     }
 
     fn deploy(&self, wasm: &[u8]) -> DeployResult {
-        self.deploy_as(self.user, wasm)
+        self.deploy_with_vk(self.user, wasm, &module_hash(wasm))
     }
 
     fn deploy_as(&self, sender: Principal, wasm: &[u8]) -> DeployResult {
+        self.deploy_with_vk(sender, wasm, &module_hash(wasm))
+    }
+
+    fn deploy_with_vk(&self, sender: Principal, wasm: &[u8], vk: &[u8]) -> DeployResult {
         let request = DeployRequest {
             wasm_module: bytes(wasm),
+            vk: bytes(vk),
+            admin: None,
         };
         update_candid_as::<_, (DeployResult,)>(&self.pic, self.id, sender, "deploy", (request,))
             .unwrap()
@@ -4332,7 +4340,7 @@ fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
         std::mem::replace(&mut balance, now) - now
     };
 
-    let from_gzip = teevm.deploy_as(alice, &gzipped).unwrap();
+    let from_gzip = teevm.deploy_with_vk(alice, &gzipped, &module_hash(&raw)).unwrap();
     assert_eq!(charged(), raw_price, "gzipped deploy charges per raw byte");
     let vk = vk_of(&from_gzip);
     assert_eq!(vk, module_hash(&raw));
@@ -4345,7 +4353,10 @@ fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
     let mid = raw.len() / 2;
     let mut multi = gzip_bytes(&raw[..mid]);
     multi.extend_from_slice(&gzip_bytes(&raw[mid..]));
-    assert_eq!(teevm.deploy_as(alice, &multi).unwrap(), from_gzip);
+    assert_eq!(
+        teevm.deploy_with_vk(alice, &multi, &module_hash(&raw)).unwrap(),
+        from_gzip
+    );
     assert_eq!(charged(), raw_price);
 
     let expected_digest = Sha256::digest(SECRET);
@@ -4377,7 +4388,9 @@ fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
         .prove(&cat_vk, &[0x72; 32], SECRET, SignatureScheme::Ed25519)
         .unwrap();
 
-    let cat_from_gzip = teevm.deploy_as(alice, &cat_gzipped).unwrap();
+    let cat_from_gzip = teevm
+        .deploy_with_vk(alice, &cat_gzipped, &module_hash(&cat_raw))
+        .unwrap();
     assert_eq!(cat_from_gzip, cat_from_raw);
     assert_eq!(charged(), cat_price);
     let after = teevm
@@ -4474,7 +4487,7 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
         Err(Error::ModuleNotFound)
     );
 
-    let deployed = teevm.deploy_as(alice, &valid).unwrap();
+    let deployed = teevm.deploy_with_vk(alice, &valid, &module_hash(&raw)).unwrap();
     assert_eq!(vk_of(&deployed), module_hash(&raw));
     assert_eq!(charged(), i128::from(PRICES.deploy(raw.len())));
     assert_eq!(teevm.credits(alice), Some(0));
@@ -4524,7 +4537,7 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
     let raw_price = PRICES.deploy(raw.len());
     teevm.grant(alice, raw_price).unwrap();
 
-    let deployed = teevm.deploy_as(alice, &gzipped).unwrap();
+    let deployed = teevm.deploy_with_vk(alice, &gzipped, &module_hash(&raw)).unwrap();
     assert_eq!(teevm.credits(alice), Some(0));
     let vk = vk_of(&deployed);
     assert_eq!(vk, module_hash(&raw));
@@ -5196,7 +5209,7 @@ fn gzipped_deploy_vk_is_decompressed_blake3_and_attested() {
     let gzipped_vk = module_hash(&gzipped);
     assert_ne!(raw_vk, gzipped_vk);
 
-    let deployed = teevm.deploy(&gzipped).unwrap();
+    let deployed = teevm.deploy_with_vk(teevm.user, &gzipped, &raw_vk).unwrap();
     assert_eq!(vk_of(&deployed), raw_vk);
 
     let att_key = teevm.attestation_key().unwrap();
@@ -5412,17 +5425,19 @@ fn deploy_updatable(
     initial: &AdminPolicy,
     wasm: &[u8],
     version: u64,
-    next_admin: Option<AdminPolicy>,
     signatures: Vec<AdminSignature>,
 ) -> DeployResult {
-    let request = DeployUpdatableRequest {
-        initial_policy: initial.clone(),
+    let vk = admin::updatable_vk(initial).unwrap();
+    let request = DeployRequest {
         wasm_module: bytes(wasm),
-        version,
-        next_admin,
-        signatures,
+        vk: bytes(&vk),
+        admin: Some(Admin {
+            version,
+            policy: initial.clone(),
+            signatures,
+        }),
     };
-    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy_updatable", (request,))
+    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
         .0
 }
@@ -5430,25 +5445,27 @@ fn deploy_updatable(
 fn update_updatable(
     teevm: &TeeVm,
     vk: &[u8; 32],
-    wasm: Option<&[u8]>,
+    wasm: &[u8],
     version: u64,
-    next_admin: Option<AdminPolicy>,
+    next_policy: &AdminPolicy,
     signatures: Vec<AdminSignature>,
 ) -> DeployResult {
-    let request = UpdateUpdatableRequest {
+    let request = DeployRequest {
+        wasm_module: bytes(wasm),
         vk: bytes(vk),
-        wasm_module: wasm.map(bytes),
-        version,
-        next_admin,
-        signatures,
+        admin: Some(Admin {
+            version,
+            policy: next_policy.clone(),
+            signatures,
+        }),
     };
-    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "update_updatable", (request,))
+    update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
         .0
 }
 
 #[test]
-fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
+fn updatable_module_keeps_vk_and_keys_across_upgrade_and_rotation() {
     let teevm = TeeVm::install();
     let alice = admin_signer(0x41);
     let bob = admin_signer(0x42);
@@ -5464,7 +5481,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
 
     let balance = teevm.credits(teevm.user);
     assert_eq!(
-        deploy_updatable(&teevm, &policy, &one, 0, Some(policy.clone()), Vec::new()),
+        deploy_updatable(&teevm, &policy, &one, 0, Vec::new()),
         Err(Error::InvalidArgument("version must be at least 1, got 0".to_string()))
     );
     assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
@@ -5474,7 +5491,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         &policy,
         &one,
         1,
-        Some(policy.clone()),
         vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_one, Some(&policy))],
     )
     .unwrap();
@@ -5485,11 +5501,10 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
             &policy,
             &two,
             1,
-            Some(policy.clone()),
             vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_two, Some(&policy))],
         ),
         Err(Error::InvalidArgument(
-            "updatable module is already deployed".to_string()
+            "version must be greater than 1, got 1".to_string()
         ))
     );
     assert_eq!(
@@ -5512,7 +5527,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
             &quorum,
             &quorum_wasm,
             1,
-            Some(quorum.clone()),
             vec![admin_signature(
                 &teevm,
                 0,
@@ -5533,7 +5547,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
             &quorum,
             &quorum_wasm,
             1,
-            Some(quorum.clone()),
             vec![
                 admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
                 admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
@@ -5547,7 +5560,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
             &quorum,
             &quorum_wasm,
             1,
-            Some(quorum.clone()),
             vec![admin_signature(
                 &teevm,
                 3,
@@ -5567,7 +5579,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         &quorum,
         &quorum_wasm,
         1,
-        Some(quorum.clone()),
         vec![
             admin_signature(&teevm, 0, &alice, &quorum_vk, 1, &quorum_code, Some(&quorum)),
             admin_signature(&teevm, 1, &bob, &quorum_vk, 1, &quorum_code, Some(&quorum)),
@@ -5622,9 +5633,9 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         update_updatable(
             &teevm,
             &vk,
-            Some(&two),
+            &two,
             1,
-            Some(policy.clone()),
+            &policy,
             vec![admin_signature(&teevm, 0, &alice, &vk, 1, &code_two, Some(&policy))],
         ),
         Err(Error::InvalidArgument(
@@ -5635,9 +5646,9 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         update_updatable(
             &teevm,
             &vk,
-            Some(&two),
+            &two,
             0,
-            Some(policy.clone()),
+            &policy,
             vec![admin_signature(&teevm, 0, &alice, &vk, 0, &code_two, Some(&policy))],
         ),
         Err(Error::InvalidArgument(
@@ -5651,9 +5662,9 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         update_updatable(
             &teevm,
             &vk,
-            Some(&two),
+            &two,
             2,
-            Some(policy.clone()),
+            &policy,
             vec![AdminSignature {
                 signer: 0,
                 signature: bytes(&wrong_canister_sig),
@@ -5664,27 +5675,27 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
 
     let wrong_vk_sig = admin_signature(&teevm, 0, &alice, &[0xff; 32], 2, &code_two, Some(&policy));
     assert_eq!(
-        update_updatable(&teevm, &vk, Some(&two), 2, Some(policy.clone()), vec![wrong_vk_sig]),
+        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_vk_sig]),
         Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
     );
     let wrong_code_sig = admin_signature(&teevm, 0, &alice, &vk, 2, &code_one, Some(&policy));
     assert_eq!(
-        update_updatable(&teevm, &vk, Some(&two), 2, Some(policy.clone()), vec![wrong_code_sig]),
+        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_code_sig]),
         Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
     );
     let dana_policy = admin_policy(1, &[&dana]);
     let wrong_admin_sig = admin_signature(&teevm, 0, &alice, &vk, 2, &code_two, Some(&dana_policy));
     assert_eq!(
-        update_updatable(&teevm, &vk, Some(&two), 2, Some(policy.clone()), vec![wrong_admin_sig],),
+        update_updatable(&teevm, &vk, &two, 2, &policy, vec![wrong_admin_sig],),
         Err(Error::InvalidArgument("admin signature 0 did not verify".to_string()))
     );
 
     let upgraded = update_updatable(
         &teevm,
         &vk,
-        Some(&two),
+        &two,
         2,
-        Some(policy.clone()),
+        &policy,
         vec![admin_signature(&teevm, 0, &alice, &vk, 2, &code_two, Some(&policy))],
     )
     .unwrap();
@@ -5713,9 +5724,9 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
     let rotated = update_updatable(
         &teevm,
         &vk,
-        None,
+        &two,
         3,
-        Some(dana_policy.clone()),
+        &dana_policy,
         vec![admin_signature(
             &teevm,
             0,
@@ -5741,9 +5752,9 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         update_updatable(
             &teevm,
             &vk,
-            None,
+            &two,
             4,
-            Some(dana_policy.clone()),
+            &dana_policy,
             vec![admin_signature(
                 &teevm,
                 0,
@@ -5759,45 +5770,15 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
     update_updatable(
         &teevm,
         &vk,
-        None,
+        &two,
         4,
-        Some(dana_policy.clone()),
+        &dana_policy,
         vec![admin_signature(&teevm, 0, &dana, &vk, 4, &code_two, Some(&dana_policy))],
     )
     .unwrap();
     assert_eq!(
         teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
         keys_v1.keys
-    );
-
-    update_updatable(
-        &teevm,
-        &vk,
-        None,
-        5,
-        None,
-        vec![admin_signature(&teevm, 0, &dana, &vk, 5, &code_two, None)],
-    )
-    .unwrap();
-    assert_eq!(
-        module_metadata(&teevm, &vk),
-        Ok(ModuleMetadata::Updatable {
-            version: 5,
-            code_hash: bytes(&code_two),
-            frozen: true,
-            admin: None,
-        })
-    );
-    assert_eq!(
-        update_updatable(
-            &teevm,
-            &vk,
-            Some(&one),
-            6,
-            Some(dana_policy.clone()),
-            vec![admin_signature(&teevm, 0, &dana, &vk, 6, &code_one, Some(&dana_policy))],
-        ),
-        Err(Error::InvalidArgument("updatable module is frozen".to_string()))
     );
 
     let immutable = teevm.deploy(&one).unwrap();
@@ -5826,8 +5807,10 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_rotation_and_freeze() {
         &immutable_keys.attestation,
     ));
     assert_eq!(
-        update_updatable(&teevm, &immutable_vk, None, 2, None, Vec::new()),
-        Err(Error::InvalidArgument("module is not updatable".to_string()))
+        update_updatable(&teevm, &immutable_vk, &one, 2, &policy, Vec::new()),
+        Err(Error::InvalidArgument(
+            "vk collides with an immutable module".to_string()
+        ))
     );
     assert_eq!(module_metadata(&teevm, &[0xee; 32]), Err(Error::ModuleNotFound));
 }
@@ -5851,7 +5834,6 @@ fn updatable_records_survive_canister_upgrade() {
         &live_policy,
         &live_wasm,
         1,
-        Some(live_policy.clone()),
         vec![admin_signature(
             &teevm,
             0,
@@ -5868,8 +5850,15 @@ fn updatable_records_survive_canister_upgrade() {
         &frozen_policy,
         &frozen_wasm,
         1,
-        None,
-        vec![admin_signature(&teevm, 0, &bob, &frozen_vk, 1, &frozen_code, None)],
+        vec![admin_signature(
+            &teevm,
+            0,
+            &bob,
+            &frozen_vk,
+            1,
+            &frozen_code,
+            Some(&frozen_policy),
+        )],
     )
     .unwrap();
 
@@ -5894,8 +5883,8 @@ fn updatable_records_survive_canister_upgrade() {
         Ok(ModuleMetadata::Updatable {
             version: 1,
             code_hash: bytes(&frozen_code),
-            frozen: true,
-            admin: None,
+            frozen: false,
+            admin: Some(frozen_policy.clone()),
         })
     );
     assert_eq!(
@@ -5910,27 +5899,29 @@ fn updatable_records_survive_canister_upgrade() {
         update_updatable(
             &teevm,
             &frozen_vk,
-            None,
-            2,
-            Some(frozen_policy.clone()),
+            &frozen_wasm,
+            1,
+            &frozen_policy,
             vec![admin_signature(
                 &teevm,
                 0,
                 &bob,
                 &frozen_vk,
-                2,
+                1,
                 &frozen_code,
                 Some(&frozen_policy),
             )],
         ),
-        Err(Error::InvalidArgument("updatable module is frozen".to_string()))
+        Err(Error::InvalidArgument(
+            "version must be greater than 1, got 1".to_string()
+        ))
     );
     update_updatable(
         &teevm,
         &live_vk,
-        None,
+        &live_wasm,
         2,
-        Some(live_policy.clone()),
+        &live_policy,
         vec![admin_signature(
             &teevm,
             0,

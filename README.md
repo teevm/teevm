@@ -144,13 +144,15 @@ code, and survives upgrades. Rust clients call `teevm::signing::verify_public_ke
 
 ## Updatable programs
 
-`deploy` binds a VK to exact Wasm. `deploy_updatable` binds a VK to an admin policy:
+`deploy` with `admin` null binds a VK to exact Wasm: `vk` is BLAKE3 of the decompressed module.
+`deploy` with `admin` set binds a VK to an admin policy:
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy))
+VK = BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(policy))
 ```
 
-The acting admin can later approve new Wasm (`update_updatable`). The VK, the sealed signing seed
+The same method updates that module. `admin.policy` is the initial policy on first deploy and the
+next policy on an update. The acting admin signs the update. The VK, the sealed signing seed
 `SS'`, and the decryption keys derived from `DK'` and that VK stay the same, so new code opens
 ciphertexts sealed to the old code and signs with the same public keys. That is the trust shift:
 an immutable signature commits to one program; an updatable signature commits to whatever the
@@ -160,9 +162,8 @@ The admin is k-of-n, at most 16 `fn-dsa-1024-v0-4-0` verifying keys, threshold f
 key count, no duplicates. Each approval carries a signer index and a signature under context
 `teevm/v0/deploy-updatable`. The version must increase, so an old approval cannot be replayed.
 Publishing the old bytes still takes a new version and a fresh threshold signature. Rotation
-replaces the acting policy and the previous keys stop working; `wasm_module` null rotates or
-freezes without changing the program. `next_admin` null freezes the module. A frozen module rejects
-every later upgrade, rotation, and freeze.
+sends the current Wasm with a new policy, and the previous keys stop working. A stored admin of
+null rejects every later update. This request always installs `policy`.
 
 `module_metadata` is an uncertified query. For an updatable module it returns the version, the
 BLAKE3 code hash, whether the module is frozen, and the acting admin.

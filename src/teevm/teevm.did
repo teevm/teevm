@@ -1,7 +1,20 @@
+type Admin = record {
+  // First deploy: at least 1. Update: strictly greater than the stored version.
+  version : nat64;
+  // First deploy: the initial admin policy, which is also the policy that must sign.
+  // Update: the next admin policy. The stored policy signs, and this policy replaces it.
+  policy : AdminPolicy;
+  signatures : vec AdminSignature;
+};
 type DeployRequest = record {
   // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed;
   // gzipped input charges `deploy_base` before decompression and the raw-byte fee after).
+  // An update sends the Wasm to keep or the Wasm to install.
   wasm_module : blob;
+  // 32 bytes. Immutable: BLAKE3 of the decompressed Wasm. Updatable: the module VK.
+  vk : blob;
+  // null deploys an immutable module. Some deploys a new updatable module or updates one.
+  admin : opt Admin;
 };
 type DeployResponse = record {
   // Immutable deploy: BLAKE3 of the raw Wasm bytes. Updatable deploy: BLAKE3-KDF("teevm/v0/vk/updatable", encode_admin_policy(initial_policy)).
@@ -22,28 +35,6 @@ type AdminSignature = record {
   signer : nat8;
   // 1280-byte fn-dsa-1024-v0-4-0 signature, HASH_ID_RAW, context teevm/v0/deploy-updatable.
   signature : blob;
-};
-type DeployUpdatableRequest = record {
-  initial_policy : AdminPolicy;
-  // WASI preview 1 command module, raw or gzipped, validated like `deploy`.
-  wasm_module : blob;
-  // Stored version. Must be at least 1.
-  version : nat64;
-  // Acting admin after this deploy. `null` freezes the module immediately.
-  next_admin : opt AdminPolicy;
-  // Approvals under `initial_policy`.
-  signatures : vec AdminSignature;
-};
-type UpdateUpdatableRequest = record {
-  vk : blob;
-  // `null` keeps the current Wasm and its code hash.
-  wasm_module : opt blob;
-  // Must be strictly greater than the stored version.
-  version : nat64;
-  // Acting admin after this call. `null` freezes the module. A frozen module rejects every later call.
-  next_admin : opt AdminPolicy;
-  // Approvals under the acting admin stored before this call.
-  signatures : vec AdminSignature;
 };
 type VkKind = variant {
   // vk_kind byte 0x00. VK is BLAKE3 of the Wasm.
@@ -235,9 +226,9 @@ service : (InitArgs) -> {
   // `module_hash` and controller set. Identifies canister + S (not code); survives upgrades,
   // same-S reinstall reproduces it, and rotating S via reinstall changes it.
   attestation_key : () -> (AttestationKeyResult) query;
+  // One method for an immutable deploy (`admin` null), a first updatable deploy, and an updatable
+  // update. An updatable call charges the `deploy` price. The stored policy signs an update.
   deploy : (DeployRequest) -> (DeployResult);
-  // Charges the `deploy` price. Signs under `initial_policy`. Stores `next_admin`, not `initial_policy`.
-  deploy_updatable : (DeployUpdatableRequest) -> (DeployResult);
   // Uncertified query. `frozen` is true exactly when `admin` is null, and that state rejects every later update.
   module_metadata : (ModuleMetadataRequest) -> (ModuleMetadataResult) query;
   // Controller-only and uncharged.
@@ -253,7 +244,4 @@ service : (InitArgs) -> {
   provisioning_key : () -> (ProvisioningKeyResult);
   public_keys : (PublicKeyRequest) -> (PublicKeyResult);
   run : (RunRequest) -> (RunResult);
-  // Charges `deploy` for a new Wasm and `deploy_base` when `wasm_module` is null.
-  // A frozen module, a version that does not increase, or a signature that fails is rejected.
-  update_updatable : (UpdateUpdatableRequest) -> (DeployResult);
 }

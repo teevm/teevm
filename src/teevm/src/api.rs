@@ -79,6 +79,19 @@ impl SignatureScheme {
     }
 }
 
+/// One `deploy` covers an immutable module, the first version of an updatable module, and a later
+/// updatable version.
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub struct Admin {
+    /// Stored version. At least 1 on the first deploy, and greater than the stored version on an update.
+    pub version: u64,
+    /// Initial policy on the first deploy, which also defines the VK. Next acting policy on an update.
+    pub policy: AdminPolicy,
+    /// Approvals. The first deploy verifies them under `policy`. An update verifies them under the
+    /// admin stored before the call.
+    pub signatures: Vec<AdminSignature>,
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
     /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
@@ -86,49 +99,21 @@ pub struct DeployRequest {
     /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
     /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
+    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: the module VK, derived from the
+    /// initial policy and unchanged by later updates.
+    pub vk: ByteBuf,
+    /// Absent for an immutable module. Present to deploy or update an updatable module.
+    pub admin: Option<Admin>,
 }
 
 /// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// BLAKE3 of the raw Wasm bytes.
+    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3-KDF of the initial admin policy.
     pub vk: ByteBuf,
 }
 
 pub type DeployResult = Result<DeployResponse, Error>;
-
-/// Initial deploy of an updatable module. The VK is derived from `initial_policy` and does not
-/// change when `next_admin` later rotates or becomes absent.
-#[derive(CandidType, Deserialize, Clone, Debug)]
-pub struct DeployUpdatableRequest {
-    pub initial_policy: AdminPolicy,
-    /// WASI preview 1 command module, raw or gzipped, validated like [`DeployRequest::wasm_module`].
-    pub wasm_module: ByteBuf,
-    /// Stored version. Must be at least 1.
-    pub version: u64,
-    /// Acting admin after this deploy. `None` freezes the module immediately.
-    pub next_admin: Option<AdminPolicy>,
-    /// Approvals under `initial_policy`. Each `signer` indexes `initial_policy.keys`.
-    pub signatures: Vec<AdminSignature>,
-}
-
-pub type DeployUpdatableResult = DeployResult;
-
-/// Upgrade the Wasm, rotate the acting admin, or freeze. `wasm_module` `None` keeps the current
-/// Wasm and its code hash.
-#[derive(CandidType, Deserialize, Clone, Debug)]
-pub struct UpdateUpdatableRequest {
-    pub vk: ByteBuf,
-    pub wasm_module: Option<ByteBuf>,
-    /// Must be strictly greater than the stored version.
-    pub version: u64,
-    /// Acting admin after this call. `None` freezes the module.
-    pub next_admin: Option<AdminPolicy>,
-    /// Approvals under the acting admin stored before this call.
-    pub signatures: Vec<AdminSignature>,
-}
-
-pub type UpdateUpdatableResult = DeployResult;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct ModuleMetadataRequest {
