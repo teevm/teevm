@@ -47,7 +47,7 @@ use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
-    admin::{self, FROZEN_VERSION},
+    program::{self, FROZEN_VERSION},
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
         HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
@@ -5346,7 +5346,7 @@ fn signer(scheme: SignatureScheme, seed: u8) -> Signer {
 }
 
 fn approval(signer: &Signer, version: u32, code_hash: &[u8; 32]) -> ByteBuf {
-    let message = admin::signed_message(version, code_hash);
+    let message = program::signed_message(version, code_hash);
     let signature = signing::sign_deploy(signer.scheme, &signer.secret, &message, &[0; 32]).unwrap();
     bytes(&signature)
 }
@@ -5365,7 +5365,7 @@ fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, sig
 }
 
 fn deploy_signed(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
-    let vk = admin::updatable_vk(signer.scheme, &signer.public_key);
+    let vk = program::updatable_vk(signer.scheme, &signer.public_key);
     let signature = approval(signer, version, &module_hash(wasm));
     let request = signed_request(signer, &vk, wasm, version, signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
@@ -5402,7 +5402,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
     let two = print_guest("two");
     let code_one = module_hash(&one);
     let code_two = module_hash(&two);
-    let vk = admin::updatable_vk(alice.scheme, &alice.public_key);
+    let vk = program::updatable_vk(alice.scheme, &alice.public_key);
     assert_ne!(vk, code_one);
 
     let balance = teevm.credits(teevm.user);
@@ -5565,8 +5565,8 @@ fn updatable_records_survive_canister_upgrade() {
     let frozen_wasm = print_guest("cold");
     let live_code = module_hash(&live_wasm);
     let frozen_code = module_hash(&frozen_wasm);
-    let live_vk = admin::updatable_vk(alice.scheme, &alice.public_key);
-    let frozen_vk = admin::updatable_vk(bob.scheme, &bob.public_key);
+    let live_vk = program::updatable_vk(alice.scheme, &alice.public_key);
+    let frozen_vk = program::updatable_vk(bob.scheme, &bob.public_key);
 
     deploy_signed(&teevm, &alice, &live_wasm, 1).unwrap();
     deploy_signed(&teevm, &bob, &frozen_wasm, FROZEN_VERSION).unwrap();
@@ -5630,7 +5630,7 @@ fn every_scheme_can_sign_an_updatable_deploy() {
         let wasm = print_guest(&format!("s{index}"));
         let mut prefixed = scheme.id().as_bytes().to_vec();
         prefixed.extend_from_slice(&who.public_key);
-        let vk = admin::updatable_vk(scheme, &who.public_key);
+        let vk = program::updatable_vk(scheme, &who.public_key);
         assert_eq!(vk, *blake3::hash(&prefixed).as_bytes());
         assert_eq!(vk_of(&deploy_signed(&teevm, &who, &wasm, 1).unwrap()), vk);
         update_signed(&teevm, &vk, &who, &wasm, 2).unwrap();

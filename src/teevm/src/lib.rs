@@ -1,7 +1,7 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
 //! stdout under keys bound to the module VK.
 
-pub mod admin;
+pub mod program;
 pub mod api;
 mod billing;
 pub mod envelope;
@@ -741,10 +741,10 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
 async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
     let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
-    admin::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
+    program::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
     let updating = match store::get_module(&vk) {
         None => {
-            if vk != admin::updatable_vk(scheme, public_key) {
+            if vk != program::updatable_vk(scheme, public_key) {
                 return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
             }
             require_initial_version(signed.version)?;
@@ -878,7 +878,7 @@ fn reject_stale_update(
     public_key: &[u8],
     version: u32,
 ) -> Result<(), Error> {
-    if module.version == admin::FROZEN_VERSION {
+    if module.version == program::FROZEN_VERSION {
         return Err(frozen_module());
     }
     if module.signature_scheme != scheme {
@@ -901,7 +901,7 @@ fn verify_signed(
     code_hash: &[u8; 32],
     signature: &[u8],
 ) -> Result<(), Error> {
-    let message = admin::signed_message(version, code_hash);
+    let message = program::signed_message(version, code_hash);
     if signing::verify_deploy(scheme, public_key, &message, signature) {
         Ok(())
     } else {

@@ -286,7 +286,7 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
     }
 }
 
-/// Signs a deploy approval. `message` is the 32-byte [`crate::admin::signed_message`].
+/// Signs a deploy approval. `message` is the 32-byte [`crate::program::signed_message`].
 ///
 /// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
 /// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_DEPLOY_UPDATABLE_CONTEXT`].
