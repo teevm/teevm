@@ -214,15 +214,16 @@ signing seed stays, so `SS'`, `DK'` input keys, and stdout keys for this VK stay
 
 An updatable VK is a trust shift. An immutable VK commits to exact Wasm. An updatable VK commits to
 the initial admin policy: whoever meets its threshold can approve new Wasm, and that Wasm decrypts
-ciphertexts sealed to the same VK and signs with the same keys. Verifiers who need a fixed program
-require `vk_kind` `0x00`, or they pin `code_hash` from `module_metadata` and accept that the admin
-can replace it at a higher version. The version counter blocks replay of an old authorization. It
-does not stop the current admin from signing old bytes as a new version. Rotation replaces the
-acting policy; the previous keys stop authorizing. Freeze clears the admin. Later upgrades,
-rotations, and freezes fail.
+ciphertexts sealed to the same VK and signs with the same keys. A fixed program requires an
+immutable VK, checked as `vk_kind` `0x00` in the signed `public_keys` attestation.
+`module_metadata` is advisory and uncertified: a single node answers it and can lie, and even a
+truthful `code_hash` holds only until the next upgrade. The version counter blocks replay of an
+old authorization. It does not stop the current admin from signing old bytes as a new version.
+Rotation replaces the acting policy; the previous keys stop authorizing. Freeze clears the admin.
+Later upgrades, rotations, and freezes fail.
 
-`module_metadata(vk)` is an uncertified query. It returns `Immutable`, or `Updatable { version,
-code_hash, frozen, admin }`. `frozen` is true exactly when `admin` is null.
+`module_metadata(vk)` returns `Immutable`, or `Updatable { version, code_hash, frozen, admin }`.
+`frozen` is true exactly when `admin` is null.
 
 **attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC
