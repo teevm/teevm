@@ -3,8 +3,6 @@ use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_siz
 pub const FN_DSA_1024_V040_VERIFYING_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 const _: () = assert!(FN_DSA_1024_V040_VERIFYING_KEY_LEN == 1793);
 
-pub const VK_UPDATABLE_CONTEXT: &str = "teevm/v0/vk/updatable";
-
 /// No `u32` version is greater, so a module stored at this version accepts no later update.
 pub const FROZEN_VERSION: u32 = u32::MAX;
 
@@ -21,10 +19,10 @@ pub fn validate_public_key(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// `BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`. The key is the whole input, so the VK
-/// does not change when the code changes.
+/// Plain BLAKE3 of the signing public key. The key is the whole input, so the VK does not
+/// change when the code changes.
 pub fn updatable_vk(public_key: &[u8]) -> [u8; 32] {
-    blake3::derive_key(VK_UPDATABLE_CONTEXT, public_key)
+    *blake3::hash(public_key).as_bytes()
 }
 
 /// Bytes signed under fn-dsa domain `teevm/v0/deploy-updatable` and `HASH_ID_RAW`:
@@ -65,6 +63,7 @@ mod tests {
     fn the_vk_is_the_public_key_and_the_message_is_version_and_code_hash() {
         let key = real_key(2);
         let other = real_key(3);
+        assert_eq!(updatable_vk(&key), *blake3::hash(&key).as_bytes());
         assert_ne!(updatable_vk(&key), updatable_vk(&other));
         let code = [0x44; 32];
         let message = signed_message(4, &code);

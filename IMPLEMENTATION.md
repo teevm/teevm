@@ -457,7 +457,7 @@ vk (32 bytes)
 
 - `vk` is the 32-byte module id. For an immutable module it is BLAKE3 of the raw decompressed Wasm
   (raw or gzipped deploy). For an updatable module it is
-  `BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`, which is not the Wasm hash.
+  BLAKE3 of the signing public key, which is not the Wasm hash.
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
@@ -983,7 +983,7 @@ and an updatable `deploy` does not replace an immutable VK.
 ### Updatable modules
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", public_key)
+VK = BLAKE3(public_key)
 ```
 
 `public_key` is one 1793-byte `fn-dsa-1024-v0-4-0` verifying key that decodes. The signed bytes,

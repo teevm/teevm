@@ -147,7 +147,7 @@ code, and survives upgrades. Rust clients call `teevm::signing::verify_public_ke
 `deploy` with `signed` set binds a VK to one `fn-dsa-1024-v0-4-0` verifying key:
 
 ```text
-VK = BLAKE3-KDF("teevm/v0/vk/updatable", public_key)
+VK = BLAKE3(public_key)
 ```
 
 The same method updates that module. `signed` carries `version`, that public key, and one signature

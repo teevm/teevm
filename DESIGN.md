@@ -199,7 +199,7 @@ updatable module, deploy returns `InvalidArgument` and does not replace it.
 `signed` `Some { version, public_key, signature }` with no module at `vk` is the first updatable
 deploy. `public_key` is one 1793-byte `fn-dsa-1024-v0-4-0` verifying key. A group uses its own
 threshold scheme and publishes that one key. `vk` must equal
-`BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`, checked before the charge. `version` is a `u32`
+BLAKE3 of `public_key`, checked before the charge. `version` is a `u32`
 of at least 1. The signature is over `u32be(version) || BLAKE3(decompressed wasm)` under fn-dsa
 domain `teevm/v0/deploy-updatable`. The stored record is `(version, public_key, signature, wasm)`
 plus the sealed signing seed derived once from the VK. `code_hash` is not stored. If `vk` is

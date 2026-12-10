@@ -11,8 +11,8 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
-/// `BLAKE3-KDF("teevm/v0/vk/updatable", public_key)`.
+/// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use BLAKE3 of the
+/// signing public key.
 pub type Vk = [u8; 32];
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;

@@ -98,7 +98,7 @@ pub struct DeployRequest {
     /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
     /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
-    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: BLAKE3-KDF of `signed.public_key`.
+    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: BLAKE3 of `signed.public_key`.
     pub vk: ByteBuf,
     /// Absent for an immutable module. Present to deploy or update an updatable module.
     /// A VK deployed with `None` can never later be `Some`, and the reverse is forbidden.
@@ -108,7 +108,7 @@ pub struct DeployRequest {
 /// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3-KDF of the signing public key.
+    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3 of the signing public key.
     pub vk: ByteBuf,
 }
 
