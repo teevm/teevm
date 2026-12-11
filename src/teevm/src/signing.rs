@@ -291,8 +291,10 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
 ///
 /// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
 /// `fn-dsa-1024-v0-4-0` signs them under [`DOMAIN_NONE`], the same domain as run stdout.
-/// An external authorizing key should be dedicated to approvals. A governance program should
-/// isolate its authorizing key on a dedicated `signing_nonce`.
+/// An external authorizing key should be dedicated to approvals. A dedicated `signing_nonce` does
+/// not isolate the approval key, because the caller chooses the nonce after the guest finishes
+/// and the guest cannot see it. The guest must treat every successful output as an approval, or
+/// use a separate approval-only program.
 pub fn sign_deploy(
     scheme: SignatureScheme,
     secret_key: &[u8],

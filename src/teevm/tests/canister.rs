@@ -5657,7 +5657,7 @@ fn every_scheme_can_sign_an_updatable_deploy() {
 fn a_programs_derived_key_approves_an_updatable_deploy() {
     let teevm = TeeVm::install();
     let governor = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    // Dedicated nonce: this key signs the approval hash, not ordinary stdout.
+    // The caller picks this nonce after CAT prints the approval hash. The guest never sees it.
     let authorizing_nonce = [0xA1; 32];
     let child = print_guest("ruled");
     let version = 1u32;

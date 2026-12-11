@@ -155,9 +155,10 @@ VK = BLAKE3(scheme_id || public_key)
 that public key, and one signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
 Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`)
 on that hash, the same domain `run` uses for stdout. An external authorizing key should be
-dedicated to approvals. A governance program should isolate its authorizing key on a dedicated
-`signing_nonce`. The scheme and the public key are
-immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
+dedicated to approvals. A dedicated `signing_nonce` does not isolate the approval key, because
+the caller chooses the nonce after the guest finishes and the guest cannot see it. The guest
+must treat every successful output as an approval, or use a separate approval-only program.
+The scheme and the public key are immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
 from `DK'` and that VK stay the same, so new code opens ciphertexts sealed to the old code and
 signs with the same public keys. That is the trust shift: an immutable signature commits to one
 program; an updatable signature commits to whatever the key holder has approved. An output

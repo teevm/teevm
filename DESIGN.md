@@ -203,8 +203,10 @@ verifying key for that scheme. A group uses its own threshold scheme and publish
 checked before the charge. `signature_scheme` and `public_key` are immutable. `version` is a `u32`
 of at least 1. Every scheme signs `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
 `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) on that hash, the same domain `run` uses
-for stdout. An external authorizing key should be dedicated to approvals. A governance program
-should isolate its authorizing key on a dedicated `signing_nonce`. The stored record is
+for stdout. An external authorizing key should be dedicated to approvals. A dedicated
+`signing_nonce` does not isolate the approval key, because the caller chooses the nonce after
+the guest finishes and the guest cannot see it. The guest must treat every successful output as
+an approval, or use a separate approval-only program. The stored record is
 `(version, signature_scheme, public_key, signature, wasm)` plus the sealed signing seed derived
 once from the VK. `code_hash` is not stored. If `vk` is already an immutable module, deploy is
 rejected, and the reverse is rejected too.

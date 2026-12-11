@@ -997,8 +997,10 @@ BLAKE3(u32be(version) || code_hash)
 
 `code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `fn-dsa-1024-v0-4-0` signs that
 32-byte hash under `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`, the same domain as run stdout.
-An external authorizing key should be dedicated to approvals. A governance program should isolate
-its authorizing key on a dedicated `signing_nonce`. The other schemes sign
+An external authorizing key should be dedicated to approvals. A dedicated `signing_nonce` does not
+isolate the approval key, because the caller chooses the nonce after the guest finishes and the
+guest cannot see it. The guest must treat every successful output as an approval, or use a
+separate approval-only program. The other schemes sign
 the same hash. `signing::sign_deploy` takes the aux the signer chooses. Ed25519 and ECDSA ignore
 it. Verification does not use it.
 

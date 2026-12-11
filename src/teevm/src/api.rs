@@ -93,8 +93,10 @@ pub struct Signed {
     /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
     /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
     /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout. An external authorizing key
-    /// should be dedicated to approvals. A governance program should isolate its authorizing key
-    /// on a dedicated `signing_nonce`.
+    /// should be dedicated to approvals. A dedicated `signing_nonce` does not isolate the approval
+    /// key, because the caller chooses the nonce after the guest finishes and the guest cannot see
+    /// it. The guest must treat every successful output as an approval, or use a separate
+    /// approval-only program.
     pub signature: ByteBuf,
 }
 
