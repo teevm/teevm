@@ -43,6 +43,9 @@ const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTE
 /// verify as an attestation or vice versa.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
+/// Domain separation for the signature on an updatable deploy or update.
+pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = b"teevm/v0/program";
+const FN_DSA_PROGRAM_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PROGRAM_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 /// Domain for taking the raw canister attestation seed `AS₀` from the existing canister
@@ -270,6 +273,47 @@ pub const fn public_key_len(scheme: SignatureScheme) -> usize {
     }
 }
 
+/// Whether `bytes` is a public key [`derive`] could return for `scheme`.
+pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 => ecdsa::VerifyingKey::from_sec1_bytes(bytes).is_ok(),
+        SignatureScheme::Schnorr_Secp256k1 => schnorr::VerifyingKey::from_slice(bytes).is_ok(),
+        SignatureScheme::Ed25519 => <[u8; 32]>::try_from(bytes)
+            .ok()
+            .and_then(|key| ed25519_dalek::VerifyingKey::from_bytes(&key).ok())
+            .is_some(),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => VerifyingKey1024::decode(bytes).is_some(),
+    }
+}
+
+/// Signs a deploy approval. `message` is the 32-byte [`crate::program::signed_message`].
+///
+/// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
+/// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_PROGRAM_CONTEXT`].
+pub fn sign_deploy(
+    scheme: SignatureScheme,
+    secret_key: &[u8],
+    message: &[u8],
+    aux_rand: &[u8; 32],
+) -> Result<Vec<u8>, SignError> {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
+            sign(scheme, secret_key, message, aux_rand)
+        }
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_program(secret_key, message, aux_rand),
+    }
+}
+
+/// Verifies a signature produced by [`sign_deploy`].
+pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    match scheme {
+        SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => {
+            verify(scheme, public_key, message, signature)
+        }
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_program(public_key, message, signature),
+    }
+}
+
 /// The length, in bytes, of a signature [`sign`] returns for `scheme`.
 pub const fn signature_len(scheme: SignatureScheme) -> usize {
     match scheme {
@@ -418,9 +462,9 @@ pub fn verify_public_keys_attestation_message(attestation_key: &[u8], message: &
 /// Verifies a `public_keys` attestation signature for `(vk, signing_nonce, canister_id, keys)`
 /// against the pinned canister `attestation_key` returned by `attestation_key()`.
 ///
-/// Verifiers must supply their own expected `canister_id`, `vk`, and `signing_nonce` rather than
-/// accepting them from an untrusted response, and verify that `keys` contains the schemes they
-/// expect. Returns `false` if `keys` is empty or if any key's length does not match
+/// Verifiers must supply their own expected `canister_id`, `vk`, and `signing_nonce`
+/// rather than accepting them from an untrusted response, and verify that `keys` contains the
+/// schemes they expect. Returns `false` if `keys` is empty or if any key's length does not match
 /// [`public_key_len`] for its `scheme_id`.
 pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     attestation_key: &[u8],
@@ -443,6 +487,24 @@ pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
         return false;
     };
     verify_public_keys_attestation_message(attestation_key, &message, attestation)
+}
+
+/// Signs `message` under [`FN_DSA_PROGRAM_CONTEXT`] and `HASH_ID_RAW`.
+///
+/// `aux_rand` is the fn-dsa salt input. The same key, message, and aux produce the same signature.
+pub fn sign_program(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32]) -> Result<Vec<u8>, SignError> {
+    sign_fn_dsa_with(
+        secret_key,
+        &FN_DSA_PROGRAM_DOMAIN,
+        message,
+        aux_rand,
+        |key, rng, signature| key.sign(rng, &FN_DSA_PROGRAM_DOMAIN, &HASH_ID_RAW, message, signature),
+    )
+}
+
+/// Verifies a program signature over `message` under [`FN_DSA_PROGRAM_CONTEXT`].
+pub fn verify_program(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    verify_fn_dsa_with_domain(public_key, &FN_DSA_PROGRAM_DOMAIN, message, signature)
 }
 
 fn verify_fn_dsa_with_domain(public_key: &[u8], domain: &DomainContext<'_>, message: &[u8], signature: &[u8]) -> bool {
@@ -1382,6 +1444,24 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn program_signature_is_bound_to_its_domain() {
+        let pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[0x42; 32]);
+        let message = b"program";
+        let signature = sign_program(&pair.secret_key, message, &[0; 32]).unwrap();
+        assert_eq!(signature.len(), 1280);
+        assert!(verify_program(&pair.public_key, message, &signature));
+        assert!(!verify_program(&pair.public_key, b"other", &signature));
+        let stdout = sign(SignatureScheme::Fn_Dsa_1024_V0_4_0, &pair.secret_key, message, &[0; 32]).unwrap();
+        assert!(!verify_program(&pair.public_key, message, &stdout));
+        assert!(!verify(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            &pair.public_key,
+            message,
+            &signature
+        ));
     }
 
     #[test]

@@ -131,15 +131,44 @@ vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_c
        u8(len(scheme_id)) || scheme_id || u16be(key_len) || key_bytes
 ```
 
-where `vk` is `BLAKE3(decompressed wasm)`, `canister_id` is `Principal::as_slice()`, and
-`scheme_id` is the UTF-8 official scheme string (`ecdsa-secp256k1`, `ed25519`,
-`fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`, which is also the canonical map order). The statement
-is deterministic (no timestamp or epoch) and independent of Candid request wire order. Verifiers
-supply their own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
+`canister_id` is `Principal::as_slice()`, and `scheme_id` is the UTF-8 official scheme
+string (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or `schnorr-secp256k1`, which is also
+the canonical map order). The keys are deterministic and independent of Candid request wire order.
+The attestation signature is hedged with that call's consensus `raw_rand`. Verifiers supply their
+own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
 schemes they expect and that each key's length matches its scheme, and re-check `module_hash` (and
 the controller set) on each release — because the attestation key identifies canister + `S`, not
 code, and survives upgrades. Rust clients call `teevm::signing::verify_public_keys_attestation`. See
 [IMPLEMENTATION.md](IMPLEMENTATION.md) for the full encoding, verification steps, and threat model.
+
+## Updatable programs
+
+`deploy` with `signed` null binds a VK to exact Wasm: `vk` is BLAKE3 of the decompressed module.
+`deploy` with `signed` set binds a VK to one verifying key and its scheme:
+
+```text
+VK = BLAKE3(scheme_id || public_key)
+```
+
+`scheme_id` is the UTF-8 scheme string (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or
+`schnorr-secp256k1`). The same method updates that module. `signed` carries `version`, the scheme,
+that public key, and one signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
+Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses context `teevm/v0/program`
+on that hash. The scheme and the public key are
+immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
+from `DK'` and that VK stay the same, so new code opens ciphertexts sealed to the old code and
+signs with the same public keys. That is the trust shift: an immutable signature commits to one
+program; an updatable signature commits to whatever the key holder has approved. An output
+signature does not carry a module kind. A fixed program is an immutable VK, checked by hashing the
+program binary.
+
+A group uses its own threshold scheme and publishes the one verifying key. The version must
+increase, so an old approval cannot be replayed. Publishing the old bytes still takes a new
+version and a fresh signature. Version `0xffffffff` freezes updates. There is no separate freeze
+field, and the code hash is not stored.
+
+`module_metadata` is an uncertified query. For an updatable module it returns the version, the
+signature scheme, the public key, and the signature.
 
 ## Writing a guest
 
@@ -150,7 +179,7 @@ code, and survives upgrades. Rust clients call `teevm::signing::verify_public_ke
 - **Fix the sighash type in the program.** Never read the sighash type from input, or a caller can
   request `ANYONECANPAY|NONE`.
 - **Take the public key `P` as input.** A guest cannot embed its own public key because `P` depends
-  on `VK = BLAKE3(wasm)` and on the caller's `signing_nonce`.
+  on the VK and on the caller's `signing_nonce`. For an immutable module the VK is `BLAKE3(wasm)`.
 - **Use Taproot script path with a NUMS internal key.** Taproot key path is out of scope for v0;
   use a provably unspendable NUMS internal key (no key path) and put the BIP-340 key in a
   tapscript leaf.

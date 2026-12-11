@@ -11,7 +11,10 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// BLAKE3 hash of a deployed Wasm module.
+use crate::api::SignatureScheme;
+
+/// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
+/// `BLAKE3(scheme_id || public_key)`.
 pub type Vk = [u8; 32];
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -25,6 +28,7 @@ const ATTESTATION_KEY_MEMORY: MemoryId = MemoryId::new(4);
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
     V0(ModuleV0),
+    Updatable(UpdatableModule),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -32,6 +36,23 @@ pub struct ModuleV0 {
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
     /// The module's hedged signing seed `SS'` sealed under `DK'`.
+    #[serde(with = "serde_bytes")]
+    pub sealed_signing_seed: Vec<u8>,
+}
+
+/// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
+/// later update. The signature is over `BLAKE3(u32be(version) || BLAKE3(wasm))`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UpdatableModule {
+    pub version: u32,
+    pub signature_scheme: SignatureScheme,
+    #[serde(with = "serde_bytes")]
+    pub public_key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub wasm: Vec<u8>,
+    /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
 }
@@ -272,6 +293,17 @@ pub fn insert_module_if_absent(vk: Vk, module: DeployedModule) -> bool {
     })
 }
 
+/// Replaces the module at `vk`. Returns false when `vk` is absent, and does not insert it.
+pub fn replace_module(vk: &Vk, module: DeployedModule) -> bool {
+    MODULES.with_borrow_mut(|modules| {
+        if !modules.contains_key(vk) {
+            return false;
+        }
+        modules.insert(*vk, module);
+        true
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,9 +399,38 @@ mod tests {
             }),
         ));
 
-        let DeployedModule::V0(module) = get_module(&vk).unwrap();
+        let DeployedModule::V0(module) = get_module(&vk).unwrap() else {
+            panic!("the stored module is immutable");
+        };
         assert_eq!(module.wasm, vec![1, 2, 3]);
         assert_eq!(module.sealed_signing_seed, vec![0x11; 48]);
+    }
+
+    #[test]
+    fn updatable_module_roundtrips_and_replace_keeps_the_key() {
+        let vk = [0x91; 32];
+        let module = DeployedModule::Updatable(UpdatableModule {
+            version: 1,
+            signature_scheme: crate::api::SignatureScheme::Ed25519,
+            public_key: vec![0x21; 8],
+            signature: vec![0x31; 8],
+            wasm: vec![0x01, 0x02],
+            sealed_signing_seed: vec![0x44; 8],
+        });
+        assert_eq!(module.to_bytes().len(), module.clone().into_bytes().len());
+        assert_eq!(DeployedModule::from_bytes(module.to_bytes()), module);
+        assert!(insert_module_if_absent(vk, module.clone()));
+        let replaced = DeployedModule::Updatable(UpdatableModule {
+            version: 2,
+            signature_scheme: crate::api::SignatureScheme::Ed25519,
+            public_key: vec![0x21; 8],
+            signature: vec![0x32; 8],
+            wasm: vec![0x09],
+            sealed_signing_seed: vec![0x44; 8],
+        });
+        assert!(replace_module(&vk, replaced.clone()));
+        assert_eq!(get_module(&vk), Some(replaced));
+        assert!(!replace_module(&[0x92; 32], module));
     }
 
     #[test]

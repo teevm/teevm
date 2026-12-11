@@ -1,12 +1,43 @@
+type Signed = record {
+  // First deploy: at least 1. Update: strictly greater than the stored version.
+  // 0xffffffff freezes the module.
+  version : nat32;
+  // Immutable for this VK, the same way `public_key` is.
+  signature_scheme : SignatureScheme;
+  // Verifying key for `signature_scheme`. Immutable for this VK.
+  public_key : blob;
+  // Signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)). Every scheme signs those
+  // 32 bytes. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and context teevm/v0/program.
+  signature : blob;
+};
 type DeployRequest = record {
   // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed;
   // gzipped input charges `deploy_base` before decompression and the raw-byte fee after).
+  // An update sends the Wasm to keep or the Wasm to install.
   wasm_module : blob;
+  // 32 bytes. Immutable: BLAKE3 of the decompressed Wasm.
+  // Updatable: BLAKE3(scheme_id || public_key). scheme_id is the UTF-8 scheme string.
+  vk : blob;
+  // null deploys an immutable module. Some deploys or updates an updatable module.
+  // A VK deployed with null can never later be Some, and the reverse is forbidden.
+  signed : opt Signed;
 };
 type DeployResponse = record {
-  // BLAKE3 of the raw Wasm bytes. Deploy derives and seals the module's signing seed once and returns no public keys.
+  // Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3(scheme_id || public_key).
+  // Deploy derives and seals the module's signing seed once and returns no public keys.
   vk : blob;
 };
+type ModuleMetadata = variant {
+  Immutable;
+  Updatable : record {
+    version : nat32;
+    signature_scheme : SignatureScheme;
+    public_key : blob;
+    signature : blob;
+  };
+};
+type ModuleMetadataRequest = record { vk : blob };
+type ModuleMetadataResult = variant { Ok : ModuleMetadata; Err : Error };
 type PublicKeyRequest = record {
   vk : blob;
   // 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use any
@@ -178,7 +209,11 @@ service : (InitArgs) -> {
   // `module_hash` and controller set. Identifies canister + S (not code); survives upgrades,
   // same-S reinstall reproduces it, and rotating S via reinstall changes it.
   attestation_key : () -> (AttestationKeyResult) query;
+  // One method for an immutable deploy (`signed` null), a first updatable deploy, and an updatable
+  // update. An updatable call charges the `deploy` price. The stored public key verifies the signature.
   deploy : (DeployRequest) -> (DeployResult);
+  // Uncertified query. Version 0xffffffff is frozen and rejects every later update.
+  module_metadata : (ModuleMetadataRequest) -> (ModuleMetadataResult) query;
   // Controller-only and uncharged.
   hedge_status : () -> (HedgeStatusResult);
   prepare : (PrepareRequest) -> (PrepareResult);

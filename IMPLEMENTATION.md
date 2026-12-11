@@ -455,8 +455,10 @@ vk (32 bytes)
      u8(len(scheme_id)) || scheme_id (UTF-8 bytes) || u16be(key_len) || key_bytes
 ```
 
-- `vk` is the 32-byte BLAKE3 hash of the raw decompressed Wasm module (for both raw and gzipped
-  deploys).
+- `vk` is the 32-byte module id. For an immutable module it is BLAKE3 of the raw decompressed Wasm
+  (raw or gzipped deploy). For an updatable module it is
+  `BLAKE3(scheme_id || public_key)`, which is not the Wasm hash. `scheme_id` is the UTF-8 scheme
+  string.
 - `signing_nonce` is the 32-byte signing nonce from `PublicKeyRequest`.
 - `canister_id` is the canister principal's canonical bytes (`Principal::as_slice()`, up to 29 bytes
   on IC), prefixed by its 1-byte length `u8(len(canister_id))`.
@@ -475,13 +477,13 @@ vk (32 bytes)
   all share one language-independent order that does not depend on Rust variant declaration order.
 
 Every field is fixed-width or length-prefixed, so the encoding is canonical and unambiguous: any
-single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`, `key_len`, or
-any `key_bytes` (including swapping keys between two schemes or dropping a scheme) changes
-`message` and invalidates the signature. The attested statement carries no timestamp, key id, or
-epoch: identical `(vk, signing_nonce, canister_id, schemes)` under the same `S` always yield the
-same keys map regardless of Candid request wire order or repeated wire entries. The attestation
-signature is hedged with that call's `aux_rand`, so a repeated call signs the same message with a
-fresh signature.
+single-byte change to `vk`, `signing_nonce`, `canister_id`, `key_count`, `scheme_id`,
+`key_len`, or any `key_bytes` (including swapping keys between two schemes or dropping a scheme)
+changes `message` and invalidates the signature. The attested statement carries no timestamp, key
+id, or epoch: identical `(vk, signing_nonce, canister_id, schemes)` under the same `S`
+always yield the same keys map regardless of Candid request wire order or repeated wire entries.
+The attestation signature is hedged with that call's `aux_rand`, so a repeated call signs the same
+message with a fresh signature.
 
 **How to verify offline.**
 
@@ -509,7 +511,7 @@ fresh signature.
      byte layout above, and
    - verify `attestation` (1280 bytes) with `fn-dsa 0.4.0` degree 1024, `HASH_ID_RAW`, and
      `DomainContext(b"teevm/v0/public-keys")` against the pinned key.
-   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly, which
+   Rust verifiers should call `teevm::signing::verify_public_keys_attestation` directly. It
    enforces the non-empty map and per-scheme key-length checks before verifying the signature.
 3. Verify guest stdout signatures from `run` against the attested nonce-scoped keys in `keys`.
 
@@ -971,9 +973,45 @@ The `ic-stable-structures` memory manager holds four structures (memory 2 is unu
   `DK'` at `"v0/attestation"`. Survives canister upgrades and is cleared on reinstall.
 
 Memories 0, 1, and 4 hold CBOR (ciborium with serde) in externally tagged form:
-`{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for modules and
+`{"V0": {"wasm": <bytes>, "sealed_signing_seed": <bytes>}}` for an immutable module,
+`{"Updatable": {"version": <u32>, "signature_scheme": <scheme>, "public_key": <bytes>, "signature": <bytes>, "wasm": <bytes>, "sealed_signing_seed": <bytes>}}`
+for an updatable module, and
 `{"V0": {"public_key": <bytes>, "sealed_secret_key": <bytes>}}` for the attestation key. Binary
-fields are CBOR byte strings. Deploying an existing VK keeps the stored entry and its sealed seed.
+fields are CBOR byte strings. Version `0xffffffff` is frozen. Deploying an existing immutable VK
+keeps the stored entry and its sealed seed. An immutable `deploy` does not replace an updatable VK,
+and an updatable `deploy` does not replace an immutable VK.
+
+### Updatable modules
+
+```text
+scheme_id = UTF-8(SignatureScheme::id())
+VK = BLAKE3(scheme_id || public_key)
+```
+
+`public_key` is one verifying key for `signature_scheme` and must decode. Every scheme signs:
+
+```text
+BLAKE3(u32be(version) || code_hash)
+```
+
+`code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `fn-dsa-1024-v0-4-0` signs that
+32-byte hash under domain `teevm/v0/program` and `HASH_ID_RAW`. The other schemes sign
+the same hash. `signing::sign_deploy` takes the aux the signer chooses. Ed25519 and ECDSA ignore
+it. Verification does not use it.
+
+`SS'` is still `vetKey("teevm:signing-key", "v0/<VK hex>")` hedged with S and sealed under `DK'`.
+It is derived once, at the initial deploy, and kept across updates. Input keys and guest randomness
+still mix `DK'`, the VK, and the nonce or private input. New Wasm therefore decrypts ciphertexts
+for that VK and signs with the same scheme keys. Stdout signatures stay over stdout; they do not
+bind the code hash or a module kind. An output signature is verified from the attested keys.
+An immutable program is checked by comparing the VK with BLAKE3 of the program binary.
+
+The version check is `version > current` before the charge and again after the charge await, on
+the record read in that execution. An authorization for an older version cannot land. The key
+holder can still approve the previous Wasm bytes at a new version by sending those bytes again.
+`deploy` stores the scheme, the public key, and the new signature. Version `0xffffffff` returns
+`InvalidArgument` (`updatable module is frozen`) before charging. A different public key is
+rejected. The stored key does not change.
 
 ## Candid
 

@@ -12,8 +12,9 @@ Bitcoin sighash). Verifiers must check the signature against a digest they compu
 That is how SegWit v0 (P2WPKH, P2WSH) spends are checked. Each signature
 must be:
 
-- **Bound to the module.** Each Wasm module gets its own keys. Two modules never share a key, and
-  the same module keeps its keys across calls and canister upgrades.
+- **Bound to the VK.** An immutable module's VK is BLAKE3 of its Wasm, so two programs never share
+  a key. An updatable module's VK is its signing public key, so approved revisions keep that key.
+  Either way the key stays across calls and canister upgrades.
 - **Private.** The private input travels encrypted and is decrypted only inside the canister.
 - **Verifiable.** ECDSA secp256k1, BIP-340 Schnorr, and Ed25519 use those standards.
   `fn-dsa-1024-v0-4-0` verifies with fn-dsa 0.4.0 (a pre-1.0 FN-DSA draft; round-3 Falcon
@@ -178,19 +179,53 @@ is credited back. `public_keys` likewise reserves the maximum instruction price 
 credits back down to the greater of $0.01 and the instruction term.
 IMPLEMENTATION.md lists what is checked before the charge.
 
-**deploy(wasm) → VK.** `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For raw Wasm,
-charge the deploy price once; for gzipped input, charge `deploy_base` ($0.70) before
+**deploy(wasm, vk, signed) → VK.** One method covers an immutable deploy, a first updatable deploy,
+and an update of an updatable module. `wasm` may be raw Wasm or gzipped (magic `0x1f 0x8b`). For
+raw Wasm, charge the deploy price once; for gzipped input, charge `deploy_base` ($0.70) before
 streaming-decompressing up to 10 MiB (`MAX_DECOMPRESSED_WASM_BYTES`) and then charge the remaining
 raw-byte fee. Corrupt, truncated, trailing-garbage, or oversized gzip returns `InvalidModule` with
 `deploy_base` kept charged, and an insufficient balance for the second charge returns
 `BillingFailed` with `deploy_base` kept charged. Then validate that the raw bytes are a WASI
 preview 1 command module: valid Wasm, only WASI imports with correct signatures, and `_start` and
-`memory` exports. An invalid module stays charged and is not stored. Hash a valid raw module with
-BLAKE3. If the module is new, call vetKD once for the module, hedge the seed with S into `SS'`,
-seal `SS'` under `DK'`, and store the raw module and sealed seed under the hash. Deploy returns
-only the VK and no public keys. Every `deploy` call is charged (paying the same raw-byte total for
-raw or gzipped input); deploying the same module again validates it and returns the same VK
-without calling vetKD again.
+`memory` exports. An invalid module stays charged and is not stored.
+
+`signed` null is an immutable deploy. `vk` must be BLAKE3 of the decompressed Wasm. If the module
+is new, call vetKD once, hedge the seed with S into `SS'`, seal `SS'` under `DK'`, and store the
+raw module and sealed seed under that hash. Deploy returns only the VK and no public keys. Every
+call is charged (the same raw-byte total for raw or gzipped input). Deploying the same module
+again validates it and returns the same VK without calling vetKD again. If that VK is already an
+updatable module, deploy returns `InvalidArgument` and does not replace it.
+
+`signed` `Some { version, signature_scheme, public_key, signature }` with no module at `vk` is
+the first updatable deploy. `signature_scheme` is any supported scheme. `public_key` is one
+verifying key for that scheme. A group uses its own threshold scheme and publishes that one key.
+`vk` must equal `BLAKE3(scheme_id || public_key)`, where `scheme_id` is the UTF-8 scheme string,
+checked before the charge. `signature_scheme` and `public_key` are immutable. `version` is a `u32`
+of at least 1. Every scheme signs `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
+`fn-dsa-1024-v0-4-0` uses domain `teevm/v0/program` on that hash. The stored record is
+`(version, signature_scheme, public_key, signature, wasm)` plus the sealed signing seed derived
+once from the VK. `code_hash` is not stored. If `vk` is already an immutable module, deploy is
+rejected, and the reverse is rejected too.
+
+The same `Some` on an existing updatable module is an update. `signature_scheme` and `public_key`
+must equal the stored pair. `version` must be strictly greater than the stored version, so an old
+approval cannot be
+replayed. `version` `0xffffffff` freezes the module: no later version is greater, and there is no
+separate freeze field. `wasm` is required: it is validated like deploy, charged the deploy price,
+and replaces the bytes. Keeping the program means sending the current Wasm again. The new signature
+replaces the stored one in one stable write. The sealed signing seed stays, so `SS'`, `DK'` input
+keys, and stdout keys for this VK stay the same. The public key, and therefore the VK, does not
+change.
+
+An updatable VK is a trust shift. An immutable VK commits to exact Wasm and is checked by hashing
+the program binary. An updatable VK commits to one signing key: whoever holds it can approve new
+Wasm, and that Wasm decrypts ciphertexts sealed to the same VK and signs with the same keys. An
+output signature does not carry a module kind. `module_metadata` is advisory and uncertified: a
+single node answers it and can lie. The version counter blocks replay of an old authorization. It
+does not stop the key holder from signing old bytes as a new version.
+
+`module_metadata(vk)` returns `Immutable`, or
+`Updatable { version, signature_scheme, public_key, signature }`.
 
 **attestation_key() → { public_key, certificate } (query).** Returns the canister-wide 1793-byte
 `fn-dsa-1024-v0-4-0` verifying key that signs `public_keys` attestations together with the IC
@@ -226,7 +261,7 @@ across that await), unseal `SS'` locally, mix `signing_nonce` and each scheme vi
 BLAKE3-KDF, generate each requested public key locally, drop `SS'`, unseal the canister's
 Falcon-1024 attestation secret key locally, sign `vk (32) || signing_nonce (32) ||
 u8(len(canister_id)) || canister_id || u8(key_count) || (u8(len(scheme_id)) || scheme_id || u16be(key_len) ||
-key_bytes)...` with map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
+key_bytes)...`, and map entries in ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
 `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`) under FN-DSA context `teevm/v0/public-keys`, mixing that call's Falcon `aux_rand` into the
 signing seed, drop the secret and the tape, read
 `performance_counter(0)`, credit back the unused part of the reservation down to the greater of

@@ -1,11 +1,12 @@
 //! teeVM canister: deploys WASI guest programs, runs them on private input, and signs their
-//! stdout under keys bound to the exact Wasm module.
+//! stdout under keys bound to the module VK.
 
 pub mod api;
 mod billing;
 pub mod envelope;
 mod guest;
 pub mod hedge;
+pub mod program;
 mod secrets;
 pub mod signing;
 mod store;
@@ -51,14 +52,15 @@ use zeroize::Zeroizing;
 use crate::{
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
-        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
-        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
+        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureScheme, Signed,
     },
     guest::GuestInput,
     hedge::{EphemeralProvisioningKey, OpenProvisionError},
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, Vk},
+    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
 };
 
 /// The module VK: BLAKE3 of the raw Wasm bytes.
@@ -691,41 +693,242 @@ fn prices() -> Prices {
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::caller()?;
-    let bytes = request.wasm_module.into_vec();
+    let vk = parse_bytes32("vk", &request.vk)?;
+    match request.signed {
+        None => deploy_immutable(caller, vk, request.wasm_module.into_vec()).await,
+        Some(signed) => deploy_signed(caller, vk, request.wasm_module.into_vec(), signed).await,
+    }
+}
+
+async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployResult {
     // The decryption key is fetched for free. Every deploy call pays for decompression and
     // validation, so an invalid module or bad gzip stays charged, and a repeat deploy of the same
     // module pays the raw-byte deploy price again while skipping vetKD. The first deploy of a
     // module derives and seals its hedged signing seed once via vetKD and returns only `vk`.
+    if matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_))) {
+        return Err(signed_required());
+    }
     let keys = ready_keys().await?;
-    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+    let wasm = charge_wasm_bytes(caller, bytes).await?;
+    guest::validate(&wasm).map_err(Error::InvalidModule)?;
+    let code_hash = module_hash(&wasm);
+    if code_hash != vk {
+        return Err(Error::InvalidArgument("vk does not match the wasm".to_string()));
+    }
+    let response = DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    };
+    if let Some(existing) = store::get_module(&vk) {
+        return match existing {
+            DeployedModule::V0(_) => Ok(response),
+            DeployedModule::Updatable(_) => Err(signed_required()),
+        };
+    }
+    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
+    if !store::insert_module_if_absent(
+        vk,
+        DeployedModule::V0(ModuleV0 {
+            wasm,
+            sealed_signing_seed,
+        }),
+    ) && matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_)))
+    {
+        return Err(signed_required());
+    }
+    Ok(response)
+}
+
+async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
+    let scheme = signed.signature_scheme;
+    let public_key = signed.public_key.as_slice();
+    program::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
+    let updating = match store::get_module(&vk) {
+        None => {
+            if vk != program::updatable_vk(scheme, public_key) {
+                return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
+            }
+            require_initial_version(signed.version)?;
+            false
+        }
+        Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+        Some(DeployedModule::Updatable(module)) => {
+            reject_stale_update(&module, scheme, public_key, signed.version)?;
+            true
+        }
+    };
+    let ready = if updating { None } else { Some(ready_keys().await?) };
+    let wasm = charge_wasm_bytes(caller, bytes).await?;
+    guest::validate(&wasm).map_err(Error::InvalidModule)?;
+    let code_hash = module_hash(&wasm);
+    verify_signed(
+        scheme,
+        public_key,
+        signed.version,
+        &code_hash,
+        signed.signature.as_slice(),
+    )?;
+    if updating {
+        let current = current_updatable(&vk)?;
+        reject_stale_update(&current, scheme, public_key, signed.version)?;
+        let replaced = store::replace_module(
+            &vk,
+            DeployedModule::Updatable(UpdatableModule {
+                version: signed.version,
+                signature_scheme: scheme,
+                public_key: signed.public_key.into_vec(),
+                signature: signed.signature.into_vec(),
+                wasm,
+                sealed_signing_seed: current.sealed_signing_seed,
+            }),
+        );
+        if !replaced {
+            return Err(Error::ModuleNotFound);
+        }
+    } else {
+        match store::get_module(&vk) {
+            None => {}
+            Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+            Some(DeployedModule::Updatable(_)) => {
+                return Err(Error::InvalidArgument(
+                    "updatable module is already deployed".to_string(),
+                ));
+            }
+        }
+        let Some(ready) = ready else {
+            return Err(Error::KeyDerivationFailed(
+                "a first updatable deploy holds the decryption key".to_string(),
+            ));
+        };
+        let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk).await?;
+        let stored = store::insert_module_if_absent(
+            vk,
+            DeployedModule::Updatable(UpdatableModule {
+                version: signed.version,
+                signature_scheme: scheme,
+                public_key: signed.public_key.into_vec(),
+                signature: signed.signature.into_vec(),
+                wasm,
+                sealed_signing_seed,
+            }),
+        );
+        if !stored {
+            return match store::get_module(&vk) {
+                Some(DeployedModule::V0(_)) => Err(signed_forbidden()),
+                _ => Err(Error::InvalidArgument(
+                    "updatable module is already deployed".to_string(),
+                )),
+            };
+        }
+    }
+    Ok(DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    })
+}
+
+fn signed_required() -> Error {
+    Error::InvalidArgument("signed is required for an updatable module".to_string())
+}
+
+fn signed_forbidden() -> Error {
+    Error::InvalidArgument("signed is not allowed for an immutable module".to_string())
+}
+
+fn frozen_module() -> Error {
+    Error::InvalidArgument("updatable module is frozen".to_string())
+}
+
+async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+    if bytes.starts_with(&GZIP_MAGIC) {
         billing::charge(caller, PRICES.deploy_base).await?;
         let wasm = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule)?;
         let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
         if byte_fee > 0 {
             billing::charge(caller, byte_fee).await?;
         }
-        wasm
+        Ok(wasm)
     } else {
         billing::charge(caller, PRICES.deploy(bytes.len())).await?;
-        bytes
-    };
-    guest::validate(&wasm).map_err(Error::InvalidModule)?;
-    let vk = module_hash(&wasm);
-    let response = DeployResponse {
-        vk: ByteBuf::from(vk.to_vec()),
-    };
-    if store::contains_module(&vk) {
-        return Ok(response);
+        Ok(bytes)
     }
-    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
-    store::insert_module_if_absent(
-        vk,
-        DeployedModule::V0(ModuleV0 {
-            wasm,
-            sealed_signing_seed,
+}
+
+fn require_initial_version(version: u32) -> Result<(), Error> {
+    if version >= 1 {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "version must be at least 1, got {version}"
+        )))
+    }
+}
+
+fn require_newer_version(version: u32, current: u32) -> Result<(), Error> {
+    if version > current {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(format!(
+            "version must be greater than {current}, got {version}"
+        )))
+    }
+}
+
+fn reject_stale_update(
+    module: &UpdatableModule,
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    version: u32,
+) -> Result<(), Error> {
+    if module.version == program::FROZEN_VERSION {
+        return Err(frozen_module());
+    }
+    if module.signature_scheme != scheme {
+        return Err(Error::InvalidArgument(
+            "signature scheme does not match the stored scheme".to_string(),
+        ));
+    }
+    if module.public_key.as_slice() != public_key {
+        return Err(Error::InvalidArgument(
+            "public key does not match the stored key".to_string(),
+        ));
+    }
+    require_newer_version(version, module.version)
+}
+
+fn verify_signed(
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    version: u32,
+    code_hash: &[u8; 32],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let message = program::signed_message(version, code_hash);
+    if signing::verify_deploy(scheme, public_key, &message, signature) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument("signature did not verify".to_string()))
+    }
+}
+
+fn current_updatable(vk: &Vk) -> Result<UpdatableModule, Error> {
+    match store::get_module(vk) {
+        None => Err(Error::ModuleNotFound),
+        Some(DeployedModule::V0(_)) => Err(signed_forbidden()),
+        Some(DeployedModule::Updatable(module)) => Ok(module),
+    }
+}
+
+#[query]
+fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
+    let vk = parse_bytes32("vk", &request.vk)?;
+    match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
+        DeployedModule::V0(_) => Ok(ModuleMetadata::Immutable),
+        DeployedModule::Updatable(module) => Ok(ModuleMetadata::Updatable {
+            version: module.version,
+            signature_scheme: module.signature_scheme,
+            public_key: ByteBuf::from(module.public_key),
+            signature: ByteBuf::from(module.signature),
         }),
-    );
-    Ok(response)
+    }
 }
 
 #[update]
@@ -739,6 +942,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     let key = held_decryption_key()?;
     let sealed_signing_seed = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
         DeployedModule::V0(module) => module.sealed_signing_seed,
+        DeployedModule::Updatable(module) => module.sealed_signing_seed,
     };
 
     let Some(cap) = PRICES.public_keys_reservation(MAX_RUN_INSTRUCTIONS) else {
@@ -844,7 +1048,9 @@ async fn run(request: RunRequest) -> RunResult {
     let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
     require_decryption_key()?;
 
-    let DeployedModule::V0(module) = store::get_module(&vk).ok_or(Error::ModuleNotFound)?;
+    if !store::contains_module(&vk) {
+        return Err(Error::ModuleNotFound);
+    }
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
@@ -862,22 +1068,29 @@ async fn run(request: RunRequest) -> RunResult {
     // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
-    ic_cdk::println!("run loading");
-    let committed = match sealed_sign::commit_guest(
-        &module.wasm,
-        &request.schemes,
-        precommitted,
-        GuestInput {
-            stdin: private_input,
-            random_seed,
-        },
-    ) {
-        sealed_sign::GuestOutcome::Committed(committed) => committed,
-        sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
-        sealed_sign::GuestOutcome::Rejected(error) => {
-            refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
-            return Err(error);
-        }
+    let (committed, sealed_signing_seed) = {
+        let (wasm, sealed_signing_seed) = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
+            DeployedModule::V0(module) => (module.wasm, module.sealed_signing_seed),
+            DeployedModule::Updatable(module) => (module.wasm, module.sealed_signing_seed),
+        };
+        ic_cdk::println!("run loading");
+        let committed = match sealed_sign::commit_guest(
+            &wasm,
+            &request.schemes,
+            precommitted,
+            GuestInput {
+                stdin: private_input,
+                random_seed,
+            },
+        ) {
+            sealed_sign::GuestOutcome::Committed(committed) => committed,
+            sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
+            sealed_sign::GuestOutcome::Rejected(error) => {
+                refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+                return Err(error);
+            }
+        };
+        (committed, sealed_signing_seed)
     };
 
     let (prior, signing_rand) = if schemes_use_aux_rand(&request.schemes) {
@@ -905,7 +1118,7 @@ async fn run(request: RunRequest) -> RunResult {
             &request.schemes,
             &key,
             &vk,
-            &module.sealed_signing_seed,
+            &sealed_signing_seed,
             &signing_nonce,
             rand,
         )?

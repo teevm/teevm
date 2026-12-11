@@ -6,6 +6,7 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize};
+use serde::Serialize;
 use serde_bytes::ByteBuf;
 use teevm_ledger_api::{CENT, DOLLAR};
 
@@ -22,7 +23,7 @@ pub struct InitArgs {
 /// `BTreeMap<SignatureScheme, _>`, Candid map serialization, and `public_keys` attestation
 /// encoding share one canonical order independent of variant declaration order.
 #[allow(non_camel_case_types)]
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SignatureScheme {
     /// Raw 32-byte prehash (no extra SHA-256). Verifiers must check against a digest they computed themselves.
     Ecdsa_Secp256k1,
@@ -77,6 +78,23 @@ impl SignatureScheme {
     }
 }
 
+/// One signature over one immutable public key. A group uses its own threshold scheme and
+/// publishes the single verifying key.
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub struct Signed {
+    /// At least 1 on the first deploy, and strictly greater than the stored version on an update.
+    /// [`u32::MAX`] (`0xffffffff`) freezes the module: no later version is greater.
+    pub version: u32,
+    /// Scheme of `public_key`. It is fixed for the VK, the same way the public key is.
+    pub signature_scheme: SignatureScheme,
+    /// Verifying key for `signature_scheme`. It defines the VK and never changes.
+    pub public_key: ByteBuf,
+    /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
+    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and context
+    /// `teevm/v0/program`.
+    pub signature: ByteBuf,
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
     /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
@@ -84,16 +102,43 @@ pub struct DeployRequest {
     /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
     /// hashing, and raw storage.
     pub wasm_module: ByteBuf,
+    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: BLAKE3 of the scheme id concatenated
+    /// with `signed.public_key`.
+    pub vk: ByteBuf,
+    /// Absent for an immutable module. Present to deploy or update an updatable module.
+    /// A VK deployed with `None` can never later be `Some`, and the reverse is forbidden.
+    pub signed: Option<Signed>,
 }
 
 /// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// BLAKE3 of the raw Wasm bytes.
+    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3 of the scheme id and signing public key.
     pub vk: ByteBuf,
 }
 
 pub type DeployResult = Result<DeployResponse, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Debug)]
+pub struct ModuleMetadataRequest {
+    pub vk: ByteBuf,
+}
+
+/// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
+/// signing key, its scheme, the signature over `BLAKE3(version || BLAKE3(wasm))`, and the version. Version
+/// [`u32::MAX`] is frozen.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum ModuleMetadata {
+    Immutable,
+    Updatable {
+        version: u32,
+        signature_scheme: SignatureScheme,
+        public_key: ByteBuf,
+        signature: ByteBuf,
+    },
+}
+
+pub type ModuleMetadataResult = Result<ModuleMetadata, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
@@ -129,8 +174,10 @@ pub struct PublicKeyResponse {
     /// signature is hedged with that call's consensus `raw_rand`, so a repeated call signs the
     /// same message with a fresh signature.
     ///
-    /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`, verify that
-    /// `keys` contains the expected schemes, and check each key's length against its scheme.
+    /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`,
+    /// verify that `keys` contains the expected schemes, and check each key's length against its scheme.
+    /// An output signature does not carry a module kind: an immutable program is checked by
+    /// comparing `vk` with BLAKE3 of the program binary.
     /// Before trusting the pinned verifying key from a certified `attestation_key` call, verifiers
     /// pin the canister principal and verify its `module_hash` and controller set.
     ///
