@@ -331,11 +331,11 @@ randomness is an error and cannot silently diverge.
 | `Ecdsa_Secp256k1` | raw `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979 nonce, low-S; rejected with `InvalidOutput` unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and the same stdout is `InvalidOutput` before signing | 33-byte compressed SEC1 public key; 64-byte compact `r ‖ s` signature |
 | `Schnorr_Secp256k1` (BIP-340) | raw `stdout` of any length, auxiliary randomness = that scheme's `aux_rand` | 32-byte x-only public key; 64-byte signature |
 | `Ed25519` | raw `stdout` of any length (RFC 8032, pure) | 32-byte public key; 64-byte signature |
-| `Fn_Dsa_1024_V0_4_0` | raw `stdout` of any length, context `teevm/v0/stdout`, `HASH_ID_RAW` | 1793-byte public key, header `0x0A`; 1280-byte signature, header `0x3A` |
+| `Fn_Dsa_1024_V0_4_0` | raw `stdout` of any length, `fn_dsa::DOMAIN_NONE` (`b""`), `HASH_ID_RAW` | 1793-byte public key, header `0x0A`; 1280-byte signature, header `0x3A` |
 
 ECDSA, BIP-340, and Ed25519 sign the guest's raw stdout directly, with no wrapper or domain tag.
 For those three, the only domain separation is the per-`(VK, scheme, signing_nonce)` key.
-`fn-dsa-1024-v0-4-0` signs the same raw stdout and also binds the context `teevm/v0/stdout`.
+`fn-dsa-1024-v0-4-0` signs the same raw stdout under `fn_dsa::DOMAIN_NONE` (`b""`).
 For ECDSA, `sign_prehash` and
 `verify_prehash` are used so the canister does not add an extra SHA-256 (matching Bitcoin BIP-143),
 and `Committed::from_ran` rejects a stdout that is not the 32-byte `committed` before any signing key is
@@ -371,7 +371,8 @@ string, and `ecdsa::hazmat::sign_prehashed_rfc6979` is the hazardous interface. 
 hand-roll the nonce. Ed25519 stays RFC 8032 and ignores `aux_rand`.
 `fn-dsa-1024-v0-4-0` signing consumes randomness. teeVM seeds it with
 BLAKE3-KDF(`"teevm/v0/fn-dsa-0.4.0/signing-seed"`, secret key ‖ message ‖ aux_rand ‖ domain). The
-domain is `teevm/v0/stdout` for a run and `teevm/v0/public-keys` for an attestation. `aux_rand`
+domain is empty (`fn_dsa::DOMAIN_NONE`) for a run and for an updatable-program approval, and
+`teevm/v0/public-keys` for an attestation. `aux_rand`
 is the `fn-dsa-1024-v0-4-0` hedge from that call's tape. The context contains
 `FN_DSA_IMPL_TAG` (`fn-dsa-0.4.0`). Bumping the `fn-dsa` crate requires bumping that tag, so a
 new implementation does not reuse a salt for the same key, message, hedge, and domain. Two
@@ -397,9 +398,10 @@ Round-3 verifiers (PQClean, liboqs) reject these signatures. Keys and signatures
 before fn-dsa 1.0.
 
 For `HASH_ID_RAW` the caller does not pre-hash. `hvk` is SHAKE256 of the verifying key, 64
-bytes, and is also the last 64 bytes of the signing key. The context is the 15-byte string
-`teevm/v0/stdout`. `mu` is SHAKE256(`hvk` ‖ `0x00` ‖ `0x0F` ‖ context ‖ message), 64 bytes.
-`0x00` selects the raw-message form. `0x0F` is the context length. The public key's first byte
+bytes, and is also the last 64 bytes of the signing key. Run stdout and updatable-program
+approval use the empty context `fn_dsa::DOMAIN_NONE` (`b""`). `mu` is SHAKE256(`hvk` ‖ `0x00` ‖
+`0x00` ‖ message), 64 bytes. The first `0x00` selects the raw-message form. The second `0x00` is
+the context length. The public key's first byte
 is `0x0A` (`0x00 + logn` for `logn` 10). The rest is the public polynomial in NTT, little-endian,
 14 bits per coefficient modulo 12289. The signature's first byte is `0x3A` (`0x30 + logn`). The
 next 40 bytes are the nonce. The remainder is the compressed signature polynomial, zero-padded
@@ -430,18 +432,17 @@ attestation key returned by `attestation_key()`. This lets a verifier pin one ca
 and check offline that teeVM derived those nonce-scoped keys for `(vk, signing_nonce, canister_id)`.
 
 **Domain separation.** Attestations use the 20-byte FN-DSA domain context `teevm/v0/public-keys`
-(`FN_DSA_PUBLIC_KEYS_CONTEXT`), distinct from the 15-byte stdout context `teevm/v0/stdout`
-(`FN_DSA_SIGNING_CONTEXT`). In `fn-dsa 0.4.0` with `HASH_ID_RAW`, `mu` is:
+(`FN_DSA_PUBLIC_KEYS_CONTEXT`). Run stdout and updatable-program approval use `fn_dsa::DOMAIN_NONE`
+(`b""`). In `fn-dsa 0.4.0` with `HASH_ID_RAW`, the attestation `mu` is:
 
 ```text
 mu = SHAKE256(SHAKE256(attestation_pk) || 0x00 || 0x14 || "teevm/v0/public-keys" || message)
 ```
 
-where `0x00` selects raw-message mode and `0x14` (20) is the context length. Because both the
-domain context and the key are separate, a stdout signature never verifies as a `public_keys`
-attestation, and a `public_keys` attestation never verifies as a stdout signature. Signing uses the
-same seed derivation (`FALCON_SIGNING_SEED_CONTEXT`, including `aux_rand` and the domain) and the
-verify-after-sign check under `teevm/v0/public-keys`.
+where `0x00` selects raw-message mode and `0x14` (20) is the context length. A stdout or approval
+signature never verifies as a `public_keys` attestation, and a `public_keys` attestation never
+verifies as a stdout signature. Signing uses the same seed derivation (`FALCON_SIGNING_SEED_CONTEXT`,
+including `aux_rand` and the domain) and the verify-after-sign check under `teevm/v0/public-keys`.
 
 **Exact message encoding.** The signed `message` is:
 
@@ -995,7 +996,9 @@ BLAKE3(u32be(version) || code_hash)
 ```
 
 `code_hash` is BLAKE3 of the decompressed Wasm and is not stored. `fn-dsa-1024-v0-4-0` signs that
-32-byte hash under domain `teevm/v0/program` and `HASH_ID_RAW`. The other schemes sign
+32-byte hash under `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`, the same domain as run stdout.
+An external authorizing key should be dedicated to approvals. A governance program should isolate
+its authorizing key on a dedicated `signing_nonce`. The other schemes sign
 the same hash. `signing::sign_deploy` takes the aux the signer chooses. Ed25519 and ECDSA ignore
 it. Verification does not use it.
 

@@ -34,7 +34,7 @@ pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
 }
 
 /// `BLAKE3(u32be(version) || code_hash)`. Every scheme signs these 32 bytes.
-/// `fn-dsa-1024-v0-4-0` signs them under domain `teevm/v0/program`.
+/// `fn-dsa-1024-v0-4-0` signs them under `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
 pub fn signed_message(version: u32, code_hash: &[u8; 32]) -> [u8; 32] {
     let mut preimage = [0u8; 36];
     preimage[..4].copy_from_slice(&version.to_be_bytes());

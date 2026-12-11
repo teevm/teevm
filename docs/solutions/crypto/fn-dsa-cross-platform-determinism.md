@@ -24,5 +24,6 @@ compiled the real `signing.rs` with `#[path]`.
   release targets a "best guess" FN-DSA draft. Pin `fn-dsa = "=0.4.0"`, and keep the golden tests
   `key_derivation_is_stable` and `signing_is_deterministic`.
 - fn-dsa signing needs randomness. Derive it from the secret key, the message, and the
-  implementation tag `fn-dsa-0.4.0`. The signing context is `teevm/v0/stdout`. Never use the OS
+  implementation tag `fn-dsa-0.4.0`. Run stdout and deploy approval use `fn_dsa::DOMAIN_NONE`
+  (`b""`). The `public_keys` attestation context stays `teevm/v0/public-keys`. Never use the OS
   RNG in a canister.
