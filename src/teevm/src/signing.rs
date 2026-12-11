@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, fmt};
 
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
-    DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
-    SigningKey1024, VerifyingKey as _, VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
+    DOMAIN_NONE, DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024,
+    SigningKey as _, SigningKey1024, VerifyingKey as _, VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
 };
 use ic_vetkeys::VetKey;
 use k256::{
@@ -35,17 +35,18 @@ pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// and the Gaussian sampler move together.
 pub const FN_DSA_IMPL_TAG: &str = "fn-dsa-0.4.0";
 pub const FALCON_SIGNING_SEED_CONTEXT: &str = "teevm/v0/fn-dsa-0.4.0/signing-seed";
-/// Domain separation for `fn-dsa-1024-v0-4-0`. fn-dsa hashes this into `mu`.
-pub const FN_DSA_SIGNING_CONTEXT: &[u8] = b"teevm/v0/stdout";
-const FN_DSA_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_SIGNING_CONTEXT);
+/// `fn-dsa-1024-v0-4-0` domain for run stdout and for an updatable deploy or update.
+///
+/// Both are [`DOMAIN_NONE`] (`b""`). fn-dsa hashes these bytes into `mu`. The canister
+/// `public_keys` attestation uses [`FN_DSA_PUBLIC_KEYS_CONTEXT`] instead.
+pub const FN_DSA_SIGNING_CONTEXT: &[u8] = DOMAIN_NONE.0;
+/// Same bytes as [`FN_DSA_SIGNING_CONTEXT`]. Deploy signs and verifies under this domain.
+pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = DOMAIN_NONE.0;
 /// Domain separation for `public_keys` attestations signed by the canister's Falcon-1024
-/// attestation key. Distinct from [`FN_DSA_SIGNING_CONTEXT`], so a stdout signature can never
-/// verify as an attestation or vice versa.
+/// attestation key. Distinct from [`DOMAIN_NONE`], so a stdout or approval signature cannot
+/// verify as an attestation, and an attestation cannot verify as stdout.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
-/// Domain separation for the signature on an updatable deploy or update.
-pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = b"teevm/v0/program";
-const FN_DSA_PROGRAM_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PROGRAM_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 /// Domain for taking the raw canister attestation seed `AS₀` from the existing canister
@@ -289,7 +290,11 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
 /// Signs a deploy approval. `message` is the 32-byte [`crate::program::signed_message`].
 ///
 /// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
-/// `fn-dsa-1024-v0-4-0` signs them under [`FN_DSA_PROGRAM_CONTEXT`].
+/// `fn-dsa-1024-v0-4-0` signs them under [`DOMAIN_NONE`], the same domain as run stdout.
+/// An external authorizing key should be dedicated to approvals. A dedicated `signing_nonce` does
+/// not isolate the approval key, because the caller chooses the nonce after the guest finishes
+/// and the guest cannot see it. The guest must treat every successful output as an approval, or
+/// use a separate approval-only program.
 pub fn sign_deploy(
     scheme: SignatureScheme,
     secret_key: &[u8],
@@ -330,7 +335,7 @@ pub const fn signature_len(scheme: SignatureScheme) -> usize {
 /// ECDSA signs `message` directly as a 32-byte prehash (no extra SHA-256; low-S, 64-byte
 /// `r || s`) and returns [`SignError::InvalidOutput`] if `message.len() != 32`. BIP-340,
 /// Ed25519, and `fn-dsa-1024-v0-4-0` sign raw `message` of any length. `fn-dsa-1024-v0-4-0`
-/// uses [`FN_DSA_SIGNING_CONTEXT`] and `HASH_ID_RAW`. A signature is returned only after
+/// uses [`DOMAIN_NONE`] and `HASH_ID_RAW`. A signature is returned only after
 /// `sign` succeeds and the signature verifies under the signing key's public key.
 ///
 /// The parsed key is `ZeroizeOnDrop` and does not outlive this call.
@@ -368,8 +373,8 @@ pub fn sign(
             Ok(key.sign(message).to_bytes().to_vec())
         }
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-            sign_fn_dsa_with(secret_key, &FN_DSA_DOMAIN, message, aux_rand, |key, rng, signature| {
-                key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, signature)
+            sign_fn_dsa_with(secret_key, &DOMAIN_NONE, message, aux_rand, |key, rng, signature| {
+                key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, signature)
             })
         }
     }
@@ -489,22 +494,17 @@ pub fn verify_public_keys_attestation<K: AsRef<[u8]>>(
     verify_public_keys_attestation_message(attestation_key, &message, attestation)
 }
 
-/// Signs `message` under [`FN_DSA_PROGRAM_CONTEXT`] and `HASH_ID_RAW`.
+/// Signs `message` under [`DOMAIN_NONE`] and `HASH_ID_RAW`.
 ///
-/// `aux_rand` is the fn-dsa salt input. The same key, message, and aux produce the same signature.
+/// This is the signature [`sign`] produces for `fn-dsa-1024-v0-4-0`. `aux_rand` is the fn-dsa
+/// salt input. The same key, message, and aux produce the same signature.
 pub fn sign_program(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32]) -> Result<Vec<u8>, SignError> {
-    sign_fn_dsa_with(
-        secret_key,
-        &FN_DSA_PROGRAM_DOMAIN,
-        message,
-        aux_rand,
-        |key, rng, signature| key.sign(rng, &FN_DSA_PROGRAM_DOMAIN, &HASH_ID_RAW, message, signature),
-    )
+    sign(SignatureScheme::Fn_Dsa_1024_V0_4_0, secret_key, message, aux_rand)
 }
 
-/// Verifies a program signature over `message` under [`FN_DSA_PROGRAM_CONTEXT`].
+/// Verifies a program signature over `message` under [`DOMAIN_NONE`].
 pub fn verify_program(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    verify_fn_dsa_with_domain(public_key, &FN_DSA_PROGRAM_DOMAIN, message, signature)
+    verify(SignatureScheme::Fn_Dsa_1024_V0_4_0, public_key, message, signature)
 }
 
 fn verify_fn_dsa_with_domain(public_key: &[u8], domain: &DomainContext<'_>, message: &[u8], signature: &[u8]) -> bool {
@@ -546,12 +546,12 @@ pub const FINGERPRINT_RAW_RAND: [u8; 32] = [0x58; 32];
 /// the vetKD hedge. Order is [`SignatureScheme::ALL`]. Replicas must agree on every signature
 /// byte: fn-dsa signing uses floating point (native on x86_64 and emulated on wasm32), and these
 /// values must match on native and `wasm32-wasip1`. The fn-dsa value is for
-/// [`FN_DSA_IMPL_TAG`] and [`FN_DSA_SIGNING_CONTEXT`].
+/// [`FN_DSA_IMPL_TAG`] and [`DOMAIN_NONE`].
 pub const DETERMINISTIC_SIGNING_FINGERPRINTS: [&str; 4] = [
     "02a6a665d4d36342520a67090813bbca4412c8b681fc907857420ab0be043e3a",
     "4f6f7a7b67302997207c2172ab0ccfb64f1aa7e977fff17900c83f29afbe09d8",
     "04edc1a79f3bf9fb42e393c58fd2cea38f6dd46b3f673044078739ac5a49afdd",
-    "dc0b52a608e92bb95cab7d038232b4b3332d69f19a4cf3f64822e238ca8ff131",
+    "d7a92a92adc3c0536551c204d8ca26d11f27c4bcd7ecad01f12b2406c3603611",
 ];
 
 /// The signing nonce mixed into [`deterministic_signing_fingerprints`].
@@ -645,9 +645,7 @@ pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signat
             };
             key.verify_strict(message, &signature).is_ok()
         }
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-            verify_fn_dsa_with_domain(public_key, &FN_DSA_DOMAIN, message, signature)
-        }
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_fn_dsa_with_domain(public_key, &DOMAIN_NONE, message, signature),
     }
 }
 
@@ -661,6 +659,9 @@ mod tests {
 
     const SEED: [u8; 32] = [0x42; 32];
     const FIXED_AUX: [u8; 32] = [0; 32];
+    /// Aux in `testdata/fn-dsa-1024-v0-4-0.txt`. Not [`FIXED_AUX`]: those vectors record
+    /// `DOMAIN_NONE` signatures under this aux, and the signing-seed label stays unchanged.
+    const GOLDEN_AUX: [u8; 32] = [0x01; 32];
 
     fn sign_fixed(scheme: SignatureScheme, secret_key: &[u8], message: &[u8]) -> Result<Vec<u8>, SignError> {
         sign(scheme, secret_key, message, &FIXED_AUX)
@@ -826,7 +827,7 @@ mod tests {
                 "152aade9e99ca41ae3f2e809771f4752d1fccb88de7589f3e0c00ac792c5f308",
                 "9a7e3a4e9cc8091281f4f3a34c197955cd88a8c3749b1b951419734715f39cf3",
                 "35e1b7377121d6d19f30853c41d14c7ce1a7e08888f294a79e836ad4cdb17589",
-                "536d2d6870f85f3bf8627facdacbad0f0afb1dac86321cc76a33cd730ca7c9b9",
+                "502722a119cd11ddc005e07c3d695b61c4d0c0dab4a7a3f26eb5fd7e7a67d7cd",
             ]
         );
     }
@@ -1107,6 +1108,10 @@ mod tests {
             *stdout_seed,
             *fn_dsa_rng_seed(&pair.secret_key, &message, &other_aux, FN_DSA_SIGNING_CONTEXT)
         );
+        assert_eq!(
+            *stdout_seed,
+            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_PROGRAM_CONTEXT)
+        );
         assert_ne!(
             *stdout_seed,
             *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_PUBLIC_KEYS_CONTEXT)
@@ -1152,7 +1157,9 @@ mod tests {
             FALCON_SIGNING_SEED_CONTEXT,
             format!("teevm/v0/{FN_DSA_IMPL_TAG}/signing-seed")
         );
-        assert_eq!(FN_DSA_SIGNING_CONTEXT, b"teevm/v0/stdout");
+        assert_eq!(FN_DSA_SIGNING_CONTEXT, DOMAIN_NONE.0);
+        assert_eq!(FN_DSA_SIGNING_CONTEXT, b"");
+        assert_eq!(FN_DSA_PROGRAM_CONTEXT, FN_DSA_SIGNING_CONTEXT);
         assert_eq!(FN_DSA_PUBLIC_KEYS_CONTEXT, b"teevm/v0/public-keys");
         assert_eq!(ATTESTATION_VETKEY_DOMAIN, "teevm/v0/attestation-key");
         assert_eq!(CERTIFIED_ATTESTATION_KEY_DOMAIN, b"teevm/v0/certified-attestation-key");
@@ -1259,14 +1266,17 @@ mod tests {
         assert_ne!(signature, vec![0u8; 1280]);
         assert!(verify(scheme, &pair.public_key, message, &signature));
         assert!(
-            !VerifyingKey1024::decode(&pair.public_key).unwrap().verify(
-                &signature,
-                &DOMAIN_NONE,
-                &HASH_ID_RAW,
-                message
-            ),
-            "nonce-derived fn-dsa signature must bind FN_DSA_SIGNING_CONTEXT, not DOMAIN_NONE"
+            VerifyingKey1024::decode(&pair.public_key)
+                .unwrap()
+                .verify(&signature, &DOMAIN_NONE, &HASH_ID_RAW, message),
+            "nonce-derived fn-dsa signature uses DOMAIN_NONE"
         );
+        assert!(!VerifyingKey1024::decode(&pair.public_key).unwrap().verify(
+            &signature,
+            &DomainContext(b"teevm/v0/stdout"),
+            &HASH_ID_RAW,
+            message
+        ));
 
         // Flipping a bit in the trailing 64-byte `hashed_vrfy_key` passes `SigningKey1024::decode`
         // and `SigningKey1024::sign` (`Some(())`), producing a signature over the wrong `mu`.
@@ -1285,31 +1295,19 @@ mod tests {
         // Single code path: `sign()` delegates to `sign_fn_dsa_with`, which rejects both `None`
         // (leaving the 1280-byte buffer zeroed) and a corrupted signature buffer.
         assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &FN_DSA_DOMAIN, message, &FIXED_AUX, |_, _, _| None),
+            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |_, _, _| None),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
-            sign_fn_dsa_with(
-                &pair.secret_key,
-                &FN_DSA_DOMAIN,
-                message,
-                &FIXED_AUX,
-                |_, _, _| Some(())
-            ),
+            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |_, _, _| Some(())),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
-            sign_fn_dsa_with(
-                &pair.secret_key,
-                &FN_DSA_DOMAIN,
-                message,
-                &FIXED_AUX,
-                |key, rng, sig| {
-                    key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)?;
-                    sig[1] ^= 0x01;
-                    Some(())
-                }
-            ),
+            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |key, rng, sig| {
+                key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig)?;
+                sig[1] ^= 0x01;
+                Some(())
+            }),
             Err(SignError::SigningFailed(_))
         ));
         assert!(matches!(
@@ -1323,8 +1321,8 @@ mod tests {
                 message,
                 &FIXED_AUX,
                 |key, rng, sig| {
-                    // Wrong domain: stdout signature must fail verify-after-sign for public-keys domain.
-                    key.sign(rng, &FN_DSA_DOMAIN, &HASH_ID_RAW, message, sig)
+                    // Wrong domain: a DOMAIN_NONE signature must fail verify-after-sign for public-keys.
+                    key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig)
                 }
             ),
             Err(SignError::SigningFailed(_))
@@ -1348,7 +1346,7 @@ mod tests {
         assert_eq!(header["scheme"], SignatureScheme::Fn_Dsa_1024_V0_4_0.id());
         assert_eq!(header["context"], std::str::from_utf8(FN_DSA_SIGNING_CONTEXT).unwrap());
         assert_eq!(header["salt-context"], FALCON_SIGNING_SEED_CONTEXT);
-        assert_eq!(header["aux-rand"], hex::encode(FIXED_AUX));
+        assert_eq!(header["aux-rand"], hex::encode(GOLDEN_AUX));
         assert!(FALCON_SIGNING_SEED_CONTEXT.contains(FN_DSA_IMPL_TAG));
         let aux: [u8; 32] = decode_hex(header["aux-rand"]).try_into().unwrap();
 
@@ -1370,14 +1368,14 @@ mod tests {
             assert_eq!(signature[0], 0x3A, "{name}");
             assert_eq!(pair.public_key[0], 0x0A, "{name}");
             assert!(verify(scheme, &pair.public_key, &message, &signature), "{name}");
+            let key = VerifyingKey1024::decode(&pair.public_key).unwrap();
             assert!(
-                !VerifyingKey1024::decode(&pair.public_key).unwrap().verify(
-                    &signature,
-                    &DOMAIN_NONE,
-                    &HASH_ID_RAW,
-                    &message
-                ),
-                "{name}: must not verify under DOMAIN_NONE"
+                key.verify(&signature, &DOMAIN_NONE, &HASH_ID_RAW, &message),
+                "{name}: must verify under DOMAIN_NONE"
+            );
+            assert!(
+                !key.verify(&signature, &DomainContext(b"teevm/v0/stdout"), &HASH_ID_RAW, &message),
+                "{name}: must not verify under teevm/v0/stdout"
             );
         }
         assert!(lengths.contains(&0), "must cover empty message");
@@ -1447,20 +1445,36 @@ mod tests {
     }
 
     #[test]
-    fn program_signature_is_bound_to_its_domain() {
-        let pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &[0x42; 32]);
-        let message = b"program";
-        let signature = sign_program(&pair.secret_key, message, &[0; 32]).unwrap();
-        assert_eq!(signature.len(), 1280);
-        assert!(verify_program(&pair.public_key, message, &signature));
-        assert!(!verify_program(&pair.public_key, b"other", &signature));
-        let stdout = sign(SignatureScheme::Fn_Dsa_1024_V0_4_0, &pair.secret_key, message, &[0; 32]).unwrap();
-        assert!(!verify_program(&pair.public_key, message, &stdout));
-        assert!(!verify(
-            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+    fn stdout_signature_approves_the_same_bytes() {
+        let message = crate::program::signed_message(1, &[0x44; 32]);
+        for scheme in SignatureScheme::ALL {
+            let pair = derive(scheme, &SEED);
+            let signature = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
+            assert!(
+                verify_deploy(scheme, &pair.public_key, &message, &signature),
+                "{scheme:?} stdout signature must approve the same bytes"
+            );
+        }
+
+        let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
+        let pair = derive(scheme, &SEED);
+        let approval = sign_program(&pair.secret_key, &message, &FIXED_AUX).unwrap();
+        let stdout = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
+        assert_eq!(approval, stdout);
+        assert!(verify_program(&pair.public_key, &message, &stdout));
+        assert!(verify(scheme, &pair.public_key, &message, &approval));
+        assert!(!verify_program(
             &pair.public_key,
-            message,
-            &signature
+            &crate::program::signed_message(2, &[0x44; 32]),
+            &stdout
+        ));
+        let key = VerifyingKey1024::decode(&pair.public_key).unwrap();
+        assert!(!key.verify(&stdout, &DomainContext(b"teevm/v0/stdout"), &HASH_ID_RAW, &message));
+        assert!(!key.verify(&stdout, &DomainContext(b"teevm/v0/program"), &HASH_ID_RAW, &message));
+        assert!(!verify_public_keys_attestation_message(
+            &pair.public_key,
+            &message,
+            &stdout
         ));
     }
 
@@ -1622,11 +1636,18 @@ mod tests {
             &empty_sig
         ));
 
-        // Domain separation with the EXACT SAME Falcon-1024 key and EXACT SAME message bytes:
-        // a stdout signature never verifies as an attestation, and an attestation never verifies
-        // as a stdout signature or under DOMAIN_NONE.
+        // Same Falcon-1024 key and same message bytes. Stdout uses DOMAIN_NONE and verifies as
+        // an approval. It never verifies as an attestation. An attestation never verifies as
+        // stdout or under DOMAIN_NONE.
         let stdout_sig = sign_fixed(SignatureScheme::Fn_Dsa_1024_V0_4_0, &att_pair.secret_key, &message).unwrap();
         assert_ne!(stdout_sig, attestation);
+        assert!(verify_program(&att_pair.public_key, &message, &stdout_sig));
+        assert!(VerifyingKey1024::decode(&att_pair.public_key).unwrap().verify(
+            &stdout_sig,
+            &DOMAIN_NONE,
+            &HASH_ID_RAW,
+            &message
+        ));
         assert!(verify(
             SignatureScheme::Fn_Dsa_1024_V0_4_0,
             &att_pair.public_key,

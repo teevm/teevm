@@ -30,9 +30,10 @@ pub enum SignatureScheme {
     /// BIP-340.
     Schnorr_Secp256k1,
     Ed25519,
-    /// `fn-dsa-1024-v0-4-0`: fn-dsa 0.4.0, degree 1024, signing context `teevm/v0/stdout`.
-    /// Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
-    /// separate scheme with separate keys.
+    /// `fn-dsa-1024-v0-4-0`: fn-dsa 0.4.0, degree 1024, domain `fn_dsa::DOMAIN_NONE` (`b""`).
+    /// Run stdout and updatable-program approval both use that domain. The canister
+    /// `public_keys` attestation uses `teevm/v0/public-keys`. Pre-1.0 best-guess FN-DSA draft;
+    /// not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys.
     Fn_Dsa_1024_V0_4_0,
 }
 
@@ -90,8 +91,12 @@ pub struct Signed {
     /// Verifying key for `signature_scheme`. It defines the VK and never changes.
     pub public_key: ByteBuf,
     /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
-    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and context
-    /// `teevm/v0/program`.
+    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
+    /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout. An external authorizing key
+    /// should be dedicated to approvals. A dedicated `signing_nonce` does not isolate the approval
+    /// key, because the caller chooses the nonce after the guest finishes and the guest cannot see
+    /// it. The guest must treat every successful output as an approval, or use a separate
+    /// approval-only program.
     pub signature: ByteBuf,
 }
 

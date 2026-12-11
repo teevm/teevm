@@ -90,7 +90,7 @@ can submit each other's ciphertexts.
 ## Checking a signature
 
 BIP-340 and Ed25519 sign the guest's raw `stdout` (`committed`) with no wrapper and no domain
-tag. `fn-dsa-1024-v0-4-0` signs that same stdout under the context `teevm/v0/stdout`.
+tag. `fn-dsa-1024-v0-4-0` signs that same stdout under `fn_dsa::DOMAIN_NONE` (`b""`).
 The per-`(VK, scheme, signing_nonce)` key separates the elliptic-curve schemes. `signing_nonce` is
 a public label that anyone can use; a valid signature attests that the guest emitted those bytes,
 not who asked for the run. ECDSA secp256k1 signs a 32-byte stdout as a raw prehash. An ECDSA
@@ -104,12 +104,12 @@ computed themselves. The guest writes that digest with no trailing newline.
 | ECDSA secp256k1 | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for P2WPKH / P2WSH). Raw 32-byte prehash, no extra SHA-256, RFC 6979, low-S. The canister rejects the run unless stdout is 32 bytes and equals the `committed` field on the request, and it rejects a `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) before signing. |
 | BIP-340 | Raw `committed` of any length. Auxiliary randomness comes from this call's consensus tape, so a repeated call signs the same bytes differently; replicas of one call match. A valid signature attests that the guest emitted those bytes. For Bitcoin Taproot script-path spends (`committed` = 32-byte BIP-341/342 sighash), place the 64-byte signature directly in the witness (append the sighash byte if not `SIGHASH_DEFAULT`). |
 | Ed25519 | Pure Ed25519 over raw `committed` of any length, not Ed25519ph. A valid signature attests that the guest emitted those bytes. |
-| `fn-dsa-1024-v0-4-0` | Raw `committed` of any length, context `teevm/v0/stdout`, fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Auxiliary randomness comes from this call's consensus `raw_rand`, so a repeated call signs the same bytes differently; replicas of one call match. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length, `teevm/v0/stdout`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. A valid signature attests that the guest emitted those bytes. |
+| `fn-dsa-1024-v0-4-0` | Raw `committed` of any length, `fn_dsa::DOMAIN_NONE` (`b""`), fn-dsa 0.4.0 degree 1024, `HASH_ID_RAW`. Auxiliary randomness comes from this call's consensus `raw_rand`, so a repeated call signs the same bytes differently; replicas of one call match. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. Public key is 1793 bytes and starts with `0x0A`. Signature is 1280 bytes and starts with `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256 of SHAKE256(public key), the byte `0x00`, the context length `0x00`, and the message. Vectors: `src/teevm/testdata/fn-dsa-1024-v0-4-0.txt`. A valid signature attests that the guest emitted those bytes. |
 
 `teevm::signing::verify` on the ECDSA branch checks a 32-byte digest you pass in. Verifiers must
 check the signature against a digest they computed themselves. For BIP-340 and Ed25519,
 `verify` checks the signature against raw `committed`. For `fn-dsa-1024-v0-4-0`, `verify`
-uses the context `teevm/v0/stdout`.
+uses `fn_dsa::DOMAIN_NONE` (`b""`).
 
 ### Verifying a `public_keys` attestation offline
 
@@ -123,7 +123,7 @@ controller set via certified IC state before pinning the 1793-byte Falcon-1024
 and the key is derived during hedging, and never starts vetKD). Each
 `public_keys(vk, signing_nonce, schemes)` response carries a 1280-byte `attestation` signed by
 that key under FN-DSA context `teevm/v0/public-keys` (`HASH_ID_RAW`, distinct from
-`teevm/v0/stdout`) over:
+`fn_dsa::DOMAIN_NONE`) over:
 
 ```text
 vk (32) || signing_nonce (32) || u8(len(canister_id)) || canister_id || u8(key_count)
@@ -153,9 +153,12 @@ VK = BLAKE3(scheme_id || public_key)
 `scheme_id` is the UTF-8 scheme string (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, or
 `schnorr-secp256k1`). The same method updates that module. `signed` carries `version`, the scheme,
 that public key, and one signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
-Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses context `teevm/v0/program`
-on that hash. The scheme and the public key are
-immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
+Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`)
+on that hash, the same domain `run` uses for stdout. An external authorizing key should be
+dedicated to approvals. A dedicated `signing_nonce` does not isolate the approval key, because
+the caller chooses the nonce after the guest finishes and the guest cannot see it. The guest
+must treat every successful output as an approval, or use a separate approval-only program.
+The scheme and the public key are immutable. The VK, the sealed signing seed `SS'`, and the decryption keys derived
 from `DK'` and that VK stay the same, so new code opens ciphertexts sealed to the old code and
 signs with the same public keys. That is the trust shift: an immutable signature commits to one
 program; an updatable signature commits to whatever the key holder has approved. An output

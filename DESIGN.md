@@ -202,7 +202,11 @@ verifying key for that scheme. A group uses its own threshold scheme and publish
 `vk` must equal `BLAKE3(scheme_id || public_key)`, where `scheme_id` is the UTF-8 scheme string,
 checked before the charge. `signature_scheme` and `public_key` are immutable. `version` is a `u32`
 of at least 1. Every scheme signs `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`.
-`fn-dsa-1024-v0-4-0` uses domain `teevm/v0/program` on that hash. The stored record is
+`fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) on that hash, the same domain `run` uses
+for stdout. An external authorizing key should be dedicated to approvals. A dedicated
+`signing_nonce` does not isolate the approval key, because the caller chooses the nonce after
+the guest finishes and the guest cannot see it. The guest must treat every successful output as
+an approval, or use a separate approval-only program. The stored record is
 `(version, signature_scheme, public_key, signature, wasm)` plus the sealed signing seed derived
 once from the VK. `code_hash` is not stored. If `vk` is already an immutable module, deploy is
 rejected, and the reverse is rejected too.
@@ -214,8 +218,8 @@ replayed. `version` `0xffffffff` freezes the module: no later version is greater
 separate freeze field. `wasm` is required: it is validated like deploy, charged the deploy price,
 and replaces the bytes. Keeping the program means sending the current Wasm again. The new signature
 replaces the stored one in one stable write. The sealed signing seed stays, so `SS'`, `DK'` input
-keys, and stdout keys for this VK stay the same. The public key, and therefore the VK, does not
-change.
+keys, and stdout keys for this VK stay the same. The scheme and public key, and therefore the VK,
+do not change.
 
 An updatable VK is a trust shift. An immutable VK commits to exact Wasm and is checked by hashing
 the program binary. An updatable VK commits to one signing key: whoever holds it can approve new
@@ -385,7 +389,7 @@ not match.
 
 ECDSA, BIP-340, and Ed25519 sign stdout with no domain string. The only separation between two
 of those signatures is the key, bound to `(VK, scheme, signing_nonce)`. `fn-dsa-1024-v0-4-0`
-also binds the context string `teevm/v0/stdout`. Stdout is signed as is. ECDSA is rejected unless
+signs stdout under `fn_dsa::DOMAIN_NONE` (`b""`). Stdout is signed as is. ECDSA is rejected unless
 stdout is exactly 32 bytes and those bytes are the caller's `committed`. A `committed` that is
 zero modulo the secp256k1 order, 32 zero bytes or the order's 32-byte encoding, is
 `InvalidArgument` before the guest starts when the schemes include ECDSA. The same stdout is
@@ -407,7 +411,7 @@ What each scheme does with raw `stdout`:
 | ECDSA secp256k1 | `stdout` as a 32-byte prehash (no extra SHA-256), RFC 6979, low-S; rejected unless `stdout` is 32 bytes and equals the request's `committed`. A `committed` that is zero modulo the secp256k1 order (32 zero bytes or the order's 32-byte encoding) is `InvalidArgument` before the guest starts, and that stdout is rejected before signing | An ECDSA signature attests that teeVM ran the guest (identified by its VK) and that its output equals `committed`, a 32-byte digest the verifier computed in advance from the data it is validating (for example, a Bitcoin sighash). Verifiers must check the signature against a digest they computed themselves. For Bitcoin, check compact `r ‖ s` against the computed sighash (DER-encode and append the sighash-type byte for BIP-143 P2WPKH / P2WSH). |
 | BIP-340 | raw `stdout` of any length, auxiliary randomness from this call's consensus tape | `verify_raw(stdout)` (or place the 64-byte signature directly in a Bitcoin Taproot script-path witness when `stdout` is a 32-byte BIP-341/342 sighash). |
 | Ed25519 | raw `stdout` of any length, pure Ed25519 | Verify `stdout`, not Ed25519ph. |
-| `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, context `teevm/v0/stdout`, hedged with this call's `aux_rand` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ context length ‖ context ‖ message). |
+| `fn-dsa-1024-v0-4-0` | raw `stdout` of any length, `fn_dsa::DOMAIN_NONE` (`b""`), hedged with this call's `aux_rand` | fn-dsa 0.4.0, degree 1024, `HASH_ID_RAW`. Pre-1.0 FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys. 1793-byte public key, header `0x0A`. 1280-byte signature, header `0x3A`, then a 40-byte nonce and a zero-padded compressed polynomial. `mu` is SHAKE256(`SHAKE256(public key)` ‖ `0x00` ‖ `0x00` ‖ message). The second `0x00` is the empty context length. |
 
 The module vetKD path is `v0/<VK hex>`, and the hedge label stays `teevm/v0/signing-seed`.
 `public_keys` and `run` mix `signing_nonce` and the scheme name locally under

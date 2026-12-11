@@ -5051,7 +5051,13 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         &pub_resp.attestation,
     ));
 
-    // Neither verifies under DOMAIN_NONE.
+    // Stdout is DOMAIN_NONE. The attestation is not.
+    assert!(VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
+        stdout_sig,
+        &DOMAIN_NONE,
+        &HASH_ID_RAW,
+        &att_msg,
+    ));
     assert!(!VerifyingKey1024::decode(&att_key).unwrap().verify(
         &pub_resp.attestation,
         &DOMAIN_NONE,
@@ -5060,7 +5066,7 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
     ));
     assert!(!VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
         stdout_sig,
-        &DOMAIN_NONE,
+        &DomainContext(b"teevm/v0/stdout"),
         &HASH_ID_RAW,
         &att_msg,
     ));
@@ -5644,5 +5650,72 @@ fn every_scheme_can_sign_an_updatable_deploy() {
                 signature: approval(&who, 2, &module_hash(&wasm)),
             })
         );
+    }
+}
+
+#[test]
+fn a_programs_derived_key_approves_an_updatable_deploy() {
+    let teevm = TeeVm::install();
+    let governor = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    // The caller picks this nonce after CAT prints the approval hash. The guest never sees it.
+    let authorizing_nonce = [0xA1; 32];
+    let child = print_guest("ruled");
+    let version = 1u32;
+    let message = program::signed_message(version, &module_hash(&child));
+    assert!(!signing::ecdsa_prehash_is_zero(&message));
+
+    let keys = teevm
+        .public_keys_for(teevm.user, &governor, &authorizing_nonce, &SignatureScheme::ALL)
+        .unwrap();
+    let run = teevm
+        .run(teevm.sealed_signing(
+            teevm.user,
+            &governor,
+            &[0x21; 32],
+            &message,
+            &SignatureScheme::ALL,
+            &authorizing_nonce,
+            Some(&message),
+        ))
+        .unwrap();
+    assert_eq!(run.committed.as_slice(), message.as_slice());
+
+    for scheme in SignatureScheme::ALL {
+        let public_key = &keys.keys[&scheme];
+        let signature = &run.signatures[&scheme];
+        assert!(
+            signing::verify_deploy(scheme, public_key, &message, signature),
+            "{scheme:?} stdout signature must approve the same bytes"
+        );
+        let vk = program::updatable_vk(scheme, public_key);
+        assert_ne!(vk, governor);
+        let request = DeployRequest {
+            wasm_module: bytes(&child),
+            vk: bytes(&vk),
+            signed: Some(Signed {
+                version,
+                signature_scheme: scheme,
+                public_key: public_key.clone(),
+                signature: signature.clone(),
+            }),
+        };
+        let deployed = update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(vk_of(&deployed), vk);
+        assert_eq!(
+            module_metadata(&teevm, &vk),
+            Ok(ModuleMetadata::Updatable {
+                version,
+                signature_scheme: scheme,
+                public_key: public_key.clone(),
+                signature: signature.clone(),
+            })
+        );
+        if scheme == SignatureScheme::Fn_Dsa_1024_V0_4_0 {
+            let ran = teevm.prove(&vk, &[0x31; 32], b"", SignatureScheme::Ed25519).unwrap();
+            assert_eq!(ran.committed.as_slice(), b"ruled");
+        }
     }
 }
