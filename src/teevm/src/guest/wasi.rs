@@ -124,7 +124,7 @@ impl WasiCtx {
         stdout_limit: usize,
         limits: StoreLimits,
     ) -> Self {
-        let rng = ZeroizingChaCha20::from_seed(*random_seed);
+        let rng = ZeroizingChaCha20::from_seed(&random_seed);
         Self {
             args: vec![PROGRAM_NAME.to_vec()],
             stdin,

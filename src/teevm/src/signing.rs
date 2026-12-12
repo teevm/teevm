@@ -183,7 +183,7 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-            let mut rng = ZeroizingChaCha20::from_seed(*seed);
+            let mut rng = ZeroizingChaCha20::from_seed(seed);
             KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret_key, &mut public_key);
             SigningKeyPair { public_key, secret_key }
         }
@@ -459,7 +459,7 @@ fn sign_fn_dsa_with(
         .ok_or_else(|| SignError::SigningFailed(format!("stored {id} secret key is malformed")))?;
     let rng_seed = fn_dsa_rng_seed(secret_key, message, aux_rand, domain.0);
     let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-    let mut rng = ZeroizingChaCha20::from_seed(*rng_seed);
+    let mut rng = ZeroizingChaCha20::from_seed(&rng_seed);
     signer(&mut key, &mut rng, &mut signature)
         .ok_or_else(|| SignError::SigningFailed(format!("{id} signing failed")))?;
     let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
