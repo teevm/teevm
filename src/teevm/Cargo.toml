@@ -33,7 +33,7 @@ serde_bytes = "0.11.19"
 
 # Cryptography. fn-dsa stays on 0.4.0: before 1.0 its releases may change keys and signatures
 # for the same seed. hpke stays on 0.15.2: the crate and ml-kem are unaudited and implement draft
-# PQ hybrid KEMs. rand_chacha stays on 0.3 because fn-dsa 0.4.0 takes rand_core 0.6.
+# PQ hybrid KEMs.
 # Nonces are derived. The `getrandom` default does not build for wasm32-unknown-unknown.
 aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
@@ -42,7 +42,7 @@ hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "ml
 # `std` enables getrandom 0.4, which does not build for wasm32-unknown-unknown.
 # Signing uses RFC 6979 and an explicit RNG.
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
-rand_chacha = "0.3.1"
+rand_core = { version = "0.6.4", default-features = false }
 sha2 = "0.11.3"
 subtle = { version = "2.6.1", default-features = false }
 zeroize = "1.9.2"
@@ -66,6 +66,7 @@ hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "ml
 # take the no-table path.
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
 pocket-ic = "16.1.0"
+rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
 rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
 serde_json = "1.0.154"
 wat = "1.263.0"

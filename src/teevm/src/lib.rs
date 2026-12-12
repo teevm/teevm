@@ -3,7 +3,6 @@
 
 pub mod api;
 mod billing;
-#[cfg(test)]
 mod chacha20;
 pub mod envelope;
 mod guest;

@@ -381,9 +381,9 @@ and per `aux_rand`, and matches on every replica of the call. fn-dsa reads a 40-
 output, then hedges it into a 40-byte derived seed via SHAKE256(hashed signing key ‖ `mu` ‖
 seed40). On each signing attempt (`counter` in `0..27`), fn-dsa seeds a SHAKE256 PRNG with
 `derived_seed ‖ counter`, takes the first 40 bytes as the nonce stored in the signature, and draws
-Gaussian samples from the rest of that stream. `rand_chacha` 0.3 does not zeroize, so the signing
-RNG, and the key-generation RNG seeded from the same secret seed, are wiped after use by
-overwriting the RNG object. That wipe is best-effort: it covers this process's copy, not a copy
+Gaussian samples from the rest of that stream. The signing RNG and the key-generation RNG are
+`ZeroizingChaCha20`, which implements `rand_core` 0.6 and zeroizes its ChaCha state and keystream
+buffer on drop. The wipe is best-effort: it covers this process's copy, not a copy
 fn-dsa already made. The module's signing seed is unsealed only after the guest has committed
 stdout, and the parsed key is dropped as soon as the signature bytes are copied out.
 

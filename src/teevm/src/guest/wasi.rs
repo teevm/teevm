@@ -5,12 +5,11 @@
 //! randomness is seeded, so every replica computes the same result. How long a guest may spend in
 //! these functions is bounded by the IC instruction limit of the message that runs it.
 
-use rand_chacha::{
-    ChaCha20Rng,
-    rand_core::{RngCore, SeedableRng},
-};
+use rand_core::RngCore;
 use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, ValType};
 use zeroize::Zeroizing;
+
+use crate::chacha20::ZeroizingChaCha20;
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 
@@ -112,7 +111,7 @@ pub struct WasiCtx {
     pub stdout: Vec<u8>,
     stdout_limit: usize,
     pub stdout_overflow: bool,
-    rng: ChaCha20Rng,
+    rng: ZeroizingChaCha20,
     /// Indexed by stdio descriptor.
     closed: [bool; 3],
     pub limits: StoreLimits,
@@ -125,7 +124,7 @@ impl WasiCtx {
         stdout_limit: usize,
         limits: StoreLimits,
     ) -> Self {
-        let rng = ChaCha20Rng::from_seed(*random_seed);
+        let rng = ZeroizingChaCha20::from_seed(*random_seed);
         Self {
             args: vec![PROGRAM_NAME.to_vec()],
             stdin,
@@ -150,12 +149,6 @@ impl WasiCtx {
     /// Bytes `args_get` writes into the argument buffer.
     fn args_size(&self) -> usize {
         self.args.iter().map(|arg| arg.len() + 1).sum()
-    }
-}
-
-impl Drop for WasiCtx {
-    fn drop(&mut self) {
-        crate::signing::wipe_chacha20(&mut self.rng);
     }
 }
 
