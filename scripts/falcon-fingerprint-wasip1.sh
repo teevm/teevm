@@ -36,4 +36,4 @@ print(found)
 
 # Linking teevm pulls in ic-cdk's `ic0::*` imports. This test never calls them. An unknown
 # import traps instead of refusing to instantiate.
-wasmtime run -W unknown-imports-trap=y "$exe" -- --test-threads=1
+wasmtime run -W unknown-imports-trap=y "$exe" --test-threads=1
