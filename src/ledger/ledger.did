@@ -92,8 +92,8 @@ service : {
   // Only the account itself, a controller, or teeVM may read a balance. A charge can depend on
   // private work, so a public balance would leak it.
   balance_of : (principal) -> (BalanceResult) query;
-  // Takes the amount only when the balance after it is zero or above. A negative result is
-  // InvalidArgument and nothing is written. The caller must be teeVM, named by the canister
+  // Takes a positive amount only when the balance after it is zero or above. Zero, or a negative
+  // result, is InvalidArgument and nothing is written. The caller must be teeVM, named by the canister
   // setting PUBLIC_CANISTER_ID:teevm, or a canister principal a controller has authorized.
   // A successful charge adds the debited amount to that caller's refundable remainder for the account.
   charge : (ChargeRequest) -> (BalanceResult);

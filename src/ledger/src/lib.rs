@@ -28,8 +28,9 @@ use teevm_ledger_api::{
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-const CHARGERS_MEMORY: MemoryId = MemoryId::new(3);
-const REMAINDERS_MEMORY: MemoryId = MemoryId::new(4);
+// 3 held scanned accounts. 4 held admitted runs. Both can still be populated after upgrade.
+const CHARGERS_MEMORY: MemoryId = MemoryId::new(5);
+const REMAINDERS_MEMORY: MemoryId = MemoryId::new(6);
 // Memories 1 and 2 belong to `payments`.
 
 /// Microcents. Below zero after a charge larger than the balance.
@@ -159,9 +160,9 @@ fn grant(request: GrantRequest) -> BalanceResult {
     credit(request.account, amount(request.amount)?)
 }
 
-/// Takes `amount` only when the balance after it is zero or above. A negative result is refused
-/// and nothing is written. teeVM may call this, and so may a canister in the authorized set.
-/// A successful debit increases that caller's refundable remainder for the account.
+/// Takes a positive `amount` only when the balance after it is zero or above. A zero amount or a
+/// negative result is refused and nothing is written. teeVM may call this, and so may a canister
+/// in the authorized set. A successful debit increases that caller's refundable remainder.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     let charger = require_charger("charge")?;
@@ -422,6 +423,9 @@ pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> Ba
 }
 
 fn debit(charger: Principal, account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
     let next = {
         let balance = BALANCES
             .with_borrow(|balances| balances.get(&account))
@@ -531,6 +535,8 @@ mod tests {
         assert_eq!(debit(payer(), bob, 1), Err(Error::NoAccount));
 
         credit(bob, 10).unwrap();
+        assert!(matches!(debit(payer(), bob, 0), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(bob), Some(int(10)));
         assert_eq!(debit(payer(), bob, 4), Ok(int(6)));
         assert_eq!(debit(payer(), bob, 6), Ok(int(0)));
         assert_eq!(

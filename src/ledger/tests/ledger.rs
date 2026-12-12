@@ -6,11 +6,21 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use candid::{Int, Nat, Principal, decode_one, encode_args};
 use common::{ledger_base_wasm, ledger_wasm, principal};
-use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid_as, update_candid_as};
+use ic_stable_structures::{
+    DefaultMemoryImpl, StableBTreeMap, Storable,
+    memory_manager::{MemoryId, MemoryManager},
+    storable::Bound,
+};
+use pocket_ic::{
+    CanisterSettings, EnvironmentVariable, PocketIc, common::rest::BlobCompression, query_candid_as, update_candid_as,
+};
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
     PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
@@ -264,6 +274,15 @@ fn a_second_charger_shares_one_balance_and_its_own_remainder() {
 
     assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
     assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert!(matches!(
+        ledger.charge(signer, alice, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.charge(signer, principal(8), 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(100)));
     assert_eq!(ledger.charge(signer, alice, 40), Ok(Int::from(60)));
     assert_eq!(ledger.charge(teevm, alice, 50), Ok(Int::from(10)));
     assert!(matches!(
@@ -308,6 +327,23 @@ fn a_second_charger_shares_one_balance_and_its_own_remainder() {
     assert_eq!(ledger.revoke(ledger.controller, teevm), Ok(()));
     assert_eq!(ledger.charge(teevm, alice, 5), Ok(Int::from(95)));
     assert_eq!(ledger.balance(alice), Some(Int::from(95)));
+}
+
+#[test]
+fn retired_scan_and_admitted_run_records_do_not_authorize_a_charger() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let claimant = principal(9);
+    let ledger = Ledger::install(Some(teevm));
+    ledger.pic.set_stable_memory(
+        ledger.id,
+        retired_scan_memory(alice, claimant),
+        BlobCompression::NoCompression,
+    );
+
+    assert!(unauthorized(ledger.charge(claimant, alice, 1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(ledger.charge(teevm, alice, 1), Ok(Int::from(DOLLAR - 1)));
 }
 
 #[test]
@@ -572,4 +608,42 @@ fn amounts_beyond_64_bits_are_refused() {
     assert_eq!(ledger.balance(alice), Some(Int::from(i64::MAX - 1)));
     assert!(invalid(ledger.charge(teevm, alice, i64::MAX as u64)));
     assert_eq!(ledger.balance(alice), Some(Int::from(i64::MAX - 1)));
+}
+
+#[derive(Clone, Copy)]
+struct StoredBalance(i64);
+
+impl Storable for StoredBalance {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.0.to_be_bytes().to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        StoredBalance(i64::from_be_bytes(bytes.as_ref().try_into().unwrap()))
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 8,
+        is_fixed_size: true,
+    };
+}
+
+/// Memory 0 holds Alice's balance. Memories 3 and 4 hold the retired scan and admitted-run maps.
+fn retired_scan_memory(alice: Principal, claimant: Principal) -> Vec<u8> {
+    let raw = DefaultMemoryImpl::default();
+    let manager = MemoryManager::init(raw.clone());
+    {
+        let mut balances: StableBTreeMap<Principal, StoredBalance, _> =
+            StableBTreeMap::init(manager.get(MemoryId::new(0)));
+        balances.insert(alice, StoredBalance(i64::try_from(DOLLAR).unwrap()));
+        let mut scanned: StableBTreeMap<Principal, u64, _> = StableBTreeMap::init(manager.get(MemoryId::new(3)));
+        scanned.insert(claimant, 1);
+        let mut admitted: StableBTreeMap<Principal, u64, _> = StableBTreeMap::init(manager.get(MemoryId::new(4)));
+        admitted.insert(claimant, 1);
+    }
+    raw.borrow().clone()
 }

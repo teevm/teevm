@@ -69,7 +69,8 @@ refund of a purchase.
   remainder for U. `credit_unused` from C for U subtracts that amount from the remainder and credits
   U. The ledger refuses the call, and writes nothing, when the amount is greater than the remainder.
   Another charger cannot spend that remainder. The balance check and the debit are still one step.
-  A charge that would leave the balance below zero writes nothing, including the remainder.
+  A charge of zero, or one that would leave the balance below zero, writes nothing. A zero charge
+  does not return the balance.
   Anonymous callers and
   callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
@@ -471,7 +472,9 @@ ciphertext, and why another caller cannot.
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
 keeps its own stable memory: one balance per principal, the payment configuration, every deposit
 it has credited, the set of authorized charger canisters, and each charger's refundable remainder
-for each account. The ledger stays upgradable. An upgrade keeps those records.
+for each account. The ledger stays upgradable. An upgrade keeps those records. Chargers and
+remainders are stored apart from the retired scan accounts and admitted runs, so those old
+records do not become chargers.
 
 ## Trust model
 
