@@ -12,8 +12,8 @@ use candid::{Int, Nat, Principal, decode_one, encode_args};
 use common::{ledger_base_wasm, ledger_wasm, principal};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, query_candid_as, update_candid_as};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig,
-    PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
 };
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -75,6 +75,18 @@ impl Ledger {
             amount: Nat::from(amount),
         };
         update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "credit_unused", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn authorize(&self, sender: Principal, charger: Principal) -> ChargerSetResult {
+        update_candid_as::<_, (ChargerSetResult,)>(&self.pic, self.id, sender, "authorize_charger", (charger,))
+            .unwrap()
+            .0
+    }
+
+    fn revoke(&self, sender: Principal, charger: Principal) -> ChargerSetResult {
+        update_candid_as::<_, (ChargerSetResult,)>(&self.pic, self.id, sender, "revoke_charger", (charger,))
             .unwrap()
             .0
     }
@@ -184,7 +196,7 @@ fn only_the_teevm_canister_can_charge() {
 }
 
 #[test]
-fn only_the_teevm_canister_can_credit_unused() {
+fn only_an_authorized_charger_can_credit_unused_and_only_its_remainder() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
@@ -195,17 +207,140 @@ fn only_the_teevm_canister_can_credit_unused() {
     assert_eq!(ledger.balance(alice), None, "crediting does not open an account");
 
     ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
-    assert_eq!(ledger.credit_unused(teevm, alice, 5), Ok(Int::from(DOLLAR + 5)));
+    assert!(matches!(
+        ledger.credit_unused(teevm, alice, 5),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(DOLLAR)),
+        "a credit with no remainder writes nothing"
+    );
+    assert_eq!(ledger.charge(teevm, alice, 10), Ok(Int::from(DOLLAR - 10)));
+    assert_eq!(ledger.credit_unused(teevm, alice, 4), Ok(Int::from(DOLLAR - 6)));
+    assert!(matches!(
+        ledger.credit_unused(teevm, alice, 7),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR - 6)));
     assert!(matches!(
         ledger.credit_unused(teevm, alice, 0),
         Err(Error::InvalidArgument(_))
     ));
-    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR + 5)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR - 6)));
 
     let unwired = Ledger::install(None);
     unwired.grant(unwired.controller, alice, DOLLAR).unwrap();
     assert!(unauthorized(unwired.credit_unused(teevm, alice, 1)));
     assert_eq!(unwired.balance(alice), Some(Int::from(DOLLAR)));
+}
+
+#[test]
+fn a_second_charger_shares_one_balance_and_its_own_remainder() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let stranger = principal(2);
+    let ledger = Ledger::install(Some(teevm));
+    let signer = ledger.pic.create_canister();
+    ledger.grant(ledger.controller, alice, 100).unwrap();
+
+    assert!(unauthorized(ledger.charge(stranger, alice, 1)));
+    assert!(unauthorized(ledger.charge(signer, alice, 1)));
+    assert!(unauthorized(ledger.authorize(alice, signer)));
+    assert!(unauthorized(ledger.authorize(teevm, signer)));
+    assert!(matches!(
+        ledger.authorize(ledger.controller, principal(9)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.authorize(ledger.controller, Principal::anonymous()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.authorize(ledger.controller, Principal::management_canister()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(100)));
+
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.charge(signer, alice, 40), Ok(Int::from(60)));
+    assert_eq!(ledger.charge(teevm, alice, 50), Ok(Int::from(10)));
+    assert!(matches!(
+        ledger.charge(signer, alice, 11),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(10)),
+        "a short balance writes nothing"
+    );
+
+    assert!(matches!(
+        ledger.credit_unused(signer, alice, 41),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(10)));
+    assert_eq!(ledger.credit_unused(teevm, alice, 50), Ok(Int::from(60)));
+    assert!(matches!(
+        ledger.credit_unused(teevm, alice, 1),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.credit_unused(signer, alice, 40), Ok(Int::from(100)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(100)));
+
+    assert_eq!(ledger.charge(signer, alice, 15), Ok(Int::from(85)));
+    assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
+    assert!(unauthorized(ledger.credit_unused(signer, alice, 15)));
+    assert!(unauthorized(ledger.charge(signer, alice, 1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(85)));
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.credit_unused(signer, alice, 15), Ok(Int::from(100)));
+
+    assert!(
+        matches!(
+            ledger.authorize(ledger.controller, teevm),
+            Err(Error::InvalidArgument(_))
+        ),
+        "this teeVM stand-in is a self-authenticating principal, so it is not added to the set"
+    );
+    assert_eq!(ledger.revoke(ledger.controller, teevm), Ok(()));
+    assert_eq!(ledger.charge(teevm, alice, 5), Ok(Int::from(95)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(95)));
+}
+
+#[test]
+fn an_authorized_charger_and_its_remainder_survive_upgrade() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let signer = ledger.pic.create_canister();
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    ledger.grant(ledger.controller, alice, 50).unwrap();
+    assert_eq!(ledger.charge(signer, alice, 20), Ok(Int::from(30)));
+    assert_eq!(ledger.charge(teevm, alice, 10), Ok(Int::from(20)));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert!(unauthorized(ledger.charge(principal(2), alice, 1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(20)));
+    assert!(matches!(
+        ledger.credit_unused(teevm, alice, 11),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(20)));
+    assert_eq!(ledger.credit_unused(signer, alice, 20), Ok(Int::from(40)));
+    assert_eq!(ledger.credit_unused(teevm, alice, 10), Ok(Int::from(50)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(50)));
 }
 
 #[test]

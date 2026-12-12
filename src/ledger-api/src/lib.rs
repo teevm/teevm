@@ -19,7 +19,7 @@ const _: () = assert!(POINTLESS_CLAIM_FEE == 25_000_000 && POINTLESS_CLAIM_FEE =
 /// Canister environment variable holding the ledger's ID. `icp deploy` sets
 /// `PUBLIC_CANISTER_ID:<name>` in every canister for every canister in `icp.yaml`.
 pub const LEDGER_ID_VAR: &str = "PUBLIC_CANISTER_ID:ledger";
-/// Canister environment variable holding the teeVM canister's ID, the only caller allowed to charge.
+/// Canister environment variable holding the teeVM canister's ID. That canister may charge.
 pub const TEEVM_ID_VAR: &str = "PUBLIC_CANISTER_ID:teevm";
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -89,6 +89,8 @@ pub struct EthereumPayments {
 }
 
 pub type SetPaymentConfigResult = Result<(), Error>;
+
+pub type ChargerSetResult = Result<(), Error>;
 
 /// `payment_config` returns this. Only a controller receives `Ok`. The URL inside may contain an
 /// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.
