@@ -9,13 +9,19 @@ type ChargeRequest = record {
   // negative result is refused and the balance is unchanged.
   amount : nat;
 };
-type CreditRequest = record {
+// One call's reservation. reserved is what charge added for that call. used is how much of it
+// the call spent. settle credits reserved - used and releases the whole reserved amount.
+type SettleRequest = record {
   account : principal;
-  // Microcents; must be positive, and the balance after it must fit in an `i64`.
-  amount : nat;
+  // Microcents. Positive, fits in an i64, and at most Reserved(caller, account).
+  reserved : nat;
+  // Microcents. Fits in an i64 and at most reserved. Equal to reserved when the call spent
+  // the whole reservation.
+  used : nat;
 };
-// Frozen with charge and credit_unused. These seven variants are what the blackholed signer
-// decodes. A new variant makes those replies fail to decode.
+// Seven variants. A signer decodes replies with its own copy. A new variant makes that decode
+// fail. charge and settle are not frozen: the signer canister has no code installed and is not
+// blackholed. credit_unused is gone.
 type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;
@@ -97,19 +103,22 @@ service : {
   // Takes a positive amount only when the balance after it is zero or above. Zero, or a negative
   // result, is InvalidArgument and nothing is written. The caller must be teeVM, named by the canister
   // setting PUBLIC_CANISTER_ID:teevm, or a canister principal a controller has authorized.
-  // A successful charge adds the debited amount to that caller's refundable remainder for the account.
+  // A successful charge adds the debited amount to Reserved(caller, account): what that charger
+  // has charged the account and has not settled yet.
   charge : (ChargeRequest) -> (BalanceResult);
-  // Adds the amount to an existing account and subtracts it from the caller's refundable remainder
-  // for that account. The amount must be positive, must fit in the remainder, and the balance after
-  // it must fit in an `i64`. Otherwise nothing is written. An authorized charger may call this. A
-  // caller who is not authorized may call it only up to a remainder that caller already has.
-  credit_unused : (CreditRequest) -> (BalanceResult);
+  // Requires used <= reserved and reserved <= Reserved(caller, account). Credits reserved - used
+  // to the account, and skips that credit when it is zero. Lowers Reserved(caller, account) by
+  // reserved, the whole reservation. used == reserved is allowed. If a check fails, nothing is
+  // written. An authorized charger may call this. A caller who is not authorized may call it only
+  // up to a reservation that caller already holds.
+  settle : (SettleRequest) -> (BalanceResult);
   // Adds a canister principal to the set of chargers. Only a controller may. Authorizing the same
   // principal again leaves the set unchanged.
   authorize_charger : (principal) -> (ChargerSetResult);
   // Removes a principal from the set of chargers. Only a controller may. Removing a principal that
   // is not in the set leaves the set unchanged. New charges from that principal are refused.
-  // Remainders stay, and credit_unused can still return them.
+  // Reservations stay, and settle can still release them. Authorizing that principal again keeps
+  // the same reserved amount.
   revoke_charger : (principal) -> (ChargerSetResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum

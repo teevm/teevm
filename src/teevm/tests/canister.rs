@@ -58,7 +58,9 @@ use teevm::{
     program::{self, FROZEN_VERSION},
     signing,
 };
-use teevm_ledger_api::{BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, SettleRequest, TEEVM_ID_VAR,
+};
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
@@ -175,7 +177,7 @@ fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
 
-/// The ledger at `8719e40`. Its `charge` still applies below zero, and it has no `credit_unused`.
+/// The ledger at `8719e40`. Its `charge` still applies below zero, and it has no `settle`.
 fn ledger_base_wasm() -> Vec<u8> {
     artifact(
         "TEEVM_LEDGER_BASE_WASM",
@@ -369,6 +371,23 @@ impl TeeVm {
             Err(LedgerError::NoAccount) => None,
             Err(error) => panic!("a controller reads every balance: {error:?}"),
         }
+    }
+
+    /// teeVM holds no open reservation for `account`. A settle of one microcent is the smallest
+    /// charge that could still be sitting there.
+    fn assert_nothing_reserved(&self, account: Principal) {
+        let request = SettleRequest {
+            account,
+            reserved: Nat::from(1u64),
+            used: Nat::from(0u64),
+        };
+        let result = update_candid_as::<_, (BalanceResult,)>(&self.pic, self.ledger, self.id, "settle", (request,))
+            .unwrap()
+            .0;
+        assert!(
+            matches!(result, Err(LedgerError::InvalidArgument(_))),
+            "teeVM still holds a reservation for {account}: {result:?}"
+        );
     }
 
     fn prices(&self) -> Prices {
@@ -3200,6 +3219,49 @@ fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
     let paid = before - teevm.credits(teevm.user).unwrap();
     assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
     assert!(paid < run_cap(), "proc_exit(0) is refunded down from the reservation");
+}
+
+#[test]
+fn a_finished_paid_call_leaves_no_reservation() {
+    let teevm = TeeVm::install();
+    let user = teevm.user;
+    let wasm = wat::parse_str(CAT).unwrap();
+
+    teevm.deploy(&wasm).unwrap();
+    teevm.assert_nothing_reserved(user);
+    assert!(matches!(teevm.deploy(b"not wasm"), Err(Error::InvalidModule(_))));
+    teevm.assert_nothing_reserved(user);
+
+    let vk = module_hash(&wasm);
+    teevm.prepare(&vk, &[1; 32]).unwrap();
+    teevm.assert_nothing_reserved(user);
+    assert!(matches!(
+        teevm.prepare(&[9; 32], &[2; 32]),
+        Err(PrepareError {
+            error: Error::ModuleNotFound,
+            ..
+        })
+    ));
+    teevm.assert_nothing_reserved(user);
+
+    teevm.public_key(&vk, SignatureScheme::Ed25519).unwrap();
+    teevm.assert_nothing_reserved(user);
+
+    teevm
+        .run(teevm.sealed_request(&vk, &[3; 32], SECRET, SignatureScheme::Ed25519))
+        .unwrap();
+    teevm.assert_nothing_reserved(user);
+
+    let bad = RunRequest {
+        vk: bytes(&vk),
+        nonce: bytes(&[4; 32]),
+        encrypted_input: bytes(b"not a valid ciphertext"),
+        schemes: BTreeSet::from([SignatureScheme::Ed25519]),
+        signing_nonce: bytes(&SIGNING_NONCE),
+        committed: None,
+    };
+    assert_eq!(teevm.run(bad), Err(Error::DecryptionFailed));
+    teevm.assert_nothing_reserved(user);
 }
 
 #[test]

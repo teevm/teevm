@@ -286,7 +286,7 @@ is that caller for every user behind it, so seal to the principal that actually 
 Any open failure, including an off-curve uncompressed P-384 point that passes
 `EncappedKey::from_bytes` and fails in `decap`, maps to `DecryptionFailed`.
 Because the decrypt runs after the charge await, and the plaintext and guest scratch are dropped
-before `raw_rand` and before the `credit_unused` await, no plaintext lives across either await
+before `raw_rand` and before the `settle` await, no plaintext lives across either await
 (an await checkpoints the Wasm heap, including live `Zeroizing` buffers). Charging first also stops callers from forcing free HPKE work
 at teeVM's cost: a bad ciphertext is charged and the unused part of the reservation is credited
 back, so the caller pays the base fee plus the instructions used. The per-run HPKE private key is
@@ -630,15 +630,19 @@ can grant, any positive amount to any principal except the anonymous one.
 
 **Chargers.** `charge` succeeds only for teeVM, named by `PUBLIC_CANISTER_ID:teevm`, or for a
 canister principal a controller has added with `authorize_charger`. A successful charge by C for
-account U adds the debited amount to C's refundable remainder for U. That remainder is the sum of
-C's charges for U, across calls, not the unused part of one call. `credit_unused` from C for U
-subtracts from that remainder and credits U. An amount above the remainder is `InvalidArgument`
-and writes nothing. Another charger cannot spend it. `revoke_charger` removes C from the set and
-refuses later `charge` calls from C. It does not delete the remainder. C can still call
-`credit_unused` up to that remainder, and the credit is added only to U, so a revoked or
-compromised charger can at most undo its own charges. `authorize_charger` of the same principal
-again continues from those remainders. A principal that was never a charger has no remainder and
-`credit_unused` from it is `Unauthorized`, the same refusal as `charge`.
+account U adds the debited amount to Reserved(C, U): what C has charged U and has not settled.
+`settle` from C takes `{ account, reserved, used }` with `used <= reserved` and
+`reserved <= Reserved(C, U)`. It credits `reserved - used` to U, skips that credit when the
+difference is zero, and lowers Reserved(C, U) by `reserved`. `used == reserved` is allowed.
+A failed check writes nothing. Another charger cannot settle that reservation.
+`revoke_charger` removes C from the set and refuses later `charge` calls from C. It does not
+delete the reservation. C can still `settle` up to that open reservation, and the credit is added
+only to U. An open reservation includes a charge whose `settle` never ran, such as a trap before
+it, so C can return that whole charge by settling with `used` = 0. C cannot open a new charge or
+settle another charger's reservation.
+`authorize_charger` of the same principal again continues from that reserved amount. A principal
+that was never a charger has no reservation and `settle` from it is `Unauthorized`, the same
+refusal as `charge`.
 
 `authorize_charger` is the power to debit any account's balance down to zero. It does not withdraw
 deposited tokens. Authorize only a canister that is fully trusted, and preferably one that is
@@ -646,21 +650,25 @@ immutable or blackholed. The intended chargers are teeVM and the signer
 `7rqb7-fqaaa-aaaay-aafsa-cai`. After this ledger upgrade is installed, a controller calls
 `authorize_charger` with that signer id before the signer can charge credits.
 
-`charge`, `credit_unused`, and `Error` are frozen. `Error` has exactly seven variants:
-`Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
-and `PurchaseTooSmall`. The blackholed signer decodes replies with its own copy of these types. A
-new variant makes that decode fail. Billing fails safe, and a refund that was due is not paid. A
-new error needs a new method or a new type, not a new variant on this enum.
+`Error` has exactly seven variants: `Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`,
+`PaymentFailed`, `NothingToClaim`, and `PurchaseTooSmall`. A signer decodes replies with its own
+copy of these types. A new variant makes that decode fail. Billing fails safe, and a refund that
+was due is not paid. A new error needs a new method or a new type, not a new variant on this enum.
+`charge` and `settle` are not frozen. The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` has no
+code installed and is not blackholed. `credit_unused` is removed. The signer repo still calls it
+from `src/payment.rs` (`credit_unused` and `Receipt::refund`) and from `sign` and
+`fn_dsa_public_key` in `src/lib.rs`, which refund only on failure. `tests/credits-ledger/src/lib.rs`
+implements that method for tests. Those call sites need `settle` next. This repo does not change
+them.
 
-The ledger this upgrade replaces kept no refund remainders. A run charged before the upgrade has
-remainder 0, so its `credit_unused` is refused and the caller loses that run's unused cap. Nothing
-is created or stolen. Stop teeVM and let in-flight runs finish before installing this upgrade.
-Later ledger upgrades keep the charger set and the remainders in stable memories 5 and 6. The
-canister has no upgrade hook that rewrites them. Memories 3 and 4 still hold retired scan accounts
-and admitted runs, and this version does not read them.
+The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
+so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before
+installing this upgrade. Later ledger upgrades keep the charger set and the reservations in
+stable memories 5 and 6. The canister has no upgrade hook that rewrites them. Memories 3 and 4
+still hold retired scan accounts and admitted runs, and this version does not read them.
 
 teeVM keeps an in-flight run's cap in its heap across the await for the ledger. Upgrading teeVM
-during that call drops the cap, so `credit_unused` is never sent. Stop teeVM before upgrading it.
+during that call drops the cap, so `settle` is never sent. Stop teeVM before upgrading it.
 
 **Prices.** They are compile-time constants (`api::PRICES`), not stored state, so no call can
 change them and only a new build does. Anyone can read them with the `prices` query:
@@ -722,8 +730,8 @@ the input and loading the module. Decryption and the guest run only if that call
 including when the balance after it is zero. A
 result below zero leaves the balance unchanged, neither decryption nor module load runs, and teeVM returns
 `BillingFailed` with the ledger's reason. After decryption fails, guest output checks fail, or
-signing completes, it calls `credit_unused` once for the unused
-part. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
+signing completes, it calls `settle` once for the charged reservation, including when `used`
+equals that charge. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
 A `public_keys` call, a decrypt failure, a failed guest output check, or a finished run is then
 credited down to the instructions it actually used.
@@ -750,20 +758,21 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, deriving and sealing `SS'` once via vetKD if absent, and storing the raw module. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same module (raw or gzipped, which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` into a `BTreeMap` keyed by scheme and signing the Falcon-1024 attestation locally from the stored sealed attestation key (no vetKD), reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
-| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and credited down once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and the unused part is refunded, stopping free HPKE work at teeVM's cost. A failure before the refund keeps the reservation |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and settled once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and settled down to the instructions used, stopping free HPKE work at teeVM's cost. A trap, panic, or instruction-limit reject before `settle` leaves the reservation |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. Every
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
 vetKD).
 
-For `run`, the reservation is credited down once when decryption fails, when guest output checks
-fail, or after key derivation and signing complete; for `public_keys`, it is credited down once
+For `run`, the reservation is settled once when decryption fails, when guest output checks
+fail, or after key derivation and signing complete; for `public_keys`, it is settled once
 after key derivation and attestation signing complete. A bad ciphertext, a Wasm trap, a non-zero exit, output that does
 not fit, a wrong-length ECDSA output, or a stdout that does not match a provided `committed`
-(`InvalidOutput`) is charged for the base fee plus the instructions used. If the message hits the
-instruction limit, traps, panics, or fails with `InvalidModule` or an internal unseal/signing error
-before the refund, the credit never runs and the reservation stands. If `credit_unused` itself
-fails, the reservation also stands, and the call still returns its result. A debit is committed on
+(`InvalidOutput`) is charged for the base fee plus the instructions used. `deploy` and `prepare`
+settle each charge as fully used, so the balance stays debited and the reservation is released.
+`InvalidModule` and an internal unseal or signing error do the same. If the message hits the
+instruction limit, traps, or panics before `settle`, the reservation stays. If `settle` itself
+fails, the reservation also stays, and the call still returns its result. A debit is committed on
 the ledger as soon as that call replies, so a later trap in teeVM cannot undo it. Neither
 `public_keys` nor `run` calls vetKD; signing uses the sealed secrets stored in stable memory.
 
@@ -773,8 +782,9 @@ derivation, no HPKE decryption, and no guest.
 
 **How the canisters find each other.** `icp deploy` sets a `PUBLIC_CANISTER_ID:<name>` environment
 variable in every canister for every canister in `icp.yaml`. teeVM charges through the canister in
-`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` and `credit_unused`, and `balance_of` for any
-account, only from the canister in `PUBLIC_CANISTER_ID:teevm`. `credit_unused` adds to an account that
+`PUBLIC_CANISTER_ID:ledger`. The ledger accepts `charge` and `settle` from that teeVM canister and
+from each authorized charger. `balance_of` for any account answers only the account, a controller,
+or teeVM. `settle` adds to an account that
 already exists. Environment variables are canister settings, so
 only controllers can change them. If either one is missing or wrong, paid calls fail with
 `BillingFailed` and are not charged.
@@ -872,8 +882,8 @@ icp canister stop -e production teevm
 ./scripts/deploy.sh teevm
 ```
 
-teeVM debits a run's reservation with `charge` and does not probe for `credit_unused`. Upgrading teeVM
-alone leaves the older ledger, whose `charge` still applies below zero and which has no `credit_unused`,
+teeVM debits a run's reservation with `charge` and does not probe for `settle`. Upgrading teeVM
+alone leaves the older ledger, whose `charge` still applies below zero and which has no `settle`,
 so the whole reservation stays. Start teeVM after its upgrade if that upgrade left it stopped.
 
 After teeVM is stopped and no run is in flight, upgrade the already-deployed ledger, then have a controller store the provider URL, key included:
@@ -1092,9 +1102,9 @@ module when first deployed. `attestation_key` (a query), `public_keys`, and `run
   The 40 billion instruction limit bounds each message execution. In a `run` that does not draw
   `raw_rand`, decryption, module load, guest execution, key derivation, and signing share the one
   execution after `charge`. A hedged `run` does the guest work in that execution and signing in
-  the execution after `raw_rand`, and prices the sum, then makes one `credit_unused` refund. In
+  the execution after `raw_rand`, and prices the sum, then makes one `settle`. In
   `public_keys`, key derivation and Falcon-1024 attestation signing run under one 40 billion
-  instruction budget in the execution after `raw_rand`, followed by `credit_unused` crediting back down to
+  instruction budget in the execution after `raw_rand`, followed by `settle` crediting back down to
   `max($0.01, instruction term)`.
 - **Withdrawals are manual.** USDC and USDT stay in deposit addresses until a controller withdraws
   them, one token and one address at a time, after funding the address's gas. Both tokens are taken

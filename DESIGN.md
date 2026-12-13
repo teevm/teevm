@@ -67,14 +67,18 @@ refund of a purchase.
   `PUBLIC_CANISTER_ID:teevm` even when it is not in the set. The signer this deployment authorizes
   is `7rqb7-fqaaa-aaaay-aafsa-cai`. A controller calls `authorize_charger` with that id after this
   ledger is deployed, and before the signer can charge credits.
-  A successful `charge` by charger C for account U adds the debited amount to C's refundable
-  remainder for U. That remainder is the sum of C's charges for U, not the unused part of one call.
-  `credit_unused` from C for U subtracts that amount from the remainder and credits U. The ledger
-  refuses the call, and writes nothing, when the amount is greater than the remainder. Another
-  charger cannot spend that remainder. `revoke_charger` leaves the remainder in place. C can still
-  call `credit_unused` up to it, and the credit goes only to U, so a revoked charger can at most
-  undo its own charges. Authorizing C again continues from the same remainder. The balance check
-  and the debit are still one step.
+  A successful `charge` by charger C for account U adds the debited amount to Reserved(C, U),
+  what C has charged U and has not settled yet. `settle` from C takes `{ account, reserved, used }`
+  with `used <= reserved` and `reserved <= Reserved(C, U)`. It credits `reserved - used` to U,
+  and skips that credit when the difference is zero. It then lowers Reserved(C, U) by `reserved`,
+  the whole reservation. `used == reserved` is allowed, and that is how a call that spent its
+  whole charge releases the reservation. If either check fails, nothing is written. Another
+  charger cannot settle that reservation. `revoke_charger` leaves Reserved(C, U) in place. C can
+  still settle up to that open reservation, and any credit goes only to U. An open reservation
+  includes a charge whose `settle` never ran, such as a trap before it: C can return that whole
+  charge by settling with `used` = 0. C cannot open a new charge or settle another charger's
+  reservation. Authorizing C again continues from the same reserved amount.
+  The balance check and the debit are still one step.
   `authorize_charger` is the power to debit any account down to zero. It is not a power to withdraw
   tokens. Authorize only a canister that is fully trusted, and preferably one that is immutable or
   blackholed. The intended chargers are teeVM and that signer.
@@ -331,7 +335,7 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    not passed to the guest: not stdin, not argv, and not the guest seed. Otherwise load the module.
    A missing module does not start the guest.
 2. Two paid calls from the same caller may overlap. Do not read the balance, and do not probe
-   for `credit_unused`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
+   for `settle`. Stop teeVM and wait until no run is in flight before upgrading the ledger, then
    upgrade teeVM. The previous teeVM charges after the guest, so it must not call this debit while
    it is still live. Charge the maximum run price before
    decrypting the private input or compiling the module. The price is $10.10, the $0.10 base plus the
@@ -353,24 +357,25 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    After the charge succeeds, open the ciphertext once for this caller. A failure credits the unused
    reservation and returns `DecryptionFailed` without calling `raw_rand`. Charging before decrypting
    stops callers from forcing free HPKE work at teeVM's cost. The call drops its `DK'` handle, the
-   plaintext, and the guest scratch before `raw_rand` or `credit_unused`. The resident `DK'` cache
+   plaintext, and the guest scratch before `raw_rand` or `settle`. The resident `DK'` cache
    stays on the heap. Signing secrets are unsealed only after a tape returns, and the tape is
-   dropped before `credit_unused`. An await checkpoints the Wasm heap, including live `Zeroizing`
+   dropped before `settle`. An await checkpoints the Wasm heap, including live `Zeroizing`
    buffers, so those call-scoped secrets are gone before either await. The P-384 basepoint table is built once per Wasm instance.
    On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
    first `prepare` after install and 107,327,423 for the first `prepare` after an upgrade.
    A later `prepare` costs 28,360,829 to 28,389,415 instructions. A decrypt that fails does not
    start the guest and does not call `raw_rand`.
    If the ciphertext does not decrypt (including one sealed for a different principal), read
-   `performance_counter(0)`, credit back the unused part of the reservation via
-   `credit_unused`, and return `DecryptionFailed`; the caller pays the base fee plus the
+   `performance_counter(0)`, settle the reservation with `used` equal to that price, and return
+   `DecryptionFailed`; the caller pays the base fee plus the
    instructions used, not the full reservation. Otherwise pass the `Zeroizing` plaintext buffer to
    the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
    writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
    dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
    private input on stdin and `argv = ["guest"]`. The subnet instruction limit bounds this execution.
-   If loading the module fails (`InvalidModule`), or if the call hits the instruction limit, traps,
-   or panics, the counter read never happens, so there is no credit and the reservation stands.
+   If loading the module fails (`InvalidModule`), teeVM settles the reservation as fully used, so
+   nothing is credited and the reservation is released. If the call hits the instruction limit,
+   traps, or panics, the message ends before `settle`, so the reservation stays.
 3. Check the guest's exit status, output size, and `committed`: if the guest trapped or exited
    non-zero (`GuestFailed`), wrote more than 1 MiB (`OutputTooLarge`), included `Ecdsa_Secp256k1`
    with stdout not equal to 32 bytes, printed an ECDSA digest that is zero modulo the secp256k1
@@ -387,12 +392,14 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    returns `KeyDerivationFailed`. After the tape returns, `run` unseals `SS'`. Either way, mix
    `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, and sign.
    Each hedged scheme uses its `aux_rand` from that tape. ECDSA and Ed25519 ignore `aux_rand`.
-   Drop the secrets and the tape before the refund. An internal unseal or signing failure returns
-   before the refund and keeps the reservation. The refund prices the guest execution plus the
+   Drop the secrets and the tape before `settle`. An internal unseal or signing failure settles
+   the reservation as fully used, so nothing is credited. A trap before that `settle` leaves the
+   reservation in place. The settle prices the guest execution plus the
    signing execution when a tape was drawn, and the single execution after `charge` otherwise, so
    decryption, module load, guest execution, key derivation, and signing are billed in that one
-   credit. A sum above the reservation credits nothing. A credit that fails leaves the reservation
-   charged, and the run still returns its result. Return the raw stdout and the signatures.
+   settle. A sum above the reservation credits nothing and still releases it. A settle that fails
+   leaves the reservation in place, and the run still returns its result. Return the raw stdout
+   and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
@@ -480,10 +487,11 @@ ciphertext, and why another caller cannot.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
 keeps its own stable memory: one balance per principal, the payment configuration, every deposit
-it has credited, the set of authorized charger canisters, and each charger's refundable remainder
-for each account. The ledger stays upgradable. An upgrade keeps those records. Chargers and
-remainders are stored apart from the retired scan accounts and admitted runs, so those old
-records do not become chargers.
+it has credited, the set of authorized charger canisters, and Reserved(C, U) for each charger and
+account. The ledger stays upgradable. An upgrade keeps those records. Chargers and
+reservations are stored apart from the retired scan accounts and admitted runs, so those old
+records do not become chargers. Memory 6 holds the reservations. Mainnet's ledger is still the
+pre-charger module (hash `b1691897…`) and has no rows there, so this upgrade does not migrate them.
 
 ## Trust model
 
@@ -504,7 +512,7 @@ execution, key derivation, and signing), so a
 guest whose running time depends on its private input reveals that much to the payer. Only the
 account, the ledger's controllers, and teeVM
 can read a balance. An authorized charger learns a balance from the result of `charge` or
-`credit_unused`. teeVM and each authorized charger trust the ledger to debit and refund correctly,
+`settle`. teeVM and each authorized charger trust the ledger to debit and settle correctly,
 and the ledger trusts them to charge only for calls they serve. A ledger controller chooses the
 chargers other than teeVM. When it sells credits, the ledger also trusts the Ethereum RPC
 endpoint it is configured with, and takes USDC and USDT at $1.00. The ledger's controllers can
@@ -554,24 +562,34 @@ required for both, but a compromise of that one vetKey (together with S) exposes
 
 ## Signer billing
 
-The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is blackholed. It hardcodes this ledger's
-canister id and the charger Candid forever: the signatures of `charge` and `credit_unused`, and
-`Error` with exactly these seven variants: `Unauthorized`, `InvalidArgument`, `NoAccount`,
-`NotAccepted`, `PaymentFailed`, `NothingToClaim`, and `PurchaseTooSmall`. The signer decodes
-replies with its own copy of those types. Adding a variant makes the decode fail. Billing fails
-safe, and a refund that was due is not paid. A new error needs a new method or a new type, not a
-new variant on this enum. An incompatible change to that Candid stops signer billing. Replacing
-the ledger canister stops it too. The signer still calls the canister id it hardcoded. The signer
-falls back to the cycles ledger through ICRC-2.
+The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` has no code installed and is not blackholed, so
+`charge` and `settle` are not frozen. `Error` still has exactly these seven variants:
+`Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
+and `PurchaseTooSmall`. A signer decodes replies with its own copy of those types. Adding a
+variant makes the decode fail. Billing fails safe, and a refund that was due is not paid. A new
+error needs a new method or a new type, not a new variant on this enum.
 
-The ledger this upgrade replaces kept no refund remainders. A run teeVM charged before the
-upgrade has remainder 0, so its `credit_unused` is refused. The caller loses that run's unused
-cap. Nothing is created or stolen. Stop teeVM and let in-flight runs finish before this upgrade.
-Later ledger upgrades keep the charger set and the remainders. Those records live in stable
-memories 5 and 6, and the ledger has no upgrade hook that rewrites them.
+`credit_unused` is removed. The signer repo still calls it, and that repo is not changed here.
+On its main branch the call sites are:
+
+- `src/payment.rs`, `credit_unused`, which calls the ledger method `credit_unused` with
+  `ChargeRequest { account, amount }`. `Receipt::refund` calls it with the full charged amount.
+- `src/lib.rs`, `sign` and `fn_dsa_public_key`, which call `receipt.refund()` only when the
+  result is an error. A successful credit payment drops the receipt and leaves the whole charge
+  reserved.
+- `tests/credits-ledger/src/lib.rs`, the test ledger's `credit_unused`.
+
+The next signer build should settle a successful credit payment with `used` equal to the charged
+amount, and settle a failed one with `used` equal to zero. The signer falls back to the cycles
+ledger through ICRC-2.
+
+The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
+so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before this
+upgrade. Later ledger upgrades keep the charger set and the reservations. Those records live in
+stable memories 5 and 6, and the ledger has no upgrade hook that rewrites them.
 
 teeVM keeps an in-flight run's cap in its heap while it waits for the ledger. Upgrading teeVM
-during that call drops the cap, so the refund is not sent. Stop teeVM before upgrading it.
+during that call drops the cap, so `settle` is not sent. Stop teeVM before upgrading it.
 
 ## Limits
 

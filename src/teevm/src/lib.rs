@@ -841,14 +841,23 @@ fn frozen_module() -> Error {
 async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     if bytes.starts_with(&GZIP_MAGIC) {
         billing::charge(caller, PRICES.deploy_base).await?;
-        let wasm = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule)?;
+        let decoded = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES);
+        // deploy_base pays for the decompression attempt, including a decode error.
+        // A trap before this settle leaves that reservation in place.
+        settle_spent(caller, PRICES.deploy_base).await;
+        let wasm = decoded.map_err(Error::InvalidModule)?;
         let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
         if byte_fee > 0 {
             billing::charge(caller, byte_fee).await?;
+            // The raw-byte fee is fully used. A trap before this settle leaves it reserved.
+            settle_spent(caller, byte_fee).await;
         }
         Ok(wasm)
     } else {
-        billing::charge(caller, PRICES.deploy(bytes.len())).await?;
+        let price = PRICES.deploy(bytes.len());
+        billing::charge(caller, price).await?;
+        // The deploy fee is fully used. A trap before this settle leaves it reserved.
+        settle_spent(caller, price).await;
         Ok(bytes)
     }
 }
@@ -953,10 +962,12 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     };
     let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
     billing::charge(caller, cap).await?;
+    // A trap, panic, or instruction-limit reject after this charge never reaches settle, so the
+    // reservation stays.
     let signing_rand = match consensus_signing_rand().await {
         Ok(tape) => tape,
         Err(error) => {
-            refund_unused(
+            settle_reservation(
                 caller,
                 cap,
                 "public_keys",
@@ -968,7 +979,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         }
     };
     let canister_id = ic_cdk::api::canister_self();
-    let response = sealed_sign::public_keys(
+    let response = match sealed_sign::public_keys(
         &key,
         &vk,
         &sealed_signing_seed,
@@ -977,9 +988,18 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         canister_id.as_slice(),
         &request.schemes,
         &signing_rand,
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            drop(signing_rand);
+            // Unseal or attestation signing failed. The caller pays the whole reservation.
+            // A trap before this settle leaves it in place.
+            settle_spent(caller, cap).await;
+            return Err(error);
+        }
+    };
     drop(signing_rand);
-    refund_unused(
+    settle_reservation(
         caller,
         cap,
         "public_keys",
@@ -1002,6 +1022,9 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let key = ready_keys().await.map_err(without_key)?.decryption_key;
 
     billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
+    // The prepare fee is fully used whether or not the module is deployed.
+    // A trap before this settle leaves the reservation in place.
+    settle_spent(caller, PRICES.prepare).await;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
         Ok(PrepareResponse { encryption_key })
@@ -1059,10 +1082,20 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    let key = held_decryption_key()?;
+    // A trap, panic, or instruction-limit reject after this charge never reaches settle, so the
+    // reservation stays.
+    let key = match held_decryption_key() {
+        Ok(key) => key,
+        Err(error) => {
+            // The key was required before the charge. This failure pays the whole reservation.
+            // A trap before this settle leaves it in place.
+            settle_spent(caller, cap).await;
+            return Err(error);
+        }
+    };
     let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
         drop(key);
-        refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+        settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
         return Err(Error::DecryptionFailed);
     };
     // The prepare nonce and `committed` are not inputs. The guest seed follows the module and the
@@ -1070,9 +1103,16 @@ async fn run(request: RunRequest) -> RunResult {
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
     let (committed, sealed_signing_seed) = {
-        let (wasm, sealed_signing_seed) = match store::get_module(&vk).ok_or(Error::ModuleNotFound)? {
-            DeployedModule::V0(module) => (module.wasm, module.sealed_signing_seed),
-            DeployedModule::Updatable(module) => (module.wasm, module.sealed_signing_seed),
+        let (wasm, sealed_signing_seed) = match store::get_module(&vk) {
+            Some(DeployedModule::V0(module)) => (module.wasm, module.sealed_signing_seed),
+            Some(DeployedModule::Updatable(module)) => (module.wasm, module.sealed_signing_seed),
+            None => {
+                // The module was present before the charge. It is gone, so the guest does not
+                // start and the caller pays the whole reservation. A trap before this settle
+                // leaves it in place.
+                settle_spent(caller, cap).await;
+                return Err(Error::ModuleNotFound);
+            }
         };
         ic_cdk::println!("run loading");
         let committed = match sealed_sign::commit_guest(
@@ -1085,9 +1125,14 @@ async fn run(request: RunRequest) -> RunResult {
             },
         ) {
             sealed_sign::GuestOutcome::Committed(committed) => committed,
-            sealed_sign::GuestOutcome::NotStarted(error) => return Err(error),
+            sealed_sign::GuestOutcome::NotStarted(error) => {
+                // InvalidModule: the guest did not start. The caller pays the whole reservation.
+                // A trap before this settle leaves it in place.
+                settle_spent(caller, cap).await;
+                return Err(error);
+            }
             sealed_sign::GuestOutcome::Rejected(error) => {
-                refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+                settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
                 return Err(error);
             }
         };
@@ -1100,7 +1145,7 @@ async fn run(request: RunRequest) -> RunResult {
         match consensus_signing_rand().await {
             Ok(tape) => (PriorInstructions(earlier), Some(tape)),
             Err(error) => {
-                refund_unused(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(earlier)).await;
+                settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(earlier)).await;
                 return Err(error);
             }
         }
@@ -1108,25 +1153,37 @@ async fn run(request: RunRequest) -> RunResult {
         (PriorInstructions::NONE, None)
     };
 
-    let response = {
-        let key = held_decryption_key()?;
-        let rand = match signing_rand.as_deref() {
-            Some(tape) => sealed_sign::SigningRand::Tape(tape),
-            None => sealed_sign::SigningRand::Absent,
-        };
-        sealed_sign::sign_committed(
-            committed,
-            &request.schemes,
-            &key,
-            &vk,
-            &sealed_signing_seed,
-            &signing_nonce,
-            rand,
-        )?
+    let sign_result = {
+        let key = held_decryption_key();
+        key.and_then(|key| {
+            let rand = match signing_rand.as_deref() {
+                Some(tape) => sealed_sign::SigningRand::Tape(tape),
+                None => sealed_sign::SigningRand::Absent,
+            };
+            sealed_sign::sign_committed(
+                committed,
+                &request.schemes,
+                &key,
+                &vk,
+                &sealed_signing_seed,
+                &signing_nonce,
+                rand,
+            )
+        })
     };
     drop(signing_rand);
-    refund_unused(caller, cap, "run", |n| PRICES.run(n), prior).await;
-    Ok(response)
+    match sign_result {
+        Ok(response) => {
+            settle_reservation(caller, cap, "run", |n| PRICES.run(n), prior).await;
+            Ok(response)
+        }
+        Err(error) => {
+            // An internal unseal or signing error pays the whole reservation.
+            // A trap before this settle leaves it in place.
+            settle_spent(caller, cap).await;
+            Err(error)
+        }
+    }
 }
 
 /// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not zero
@@ -1193,9 +1250,12 @@ impl PriorInstructions {
     const NONE: Self = Self(0);
 }
 
-async fn refund_unused(
+/// Settles `reserved` against the price of the instructions just run. `used == reserved` when
+/// that price is at least the charge, so a fully used call still releases its reservation.
+/// A failed settle leaves the reservation in place. The debit stands.
+async fn settle_reservation(
     caller: Principal,
-    cap: u64,
+    reserved: u64,
     label: &str,
     price: impl FnOnce(u64) -> u64,
     prior: PriorInstructions,
@@ -1204,11 +1264,17 @@ async fn refund_unused(
     // resets it.
     let instructions = execution_instructions().saturating_add(prior.0);
     ic_cdk::println!("{label} instructions {instructions}");
-    let refund = cap.saturating_sub(price(instructions));
-    if refund > 0
-        && let Err(error) = billing::credit_unused(caller, refund).await
-    {
-        ic_cdk::println!("teevm: crediting the account failed: {error:?}");
+    let used = price(instructions).min(reserved);
+    if let Err(error) = billing::settle(caller, reserved, used).await {
+        ic_cdk::println!("teevm: settling the reservation failed: {error:?}");
+    }
+}
+
+/// Releases a charge that was fully used. Credits nothing.
+/// A failed settle leaves the reservation in place.
+async fn settle_spent(caller: Principal, amount: u64) {
+    if let Err(error) = billing::settle(caller, amount, amount).await {
+        ic_cdk::println!("teevm: settling the charge failed: {error:?}");
     }
 }
 

@@ -327,8 +327,8 @@ stopped, so no run is in flight, then upgrade the ledger, then teeVM
 rejects a negative balance, so a live old teeVM can finish a run and then have the debit refused:
 the caller gets `BillingFailed` instead of the result, and teeVM is unpaid. A live teeVM must not
 call that debit until the upgrade that charges before the guest. A run does not check that
-`credit_unused` exists first. Upgrading teeVM alone leaves the older ledger, whose `charge` still applies
-below zero and cannot credit the unused part back, so the whole reservation stays. `--subnet` applies when a canister is
+`settle` exists first. Upgrading teeVM alone leaves the older ledger, whose `charge` still applies
+below zero and cannot settle the unused part, so the whole reservation stays. `--subnet` applies when a canister is
 created. A canister that already exists stays on its subnet. The script keeps this subnet and the
 `production` environment fixed, refuses another subnet, engine, or environment, always refuses
 reinstalling the ledger, checks the deployed `teevm` canister's Candid metadata before upgrading,
