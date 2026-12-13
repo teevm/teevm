@@ -39,14 +39,14 @@ use p384::{
     elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
 };
 use pocket_ic::{
-    CanisterSettings, EnvironmentVariable, ErrorCode, PocketIc, PocketIcBuilder, RejectResponse, query_candid,
-    query_candid_as, update_candid_as,
+    CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
+    update_candid_as,
 };
 use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
-    MAX_DECOMPRESSED_WASM_BYTES,
+    ExecGuestRequest, MAX_DECOMPRESSED_WASM_BYTES,
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
         HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
@@ -256,11 +256,10 @@ fn seal_hedge_secret(provisioning_key: &[u8], canister: Principal, secret: &[u8]
     .unwrap()
 }
 
-fn assert_instruction_limit(reject: &RejectResponse) {
+fn assert_guest_hit_instruction_limit(result: RunResult) {
     assert_eq!(
-        reject.error_code,
-        ErrorCode::CanisterInstructionLimitExceeded,
-        "{reject:?}"
+        result,
+        Err(Error::GuestFailed("the guest hit the instruction limit".to_string()))
     );
 }
 
@@ -1811,7 +1810,7 @@ fn guest_clocks_read_zero_whatever_the_ic_time() {
 }
 
 #[test]
-fn a_guest_that_never_returns_is_rejected_and_keeps_the_reservation() {
+fn a_guest_that_loops_until_the_instruction_limit_is_charged_the_cap_and_releases_the_reservation() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let before = teevm.credits(teevm.user).unwrap();
@@ -1820,12 +1819,78 @@ fn a_guest_that_never_returns_is_rejected_and_keeps_the_reservation() {
     // prepare inside sealed_request already charged $0.01.
     let prepared = teevm.credits(teevm.user).unwrap();
     assert_eq!(prepared, before - cents(1));
-    assert_instruction_limit(&teevm.run_raw(teevm.user, request).unwrap_err());
+    teevm.assert_nothing_reserved(teevm.user);
+    assert_guest_hit_instruction_limit(teevm.run_raw(teevm.user, request).unwrap());
     assert_eq!(
         teevm.credits(teevm.user),
         Some(prepared - run_cap()),
-        "the instruction limit never reaches a credit, so the reservation stands"
+        "the caller pays the whole cap"
     );
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn a_guest_that_traps_is_charged_the_cap_and_releases_the_reservation() {
+    let teevm = TeeVm::install();
+    let trap = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
+    let vk = deployed_vk(&teevm, &trap);
+    let request = teevm.sealed_request(&vk, &[0x21; 32], b"x", SignatureScheme::Ed25519);
+    let before = teevm.credits(teevm.user).unwrap();
+    teevm.assert_nothing_reserved(teevm.user);
+
+    let result = teevm.run(request);
+    assert!(
+        matches!(result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
+        "{result:?}"
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before - run_cap()),
+        "a trapped guest pays the whole cap"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn a_normal_run_settles_the_instructions_it_used_and_releases_the_reservation() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &sha256_guest());
+    let request = teevm.sealed_request(&vk, &[0x22; 32], SECRET, SignatureScheme::Ed25519);
+    teevm.run(request.clone()).unwrap();
+    teevm.assert_nothing_reserved(teevm.user);
+    let before = teevm.credits(teevm.user).unwrap();
+    let response = teevm.run(request).unwrap();
+    assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
+    let count = recorded_run_instructions(&teevm);
+    let paid = before - teevm.credits(teevm.user).unwrap();
+    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
+    assert!(paid > cents(10) && paid < run_cap(), "{paid}");
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn exec_guest_refuses_any_caller_other_than_this_canister() {
+    let teevm = TeeVm::install();
+    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
+    let request = ExecGuestRequest {
+        vk: vk.to_vec(),
+        stdin: b"secret input".to_vec(),
+        random_seed: [9; 32],
+    };
+    let arg = encode_one(request).unwrap();
+    for sender in [teevm.user, teevm.controller, Principal::anonymous()] {
+        let rejected = teevm
+            .pic
+            .update_call(teevm.id, sender, "exec_guest", arg.clone())
+            .unwrap_err();
+        assert!(
+            rejected
+                .reject_message
+                .contains("exec_guest accepts only a call from this canister"),
+            "{sender} {rejected:?}"
+        );
+    }
+    teevm.assert_nothing_reserved(teevm.user);
 }
 
 #[test]
@@ -2532,12 +2597,13 @@ fn each_paid_method_charges_its_price() {
     charged();
     let request = teevm.sealed_request_as(alice, &spin, &nonce, b"", scheme);
     charged();
-    assert_instruction_limit(&teevm.run_raw(alice, request).unwrap_err());
+    assert_guest_hit_instruction_limit(teevm.run_raw(alice, request).unwrap());
     assert_eq!(
         charged(),
         run_cap(),
-        "a guest that hits the instruction limit keeps the reservation"
+        "a guest that hits the instruction limit pays the cap"
     );
+    teevm.assert_nothing_reserved(alice);
 }
 
 #[test]
@@ -2656,8 +2722,8 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
         submit(bob, "run", encode_one(bob_request).unwrap()),
     ];
     let [first, second, prepare, other] = calls.map(|call| teevm.pic.await_call(call));
-    assert_instruction_limit(first.as_ref().unwrap_err());
-    assert_instruction_limit(second.as_ref().unwrap_err());
+    assert_guest_hit_instruction_limit(decode_one(first.as_ref().unwrap()).unwrap());
+    assert_guest_hit_instruction_limit(decode_one(second.as_ref().unwrap()).unwrap());
     assert!(decode_one::<PrepareResult>(prepare.as_ref().unwrap()).unwrap().is_ok());
     assert_eq!(
         decode_one::<RunResult>(other.as_ref().unwrap()).unwrap(),
@@ -2747,12 +2813,13 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
 
     teevm.grant(alice, 1).unwrap();
     assert_eq!(teevm.credits(alice), Some(run_cap()));
-    assert_instruction_limit(&teevm.run_raw(alice, request.clone()).unwrap_err());
+    assert_guest_hit_instruction_limit(teevm.run_raw(alice, request.clone()).unwrap());
     assert_eq!(
         teevm.credits(alice),
         Some(0),
-        "the reservation lands on zero, and the instruction limit keeps it"
+        "the reservation is spent and released, so the balance stays at zero"
     );
+    teevm.assert_nothing_reserved(alice);
     assert_eq!(teevm.run_as(alice, request), Err(uncovered()));
     assert_eq!(teevm.credits(alice), Some(0), "zero after a run is not charged again");
 }
@@ -2871,8 +2938,9 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         "{countdown_variable}"
     );
     // The spin spends the reservation, so it goes last.
-    assert_instruction_limit(&teevm.run_raw(alice, request(&spin)).unwrap_err());
+    assert_guest_hit_instruction_limit(teevm.run_raw(alice, request(&spin)).unwrap());
     assert_eq!(charged(), run_cap());
+    teevm.assert_nothing_reserved(alice);
 }
 
 #[test]
@@ -3033,9 +3101,8 @@ fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
 fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    // The priced count is performance_counter(0) for the execution after the charge await,
-    // which decrypts input, loads and runs the guest, derives keys, and signs stdout up to the
-    // credit await.
+    // The priced count is the sum of the message that decrypts and dispatches the guest and the
+    // `exec_guest` message, plus signing when that is the same execution as the settle.
     let request = teevm.sealed_request(&vk, &[44; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);

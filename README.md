@@ -265,7 +265,8 @@ decryption and the guest run, including when that balance is zero. It refuses th
 result would be negative: nothing is written, the input is not decrypted, the module is not
 loaded, and the run stops.
 After signing completes (or if decryption or guest output checks fail), the unused part is credited
-back. If the call hits the instruction limit, traps, or fails before the refund, there is no credit. A request that fails its
+back. If the guest hits the instruction limit or traps, `run` settles with the whole reservation
+used, so there is no credit and the reservation is released. A request that fails its
 pre-charge checks (such as bad arguments or a missing module) is not
 charged. An input that does not decrypt is charged and the unused part of the reservation is
 refunded (base fee plus instructions used), stopping free HPKE work at teeVM's cost. A module that

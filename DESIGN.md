@@ -295,9 +295,13 @@ signing seed, drop the secret and the tape, read
 $0.01 (`public_key`) and the instruction term, and return `{ keys, attestation }`. Because
 Falcon-1024 attestation signing takes ~128 million instructions on wasm32, every call bills its
 instruction term above the $0.01 floor. A `raw_rand` failure credits the unused reservation
-and returns `KeyDerivationFailed`. If the call traps, or fails before the refund for another
-reason, the reservation stands. The keys do not depend on the tape. A repeated call returns the
-same keys and a fresh attestation.
+and returns `KeyDerivationFailed`. If derivation or attestation signing traps, the reservation
+stands. `public_keys` does not run a guest, so it does not use `exec_guest`. After the charge the
+work is one `raw_rand`, unsealing fixed seeds, deriving at most the four schemes, and signing one
+short attestation. That work cannot loop on caller input. It is the same order as the signing gap
+in `run`, under about 1 billion instructions, and under the 40 billion instruction message limit.
+A panic there can still leave the reservation. This change adds no backstop for it. The keys do
+not depend on the tape. A repeated call returns the same keys and a fresh attestation.
 
 **prepare(VK, nonce) → encryption key.** Derive the post-quantum hybrid input key pair and return
 the 1665-byte public key. If no module is stored under the VK, return an error that still carries
@@ -345,22 +349,26 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    accepts it when the balance after it is zero or above, including a balance of zero, and refuses
    it when the result would be negative. A refusal writes nothing and does not decrypt the input
    or compile the module.
-   The charge is an await. For a request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519`,
-   that reply starts the execution the counter counts: decrypt the input, load and run the guest,
-   derive the signing keys, and sign. A request that includes `Schnorr_Secp256k1` or
-   `Fn_Dsa_1024_V0_4_0` splits that work around `raw_rand`, and the priced count is the sum.
+   The charge is an await. The execution that starts when it returns decrypts the input and
+   calls `exec_guest` on this canister. It does not run the guest. The priced count is the sum
+   of that execution, the `exec_guest` message, and the execution that signs. A request that
+   includes `Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0` also adds the execution after `raw_rand`.
    `deploy`, `public_keys`, and `run` return that price as a `u64`. The product of the numerator and the instruction
    count is computed in 128 bits first. If that price does not fit in a
    64-bit balance, refuse the run with no charge and do not start the guest. The ledger checks that
    again where it converts the amount from `Nat` to `i64`. Do not decrypt or start the
    guest unless the charge succeeds.
    After the charge succeeds, open the ciphertext once for this caller. A failure credits the unused
-   reservation and returns `DecryptionFailed` without calling `raw_rand`. Charging before decrypting
-   stops callers from forcing free HPKE work at teeVM's cost. The call drops its `DK'` handle, the
-   plaintext, and the guest scratch before `raw_rand` or `settle`. The resident `DK'` cache
-   stays on the heap. Signing secrets are unsealed only after a tape returns, and the tape is
-   dropped before `settle`. An await checkpoints the Wasm heap, including live `Zeroizing`
-   buffers, so those call-scoped secrets are gone before either await. The P-384 basepoint table is built once per Wasm instance.
+   reservation and returns `DecryptionFailed` without calling `raw_rand` or `exec_guest`. Charging
+   before decrypting stops callers from forcing free HPKE work at teeVM's cost. The call drops its
+   `DK'` handle before `exec_guest`. The plaintext is an argument of that self-call, and the
+   `Zeroizing` host copy is dropped before the await. An await checkpoints the Wasm heap, including
+   live `Zeroizing` buffers, so that host copy is gone before the await. The candid bytes are freed
+   when the call is enqueued. The copy that remains is the self-call argument. It crosses only
+   teeVM's own message queue, on the same SEV subnet, and it does not leave that subnet. teeVM
+   does not log the private input or stdout. The resident `DK'` cache stays on the heap. Signing
+   secrets are unsealed only in `run`, only after `exec_guest` has returned a committed stdout,
+   and the tape is dropped before `settle`. The P-384 basepoint table is built once per Wasm instance.
    On PocketIC, `performance_counter(0)` after the charge await is 107,326,452 instructions for the
    first `prepare` after install and 107,327,423 for the first `prepare` after an upgrade.
    A later `prepare` costs 28,360,829 to 28,389,415 instructions. A decrypt that fails does not
@@ -368,38 +376,47 @@ raw stdout (`BTreeMap<SignatureScheme, ByteBuf>`, encoded in Candid as
    If the ciphertext does not decrypt (including one sealed for a different principal), read
    `performance_counter(0)`, settle the reservation with `used` equal to that price, and return
    `DecryptionFailed`; the caller pays the base fee plus the
-   instructions used, not the full reservation. Otherwise pass the `Zeroizing` plaintext buffer to
-   the guest; the host copy is wiped when the guest context is dropped, while the copy `fd_read`
-   writes into Wasmi linear memory is not wiped (Wasmi does not zero that memory when the store is
-   dropped). The HPKE private key is dropped before the guest starts. Run `_start` with the
-   private input on stdin and `argv = ["guest"]`. The subnet instruction limit bounds this execution.
-   If loading the module fails (`InvalidModule`), teeVM settles the reservation as fully used, so
-   nothing is credited and the reservation is released. If the call hits the instruction limit,
-   traps, or panics, the message ends before `settle`, so the reservation stays.
-3. Check the guest's exit status, output size, and `committed`: if the guest trapped or exited
-   non-zero (`GuestFailed`), wrote more than 1 MiB (`OutputTooLarge`), included `Ecdsa_Secp256k1`
-   with stdout not equal to 32 bytes, printed an ECDSA digest that is zero modulo the secp256k1
-   order, or provided `committed` (for any scheme) that does not equal stdout (`InvalidOutput`),
-   reject the whole run before `SS'` is unsealed and before `raw_rand` (no signing key is
-   derived and no signatures are returned for any scheme), read `performance_counter(0)`, credit
-   back the reservation above the price of that count, and return the error; the caller pays the
-   base fee plus the instructions used.
-4. A request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519` unseals `SS'` in the same
-   execution as the guest and does not call `raw_rand`. A request that includes
-   `Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0` records `performance_counter(0)` after the call's
-   `DK'` handle, the plaintext, and the guest scratch are dropped, then draws one consensus
-   `raw_rand`. A failure there credits the unused reservation, including the guest execution, and
-   returns `KeyDerivationFailed`. After the tape returns, `run` unseals `SS'`. Either way, mix
-   `signing_nonce` and each scheme via BLAKE3-KDF, derive the scheme key pair locally, and sign.
-   Each hedged scheme uses its `aux_rand` from that tape. ECDSA and Ed25519 ignore `aux_rand`.
-   Drop the secrets and the tape before `settle`. An internal unseal or signing failure settles
-   the reservation as fully used, so nothing is credited. A trap before that `settle` leaves the
-   reservation in place. The settle prices the guest execution plus the
-   signing execution when a tape was drawn, and the single execution after `charge` otherwise, so
-   decryption, module load, guest execution, key derivation, and signing are billed in that one
-   settle. A sum above the reservation credits nothing and still releases it. A settle that fails
-   leaves the reservation in place, and the run still returns its result. Return the raw stdout
-   and the signatures.
+   instructions used, not the full reservation. Otherwise `run` calls `exec_guest` on itself and
+   waits with no deadline. `exec_guest` is omitted from `teevm.did`. Its first act is to trap
+   unless `msg_caller()` is `canister_self()`. It loads the module, runs `_start` with the private
+   input on stdin and `argv = ["guest"]`, and returns the stdout together with that message's
+   `performance_counter(0)`. The host copy of stdin is wiped when the guest context is dropped.
+   The copy `fd_read` writes into Wasmi linear memory is not wiped, because Wasmi does not zero
+   that memory when the store is dropped. Wasmi fuel stays off. The subnet instruction limit
+   bounds `exec_guest`, not the `run` message.
+   The wait is unbounded. A guest is allowed to run until the instruction limit, and a deadline
+   can return reject code `SysUnknown` while `exec_guest` is still running. `run` would then have
+   no stdout. `run` does not retry the self-call. If the self-call is rejected, for a trap, a
+   panic, the instruction limit, a failure to enqueue the call, or `SysUnknown`, `run` settles
+   once with `used` equal to the reservation and returns `GuestFailed`. The caller pays the whole
+   cap, and the reservation is released. A guest trap takes this path, because `exec_guest`
+   rejects the call instead of returning the trap. If loading the module fails (`InvalidModule`),
+   the self-call returns and `run` settles the reservation as fully used, so nothing is credited
+   and the reservation is released.
+3. If `exec_guest` returns, check the exit status, output size, and `committed`. A non-zero exit
+   (`GuestFailed`), more than 1 MiB of stdout (`OutputTooLarge`), `Ecdsa_Secp256k1` with stdout
+   not equal to 32 bytes, an ECDSA digest that is zero modulo the secp256k1 order, or a
+   `committed` value that does not equal stdout (`InvalidOutput`) rejects the run before `SS'`
+   is unsealed and before `raw_rand`. No signing key is derived and no signatures are returned.
+   The price is the sum of the instructions `run` used before the self-call, the count
+   `exec_guest` returned, and the instructions `run` has used since the reply. The caller pays
+   the base fee plus that sum, and a sum above the reservation credits nothing.
+4. `run` unseals `SS'` only after that committed stdout exists. `exec_guest` never receives the
+   sealed seed. A request whose schemes are only `Ecdsa_Secp256k1` and `Ed25519` unseals `SS'`
+   in the execution after `exec_guest` and does not call `raw_rand`. A request that includes
+   `Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0` adds the instructions used since `exec_guest`
+   returned, then draws one consensus `raw_rand`. A failure there credits the unused reservation,
+   including the guest execution, and returns `KeyDerivationFailed`. After the tape returns,
+   `run` unseals `SS'`. Either way, mix `signing_nonce` and each scheme via BLAKE3-KDF, derive
+   the scheme key pair locally, and sign. Each hedged scheme uses its `aux_rand` from that tape.
+   ECDSA and Ed25519 ignore `aux_rand`. Drop the secrets and the tape before `settle`. An
+   internal unseal or signing failure settles the reservation as fully used, so nothing is
+   credited. Signing still runs in `run` and can trap before `settle`, which leaves the
+   reservation in place. That work is key derivation and signing for the defined schemes, about
+   1 billion instructions. This change adds no backstop for it. The settle prices the dispatch
+   execution, the `exec_guest` execution, and the signing execution together. A sum above the
+   reservation credits nothing and still releases it. A settle that fails leaves the reservation
+   in place, and the run still returns its result. Return the raw stdout and the signatures.
 
 The same principal may submit a ciphertext again. teeVM does not record nonces and does not
 expire keys: a consumed-nonce table would grow with every run, and dropping old entries would
