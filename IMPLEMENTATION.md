@@ -628,6 +628,40 @@ MB is 50; per-byte prices move in steps of $0.01 per MB. Only the instruction te
 a [purchase](#buying-credits), or once a pointless claim debits it. Only a controller of the ledger
 can grant, any positive amount to any principal except the anonymous one.
 
+**Chargers.** `charge` succeeds only for teeVM, named by `PUBLIC_CANISTER_ID:teevm`, or for a
+canister principal a controller has added with `authorize_charger`. A successful charge by C for
+account U adds the debited amount to C's refundable remainder for U. That remainder is the sum of
+C's charges for U, across calls, not the unused part of one call. `credit_unused` from C for U
+subtracts from that remainder and credits U. An amount above the remainder is `InvalidArgument`
+and writes nothing. Another charger cannot spend it. `revoke_charger` removes C from the set and
+refuses later `charge` calls from C. It does not delete the remainder. C can still call
+`credit_unused` up to that remainder, and the credit is added only to U, so a revoked or
+compromised charger can at most undo its own charges. `authorize_charger` of the same principal
+again continues from those remainders. A principal that was never a charger has no remainder and
+`credit_unused` from it is `Unauthorized`, the same refusal as `charge`.
+
+`authorize_charger` is the power to debit any account's balance down to zero. It does not withdraw
+deposited tokens. Authorize only a canister that is fully trusted, and preferably one that is
+immutable or blackholed. The intended chargers are teeVM and the signer
+`7rqb7-fqaaa-aaaay-aafsa-cai`. After this ledger upgrade is installed, a controller calls
+`authorize_charger` with that signer id before the signer can charge credits.
+
+`charge`, `credit_unused`, and `Error` are frozen. `Error` has exactly seven variants:
+`Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
+and `PurchaseTooSmall`. The blackholed signer decodes replies with its own copy of these types. A
+new variant makes that decode fail. Billing fails safe, and a refund that was due is not paid. A
+new error needs a new method or a new type, not a new variant on this enum.
+
+The ledger this upgrade replaces kept no refund remainders. A run charged before the upgrade has
+remainder 0, so its `credit_unused` is refused and the caller loses that run's unused cap. Nothing
+is created or stolen. Stop teeVM and let in-flight runs finish before installing this upgrade.
+Later ledger upgrades keep the charger set and the remainders in stable memories 5 and 6. The
+canister has no upgrade hook that rewrites them. Memories 3 and 4 still hold retired scan accounts
+and admitted runs, and this version does not read them.
+
+teeVM keeps an in-flight run's cap in its heap across the await for the ledger. Upgrading teeVM
+during that call drops the cap, so `credit_unused` is never sent. Stop teeVM before upgrading it.
+
 **Prices.** They are compile-time constants (`api::PRICES`), not stored state, so no call can
 change them and only a new build does. Anyone can read them with the `prices` query:
 

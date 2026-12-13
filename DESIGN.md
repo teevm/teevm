@@ -61,6 +61,25 @@ refund of a purchase.
   decryption or guest output checks fail) credits back whatever that price did not use. That debit
   is refused when it would leave the balance below zero: nothing is written and the work does not
   start.
+  The ledger keeps one balance per account. teeVM debits that balance, and so does any canister
+  principal a ledger controller adds with `authorize_charger`. `revoke_charger` removes a principal
+  from that set and stops new charges from it. teeVM stays authorized by the canister setting
+  `PUBLIC_CANISTER_ID:teevm` even when it is not in the set. The signer this deployment authorizes
+  is `7rqb7-fqaaa-aaaay-aafsa-cai`. A controller calls `authorize_charger` with that id after this
+  ledger is deployed, and before the signer can charge credits.
+  A successful `charge` by charger C for account U adds the debited amount to C's refundable
+  remainder for U. That remainder is the sum of C's charges for U, not the unused part of one call.
+  `credit_unused` from C for U subtracts that amount from the remainder and credits U. The ledger
+  refuses the call, and writes nothing, when the amount is greater than the remainder. Another
+  charger cannot spend that remainder. `revoke_charger` leaves the remainder in place. C can still
+  call `credit_unused` up to it, and the credit goes only to U, so a revoked charger can at most
+  undo its own charges. Authorizing C again continues from the same remainder. The balance check
+  and the debit are still one step.
+  `authorize_charger` is the power to debit any account down to zero. It is not a power to withdraw
+  tokens. Authorize only a canister that is fully trusted, and preferably one that is immutable or
+  blackholed. The intended chargers are teeVM and that signer.
+  A charge of zero, or one that would leave the balance below zero, writes nothing. A zero charge
+  does not return the balance.
   Anonymous callers and
   callers without credits are
   refused. Controllers of the ledger grant credits, and callers buy them with USDC or USDT, which
@@ -460,8 +479,11 @@ Used nonces are not stored. See the note under `run` for why the same caller may
 ciphertext, and why another caller cannot.
 
 New layouts are added as new enum variants, so old entries keep decoding. The ledger canister
-keeps its own stable memory: one balance per principal, the payment configuration, and every deposit
-it has credited.
+keeps its own stable memory: one balance per principal, the payment configuration, every deposit
+it has credited, the set of authorized charger canisters, and each charger's refundable remainder
+for each account. The ledger stays upgradable. An upgrade keeps those records. Chargers and
+remainders are stored apart from the retired scan accounts and admitted runs, so those old
+records do not become chargers.
 
 ## Trust model
 
@@ -481,8 +503,10 @@ pays for a run learns how many instructions the call executed (including decrypt
 execution, key derivation, and signing), so a
 guest whose running time depends on its private input reveals that much to the payer. Only the
 account, the ledger's controllers, and teeVM
-can read a balance. teeVM trusts the ledger to charge correctly, and the ledger trusts teeVM to
-charge only for calls it serves. When it sells credits, the ledger also trusts the Ethereum RPC
+can read a balance. An authorized charger learns a balance from the result of `charge` or
+`credit_unused`. teeVM and each authorized charger trust the ledger to debit and refund correctly,
+and the ledger trusts them to charge only for calls they serve. A ledger controller chooses the
+chargers other than teeVM. When it sells credits, the ledger also trusts the Ethereum RPC
 endpoint it is configured with, and takes USDC and USDT at $1.00. The ledger's controllers can
 withdraw every deposited token to any address.
 
@@ -527,6 +551,27 @@ Because `DK₀` and `AS₀` derive from the single `vetKey("teevm:decryption-key
 separate HKDF-SHA256 domains (`teevm/v0/decryption-key` and `teevm/v0/attestation-key`), S is still
 required for both, but a compromise of that one vetKey (together with S) exposes both `DK'` and
 `AS'`. Rotating S requires a reinstall and changes the pinned attestation key.
+
+## Signer billing
+
+The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is blackholed. It hardcodes this ledger's
+canister id and the charger Candid forever: the signatures of `charge` and `credit_unused`, and
+`Error` with exactly these seven variants: `Unauthorized`, `InvalidArgument`, `NoAccount`,
+`NotAccepted`, `PaymentFailed`, `NothingToClaim`, and `PurchaseTooSmall`. The signer decodes
+replies with its own copy of those types. Adding a variant makes the decode fail. Billing fails
+safe, and a refund that was due is not paid. A new error needs a new method or a new type, not a
+new variant on this enum. An incompatible change to that Candid stops signer billing. Replacing
+the ledger canister stops it too. The signer still calls the canister id it hardcoded. The signer
+falls back to the cycles ledger through ICRC-2.
+
+The ledger this upgrade replaces kept no refund remainders. A run teeVM charged before the
+upgrade has remainder 0, so its `credit_unused` is refused. The caller loses that run's unused
+cap. Nothing is created or stolen. Stop teeVM and let in-flight runs finish before this upgrade.
+Later ledger upgrades keep the charger set and the remainders. Those records live in stable
+memories 5 and 6, and the ledger has no upgrade hook that rewrites them.
+
+teeVM keeps an in-flight run's cap in its heap while it waits for the ledger. Upgrading teeVM
+during that call drops the cap, so the refund is not sent. Stop teeVM before upgrading it.
 
 ## Limits
 

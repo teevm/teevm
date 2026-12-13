@@ -14,6 +14,8 @@ type CreditRequest = record {
   // Microcents; must be positive, and the balance after it must fit in an `i64`.
   amount : nat;
 };
+// Frozen with charge and credit_unused. These seven variants are what the blackholed signer
+// decodes. A new variant makes those replies fail to decode.
 type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;
@@ -49,6 +51,7 @@ type EthereumPayments = record {
   usdt_contract : text;
 };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
+type ChargerSetResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
 type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
 // The caller's Ethereum deposit address.
@@ -91,12 +94,23 @@ service : {
   // Only the account itself, a controller, or teeVM may read a balance. A charge can depend on
   // private work, so a public balance would leak it.
   balance_of : (principal) -> (BalanceResult) query;
-  // Takes the amount only when the balance after it is zero or above. A negative result is
-  // InvalidArgument and the balance is unchanged. Only teeVM may.
+  // Takes a positive amount only when the balance after it is zero or above. Zero, or a negative
+  // result, is InvalidArgument and nothing is written. The caller must be teeVM, named by the canister
+  // setting PUBLIC_CANISTER_ID:teevm, or a canister principal a controller has authorized.
+  // A successful charge adds the debited amount to that caller's refundable remainder for the account.
   charge : (ChargeRequest) -> (BalanceResult);
-  // Adds the amount to an existing account. The amount must be positive, and the balance after it
-  // must fit in an `i64`. Only teeVM may.
+  // Adds the amount to an existing account and subtracts it from the caller's refundable remainder
+  // for that account. The amount must be positive, must fit in the remainder, and the balance after
+  // it must fit in an `i64`. Otherwise nothing is written. An authorized charger may call this. A
+  // caller who is not authorized may call it only up to a remainder that caller already has.
   credit_unused : (CreditRequest) -> (BalanceResult);
+  // Adds a canister principal to the set of chargers. Only a controller may. Authorizing the same
+  // principal again leaves the set unchanged.
+  authorize_charger : (principal) -> (ChargerSetResult);
+  // Removes a principal from the set of chargers. Only a controller may. Removing a principal that
+  // is not in the set leaves the set unchanged. New charges from that principal are refused.
+  // Remainders stay, and credit_unused can still return them.
+  revoke_charger : (principal) -> (ChargerSetResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
   // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call

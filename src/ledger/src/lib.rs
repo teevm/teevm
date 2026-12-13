@@ -1,5 +1,5 @@
 //! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers grant credits,
-//! and anyone can buy them with USDC or USDT on Ethereum. Only the teeVM canister charges them.
+//! and anyone can buy them with USDC or USDT on Ethereum.
 
 mod ethereum;
 mod payments;
@@ -20,15 +20,18 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, CreditRequest, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR, WithdrawRequest,
-    WithdrawResult,
+    BalanceResult, ChargeRequest, ChargerSetResult, CreditRequest, DepositAddressResult, Error, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-// Memories 1 and 2 belong to `payments`. Memories 3 and 4 are unused. An upgrade does not read them.
+// 3 held scanned accounts. 4 held admitted runs. Both can still be populated after upgrade.
+const CHARGERS_MEMORY: MemoryId = MemoryId::new(5);
+const REMAINDERS_MEMORY: MemoryId = MemoryId::new(6);
+// Memories 1 and 2 belong to `payments`.
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,12 +58,88 @@ impl Storable for Balance {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Remainder(i64);
+
+impl Storable for Remainder {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.0.to_be_bytes().to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Remainder(i64::from_be_bytes(
+            bytes.as_ref().try_into().expect("a stored remainder is 8 bytes"),
+        ))
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 8,
+        is_fixed_size: true,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RefundKey {
+    charger: Principal,
+    account: Principal,
+}
+
+impl Storable for RefundKey {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        let charger = self.charger.as_slice();
+        let account = self.account.as_slice();
+        let mut bytes = Vec::with_capacity(2 + charger.len() + account.len());
+        bytes.push(u8::try_from(charger.len()).expect("a principal length fits in one byte"));
+        bytes.extend_from_slice(charger);
+        bytes.push(u8::try_from(account.len()).expect("a principal length fits in one byte"));
+        bytes.extend_from_slice(account);
+        Cow::Owned(bytes)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let bytes = bytes.as_ref();
+        let charger_len = usize::from(*bytes.first().expect("a refund key starts with a length"));
+        let account_len_at = 1 + charger_len;
+        let account_len = usize::from(*bytes.get(account_len_at).expect("a refund key has an account length"));
+        let account_start = account_len_at + 1;
+        let account_end = account_start + account_len;
+        assert_eq!(
+            bytes.len(),
+            account_end,
+            "a refund key's length does not match its prefixes"
+        );
+        Self {
+            charger: Principal::from_slice(&bytes[1..account_len_at]),
+            account: Principal::from_slice(&bytes[account_start..account_end]),
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 60,
+        is_fixed_size: false,
+    };
+}
+
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
 
     static BALANCES: RefCell<StableBTreeMap<Principal, Balance, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(BALANCES_MEMORY)));
+
+    static CHARGERS: RefCell<StableBTreeMap<Principal, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(CHARGERS_MEMORY)));
+
+    static REMAINDERS: RefCell<StableBTreeMap<RefundKey, Remainder, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(REMAINDERS_MEMORY)));
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -81,36 +160,75 @@ fn grant(request: GrantRequest) -> BalanceResult {
     credit(request.account, amount(request.amount)?)
 }
 
-/// Takes `amount` only when the balance after it is zero or above. A negative result is refused
-/// and the balance is left as it was. Only teeVM may.
+/// Takes a positive `amount` only when the balance after it is zero or above. A zero amount or a
+/// negative result is refused and nothing is written. teeVM may call this, and so may a canister
+/// in the authorized set. A successful debit increases that caller's refundable remainder.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
-    if Some(ic_cdk::api::msg_caller()) != charger() {
-        return Err(Error::Unauthorized(format!(
-            "only the canister named by {TEEVM_ID_VAR} can charge"
-        )));
-    }
-    debit(request.account, amount(request.amount)?)
+    let charger = require_charger("charge")?;
+    debit(charger, request.account, amount(request.amount)?)
 }
 
-/// Adds `amount` to an existing account. Only teeVM may. The amount must be positive, and the
-/// balance after it must fit in an `i64`. teeVM uses this for the unused part of a run reservation.
+/// Returns `amount` of the caller's refundable remainder for an existing account. The amount must
+/// be positive and no larger than that remainder, and the balance after it must fit in an `i64`.
+/// Otherwise nothing is written. An authorized charger may call this. A caller who is not
+/// authorized may call it only for an account where that caller still has a remainder, and only up
+/// to that remainder. A caller with no remainder is refused.
 #[update]
 fn credit_unused(request: CreditRequest) -> BalanceResult {
-    if Some(ic_cdk::api::msg_caller()) != charger() {
-        return Err(Error::Unauthorized(format!(
-            "only the canister named by {TEEVM_ID_VAR} can credit_unused"
-        )));
+    let caller = ic_cdk::api::msg_caller();
+    if is_charger(caller) {
+        return credit_unused_from(caller, request.account, amount(request.amount)?);
     }
-    credit_existing(request.account, amount(request.amount)?)
+    // Revocation removes the right to charge. A remainder already recorded is still refundable.
+    let remainder = remainder_of(caller, request.account);
+    if remainder <= 0 {
+        return Err(Error::Unauthorized(
+            "only an authorized charger can credit_unused".to_string(),
+        ));
+    }
+    let amount = amount(request.amount)?;
+    if amount > remainder {
+        return Err(Error::InvalidArgument(
+            "the credit would exceed the refundable remainder".to_string(),
+        ));
+    }
+    credit_unused_from(caller, request.account, amount)
 }
 
-/// Only the account itself, a controller, and teeVM may read a balance. A charge can depend on
-/// private work, so a public balance would leak it.
+/// Records a canister principal as a charger. Only a controller may. The same principal again
+/// leaves the set unchanged.
+#[update]
+fn authorize_charger(charger: Principal) -> ChargerSetResult {
+    require_controller("authorize a charger")?;
+    if !is_canister_principal(charger) {
+        return Err(Error::InvalidArgument(
+            "a charger must be a canister principal".to_string(),
+        ));
+    }
+    CHARGERS.with_borrow_mut(|chargers| {
+        chargers.insert(charger, ());
+    });
+    Ok(())
+}
+
+/// Removes a principal from the charger set. Only a controller may. A principal that is absent
+/// leaves the set unchanged. Remainders stay with that principal.
+#[update]
+fn revoke_charger(charger: Principal) -> ChargerSetResult {
+    require_controller("revoke a charger")?;
+    CHARGERS.with_borrow_mut(|chargers| {
+        chargers.remove(&charger);
+    });
+    Ok(())
+}
+
+/// Only the account itself, a controller, and the teeVM canister named by [`TEEVM_ID_VAR`] may
+/// read a balance. A charge can depend on private work, so a public balance would leak it.
 #[query]
 fn balance_of(account: Principal) -> BalanceResult {
     let caller = ic_cdk::api::msg_caller();
-    if caller != account && !ic_cdk::api::is_controller(&caller) && Some(caller) != charger() {
+    if caller != account && !ic_cdk::api::is_controller(&caller) && Some(caller) != teevm_charger() {
         return Err(Error::Unauthorized(
             "only the account, a controller, or teeVM can read a balance".to_string(),
         ));
@@ -175,11 +293,57 @@ fn transform_send(args: TransformArgs) -> HttpRequestResult {
 }
 
 /// Canister environment variables are canister settings, so only a controller can change this.
-fn charger() -> Option<Principal> {
+fn teevm_charger() -> Option<Principal> {
     if !ic_cdk::api::env_var_name_exists(TEEVM_ID_VAR) {
         return None;
     }
     Principal::from_text(ic_cdk::api::env_var_value(TEEVM_ID_VAR)).ok()
+}
+
+fn is_charger(caller: Principal) -> bool {
+    Some(caller) == teevm_charger() || CHARGERS.with_borrow(|chargers| chargers.contains_key(&caller))
+}
+
+fn require_charger(action: &str) -> Result<Principal, Error> {
+    let caller = ic_cdk::api::msg_caller();
+    if is_charger(caller) {
+        Ok(caller)
+    } else {
+        Err(Error::Unauthorized(format!("only an authorized charger can {action}")))
+    }
+}
+
+/// Opaque principals are the ids the IC assigns to canisters.
+fn is_canister_principal(principal: Principal) -> bool {
+    const SELF_AUTHENTICATING_TAG: u8 = 0x02;
+    const DERIVED_TAG: u8 = 0x03;
+    const RESERVED_TAG: u8 = 0x7f;
+
+    if principal == Principal::management_canister() || principal == Principal::anonymous() {
+        return false;
+    }
+    let bytes = principal.as_slice();
+    match bytes.last() {
+        Some(&SELF_AUTHENTICATING_TAG) | Some(&DERIVED_TAG) if bytes.len() == 29 => false,
+        Some(&RESERVED_TAG) => false,
+        _ => true,
+    }
+}
+
+fn remainder_of(charger: Principal, account: Principal) -> i64 {
+    let key = RefundKey { charger, account };
+    REMAINDERS.with_borrow(|remainders| remainders.get(&key).map(|remainder| remainder.0).unwrap_or(0))
+}
+
+fn store_remainder(charger: Principal, account: Principal, remainder: i64) {
+    let key = RefundKey { charger, account };
+    REMAINDERS.with_borrow_mut(|remainders| {
+        if remainder == 0 {
+            remainders.remove(&key);
+        } else {
+            remainders.insert(key, Remainder(remainder));
+        }
+    });
 }
 
 fn amount(amount: Nat) -> Result<i64, Error> {
@@ -209,6 +373,24 @@ fn credit(account: Principal, amount: i64) -> BalanceResult {
     let next = credited_balance(account, amount)?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
     Ok(Int::from(next))
+}
+
+fn credit_unused_from(charger: Principal, account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    if BALANCES.with_borrow(|balances| balances.get(&account)).is_none() {
+        return Err(Error::NoAccount);
+    }
+    let remainder = remainder_of(charger, account);
+    if amount > remainder {
+        return Err(Error::InvalidArgument(
+            "the credit would exceed the refundable remainder".to_string(),
+        ));
+    }
+    let credited = credit_existing(account, amount)?;
+    store_remainder(charger, account, remainder - amount);
+    Ok(credited)
 }
 
 /// Adds `amount` to an account that already exists.
@@ -262,20 +444,29 @@ pub(crate) fn credit_and_refund_claim_fee(account: Principal, amount: i64) -> Ba
     })
 }
 
-/// Takes `amount` only when the balance after it is zero or above. A negative result, or one that
-/// does not fit in an `i64`, changes nothing.
-fn debit(account: Principal, amount: i64) -> BalanceResult {
-    BALANCES.with_borrow_mut(|balances| {
-        let balance = balances.get(&account).ok_or(Error::NoAccount)?.0;
+fn debit(charger: Principal, account: Principal, amount: i64) -> BalanceResult {
+    if amount <= 0 {
+        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+    }
+    let next = {
+        let balance = BALANCES
+            .with_borrow(|balances| balances.get(&account))
+            .ok_or(Error::NoAccount)?
+            .0;
         let next = balance
             .checked_sub(amount)
             .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?;
         if next < 0 {
             return Err(Error::InvalidArgument("the balance would be below zero".to_string()));
         }
-        balances.insert(account, Balance(next));
-        Ok(Int::from(next))
-    })
+        next
+    };
+    let next_remainder = remainder_of(charger, account)
+        .checked_add(amount)
+        .ok_or_else(|| Error::InvalidArgument("the refundable remainder would not fit in 64 bits".to_string()))?;
+    BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
+    store_remainder(charger, account, next_remainder);
+    Ok(Int::from(next))
 }
 
 ic_cdk::export_candid!();
@@ -288,6 +479,10 @@ mod tests {
 
     fn account(tag: u8) -> Principal {
         Principal::self_authenticating([tag])
+    }
+
+    fn payer() -> Principal {
+        account(0xD1)
     }
 
     fn int(value: i64) -> Int {
@@ -359,19 +554,31 @@ mod tests {
     #[test]
     fn a_debit_stops_at_zero() {
         let bob = account(2);
-        assert_eq!(debit(bob, 1), Err(Error::NoAccount));
+        assert_eq!(debit(payer(), bob, 1), Err(Error::NoAccount));
 
         credit(bob, 10).unwrap();
-        assert_eq!(debit(bob, 4), Ok(int(6)));
-        assert_eq!(debit(bob, 6), Ok(int(0)));
+        assert!(matches!(debit(payer(), bob, 0), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(bob), Some(int(10)));
+        assert_eq!(debit(payer(), bob, 4), Ok(int(6)));
+        assert_eq!(debit(payer(), bob, 6), Ok(int(0)));
         assert_eq!(
-            debit(bob, 1),
+            debit(payer(), bob, 1),
             Err(Error::InvalidArgument("the balance would be below zero".to_string()))
         );
         assert_eq!(stored_balance(bob), Some(int(0)), "a refused debit writes nothing");
+        assert_eq!(credit_unused_from(payer(), bob, 10), Ok(int(10)));
+        assert!(matches!(
+            credit_unused_from(payer(), bob, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            stored_balance(bob),
+            Some(int(10)),
+            "a refused debit does not grow the remainder"
+        );
 
         BALANCES.with_borrow_mut(|balances| balances.insert(bob, Balance(-3)));
-        assert!(matches!(debit(bob, 1), Err(Error::InvalidArgument(_))));
+        assert!(matches!(debit(payer(), bob, 1), Err(Error::InvalidArgument(_))));
         assert_eq!(stored_balance(bob), Some(int(-3)));
     }
 
@@ -379,12 +586,20 @@ mod tests {
     fn a_debit_that_does_not_fit_writes_nothing() {
         let carol = account(3);
         credit(carol, 1).unwrap();
-        assert_eq!(debit(carol, 1), Ok(int(0)));
-        assert!(matches!(debit(carol, i64::MAX), Err(Error::InvalidArgument(_))));
+        assert_eq!(debit(payer(), carol, 1), Ok(int(0)));
+        assert!(matches!(
+            debit(payer(), carol, i64::MAX),
+            Err(Error::InvalidArgument(_))
+        ));
         assert_eq!(stored_balance(carol), Some(int(0)));
+        assert!(matches!(
+            credit_unused_from(payer(), carol, 2),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(credit_unused_from(payer(), carol, 1), Ok(int(1)));
 
         BALANCES.with_borrow_mut(|balances| balances.insert(carol, Balance(i64::MIN)));
-        assert!(matches!(debit(carol, 1), Err(Error::InvalidArgument(_))));
+        assert!(matches!(debit(payer(), carol, 1), Err(Error::InvalidArgument(_))));
         assert_eq!(stored_balance(carol), Some(int(i64::MIN)));
     }
 
@@ -446,5 +661,115 @@ mod tests {
             "overflow leaves the fee"
         );
         assert_eq!(credit_and_refund_claim_fee(account(7), 1), Err(Error::NoAccount));
+    }
+
+    #[test]
+    fn one_charger_cannot_refund_another_and_a_short_balance_writes_nothing() {
+        let alice = account(9);
+        let tee = account(0x7E);
+        let signer = account(0x51);
+        credit(alice, 100).unwrap();
+
+        assert_eq!(debit(tee, alice, 40), Ok(int(60)));
+        assert_eq!(debit(signer, alice, 50), Ok(int(10)));
+        assert!(matches!(debit(signer, alice, 11), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(alice), Some(int(10)), "a short balance writes nothing");
+
+        assert!(matches!(
+            credit_unused_from(signer, alice, 51),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(10)));
+        assert!(matches!(
+            credit_unused_from(tee, alice, 50),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(credit_unused_from(tee, alice, 40), Ok(int(50)));
+        assert_eq!(credit_unused_from(signer, alice, 50), Ok(int(100)));
+        assert!(matches!(
+            credit_unused_from(tee, alice, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(100)));
+        assert!(matches!(
+            credit_unused_from(account(4), alice, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn a_remainder_that_would_overflow_writes_nothing() {
+        let alice = account(11);
+        let tee = account(1);
+        credit(alice, i64::MAX).unwrap();
+        assert_eq!(debit(tee, alice, i64::MAX), Ok(int(0)));
+        credit(alice, i64::MAX).unwrap();
+        assert!(matches!(debit(tee, alice, 1), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
+
+        charge_pointless_claim(alice).unwrap();
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX - CLAIM_FEE)));
+        assert_eq!(credit_unused_from(tee, alice, CLAIM_FEE), Ok(int(i64::MAX)));
+        assert!(matches!(
+            credit_unused_from(tee, alice, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
+    }
+
+    #[test]
+    fn canister_principals_are_the_opaque_ids() {
+        assert!(!is_canister_principal(Principal::anonymous()));
+        assert!(!is_canister_principal(Principal::management_canister()));
+        assert!(!is_canister_principal(Principal::self_authenticating([1])));
+        assert!(!is_canister_principal(Principal::from_slice(&[0x7f])));
+        assert!(!is_canister_principal(Principal::from_slice(&[1, 2, 3, 0x7f])));
+
+        let mut self_auth = [0u8; 29];
+        self_auth[28] = 0x02;
+        assert!(!is_canister_principal(Principal::from_slice(&self_auth)));
+        let mut derived = [0u8; 29];
+        derived[28] = 0x03;
+        assert!(!is_canister_principal(Principal::from_slice(&derived)));
+
+        let mut canister = [0u8; 10];
+        canister[9] = 0x01;
+        assert!(is_canister_principal(Principal::from_slice(&canister)));
+        let mut unusual = [0u8; 29];
+        unusual[28] = 0x01;
+        assert!(is_canister_principal(Principal::from_slice(&unusual)));
+    }
+
+    #[test]
+    fn a_credit_that_would_overflow_the_balance_leaves_the_remainder() {
+        let alice = account(12);
+        let tee = account(2);
+        credit(alice, 10).unwrap();
+        assert_eq!(debit(tee, alice, 10), Ok(int(0)));
+        assert_eq!(credit(alice, i64::MAX - 5), Ok(int(i64::MAX - 5)));
+        assert!(matches!(
+            credit_unused_from(tee, alice, 10),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX - 5)));
+        assert_eq!(credit_unused_from(tee, alice, 5), Ok(int(i64::MAX)));
+        assert!(matches!(
+            credit_unused_from(tee, alice, 1),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
+    }
+
+    #[test]
+    fn a_refund_key_roundtrips() {
+        let tee = Principal::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 0x01]);
+        let alice = Principal::self_authenticating([9]);
+        let key = RefundKey {
+            charger: tee,
+            account: alice,
+        };
+        let restored = RefundKey::from_bytes(key.to_bytes());
+        assert_eq!(restored, key);
+        assert_eq!(Remainder(i64::MIN).to_bytes().as_ref(), &i64::MIN.to_be_bytes());
     }
 }
