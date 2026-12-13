@@ -44,6 +44,10 @@ pub struct CreditRequest {
     pub amount: Nat,
 }
 
+/// `charge`, `credit_unused`, and this enum are frozen. It has these seven variants and no others.
+/// The blackholed signer decodes ledger replies with its own copy of these types. A new variant
+/// makes that decode fail: the call fails safe, and a refund that was due is not paid. A new error
+/// needs a new method or a new type, not a new variant here.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The caller may not call this method.

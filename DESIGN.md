@@ -63,12 +63,21 @@ refund of a purchase.
   start.
   The ledger keeps one balance per account. teeVM debits that balance, and so does any canister
   principal a ledger controller adds with `authorize_charger`. `revoke_charger` removes a principal
-  from that set. teeVM stays authorized by the canister setting `PUBLIC_CANISTER_ID:teevm` even when
-  it is not in the set. This repository does not name a signer canister id.
+  from that set and stops new charges from it. teeVM stays authorized by the canister setting
+  `PUBLIC_CANISTER_ID:teevm` even when it is not in the set. The signer this deployment authorizes
+  is `7rqb7-fqaaa-aaaay-aafsa-cai`. A controller calls `authorize_charger` with that id after this
+  ledger is deployed, and before the signer can charge credits.
   A successful `charge` by charger C for account U adds the debited amount to C's refundable
-  remainder for U. `credit_unused` from C for U subtracts that amount from the remainder and credits
-  U. The ledger refuses the call, and writes nothing, when the amount is greater than the remainder.
-  Another charger cannot spend that remainder. The balance check and the debit are still one step.
+  remainder for U. That remainder is the sum of C's charges for U, not the unused part of one call.
+  `credit_unused` from C for U subtracts that amount from the remainder and credits U. The ledger
+  refuses the call, and writes nothing, when the amount is greater than the remainder. Another
+  charger cannot spend that remainder. `revoke_charger` leaves the remainder in place. C can still
+  call `credit_unused` up to it, and the credit goes only to U, so a revoked charger can at most
+  undo its own charges. Authorizing C again continues from the same remainder. The balance check
+  and the debit are still one step.
+  `authorize_charger` is the power to debit any account down to zero. It is not a power to withdraw
+  tokens. Authorize only a canister that is fully trusted, and preferably one that is immutable or
+  blackholed. The intended chargers are teeVM and that signer.
   A charge of zero, or one that would leave the balance below zero, writes nothing. A zero charge
   does not return the balance.
   Anonymous callers and
@@ -545,11 +554,24 @@ required for both, but a compromise of that one vetKey (together with S) exposes
 
 ## Signer billing
 
-The signer canister is blackholed. It hardcodes the ledger canister id and the charger Candid
-(`charge`, `credit_unused`, `ChargeRequest`, `CreditRequest`, and `BalanceResult`) forever. An
-incompatible change to that Candid stops signer billing. Replacing the ledger canister stops it
-too. The signer still calls the canister id it hardcoded. The signer falls back to the cycles
-ledger through ICRC-2.
+The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is blackholed. It hardcodes this ledger's
+canister id and the charger Candid forever: the signatures of `charge` and `credit_unused`, and
+`Error` with exactly these seven variants: `Unauthorized`, `InvalidArgument`, `NoAccount`,
+`NotAccepted`, `PaymentFailed`, `NothingToClaim`, and `PurchaseTooSmall`. The signer decodes
+replies with its own copy of those types. Adding a variant makes the decode fail. Billing fails
+safe, and a refund that was due is not paid. A new error needs a new method or a new type, not a
+new variant on this enum. An incompatible change to that Candid stops signer billing. Replacing
+the ledger canister stops it too. The signer still calls the canister id it hardcoded. The signer
+falls back to the cycles ledger through ICRC-2.
+
+The ledger this upgrade replaces kept no refund remainders. A run teeVM charged before the
+upgrade has remainder 0, so its `credit_unused` is refused. The caller loses that run's unused
+cap. Nothing is created or stolen. Stop teeVM and let in-flight runs finish before this upgrade.
+Later ledger upgrades keep the charger set and the remainders. Those records live in stable
+memories 5 and 6, and the ledger has no upgrade hook that rewrites them.
+
+teeVM keeps an in-flight run's cap in its heap while it waits for the ledger. Upgrading teeVM
+during that call drops the cap, so the refund is not sent. Stop teeVM before upgrading it.
 
 ## Limits
 

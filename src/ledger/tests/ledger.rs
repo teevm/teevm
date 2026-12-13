@@ -311,10 +311,8 @@ fn a_second_charger_shares_one_balance_and_its_own_remainder() {
     assert_eq!(ledger.charge(signer, alice, 15), Ok(Int::from(85)));
     assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
     assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
-    assert!(unauthorized(ledger.credit_unused(signer, alice, 15)));
     assert!(unauthorized(ledger.charge(signer, alice, 1)));
     assert_eq!(ledger.balance(alice), Some(Int::from(85)));
-    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
     assert_eq!(ledger.credit_unused(signer, alice, 15), Ok(Int::from(100)));
 
     assert!(
@@ -344,6 +342,64 @@ fn retired_scan_and_admitted_run_records_do_not_authorize_a_charger() {
     assert!(unauthorized(ledger.charge(claimant, alice, 1)));
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
     assert_eq!(ledger.charge(teevm, alice, 1), Ok(Int::from(DOLLAR - 1)));
+}
+
+#[test]
+fn a_revoked_charger_refunds_its_remainder_and_cannot_charge() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let stranger = principal(2);
+    let ledger = Ledger::install(Some(teevm));
+    let signer = ledger.pic.create_canister();
+    ledger.grant(ledger.controller, alice, 100).unwrap();
+
+    assert!(unauthorized(ledger.charge(signer, alice, 1)));
+    assert!(unauthorized(ledger.credit_unused(stranger, alice, 1)));
+    assert!(unauthorized(ledger.credit_unused(signer, alice, 1)));
+
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.charge(signer, alice, 40), Ok(Int::from(60)));
+    assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
+
+    assert!(unauthorized(ledger.charge(signer, alice, 1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(60)));
+    assert!(matches!(
+        ledger.credit_unused(signer, alice, 41),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(60)));
+    assert!(unauthorized(ledger.credit_unused(signer, principal(8), 1)));
+    assert_eq!(ledger.credit_unused(signer, alice, 10), Ok(Int::from(70)));
+
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.charge(signer, alice, 5), Ok(Int::from(65)));
+    assert!(matches!(
+        ledger.credit_unused(signer, alice, 36),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(65)));
+    assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert!(unauthorized(ledger.charge(signer, alice, 1)));
+    assert!(unauthorized(ledger.credit_unused(stranger, alice, 1)));
+    assert!(matches!(
+        ledger.credit_unused(signer, alice, 36),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(65)));
+    assert_eq!(ledger.credit_unused(signer, alice, 35), Ok(Int::from(100)));
+    assert!(unauthorized(ledger.credit_unused(signer, alice, 1)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(100)));
 }
 
 #[test]

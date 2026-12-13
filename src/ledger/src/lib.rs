@@ -171,11 +171,29 @@ fn charge(request: ChargeRequest) -> BalanceResult {
 
 /// Returns `amount` of the caller's refundable remainder for an existing account. The amount must
 /// be positive and no larger than that remainder, and the balance after it must fit in an `i64`.
-/// Otherwise nothing is written. Same callers as `charge`.
+/// Otherwise nothing is written. An authorized charger may call this. A caller who is not
+/// authorized may call it only for an account where that caller still has a remainder, and only up
+/// to that remainder. A caller with no remainder is refused.
 #[update]
 fn credit_unused(request: CreditRequest) -> BalanceResult {
-    let charger = require_charger("credit_unused")?;
-    credit_unused_from(charger, request.account, amount(request.amount)?)
+    let caller = ic_cdk::api::msg_caller();
+    if is_charger(caller) {
+        return credit_unused_from(caller, request.account, amount(request.amount)?);
+    }
+    // Revocation removes the right to charge. A remainder already recorded is still refundable.
+    let remainder = remainder_of(caller, request.account);
+    if remainder <= 0 {
+        return Err(Error::Unauthorized(
+            "only an authorized charger can credit_unused".to_string(),
+        ));
+    }
+    let amount = amount(request.amount)?;
+    if amount > remainder {
+        return Err(Error::InvalidArgument(
+            "the credit would exceed the refundable remainder".to_string(),
+        ));
+    }
+    credit_unused_from(caller, request.account, amount)
 }
 
 /// Records a canister principal as a charger. Only a controller may. The same principal again
@@ -282,9 +300,13 @@ fn teevm_charger() -> Option<Principal> {
     Principal::from_text(ic_cdk::api::env_var_value(TEEVM_ID_VAR)).ok()
 }
 
+fn is_charger(caller: Principal) -> bool {
+    Some(caller) == teevm_charger() || CHARGERS.with_borrow(|chargers| chargers.contains_key(&caller))
+}
+
 fn require_charger(action: &str) -> Result<Principal, Error> {
     let caller = ic_cdk::api::msg_caller();
-    if Some(caller) == teevm_charger() || CHARGERS.with_borrow(|chargers| chargers.contains_key(&caller)) {
+    if is_charger(caller) {
         Ok(caller)
     } else {
         Err(Error::Unauthorized(format!("only an authorized charger can {action}")))
