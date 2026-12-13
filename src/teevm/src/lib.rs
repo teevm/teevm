@@ -3,6 +3,7 @@
 
 pub mod api;
 mod billing;
+mod chacha20;
 pub mod envelope;
 mod guest;
 pub mod hedge;

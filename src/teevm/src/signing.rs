@@ -18,14 +18,10 @@ use k256::{
     elliptic_curve::{Curve, bigint::ArrayEncoding},
     schnorr,
 };
-use rand_chacha::{
-    ChaCha20Rng,
-    rand_core::{CryptoRng, Error as RngError, RngCore, SeedableRng},
-};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::{api::SignatureScheme, store::Vk};
+use crate::{api::SignatureScheme, chacha20::ZeroizingChaCha20, store::Vk};
 
 pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// fn-dsa release bound into the signing salt.
@@ -100,66 +96,6 @@ pub struct SigningKeyPair {
 /// The vetKD input and at-rest sealing path for the hedged signing seed of module `vk`.
 pub fn seed_path(vk: &Vk) -> String {
     format!("v0/{}", hex::encode(vk))
-}
-
-/// ChaCha20 RNG whose state is wiped on drop.
-///
-/// `rand_chacha` 0.3 does not implement `Zeroize`. Falcon key generation and signing seed this
-/// RNG from secret material, and the RNG then holds that seed plus a keystream buffer. Dropping
-/// the stock type leaves both in freed memory. This wrapper overwrites the whole object. That is
-/// best-effort: it covers this process's copy, not a copy the callee already made.
-struct WipedChaCha(ChaCha20Rng);
-
-impl WipedChaCha {
-    fn from_seed(seed: [u8; 32]) -> Self {
-        Self(ChaCha20Rng::from_seed(seed))
-    }
-}
-
-impl Drop for WipedChaCha {
-    fn drop(&mut self) {
-        wipe_chacha20(&mut self.0);
-    }
-}
-
-impl RngCore for WipedChaCha {
-    fn next_u32(&mut self) -> u32 {
-        self.0.next_u32()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0.next_u64()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        self.0.try_fill_bytes(dest)
-    }
-}
-
-impl CryptoRng for WipedChaCha {}
-
-/// Overwrites a `ChaCha20Rng` in place.
-///
-/// TODO(#29): replace this unsafe byte-slice wipe with a zeroizing wrapper once fn-dsa takes a
-/// `rand_core` newer than 0.6. `rand_chacha` 0.3, which fn-dsa 0.4 pulls in, does not implement
-/// `Zeroize`. Tracked at <https://github.com/teevm/teevm/issues/29>.
-///
-/// Safety: `ChaCha20Rng` in rand_chacha 0.3 is a `BlockRng` of plain words, the ChaCha state and
-/// a 64-word keystream buffer. It owns no allocation and its drop is trivial, so filling the
-/// object with zeros does not free a pointer. The RNG is not used after this returns.
-pub(crate) fn wipe_chacha20(rng: &mut ChaCha20Rng) {
-    let len = std::mem::size_of_val(rng);
-    // SAFETY: `rng` points at one `ChaCha20Rng` and `len` is that object's size. The type owns no
-    // allocation, so writing zeros through this byte slice does not free a pointer. Callers do
-    // not use the RNG after this.
-    unsafe {
-        let bytes = std::slice::from_raw_parts_mut(std::ptr::from_mut(rng).cast::<u8>(), len);
-        bytes.zeroize();
-    }
 }
 
 /// The 32-byte seed [`derive`] expands into a scheme-specific key pair: the vetKey's seed
@@ -247,7 +183,7 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
             let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
             let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-            let mut rng = WipedChaCha::from_seed(*seed);
+            let mut rng = ZeroizingChaCha20::from_seed(seed);
             KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret_key, &mut public_key);
             SigningKeyPair { public_key, secret_key }
         }
@@ -516,14 +452,14 @@ fn sign_fn_dsa_with(
     domain: &DomainContext<'_>,
     message: &[u8],
     aux_rand: &[u8; 32],
-    signer: impl FnOnce(&mut SigningKey1024, &mut WipedChaCha, &mut [u8]) -> Option<()>,
+    signer: impl FnOnce(&mut SigningKey1024, &mut ZeroizingChaCha20, &mut [u8]) -> Option<()>,
 ) -> Result<Vec<u8>, SignError> {
     let id = SignatureScheme::Fn_Dsa_1024_V0_4_0.id();
     let mut key = SigningKey1024::decode(secret_key)
         .ok_or_else(|| SignError::SigningFailed(format!("stored {id} secret key is malformed")))?;
     let rng_seed = fn_dsa_rng_seed(secret_key, message, aux_rand, domain.0);
     let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-    let mut rng = WipedChaCha::from_seed(*rng_seed);
+    let mut rng = ZeroizingChaCha20::from_seed(&rng_seed);
     signer(&mut key, &mut rng, &mut signature)
         .ok_or_else(|| SignError::SigningFailed(format!("{id} signing failed")))?;
     let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
@@ -758,24 +694,6 @@ mod tests {
             hex::encode(Sha256::digest(&pair.public_key)),
             "121eb6568723c3c831433005ce8dd6784407fc181f88abdea53e7f3d56eb4c33"
         );
-    }
-
-    #[test]
-    fn wiped_chacha_zeroes_a_used_rng() {
-        fn is_zeroed(rng: &ChaCha20Rng) -> bool {
-            let len = std::mem::size_of_val(rng);
-            // SAFETY: `rng` is a live `ChaCha20Rng`. The slice is that object's bytes and is only
-            // read. The type owns no allocation.
-            let bytes = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(rng).cast::<u8>(), len) };
-            bytes.iter().all(|byte| *byte == 0)
-        }
-
-        let mut rng = WipedChaCha::from_seed([0x5a; 32]);
-        let _drawn = rng.next_u32();
-        assert!(!is_zeroed(&rng.0), "a used ChaCha RNG is not all zeros");
-        // `Drop` calls this. Observe the object while it is still live.
-        wipe_chacha20(&mut rng.0);
-        assert!(is_zeroed(&rng.0), "wipe_chacha20 leaves the RNG all zeros");
     }
 
     #[test]
