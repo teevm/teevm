@@ -636,8 +636,10 @@ account U adds the debited amount to Reserved(C, U): what C has charged U and ha
 difference is zero, and lowers Reserved(C, U) by `reserved`. `used == reserved` is allowed.
 A failed check writes nothing. Another charger cannot settle that reservation.
 `revoke_charger` removes C from the set and refuses later `charge` calls from C. It does not
-delete the reservation. C can still `settle` up to it, and the credit is added only to U, so a
-revoked or compromised charger can at most return what it charged and did not use.
+delete the reservation. C can still `settle` up to that open reservation, and the credit is added
+only to U. An open reservation includes a charge whose `settle` never ran, such as a trap before
+it, so C can return that whole charge by settling with `used` = 0. C cannot open a new charge or
+settle another charger's reservation.
 `authorize_charger` of the same principal again continues from that reserved amount. A principal
 that was never a charger has no reservation and `settle` from it is `Unauthorized`, the same
 refusal as `charge`.

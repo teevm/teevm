@@ -74,8 +74,10 @@ refund of a purchase.
   the whole reservation. `used == reserved` is allowed, and that is how a call that spent its
   whole charge releases the reservation. If either check fails, nothing is written. Another
   charger cannot settle that reservation. `revoke_charger` leaves Reserved(C, U) in place. C can
-  still settle up to it, and any credit goes only to U, so a revoked charger can at most return
-  what it charged and did not use. Authorizing C again continues from the same reserved amount.
+  still settle up to that open reservation, and any credit goes only to U. An open reservation
+  includes a charge whose `settle` never ran, such as a trap before it: C can return that whole
+  charge by settling with `used` = 0. C cannot open a new charge or settle another charger's
+  reservation. Authorizing C again continues from the same reserved amount.
   The balance check and the debit are still one step.
   `authorize_charger` is the power to debit any account down to zero. It is not a power to withdraw
   tokens. Authorize only a canister that is fully trusted, and preferably one that is immutable or
