@@ -175,7 +175,7 @@ fn ledger_wasm() -> Vec<u8> {
     artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm")
 }
 
-/// The ledger at `8719e40`. Its `charge` still applies below zero, and it has no `credit_unused`.
+/// The ledger at `8719e40`. Its `charge` still applies below zero, and it has no `settle`.
 fn ledger_base_wasm() -> Vec<u8> {
     artifact(
         "TEEVM_LEDGER_BASE_WASM",

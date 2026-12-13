@@ -79,12 +79,13 @@ impl Ledger {
             .0
     }
 
-    fn credit_unused(&self, sender: Principal, account: Principal, amount: u64) -> BalanceResult {
-        let request = teevm_ledger_api::CreditRequest {
+    fn settle(&self, sender: Principal, account: Principal, reserved: u64, used: u64) -> BalanceResult {
+        let request = teevm_ledger_api::SettleRequest {
             account,
-            amount: Nat::from(amount),
+            reserved: Nat::from(reserved),
+            used: Nat::from(used),
         };
-        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "credit_unused", (request,))
+        update_candid_as::<_, (BalanceResult,)>(&self.pic, self.id, sender, "settle", (request,))
             .unwrap()
             .0
     }
@@ -149,6 +150,156 @@ impl Ledger {
     }
 }
 
+#[test]
+fn a_full_use_settle_credits_nothing() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    ledger.grant(ledger.controller, alice, 80).unwrap();
+    assert_eq!(ledger.charge(teevm, alice, 80), Ok(Int::from(0)));
+    assert_eq!(ledger.settle(teevm, alice, 80, 80), Ok(Int::from(0)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(0)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 80, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(0)));
+}
+
+#[test]
+fn a_settle_over_the_reserved_amount_writes_nothing() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    ledger.grant(ledger.controller, alice, 30).unwrap();
+    assert_eq!(ledger.charge(teevm, alice, 12), Ok(Int::from(18)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 13, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(18)));
+    assert_eq!(ledger.settle(teevm, alice, 12, 4), Ok(Int::from(26)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(26)));
+}
+
+#[test]
+fn a_settle_whose_used_exceeds_reserved_writes_nothing() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    ledger.grant(ledger.controller, alice, 30).unwrap();
+    assert_eq!(ledger.charge(teevm, alice, 12), Ok(Int::from(18)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 12, 13),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 0, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(18)));
+    assert_eq!(ledger.settle(teevm, alice, 12, 12), Ok(Int::from(18)));
+}
+
+#[test]
+fn a_second_charger_cannot_settle_the_first_reservation() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+    let signer = ledger.pic.create_canister();
+    ledger.grant(ledger.controller, alice, 90).unwrap();
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.charge(teevm, alice, 40), Ok(Int::from(50)));
+    assert!(matches!(
+        ledger.settle(signer, alice, 40, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(unauthorized(ledger.settle(principal(4), alice, 40, 0)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(50)));
+    assert_eq!(ledger.settle(teevm, alice, 40, 17), Ok(Int::from(73)));
+    assert!(matches!(
+        ledger.settle(signer, alice, 23, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), Some(Int::from(73)));
+}
+
+#[test]
+fn overlapping_charges_from_several_chargers_settle_back() {
+    let teevm = principal(0x7E);
+    let alice = principal(3);
+    let bob = principal(4);
+    let ledger = Ledger::install(Some(teevm));
+    let signer = ledger.pic.create_canister();
+    let other = ledger.pic.create_canister();
+    assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
+    assert_eq!(ledger.authorize(ledger.controller, other), Ok(()));
+    ledger.grant(ledger.controller, alice, 500).unwrap();
+    ledger.grant(ledger.controller, bob, 200).unwrap();
+
+    let mut charged = 0i128;
+    let mut used = 0i128;
+    let mut credited = 0i128;
+    let mut open = Vec::<(Principal, Principal, u64)>::new();
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let next = |rng: &mut u64| {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    };
+    let chargers = [teevm, signer, other];
+    let accounts = [alice, bob];
+
+    for _ in 0..6 {
+        let charger = chargers[(next(&mut rng) % 3) as usize];
+        let account = accounts[(next(&mut rng) % 2) as usize];
+        let amount = (next(&mut rng) % 20) + 1;
+        let before = ledger.balance(account).unwrap();
+        ledger.charge(charger, account, amount).unwrap();
+        open.push((charger, account, amount));
+        charged += i128::from(amount);
+        assert!(ledger.balance(account).unwrap() >= Int::from(0));
+        assert_eq!(ledger.balance(account).unwrap(), before - Int::from(amount));
+    }
+
+    while !open.is_empty() {
+        let index = (next(&mut rng) as usize) % open.len();
+        let (charger, account, amount) = open[index];
+        let held: u64 = open
+            .iter()
+            .filter(|(held_charger, held_account, _)| *held_charger == charger && *held_account == account)
+            .map(|(_, _, held_amount)| *held_amount)
+            .sum();
+        open.remove(index);
+        let used_now = if next(&mut rng) % 3 == 0 {
+            amount
+        } else {
+            next(&mut rng) % (amount + 1)
+        };
+        let before = ledger.balance(account).unwrap();
+        let settled = ledger.settle(charger, account, amount, used_now).unwrap();
+        let refund = amount - used_now;
+        let after = before.clone() + Int::from(refund);
+        assert_eq!(settled, after.clone());
+        assert!(ledger.settle(charger, account, held, 0).is_err());
+        assert_eq!(ledger.balance(account).unwrap(), after);
+        used += i128::from(used_now);
+        credited += i128::from(refund);
+        assert!(credited <= charged - used);
+        assert!(ledger.balance(account).unwrap() >= Int::from(0));
+    }
+
+    assert_eq!(credited, charged - used);
+    assert!(ledger.settle(teevm, alice, 1, 0).is_err());
+    assert!(ledger.settle(signer, bob, 1, 0).is_err());
+    assert_eq!(
+        i128::try_from(ledger.balance(alice).unwrap().0).unwrap()
+            + i128::try_from(ledger.balance(bob).unwrap().0).unwrap(),
+        700 - used
+    );
+}
+
 fn fee() -> i64 {
     i64::try_from(POINTLESS_CLAIM_FEE).unwrap()
 }
@@ -206,47 +357,50 @@ fn only_the_teevm_canister_can_charge() {
 }
 
 #[test]
-fn only_an_authorized_charger_can_credit_unused_and_only_its_remainder() {
+fn only_an_authorized_charger_can_settle_and_only_its_reservation() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
 
-    assert!(unauthorized(ledger.credit_unused(alice, alice, 1)));
-    assert!(unauthorized(ledger.credit_unused(ledger.controller, alice, 1)));
-    assert_eq!(ledger.credit_unused(teevm, alice, 1), Err(Error::NoAccount));
-    assert_eq!(ledger.balance(alice), None, "crediting does not open an account");
+    assert!(unauthorized(ledger.settle(alice, alice, 1, 0)));
+    assert!(unauthorized(ledger.settle(ledger.controller, alice, 1, 0)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 1, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), None, "settling does not open an account");
 
     ledger.grant(ledger.controller, alice, DOLLAR).unwrap();
     assert!(matches!(
-        ledger.credit_unused(teevm, alice, 5),
+        ledger.settle(teevm, alice, 5, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(
         ledger.balance(alice),
         Some(Int::from(DOLLAR)),
-        "a credit with no remainder writes nothing"
+        "a settle with no reservation writes nothing"
     );
     assert_eq!(ledger.charge(teevm, alice, 10), Ok(Int::from(DOLLAR - 10)));
-    assert_eq!(ledger.credit_unused(teevm, alice, 4), Ok(Int::from(DOLLAR - 6)));
+    assert_eq!(ledger.settle(teevm, alice, 10, 6), Ok(Int::from(DOLLAR - 6)));
     assert!(matches!(
-        ledger.credit_unused(teevm, alice, 7),
+        ledger.settle(teevm, alice, 7, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR - 6)));
     assert!(matches!(
-        ledger.credit_unused(teevm, alice, 0),
+        ledger.settle(teevm, alice, 0, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR - 6)));
 
     let unwired = Ledger::install(None);
     unwired.grant(unwired.controller, alice, DOLLAR).unwrap();
-    assert!(unauthorized(unwired.credit_unused(teevm, alice, 1)));
+    assert!(unauthorized(unwired.settle(teevm, alice, 1, 0)));
     assert_eq!(unwired.balance(alice), Some(Int::from(DOLLAR)));
 }
 
 #[test]
-fn a_second_charger_shares_one_balance_and_its_own_remainder() {
+fn a_second_charger_shares_one_balance_and_its_own_reservation() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let stranger = principal(2);
@@ -296,16 +450,25 @@ fn a_second_charger_shares_one_balance_and_its_own_remainder() {
     );
 
     assert!(matches!(
-        ledger.credit_unused(signer, alice, 41),
+        ledger.settle(signer, alice, 41, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(10)));
-    assert_eq!(ledger.credit_unused(teevm, alice, 50), Ok(Int::from(60)));
     assert!(matches!(
-        ledger.credit_unused(teevm, alice, 1),
+        ledger.settle(signer, alice, 50, 0),
         Err(Error::InvalidArgument(_))
     ));
-    assert_eq!(ledger.credit_unused(signer, alice, 40), Ok(Int::from(100)));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(10)),
+        "the signer cannot settle teeVM's reservation"
+    );
+    assert_eq!(ledger.settle(teevm, alice, 50, 0), Ok(Int::from(60)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 1, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.settle(signer, alice, 40, 0), Ok(Int::from(100)));
     assert_eq!(ledger.balance(alice), Some(Int::from(100)));
 
     assert_eq!(ledger.charge(signer, alice, 15), Ok(Int::from(85)));
@@ -313,7 +476,7 @@ fn a_second_charger_shares_one_balance_and_its_own_remainder() {
     assert_eq!(ledger.revoke(ledger.controller, signer), Ok(()));
     assert!(unauthorized(ledger.charge(signer, alice, 1)));
     assert_eq!(ledger.balance(alice), Some(Int::from(85)));
-    assert_eq!(ledger.credit_unused(signer, alice, 15), Ok(Int::from(100)));
+    assert_eq!(ledger.settle(signer, alice, 15, 0), Ok(Int::from(100)));
 
     assert!(
         matches!(
@@ -345,7 +508,7 @@ fn retired_scan_and_admitted_run_records_do_not_authorize_a_charger() {
 }
 
 #[test]
-fn a_revoked_charger_refunds_its_remainder_and_cannot_charge() {
+fn a_revoked_charger_settles_its_reservation_and_cannot_charge() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let stranger = principal(2);
@@ -354,8 +517,8 @@ fn a_revoked_charger_refunds_its_remainder_and_cannot_charge() {
     ledger.grant(ledger.controller, alice, 100).unwrap();
 
     assert!(unauthorized(ledger.charge(signer, alice, 1)));
-    assert!(unauthorized(ledger.credit_unused(stranger, alice, 1)));
-    assert!(unauthorized(ledger.credit_unused(signer, alice, 1)));
+    assert!(unauthorized(ledger.settle(stranger, alice, 1, 0)));
+    assert!(unauthorized(ledger.settle(signer, alice, 1, 0)));
 
     assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
     assert_eq!(ledger.charge(signer, alice, 40), Ok(Int::from(60)));
@@ -364,17 +527,26 @@ fn a_revoked_charger_refunds_its_remainder_and_cannot_charge() {
     assert!(unauthorized(ledger.charge(signer, alice, 1)));
     assert_eq!(ledger.balance(alice), Some(Int::from(60)));
     assert!(matches!(
-        ledger.credit_unused(signer, alice, 41),
+        ledger.settle(signer, alice, 41, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.settle(signer, alice, 40, 41),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(60)));
-    assert!(unauthorized(ledger.credit_unused(signer, principal(8), 1)));
-    assert_eq!(ledger.credit_unused(signer, alice, 10), Ok(Int::from(70)));
+    assert!(unauthorized(ledger.settle(signer, principal(8), 1, 0)));
+    assert_eq!(ledger.settle(signer, alice, 10, 0), Ok(Int::from(70)));
 
     assert_eq!(ledger.authorize(ledger.controller, signer), Ok(()));
     assert_eq!(ledger.charge(signer, alice, 5), Ok(Int::from(65)));
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(65)),
+        "re-authorizing keeps the reserved amount"
+    );
     assert!(matches!(
-        ledger.credit_unused(signer, alice, 36),
+        ledger.settle(signer, alice, 36, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(65)));
@@ -391,19 +563,19 @@ fn a_revoked_charger_refunds_its_remainder_and_cannot_charge() {
         .unwrap();
 
     assert!(unauthorized(ledger.charge(signer, alice, 1)));
-    assert!(unauthorized(ledger.credit_unused(stranger, alice, 1)));
+    assert!(unauthorized(ledger.settle(stranger, alice, 1, 0)));
     assert!(matches!(
-        ledger.credit_unused(signer, alice, 36),
+        ledger.settle(signer, alice, 36, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(65)));
-    assert_eq!(ledger.credit_unused(signer, alice, 35), Ok(Int::from(100)));
-    assert!(unauthorized(ledger.credit_unused(signer, alice, 1)));
-    assert_eq!(ledger.balance(alice), Some(Int::from(100)));
+    assert_eq!(ledger.settle(signer, alice, 35, 35), Ok(Int::from(65)));
+    assert!(unauthorized(ledger.settle(signer, alice, 1, 0)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(65)));
 }
 
 #[test]
-fn an_authorized_charger_and_its_remainder_survive_upgrade() {
+fn an_authorized_charger_and_its_reservation_survive_upgrade() {
     let teevm = principal(0x7E);
     let alice = principal(3);
     let ledger = Ledger::install(Some(teevm));
@@ -426,13 +598,17 @@ fn an_authorized_charger_and_its_remainder_survive_upgrade() {
     assert!(unauthorized(ledger.charge(principal(2), alice, 1)));
     assert_eq!(ledger.balance(alice), Some(Int::from(20)));
     assert!(matches!(
-        ledger.credit_unused(teevm, alice, 11),
+        ledger.settle(teevm, alice, 11, 0),
         Err(Error::InvalidArgument(_))
     ));
     assert_eq!(ledger.balance(alice), Some(Int::from(20)));
-    assert_eq!(ledger.credit_unused(signer, alice, 20), Ok(Int::from(40)));
-    assert_eq!(ledger.credit_unused(teevm, alice, 10), Ok(Int::from(50)));
-    assert_eq!(ledger.balance(alice), Some(Int::from(50)));
+    assert_eq!(ledger.settle(signer, alice, 20, 0), Ok(Int::from(40)));
+    assert_eq!(ledger.settle(teevm, alice, 10, 10), Ok(Int::from(40)));
+    assert_eq!(ledger.balance(alice), Some(Int::from(40)));
+    assert!(matches!(
+        ledger.settle(teevm, alice, 10, 0),
+        Err(Error::InvalidArgument(_))
+    ));
 }
 
 #[test]

@@ -37,17 +37,27 @@ pub struct ChargeRequest {
     pub amount: Nat,
 }
 
+/// One call's reservation against `account`. `reserved` is what `charge` added for that call.
+/// `used` is how much of it the call spent. `settle` credits `reserved - used` and releases the
+/// whole `reserved` amount.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct CreditRequest {
+pub struct SettleRequest {
     pub account: Principal,
-    /// Microcents; must be positive, and the balance after it must fit in an `i64`.
-    pub amount: Nat,
+    /// Microcents. Must be positive, must fit in an `i64`, and must be at most `Reserved(caller, account)`.
+    pub reserved: Nat,
+    /// Microcents. Must fit in an `i64` and must be at most `reserved`. Equal to `reserved` when the
+    /// call spent the whole reservation.
+    pub used: Nat,
 }
 
-/// `charge`, `credit_unused`, and this enum are frozen. It has these seven variants and no others.
-/// The blackholed signer decodes ledger replies with its own copy of these types. A new variant
-/// makes that decode fail: the call fails safe, and a refund that was due is not paid. A new error
-/// needs a new method or a new type, not a new variant here.
+/// `Error` has these seven variants and no others. A signer decodes ledger replies with its own
+/// copy of these types. A new variant makes that decode fail: the call fails safe, and a refund
+/// that was due is not paid. A new error needs a new method or a new type, not a new variant here.
+/// `charge` and `settle` are not frozen: the signer canister has no code installed and is not
+/// blackholed. `credit_unused` is gone. The signer repo still calls it from `src/payment.rs`
+/// (`credit_unused`, and `Receipt::refund`) and from `sign` and `fn_dsa_public_key` in `src/lib.rs`,
+/// which refund only when the call fails. Its test ledger in `tests/credits-ledger/src/lib.rs`
+/// implements `credit_unused` too.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The caller may not call this method.

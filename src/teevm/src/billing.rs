@@ -4,12 +4,12 @@
 //! validates the module, so an invalid module stays charged. `run` does not read the balance, and
 //! it charges before the module is compiled. `deploy`, `prepare`, and `public_keys` use the same
 //! `charge`. It is refused when the balance after it would be below zero, and nothing is written.
-//! After the guest returns, `run` credits back the unused part. No paid method reads the balance
-//! before that debit.
+//! After the guest returns, `run` settles the reservation, including when the call used all of
+//! it. No paid method reads the balance before that debit.
 
 use candid::{CandidType, Int, Nat, Principal};
 use ic_cdk::call::Call;
-use teevm_ledger_api::{BalanceResult, ChargeRequest, CreditRequest, Error as LedgerError, LEDGER_ID_VAR};
+use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGER_ID_VAR, SettleRequest};
 
 use crate::api::Error;
 
@@ -36,13 +36,16 @@ pub async fn charge(account: Principal, amount: u64) -> Result<(), Error> {
     call_ledger("charge", request).await.map(drop)
 }
 
-/// Returns `amount` microcents of an unused run reservation to `account`. The ledger does not learn why.
-pub async fn credit_unused(account: Principal, amount: u64) -> Result<(), Error> {
-    let request = CreditRequest {
+/// Releases `reserved` microcents of `account`'s reservation and credits `reserved - used`.
+/// `used == reserved` credits nothing and still releases the reservation. The ledger does not
+/// learn why the call spent `used`.
+pub async fn settle(account: Principal, reserved: u64, used: u64) -> Result<(), Error> {
+    let request = SettleRequest {
         account,
-        amount: Nat::from(amount),
+        reserved: Nat::from(reserved),
+        used: Nat::from(used),
     };
-    call_ledger("credit_unused", request).await.map(drop)
+    call_ledger("settle", request).await.map(drop)
 }
 
 /// Calls a ledger method that answers with a balance.

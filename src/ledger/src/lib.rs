@@ -20,8 +20,8 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, CreditRequest, DepositAddressResult, Error, GrantRequest,
-    POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    BalanceResult, ChargeRequest, ChargerSetResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR,
     WithdrawRequest, WithdrawResult,
 };
 
@@ -30,7 +30,7 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
 // 3 held scanned accounts. 4 held admitted runs. Both can still be populated after upgrade.
 const CHARGERS_MEMORY: MemoryId = MemoryId::new(5);
-const REMAINDERS_MEMORY: MemoryId = MemoryId::new(6);
+const RESERVED_MEMORY: MemoryId = MemoryId::new(6);
 // Memories 1 and 2 belong to `payments`.
 
 /// Microcents. Below zero after a charge larger than the balance.
@@ -58,10 +58,11 @@ impl Storable for Balance {
     };
 }
 
+/// Microcents charger C has charged account U and has not settled yet. Never negative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Remainder(i64);
+struct Reserved(i64);
 
-impl Storable for Remainder {
+impl Storable for Reserved {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
         Cow::Owned(self.0.to_be_bytes().to_vec())
     }
@@ -71,8 +72,8 @@ impl Storable for Remainder {
     }
 
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
-        Remainder(i64::from_be_bytes(
-            bytes.as_ref().try_into().expect("a stored remainder is 8 bytes"),
+        Reserved(i64::from_be_bytes(
+            bytes.as_ref().try_into().expect("a stored reserved amount is 8 bytes"),
         ))
     }
 
@@ -83,12 +84,12 @@ impl Storable for Remainder {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct RefundKey {
+struct ReservationKey {
     charger: Principal,
     account: Principal,
 }
 
-impl Storable for RefundKey {
+impl Storable for ReservationKey {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
         let charger = self.charger.as_slice();
         let account = self.account.as_slice();
@@ -106,15 +107,19 @@ impl Storable for RefundKey {
 
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
         let bytes = bytes.as_ref();
-        let charger_len = usize::from(*bytes.first().expect("a refund key starts with a length"));
+        let charger_len = usize::from(*bytes.first().expect("a reservation key starts with a length"));
         let account_len_at = 1 + charger_len;
-        let account_len = usize::from(*bytes.get(account_len_at).expect("a refund key has an account length"));
+        let account_len = usize::from(
+            *bytes
+                .get(account_len_at)
+                .expect("a reservation key has an account length"),
+        );
         let account_start = account_len_at + 1;
         let account_end = account_start + account_len;
         assert_eq!(
             bytes.len(),
             account_end,
-            "a refund key's length does not match its prefixes"
+            "a reservation key's length does not match its prefixes"
         );
         Self {
             charger: Principal::from_slice(&bytes[1..account_len_at]),
@@ -138,8 +143,8 @@ thread_local! {
     static CHARGERS: RefCell<StableBTreeMap<Principal, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CHARGERS_MEMORY)));
 
-    static REMAINDERS: RefCell<StableBTreeMap<RefundKey, Remainder, Memory>> =
-        RefCell::new(StableBTreeMap::init(memory(REMAINDERS_MEMORY)));
+    static RESERVED: RefCell<StableBTreeMap<ReservationKey, Reserved, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(RESERVED_MEMORY)));
 }
 
 fn memory(id: MemoryId) -> Memory {
@@ -162,38 +167,29 @@ fn grant(request: GrantRequest) -> BalanceResult {
 
 /// Takes a positive `amount` only when the balance after it is zero or above. A zero amount or a
 /// negative result is refused and nothing is written. teeVM may call this, and so may a canister
-/// in the authorized set. A successful debit increases that caller's refundable remainder.
+/// in the authorized set. A successful debit adds `amount` to `Reserved(caller, account)`.
 #[update]
 fn charge(request: ChargeRequest) -> BalanceResult {
     let charger = require_charger("charge")?;
     debit(charger, request.account, amount(request.amount)?)
 }
 
-/// Returns `amount` of the caller's refundable remainder for an existing account. The amount must
-/// be positive and no larger than that remainder, and the balance after it must fit in an `i64`.
-/// Otherwise nothing is written. An authorized charger may call this. A caller who is not
-/// authorized may call it only for an account where that caller still has a remainder, and only up
-/// to that remainder. A caller with no remainder is refused.
+/// Releases `reserved` microcents of the caller's reservation for `account` and credits back
+/// `reserved - used`. `used == reserved` credits nothing. `used` must be at most `reserved`, and
+/// `reserved` must be at most `Reserved(caller, account)`. Otherwise nothing is written. An
+/// authorized charger may call this with no reservation and is refused when `reserved` does not
+/// fit. A caller who is not authorized, including one whose charger grant was revoked, may call it
+/// only while that caller still holds a reservation for the account, and only up to that amount.
 #[update]
-fn credit_unused(request: CreditRequest) -> BalanceResult {
+fn settle(request: SettleRequest) -> BalanceResult {
     let caller = ic_cdk::api::msg_caller();
-    if is_charger(caller) {
-        return credit_unused_from(caller, request.account, amount(request.amount)?);
-    }
-    // Revocation removes the right to charge. A remainder already recorded is still refundable.
-    let remainder = remainder_of(caller, request.account);
-    if remainder <= 0 {
-        return Err(Error::Unauthorized(
-            "only an authorized charger can credit_unused".to_string(),
-        ));
-    }
-    let amount = amount(request.amount)?;
-    if amount > remainder {
-        return Err(Error::InvalidArgument(
-            "the credit would exceed the refundable remainder".to_string(),
-        ));
-    }
-    credit_unused_from(caller, request.account, amount)
+    settle_for(
+        caller,
+        is_charger(caller),
+        request.account,
+        amount(request.reserved)?,
+        amount(request.used)?,
+    )
 }
 
 /// Records a canister principal as a charger. Only a controller may. The same principal again
@@ -213,7 +209,7 @@ fn authorize_charger(charger: Principal) -> ChargerSetResult {
 }
 
 /// Removes a principal from the charger set. Only a controller may. A principal that is absent
-/// leaves the set unchanged. Remainders stay with that principal.
+/// leaves the set unchanged. Reservations stay with that principal. Authorizing it again keeps them.
 #[update]
 fn revoke_charger(charger: Principal) -> ChargerSetResult {
     require_controller("revoke a charger")?;
@@ -330,18 +326,18 @@ fn is_canister_principal(principal: Principal) -> bool {
     }
 }
 
-fn remainder_of(charger: Principal, account: Principal) -> i64 {
-    let key = RefundKey { charger, account };
-    REMAINDERS.with_borrow(|remainders| remainders.get(&key).map(|remainder| remainder.0).unwrap_or(0))
+fn reserved_of(charger: Principal, account: Principal) -> i64 {
+    let key = ReservationKey { charger, account };
+    RESERVED.with_borrow(|reserved| reserved.get(&key).map(|reserved| reserved.0).unwrap_or(0))
 }
 
-fn store_remainder(charger: Principal, account: Principal, remainder: i64) {
-    let key = RefundKey { charger, account };
-    REMAINDERS.with_borrow_mut(|remainders| {
-        if remainder == 0 {
-            remainders.remove(&key);
+fn store_reserved(charger: Principal, account: Principal, reserved: i64) {
+    let key = ReservationKey { charger, account };
+    RESERVED.with_borrow_mut(|reserved_amounts| {
+        if reserved == 0 {
+            reserved_amounts.remove(&key);
         } else {
-            remainders.insert(key, Remainder(remainder));
+            reserved_amounts.insert(key, Reserved(reserved));
         }
     });
 }
@@ -375,22 +371,45 @@ fn credit(account: Principal, amount: i64) -> BalanceResult {
     Ok(Int::from(next))
 }
 
-fn credit_unused_from(charger: Principal, account: Principal, amount: i64) -> BalanceResult {
-    if amount <= 0 {
-        return Err(Error::InvalidArgument("amount must be positive".to_string()));
+/// Credits `reserved - used` when that is positive, then lowers `Reserved(charger, account)` by
+/// `reserved`. Checks run before either write. `authorized` is false for a revoked charger.
+fn settle_for(charger: Principal, authorized: bool, account: Principal, reserved: i64, used: i64) -> BalanceResult {
+    if reserved <= 0 {
+        return Err(Error::InvalidArgument("reserved must be positive".to_string()));
     }
-    if BALANCES.with_borrow(|balances| balances.get(&account)).is_none() {
-        return Err(Error::NoAccount);
-    }
-    let remainder = remainder_of(charger, account);
-    if amount > remainder {
+    if used < 0 || used > reserved {
         return Err(Error::InvalidArgument(
-            "the credit would exceed the refundable remainder".to_string(),
+            "used is greater than the reservation".to_string(),
         ));
     }
-    let credited = credit_existing(account, amount)?;
-    store_remainder(charger, account, remainder - amount);
-    Ok(credited)
+    let held = reserved_of(charger, account);
+    // Revocation removes the right to charge. A reservation already recorded can still be settled.
+    if !authorized && held == 0 {
+        return Err(Error::Unauthorized("only an authorized charger can settle".to_string()));
+    }
+    if reserved > held {
+        return Err(Error::InvalidArgument(
+            "the reservation is greater than the amount reserved".to_string(),
+        ));
+    }
+    let balance = BALANCES
+        .with_borrow(|balances| balances.get(&account))
+        .ok_or(Error::NoAccount)?
+        .0;
+    let refund = reserved - used;
+    let next_balance = if refund == 0 {
+        balance
+    } else {
+        balance
+            .checked_add(refund)
+            .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))?
+    };
+    let next_reserved = held - reserved;
+    if refund > 0 {
+        credit_existing(account, refund)?;
+    }
+    store_reserved(charger, account, next_reserved);
+    Ok(Int::from(next_balance))
 }
 
 /// Adds `amount` to an account that already exists.
@@ -461,11 +480,11 @@ fn debit(charger: Principal, account: Principal, amount: i64) -> BalanceResult {
         }
         next
     };
-    let next_remainder = remainder_of(charger, account)
+    let next_reserved = reserved_of(charger, account)
         .checked_add(amount)
-        .ok_or_else(|| Error::InvalidArgument("the refundable remainder would not fit in 64 bits".to_string()))?;
+        .ok_or_else(|| Error::InvalidArgument("the reserved amount would not fit in 64 bits".to_string()))?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
-    store_remainder(charger, account, next_remainder);
+    store_reserved(charger, account, next_reserved);
     Ok(Int::from(next))
 }
 
@@ -566,15 +585,17 @@ mod tests {
             Err(Error::InvalidArgument("the balance would be below zero".to_string()))
         );
         assert_eq!(stored_balance(bob), Some(int(0)), "a refused debit writes nothing");
-        assert_eq!(credit_unused_from(payer(), bob, 10), Ok(int(10)));
+        assert_eq!(reserved_of(payer(), bob), 10);
+        assert_eq!(settle_for(payer(), true, bob, 10, 0), Ok(int(10)));
+        assert_eq!(reserved_of(payer(), bob), 0);
         assert!(matches!(
-            credit_unused_from(payer(), bob, 1),
+            settle_for(payer(), true, bob, 1, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(
             stored_balance(bob),
             Some(int(10)),
-            "a refused debit does not grow the remainder"
+            "a refused settle does not change the balance"
         );
 
         BALANCES.with_borrow_mut(|balances| balances.insert(bob, Balance(-3)));
@@ -592,11 +613,14 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(carol), Some(int(0)));
+        assert_eq!(reserved_of(payer(), carol), 1);
         assert!(matches!(
-            credit_unused_from(payer(), carol, 2),
+            settle_for(payer(), true, carol, 2, 0),
             Err(Error::InvalidArgument(_))
         ));
-        assert_eq!(credit_unused_from(payer(), carol, 1), Ok(int(1)));
+        assert_eq!(reserved_of(payer(), carol), 1, "an over-large settle writes nothing");
+        assert_eq!(settle_for(payer(), true, carol, 1, 0), Ok(int(1)));
+        assert_eq!(reserved_of(payer(), carol), 0);
 
         BALANCES.with_borrow_mut(|balances| balances.insert(carol, Balance(i64::MIN)));
         assert!(matches!(debit(payer(), carol, 1), Err(Error::InvalidArgument(_))));
@@ -676,29 +700,33 @@ mod tests {
         assert_eq!(stored_balance(alice), Some(int(10)), "a short balance writes nothing");
 
         assert!(matches!(
-            credit_unused_from(signer, alice, 51),
+            settle_for(signer, true, alice, 51, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(10)));
+        assert_eq!(reserved_of(signer, alice), 50);
         assert!(matches!(
-            credit_unused_from(tee, alice, 50),
+            settle_for(tee, true, alice, 50, 0),
             Err(Error::InvalidArgument(_))
         ));
-        assert_eq!(credit_unused_from(tee, alice, 40), Ok(int(50)));
-        assert_eq!(credit_unused_from(signer, alice, 50), Ok(int(100)));
+        assert_eq!(reserved_of(tee, alice), 40);
+        assert_eq!(settle_for(tee, true, alice, 40, 0), Ok(int(50)));
+        assert_eq!(reserved_of(tee, alice), 0);
+        assert_eq!(settle_for(signer, true, alice, 50, 0), Ok(int(100)));
+        assert_eq!(reserved_of(signer, alice), 0);
         assert!(matches!(
-            credit_unused_from(tee, alice, 1),
+            settle_for(tee, true, alice, 1, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(100)));
         assert!(matches!(
-            credit_unused_from(account(4), alice, 1),
+            settle_for(account(4), true, alice, 1, 0),
             Err(Error::InvalidArgument(_))
         ));
     }
 
     #[test]
-    fn a_remainder_that_would_overflow_writes_nothing() {
+    fn a_reserved_amount_that_would_overflow_writes_nothing() {
         let alice = account(11);
         let tee = account(1);
         credit(alice, i64::MAX).unwrap();
@@ -709,9 +737,23 @@ mod tests {
 
         charge_pointless_claim(alice).unwrap();
         assert_eq!(stored_balance(alice), Some(int(i64::MAX - CLAIM_FEE)));
-        assert_eq!(credit_unused_from(tee, alice, CLAIM_FEE), Ok(int(i64::MAX)));
         assert!(matches!(
-            credit_unused_from(tee, alice, 1),
+            settle_for(tee, true, alice, i64::MAX, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            reserved_of(tee, alice),
+            i64::MAX,
+            "an overflowing credit writes nothing"
+        );
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX - CLAIM_FEE)));
+        assert_eq!(
+            settle_for(tee, true, alice, i64::MAX, i64::MAX - CLAIM_FEE),
+            Ok(int(i64::MAX))
+        );
+        assert_eq!(reserved_of(tee, alice), 0);
+        assert!(matches!(
+            settle_for(tee, true, alice, 1, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
@@ -741,35 +783,525 @@ mod tests {
     }
 
     #[test]
-    fn a_credit_that_would_overflow_the_balance_leaves_the_remainder() {
+    fn a_credit_that_would_overflow_the_balance_leaves_the_reserved_amount() {
         let alice = account(12);
         let tee = account(2);
         credit(alice, 10).unwrap();
         assert_eq!(debit(tee, alice, 10), Ok(int(0)));
         assert_eq!(credit(alice, i64::MAX - 5), Ok(int(i64::MAX - 5)));
         assert!(matches!(
-            credit_unused_from(tee, alice, 10),
+            settle_for(tee, true, alice, 10, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(i64::MAX - 5)));
-        assert_eq!(credit_unused_from(tee, alice, 5), Ok(int(i64::MAX)));
+        assert_eq!(reserved_of(tee, alice), 10, "overflow leaves the whole reservation");
+        assert_eq!(settle_for(tee, true, alice, 10, 5), Ok(int(i64::MAX)));
+        assert_eq!(reserved_of(tee, alice), 0);
         assert!(matches!(
-            credit_unused_from(tee, alice, 1),
+            settle_for(tee, true, alice, 1, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(i64::MAX)));
     }
 
     #[test]
-    fn a_refund_key_roundtrips() {
+    fn a_reservation_key_roundtrips() {
         let tee = Principal::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 0x01]);
         let alice = Principal::self_authenticating([9]);
-        let key = RefundKey {
+        let key = ReservationKey {
             charger: tee,
             account: alice,
         };
-        let restored = RefundKey::from_bytes(key.to_bytes());
+        let restored = ReservationKey::from_bytes(key.to_bytes());
         assert_eq!(restored, key);
-        assert_eq!(Remainder(i64::MIN).to_bytes().as_ref(), &i64::MIN.to_be_bytes());
+        assert_eq!(Reserved(i64::MIN).to_bytes().as_ref(), &i64::MIN.to_be_bytes());
+    }
+
+    #[test]
+    fn a_full_use_settle_releases_the_reservation() {
+        let alice = account(13);
+        let tee = account(0x13);
+        credit(alice, 40).unwrap();
+        assert_eq!(debit(tee, alice, 40), Ok(int(0)));
+        assert_eq!(settle_for(tee, true, alice, 40, 40), Ok(int(0)));
+        assert_eq!(stored_balance(alice), Some(int(0)));
+        assert_eq!(reserved_of(tee, alice), 0);
+        assert!(matches!(
+            settle_for(tee, true, alice, 40, 40),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(0)));
+    }
+
+    #[test]
+    fn a_settle_over_the_reserved_amount_writes_nothing() {
+        let alice = account(14);
+        let tee = account(0x14);
+        credit(alice, 20).unwrap();
+        assert_eq!(debit(tee, alice, 8), Ok(int(12)));
+        assert!(matches!(
+            settle_for(tee, true, alice, 9, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(12)));
+        assert_eq!(reserved_of(tee, alice), 8);
+        assert_eq!(settle_for(tee, true, alice, 8, 3), Ok(int(17)));
+        assert_eq!(reserved_of(tee, alice), 0);
+    }
+
+    #[test]
+    fn a_settle_whose_used_exceeds_reserved_writes_nothing() {
+        let alice = account(15);
+        let tee = account(0x15);
+        credit(alice, 20).unwrap();
+        assert_eq!(debit(tee, alice, 8), Ok(int(12)));
+        assert!(matches!(
+            settle_for(tee, true, alice, 8, 9),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            settle_for(tee, true, alice, 0, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(12)));
+        assert_eq!(reserved_of(tee, alice), 8);
+    }
+
+    #[test]
+    fn a_revoked_charger_settles_up_to_its_reserved_amount() {
+        let alice = account(16);
+        let signer = account(0x16);
+        credit(alice, 100).unwrap();
+        assert_eq!(debit(signer, alice, 40), Ok(int(60)));
+        assert!(matches!(
+            settle_for(signer, false, alice, 41, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(60)));
+        assert_eq!(reserved_of(signer, alice), 40);
+        assert_eq!(settle_for(signer, false, alice, 40, 15), Ok(int(85)));
+        assert_eq!(reserved_of(signer, alice), 0);
+        assert!(matches!(
+            settle_for(signer, false, alice, 1, 0),
+            Err(Error::Unauthorized(_))
+        ));
+        assert_eq!(debit(signer, alice, 5), Ok(int(80)));
+        assert_eq!(
+            reserved_of(signer, alice),
+            5,
+            "a later charge keeps its own reservation"
+        );
+        assert_eq!(settle_for(signer, true, alice, 5, 5), Ok(int(80)));
+        assert_eq!(reserved_of(signer, alice), 0);
+    }
+
+    #[test]
+    fn another_charger_cannot_settle_a_reservation_it_does_not_hold() {
+        let alice = account(17);
+        let tee = account(0x17);
+        let signer = account(0x18);
+        credit(alice, 80).unwrap();
+        assert_eq!(debit(tee, alice, 30), Ok(int(50)));
+        assert!(matches!(
+            settle_for(signer, true, alice, 30, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            settle_for(signer, false, alice, 30, 0),
+            Err(Error::Unauthorized(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(50)));
+        assert_eq!(reserved_of(tee, alice), 30);
+        assert_eq!(reserved_of(signer, alice), 0);
+        assert_eq!(settle_for(tee, true, alice, 30, 30), Ok(int(50)));
+        assert_eq!(reserved_of(tee, alice), 0);
+    }
+
+    #[test]
+    fn a_settle_with_no_account_writes_nothing() {
+        let alice = account(19);
+        let tee = account(0x19);
+        store_reserved(tee, alice, 5);
+        assert_eq!(settle_for(tee, true, alice, 5, 0), Err(Error::NoAccount));
+        assert_eq!(settle_for(tee, true, alice, 5, 5), Err(Error::NoAccount));
+        assert_eq!(reserved_of(tee, alice), 5);
+        assert_eq!(stored_balance(alice), None);
+    }
+
+    #[test]
+    fn overlapping_reservations_return_to_their_previous_total() {
+        let alice = account(20);
+        let bob = account(21);
+        let tee = account(0x21);
+        let signer = account(0x22);
+        credit(alice, 100).unwrap();
+        credit(bob, 50).unwrap();
+        let alice_before = reserved_of(tee, alice);
+        let bob_before = reserved_of(signer, bob);
+
+        assert_eq!(debit(tee, alice, 40), Ok(int(60)));
+        assert_eq!(debit(tee, alice, 25), Ok(int(35)));
+        assert_eq!(debit(signer, alice, 10), Ok(int(25)));
+        assert_eq!(debit(signer, bob, 15), Ok(int(35)));
+        assert_eq!(reserved_of(tee, alice), alice_before + 65);
+        assert_eq!(reserved_of(signer, alice), 10);
+        assert_eq!(reserved_of(signer, bob), bob_before + 15);
+
+        assert_eq!(settle_for(tee, true, alice, 40, 40), Ok(int(25)));
+        assert_eq!(reserved_of(tee, alice), alice_before + 25);
+        assert_eq!(settle_for(signer, true, alice, 10, 4), Ok(int(31)));
+        assert_eq!(reserved_of(signer, alice), 0);
+        assert_eq!(settle_for(tee, true, alice, 25, 11), Ok(int(45)));
+        assert_eq!(reserved_of(tee, alice), alice_before);
+        assert_eq!(settle_for(signer, false, bob, 15, 0), Ok(int(50)));
+        assert_eq!(reserved_of(signer, bob), bob_before);
+        assert_eq!(stored_balance(alice), Some(int(45)));
+        assert_eq!(stored_balance(bob), Some(int(50)));
+    }
+
+    #[test]
+    fn reserved_returns_across_random_charge_and_settle_sequences() {
+        // Calls overlap: several charges stay unsettled, then settle in another order.
+        // The ledger applies one call at a time. This checks that order.
+        for (seed, tag_base) in [(1u64, 0x90u8), (2, 0x96), (7, 0x9C), (99, 0xA2), (1_000, 0xA8)] {
+            run_reservation_sequence(seed, tag_base);
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct OpenCall {
+        charger: Principal,
+        account: Principal,
+        amount: i64,
+    }
+
+    fn run_reservation_sequence(seed: u64, tag_base: u8) {
+        let mut rng = Rng(seed);
+        let chargers = [account(tag_base), account(tag_base + 1), account(tag_base + 2)];
+        let accounts = [account(tag_base + 3), account(tag_base + 4), account(tag_base + 5)];
+        let initial = 20_000i64;
+        for account in accounts {
+            credit(account, initial).unwrap();
+        }
+        let mut open = Vec::<OpenCall>::new();
+        let mut charged: i128 = 0;
+        let mut used_total: i128 = 0;
+        let mut credited: i128 = 0;
+        let mut used_on = [0i128; 3];
+        let reserved_before: Vec<((Principal, Principal), i64)> = chargers
+            .into_iter()
+            .flat_map(|charger| {
+                accounts
+                    .into_iter()
+                    .map(move |account| ((charger, account), reserved_of(charger, account)))
+            })
+            .collect();
+
+        for step in 0u64..8 {
+            let charger = chargers[rng.below(3) as usize];
+            let account = accounts[rng.below(3) as usize];
+            let amount = i64::try_from(rng.below(20) + 1).unwrap();
+            let before_balance = balance_of_i64(account);
+            let before_reserved = reserved_of(charger, account);
+            let result = debit(charger, account, amount);
+            assert!(result.is_ok(), "seed {seed} opening charge {step}: {result:?}");
+            assert_eq!(balance_of_i64(account), before_balance - amount);
+            assert_eq!(reserved_of(charger, account), before_reserved + amount);
+            open.push(OpenCall {
+                charger,
+                account,
+                amount,
+            });
+            charged += i128::from(amount);
+            assert_books(
+                seed, step, initial, &open, &chargers, &accounts, &used_on, charged, used_total, credited,
+            );
+        }
+        assert_reserved_matches(seed, 8, &open, &chargers, &accounts);
+
+        let mut step = 8u64;
+        while !open.is_empty() {
+            let index = rng.below(open.len() as u64) as usize;
+            let call = open[index];
+            let used = if rng.below(3) == 0 {
+                call.amount
+            } else {
+                i64::try_from(rng.below(call.amount as u64 + 1)).unwrap()
+            };
+            settle_open(
+                seed,
+                step,
+                &mut open,
+                index,
+                used,
+                rng.below(5) != 0,
+                &accounts,
+                &mut used_on,
+                &mut used_total,
+                &mut credited,
+            );
+            step += 1;
+            assert_books(
+                seed, step, initial, &open, &chargers, &accounts, &used_on, charged, used_total, credited,
+            );
+        }
+        for ((charger, account), before) in reserved_before {
+            assert_eq!(
+                reserved_of(charger, account),
+                before,
+                "seed {seed}: Reserved did not return to its value before the overlapping charges"
+            );
+        }
+
+        for step in 0u64..200 {
+            match rng.below(10) {
+                0..=3 => {
+                    let charger = chargers[rng.below(3) as usize];
+                    let account = accounts[rng.below(3) as usize];
+                    let amount = i64::try_from(rng.below(30) + 1).unwrap();
+                    let before_balance = balance_of_i64(account);
+                    let before_reserved = reserved_of(charger, account);
+                    match debit(charger, account, amount) {
+                        Ok(balance) => {
+                            assert_eq!(balance, int(before_balance - amount));
+                            assert_eq!(reserved_of(charger, account), before_reserved + amount);
+                            open.push(OpenCall {
+                                charger,
+                                account,
+                                amount,
+                            });
+                            charged += i128::from(amount);
+                        }
+                        Err(Error::InvalidArgument(_)) => {
+                            assert_eq!(balance_of_i64(account), before_balance);
+                            assert_eq!(reserved_of(charger, account), before_reserved);
+                        }
+                        Err(error) => panic!("seed {seed} step {step}: {error:?}"),
+                    }
+                }
+                4..=6 if !open.is_empty() => {
+                    let index = rng.below(open.len() as u64) as usize;
+                    let amount = open[index].amount;
+                    let used = match rng.below(4) {
+                        0 => amount,
+                        1 => 0,
+                        _ => i64::try_from(rng.below(amount as u64 + 1)).unwrap(),
+                    };
+                    let authorized = rng.below(6) != 0;
+                    settle_open(
+                        seed,
+                        step,
+                        &mut open,
+                        index,
+                        used,
+                        authorized,
+                        &accounts,
+                        &mut used_on,
+                        &mut used_total,
+                        &mut credited,
+                    );
+                }
+                7 => {
+                    let charger = chargers[rng.below(3) as usize];
+                    let account = accounts[rng.below(3) as usize];
+                    let before_balance = balance_of_i64(account);
+                    let before_reserved = reserved_of(charger, account);
+                    assert!(matches!(
+                        settle_for(charger, true, account, 4, 5),
+                        Err(Error::InvalidArgument(_))
+                    ));
+                    assert_eq!(balance_of_i64(account), before_balance);
+                    assert_eq!(reserved_of(charger, account), before_reserved);
+                }
+                8 => {
+                    let charger = chargers[rng.below(3) as usize];
+                    let account = accounts[rng.below(3) as usize];
+                    let held = reserved_of(charger, account);
+                    let before_balance = balance_of_i64(account);
+                    if held < i64::MAX {
+                        assert!(matches!(
+                            settle_for(charger, true, account, held + 1, 0),
+                            Err(Error::InvalidArgument(_))
+                        ));
+                        assert_eq!(balance_of_i64(account), before_balance);
+                        assert_eq!(reserved_of(charger, account), held);
+                    }
+                }
+                _ => {
+                    if open.is_empty() {
+                        let stranger = account(0xFE);
+                        let account = accounts[0];
+                        let before_balance = balance_of_i64(account);
+                        assert!(matches!(
+                            settle_for(stranger, false, account, 1, 0),
+                            Err(Error::Unauthorized(_))
+                        ));
+                        assert_eq!(balance_of_i64(account), before_balance);
+                    } else {
+                        let index = rng.below(open.len() as u64) as usize;
+                        let call = open[index];
+                        let other = chargers.into_iter().find(|charger| *charger != call.charger).unwrap();
+                        let before_balance = balance_of_i64(call.account);
+                        let before_reserved = reserved_of(call.charger, call.account);
+                        let before_other = reserved_of(other, call.account);
+                        let probe = before_other.saturating_add(1);
+                        assert!(settle_for(other, true, call.account, probe, 0).is_err());
+                        assert_eq!(balance_of_i64(call.account), before_balance);
+                        assert_eq!(reserved_of(call.charger, call.account), before_reserved);
+                        assert_eq!(reserved_of(other, call.account), before_other);
+                    }
+                }
+            }
+            assert_books(
+                seed, step, initial, &open, &chargers, &accounts, &used_on, charged, used_total, credited,
+            );
+        }
+
+        let mut step = 1_000u64;
+        while !open.is_empty() {
+            let amount = open[0].amount;
+            let used = amount / 2;
+            settle_open(
+                seed,
+                step,
+                &mut open,
+                0,
+                used,
+                true,
+                &accounts,
+                &mut used_on,
+                &mut used_total,
+                &mut credited,
+            );
+            step += 1;
+            assert_books(
+                seed, step, initial, &open, &chargers, &accounts, &used_on, charged, used_total, credited,
+            );
+        }
+        for charger in chargers {
+            for account in accounts {
+                assert_eq!(reserved_of(charger, account), 0, "seed {seed}");
+            }
+        }
+        for account in accounts {
+            let spent: i128 = i128::from(initial) - i128::from(balance_of_i64(account));
+            assert!(spent >= 0, "seed {seed}");
+        }
+        assert!(
+            credited <= charged - used_total,
+            "seed {seed}: credited {credited} charged {charged} used {used_total}"
+        );
+        assert_eq!(credited, charged - used_total, "seed {seed}");
+    }
+
+    fn balance_of_i64(account: Principal) -> i64 {
+        BALANCES.with_borrow(|balances| balances.get(&account).map(|balance| balance.0).unwrap())
+    }
+
+    fn assert_books(
+        seed: u64,
+        step: u64,
+        initial: i64,
+        open: &[OpenCall],
+        chargers: &[Principal],
+        accounts: &[Principal],
+        used_on: &[i128; 3],
+        charged: i128,
+        used_total: i128,
+        credited: i128,
+    ) {
+        assert!(
+            credited <= charged - used_total,
+            "seed {seed} step {step}: credited {credited} charged {charged} used {used_total}"
+        );
+        assert_reserved_matches(seed, step, open, chargers, accounts);
+        for (index, account) in accounts.iter().enumerate() {
+            let open_sum: i128 = open
+                .iter()
+                .filter(|call| call.account == *account)
+                .map(|call| i128::from(call.amount))
+                .sum();
+            let balance = i128::from(balance_of_i64(*account));
+            assert!(balance >= 0, "seed {seed} step {step}: balance {balance}");
+            assert_eq!(
+                balance,
+                i128::from(initial) - open_sum - used_on[index],
+                "seed {seed} step {step}"
+            );
+        }
+        for charger in chargers {
+            for account in accounts {
+                assert!(reserved_of(*charger, *account) >= 0, "seed {seed} step {step}");
+            }
+        }
+    }
+
+    fn assert_reserved_matches(
+        seed: u64,
+        step: u64,
+        open: &[OpenCall],
+        chargers: &[Principal],
+        accounts: &[Principal],
+    ) {
+        for charger in chargers {
+            for account in accounts {
+                let expected: i64 = open
+                    .iter()
+                    .filter(|call| call.charger == *charger && call.account == *account)
+                    .map(|call| call.amount)
+                    .sum();
+                assert_eq!(reserved_of(*charger, *account), expected, "seed {seed} step {step}");
+            }
+        }
+    }
+
+    fn settle_open(
+        seed: u64,
+        step: u64,
+        open: &mut Vec<OpenCall>,
+        index: usize,
+        used: i64,
+        authorized: bool,
+        accounts: &[Principal],
+        used_on: &mut [i128; 3],
+        used_total: &mut i128,
+        credited: &mut i128,
+    ) {
+        let call = open[index];
+        let before_balance = balance_of_i64(call.account);
+        let before_reserved = reserved_of(call.charger, call.account);
+        let result = settle_for(call.charger, authorized, call.account, call.amount, used);
+        assert!(result.is_ok(), "seed {seed} step {step}: {result:?}");
+        let refund = call.amount - used;
+        assert_eq!(balance_of_i64(call.account), before_balance + refund);
+        assert_eq!(reserved_of(call.charger, call.account), before_reserved - call.amount);
+        // The amount held before this settle no longer fits, even when another call of the same
+        // size is still open.
+        let again = settle_for(call.charger, authorized, call.account, before_reserved, 0);
+        assert!(again.is_err(), "seed {seed} step {step}: a second settle wrote");
+        assert_eq!(balance_of_i64(call.account), before_balance + refund);
+        assert_eq!(reserved_of(call.charger, call.account), before_reserved - call.amount);
+        let account_index = accounts.iter().position(|account| *account == call.account).unwrap();
+        used_on[account_index] += i128::from(used);
+        open.remove(index);
+        *used_total += i128::from(used);
+        *credited += i128::from(refund);
     }
 }
