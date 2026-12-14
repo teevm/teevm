@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-teevm = { path = "../src/teevm" }
+teevm-hedge = { path = "../src/hedge" }
 candid = "0.10.41"
 getrandom = "0.4.3"
 hex = "0.4.3"

@@ -1,0 +1,27 @@
+[package]
+name = "teevm-hedge"
+version = "0.1.0"
+description = "Shared hedge secret, vetKD fetch, and BLAKE3-KDF for the teeVM canisters"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+ic-cdk-management-canister = "0.3.0"
+ic-vetkeys = "0.9.0"
+rand_core = { version = "0.6.4", default-features = false }
+rand_core_010 = { package = "rand_core", version = "0.10.0", default-features = false }
+sha2 = "0.11.3"
+subtle = { version = "2.6.1", default-features = false }
+zeroize = "1.9.2"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+ic-dummy-getrandom-for-wasm = "0.1.0"
+
+[dev-dependencies]
+hex = "0.4.3"
+rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
+rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }

@@ -1,0 +1,36 @@
+[package]
+name = "signer"
+version = "0.1.0"
+description = "ICP canister that derives Schnorr and FN-DSA signing keys"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+candid = "0.10.41"
+fn-dsa = "=0.4.0"
+ic-cdk = "0.20.3"
+ic-cdk-management-canister = "0.3.0"
+ic-http-certification = "3.0.0"
+ic-stable-structures = "0.7.2"
+ic-vetkeys = "0.9.0"
+rand_core = { version = "0.6.4", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+teevm-hedge = { path = "../hedge" }
+zeroize = { version = "1.9.2", features = ["alloc"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+ic-dummy-getrandom-for-wasm = "0.1.0"
+
+[dev-dependencies]
+fn-dsa-vrfy = "=0.4.0"
+hex = "0.4.3"
+k256 = { version = "0.14.0", default-features = false, features = ["schnorr"] }
+pocket-ic = "16.1.0"
+rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
+sha2 = "0.11.3"

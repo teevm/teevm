@@ -90,6 +90,10 @@ else
         case "$target" in
             teevm) targets_teevm=1 ;;
             ledger) targets_ledger=1 ;;
+            signer)
+                printf 'refusing to deploy signer\n' >&2
+                exit 1
+                ;;
             *) targets_other=1 ;;
         esac
     done

@@ -5,10 +5,10 @@ use rand_core::{CryptoRng, Error as RngError, RngCore};
 use rand_core_010::{Rng as Rng010, SeedableRng as Seedable010};
 use zeroize::ZeroizeOnDrop;
 
-pub(crate) struct ZeroizingChaCha20(ChaCha20Rng);
+pub struct ZeroizingChaCha20(ChaCha20Rng);
 
 impl ZeroizingChaCha20 {
-    pub(crate) fn from_seed(seed: &[u8; 32]) -> Self {
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self(Seedable010::from_seed(*seed))
     }
 }

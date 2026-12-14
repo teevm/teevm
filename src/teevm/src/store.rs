@@ -138,15 +138,9 @@ impl fmt::Debug for HedgeRecord {
     }
 }
 
-const HEDGE_UNSET: u8 = 0;
-const HEDGE_PROVISIONED: u8 = 1;
-
-/// Inline tagged buffer for [`HedgeRecord`] so `Storable::to_bytes` borrows directly with no
-/// heap allocation carrying S.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 struct StoredHedgeRecord {
-    bytes: [u8; 33],
-    len: u8,
+    record: teevm_hedge::RecordBytes,
 }
 
 impl Default for StoredHedgeRecord {
@@ -157,50 +151,34 @@ impl Default for StoredHedgeRecord {
 
 impl StoredHedgeRecord {
     fn from_record(record: &HedgeRecord) -> Self {
-        let mut bytes = [0u8; 33];
-        let len = match record {
-            HedgeRecord::Unset => {
-                bytes[0] = HEDGE_UNSET;
-                1
-            }
-            HedgeRecord::Provisioned(secret) => {
-                bytes[0] = HEDGE_PROVISIONED;
-                bytes[1..33].copy_from_slice(secret);
-                33
-            }
+        let record = match record {
+            HedgeRecord::Unset => teevm_hedge::RecordBytes::unset(),
+            HedgeRecord::Provisioned(secret) => teevm_hedge::RecordBytes::provisioned(secret),
         };
-        Self { bytes, len }
+        Self { record }
     }
 
     fn to_record(&self) -> HedgeRecord {
-        match &self.bytes[..usize::from(self.len)] {
-            [] | [HEDGE_UNSET] => HedgeRecord::Unset,
-            [HEDGE_PROVISIONED, secret @ ..] => {
-                HedgeRecord::Provisioned(secret.try_into().expect("a provisioned hedge record holds 32 bytes"))
-            }
-            _ => panic!("stable memory holds a hedge record this canister encoded"),
+        match teevm_hedge::RecordBytes::decode(self.record.as_slice()) {
+            teevm_hedge::Decoded::Unset => HedgeRecord::Unset,
+            teevm_hedge::Decoded::Secret(secret) => HedgeRecord::Provisioned(*secret.as_bytes()),
         }
     }
 }
 
 impl Storable for StoredHedgeRecord {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(&self.bytes[..usize::from(self.len)])
+        Cow::Borrowed(self.record.as_slice())
     }
 
     fn into_bytes(self) -> Vec<u8> {
-        self.bytes[..usize::from(self.len)].to_vec()
+        self.record.as_slice().to_vec()
     }
 
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
-        let slice = bytes.as_ref();
-        match slice {
-            [] | [HEDGE_UNSET] => Self::from_record(&HedgeRecord::Unset),
-            [HEDGE_PROVISIONED, secret @ ..] => {
-                let secret: [u8; 32] = secret.try_into().expect("a provisioned hedge record holds 32 bytes");
-                Self::from_record(&HedgeRecord::Provisioned(secret))
-            }
-            _ => panic!("stable memory holds a hedge record this canister encoded"),
+        match teevm_hedge::RecordBytes::decode(bytes.as_ref()) {
+            teevm_hedge::Decoded::Unset => Self::from_record(&HedgeRecord::Unset),
+            teevm_hedge::Decoded::Secret(secret) => Self::from_record(&HedgeRecord::Provisioned(*secret.as_bytes())),
         }
     }
 

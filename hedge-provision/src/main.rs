@@ -15,7 +15,7 @@ use std::{
 
 use candid::Principal;
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
-use teevm::hedge::{self, PROVISION_PUBLIC_KEY_LEN, SECRET_LEN};
+use teevm_hedge::{self as hedge, PROVISION_PUBLIC_KEY_LEN, SECRET_LEN};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
@@ -336,7 +336,7 @@ mod tests {
     }
 
     fn opened(key: &EphemeralProvisioningKey, sealed: &[u8]) -> [u8; 32] {
-        *key.open(&CANISTER_ID, sealed).unwrap()
+        *key.open(&CANISTER_ID, sealed).unwrap().as_bytes()
     }
 
     #[test]

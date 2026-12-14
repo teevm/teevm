@@ -46,6 +46,13 @@ refund of a purchase.
                                           (USD credits)            (vetKD)
 ```
 
+`src/hedge` (package `teevm-hedge`) is the hedge plumbing shared with the signer canister in
+`src/signer`. Both seal S with the same HPKE envelope, store the same 33-byte record payload, and
+mix a vetKD seed with S by `BLAKE3-KDF(domain, seed || S)`. teeVM keeps its stable-structures cell
+and its Candid service. The signer keeps its own stable page, its own Candid service, and its
+FN-DSA domain `teevm/signer/v0/fn-dsa-1024-v0-4-0/hedge`. Scheme key generation stays in each
+canister.
+
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
   prices are constants in the build, and the `prices` query returns them. One free public certified
   query, `attestation_key`, returns the canister-wide Falcon-1024 verifying key and its IC
