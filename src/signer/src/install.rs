@@ -3,11 +3,8 @@ use std::cell::RefCell;
 use candid::Principal;
 use ic_stable_structures::Memory as _;
 
-pub const DEFAULT_CYCLES_LEDGER: &str = "um5iw-rqaaa-aaaaq-qaaba-cai";
-
 struct Install {
     credits_ledger: Principal,
-    cycles_ledger: Principal,
 }
 
 thread_local! {
@@ -16,10 +13,9 @@ thread_local! {
 
 const CONFIG_MEMORY: u8 = 1;
 
-pub fn persist(credits: Principal, cycles: Principal, origins: &[String]) {
+pub fn persist(credits: Principal, origins: &[String]) {
     let mut payload = Vec::new();
     push_principal(&mut payload, credits);
-    push_principal(&mut payload, cycles);
     let count = u32::try_from(origins.len()).expect("origin count");
     payload.extend(count.to_be_bytes());
     for origin in origins {
@@ -40,7 +36,7 @@ pub fn persist(credits: Principal, cycles: Principal, origins: &[String]) {
     memory.write(0, &bytes);
 }
 
-pub fn load() -> (Principal, Principal, Vec<String>) {
+pub fn load() -> (Principal, Vec<String>) {
     let memory = crate::hedge::memory(CONFIG_MEMORY);
     if memory.size() == 0 {
         ic_cdk::trap("install");
@@ -60,9 +56,8 @@ fn push_principal(out: &mut Vec<u8>, principal: Principal) {
     out.extend(bytes);
 }
 
-fn parse_config(mut bytes: &[u8]) -> Result<(Principal, Principal, Vec<String>), ()> {
+fn parse_config(mut bytes: &[u8]) -> Result<(Principal, Vec<String>), ()> {
     let credits = take_principal(&mut bytes)?;
-    let cycles = take_principal(&mut bytes)?;
     if bytes.len() < 4 {
         return Err(());
     }
@@ -83,7 +78,7 @@ fn parse_config(mut bytes: &[u8]) -> Result<(Principal, Principal, Vec<String>),
         origins.push(origin);
     }
     if bytes.is_empty() {
-        Ok((credits, cycles, origins))
+        Ok((credits, origins))
     } else {
         Err(())
     }
@@ -100,12 +95,9 @@ fn take_principal(bytes: &mut &[u8]) -> Result<Principal, ()> {
     Ok(principal)
 }
 
-pub fn set(credits_ledger: Principal, cycles_ledger: Principal) {
+pub fn set(credits_ledger: Principal) {
     INSTALL.with(|install| {
-        *install.borrow_mut() = Some(Install {
-            credits_ledger,
-            cycles_ledger,
-        });
+        *install.borrow_mut() = Some(Install { credits_ledger });
     });
 }
 
@@ -117,18 +109,4 @@ pub fn credits_ledger() -> Principal {
             .map(|install| install.credits_ledger)
             .unwrap_or_else(|| ic_cdk::trap("install"))
     })
-}
-
-pub fn cycles_ledger() -> Principal {
-    INSTALL.with(|install| {
-        install
-            .borrow()
-            .as_ref()
-            .map(|install| install.cycles_ledger)
-            .unwrap_or_else(|| ic_cdk::trap("install"))
-    })
-}
-
-pub fn default_cycles_ledger() -> Principal {
-    Principal::from_text(DEFAULT_CYCLES_LEDGER).unwrap_or_else(|_| ic_cdk::trap("cycles ledger"))
 }

@@ -35,28 +35,11 @@ pub enum Scheme {
     SchnorrSecp256k1,
 }
 
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Payment {
-    #[serde(rename = "credits")]
-    Credits,
-    #[serde(rename = "cycles-ledger")]
-    CyclesLedger,
-    #[serde(rename = "attached-cycles")]
-    AttachedCycles,
-}
-
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SignArgs {
     pub scheme: Scheme,
     pub identifier: ByteBuf,
     pub digest: ByteBuf,
-    pub payment: Payment,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct PublicKeyArgs {
-    pub identifier: ByteBuf,
-    pub payment: Payment,
 }
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +52,6 @@ pub struct Prices {
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct InitArgs {
     credits_ledger: Principal,
-    cycles_ledger: Option<Principal>,
     alternative_origins: Option<Vec<String>>,
 }
 
@@ -103,7 +85,6 @@ pub struct SignRequest {
     pub caller: Principal,
     pub identifier: Identifier,
     pub digest: Digest,
-    pub payment: Payment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +92,6 @@ pub enum Fail {
     Anonymous,
     Identifier,
     Digest,
-    Cycles,
     Floor,
     Signing,
     Payment,
@@ -124,7 +104,6 @@ impl Fail {
             Self::Anonymous => "anonymous",
             Self::Identifier => "identifier",
             Self::Digest => "digest",
-            Self::Cycles => "cycles",
             Self::Floor => "floor",
             Self::Signing => "signing",
             Self::Payment => "payment",
@@ -184,7 +163,6 @@ pub fn parse_sign_args(caller: Principal, args: &SignArgs) -> Result<SignRequest
         caller,
         identifier: parse_identifier(&args.identifier)?,
         digest: parse_digest(&args.digest)?,
-        payment: args.payment,
     })
 }
 
@@ -198,16 +176,15 @@ fn init(args: InitArgs) {
         Ok(origins) => origins,
         Err(message) => ic_cdk::trap(message),
     };
-    let cycles_ledger = args.cycles_ledger.unwrap_or_else(install::default_cycles_ledger);
-    install::set(args.credits_ledger, cycles_ledger);
-    install::persist(args.credits_ledger, cycles_ledger, &origins);
+    install::set(args.credits_ledger);
+    install::persist(args.credits_ledger, &origins);
     http::certify(&origins);
 }
 
 #[ic_cdk::post_upgrade]
 fn post_upgrade() {
-    let (credits, cycles, origins) = install::load();
-    install::set(credits, cycles);
+    let (credits, origins) = install::load();
+    install::set(credits);
     http::certify(&origins);
 }
 
@@ -262,12 +239,11 @@ async fn sign(args: SignArgs) -> SignResult {
     if let Err(fail) = require_falcon_hedge(request.scheme) {
         fail.reject();
     }
-    let _ = payment::flush_refund().await;
     let (usd, meter) = match request.scheme {
         Scheme::SchnorrSecp256k1 => (prices::SCHNORR_SIGN, payment::Meter::Schnorr),
         Scheme::FnDsa1024V040 => (prices::FN_DSA_SIGN, payment::Meter::VetKd),
     };
-    let receipt = match payment::collect(request.caller, request.payment, usd, meter).await {
+    let receipt = match payment::collect(request.caller, usd, meter).await {
         Ok(receipt) => receipt,
         Err(error) => reply(Err(error)),
     };
@@ -305,16 +281,16 @@ async fn schnorr_public_key(identifier: ByteBuf) -> ByteBuf {
 }
 
 #[ic_cdk::update]
-async fn fn_dsa_public_key(args: PublicKeyArgs) -> ByteBuf {
+async fn fn_dsa_public_key(identifier: ByteBuf) -> ByteBuf {
     let caller = message_caller();
-    let identifier = match parse_caller(caller).and_then(|()| parse_identifier(&args.identifier)) {
+    let identifier = match parse_caller(caller).and_then(|()| parse_identifier(&identifier)) {
         Ok(identifier) => identifier,
         Err(fail) => fail.reject(),
     };
     if !hedge::is_ready() {
         Fail::NotReady.reject();
     }
-    let receipt = match payment::collect(caller, args.payment, prices::FN_DSA_PUBLIC_KEY, payment::Meter::VetKd).await {
+    let receipt = match payment::collect(caller, prices::FN_DSA_PUBLIC_KEY, payment::Meter::VetKd).await {
         Ok(receipt) => receipt,
         Err(error) => reply(Err(error)),
     };
@@ -400,14 +376,12 @@ mod tests {
             scheme: Scheme::SchnorrSecp256k1,
             identifier: ByteBuf::from(b"id".to_vec()),
             digest: ByteBuf::from(vec![9; 32]),
-            payment: Payment::Credits,
         };
         let request = parse_sign_args(user(), &args).unwrap();
         assert_eq!(request.scheme, Scheme::SchnorrSecp256k1);
         assert_eq!(request.caller, user());
         assert_eq!(request.identifier.as_bytes(), b"id");
         assert_eq!(request.digest.as_bytes(), &[9; 32]);
-        assert_eq!(request.payment, Payment::Credits);
 
         let anonymous = parse_sign_args(Principal::anonymous(), &args);
         assert_eq!(anonymous, Err(Fail::Anonymous));

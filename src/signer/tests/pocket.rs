@@ -12,18 +12,6 @@ use signer::{HedgeError, HedgeState, HedgeStatus, check_value, seal_provision};
 
 const DERIVATION_ORIGIN: &str = "https://7rqb7-fqaaa-aaaay-aafsa-cai.icp.net";
 const CREDIT_PRICE: u64 = 25_000_000;
-const CYCLES_FEE: u128 = 100_000_000;
-const TEST_KEY_COST: u128 = 10_000_000_000;
-
-#[derive(CandidType, Deserialize, Clone, Copy, Debug)]
-enum Payment {
-    #[serde(rename = "credits")]
-    Credits,
-    #[serde(rename = "cycles-ledger")]
-    CyclesLedger,
-    #[serde(rename = "attached-cycles")]
-    AttachedCycles,
-}
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug)]
 enum Scheme {
@@ -38,13 +26,6 @@ struct SignArgs {
     scheme: Scheme,
     identifier: ByteBuf,
     digest: ByteBuf,
-    payment: Payment,
-}
-
-#[derive(CandidType, Deserialize)]
-struct PublicKeyArgs {
-    identifier: ByteBuf,
-    payment: Payment,
 }
 
 #[derive(CandidType, Deserialize, Debug)]
@@ -56,7 +37,6 @@ struct SignResult {
 #[derive(CandidType, Deserialize)]
 struct InitArgs {
     credits_ledger: Principal,
-    cycles_ledger: Option<Principal>,
     alternative_origins: Option<Vec<String>>,
 }
 
@@ -101,24 +81,6 @@ enum LedgerError {
     PurchaseTooSmall(Nat),
 }
 
-#[derive(CandidType)]
-struct Account {
-    owner: Principal,
-    subaccount: Option<Vec<u8>>,
-}
-
-#[derive(CandidType)]
-struct ApproveArgs {
-    from_subaccount: Option<Vec<u8>>,
-    spender: Account,
-    amount: Nat,
-    expected_allowance: Option<Nat>,
-    expires_at: Option<u64>,
-    fee: Option<Nat>,
-    memo: Option<Vec<u8>>,
-    created_at_time: Option<u64>,
-}
-
 fn wasm(manifest: &str, package: &str, env: &[(&str, &str)]) -> Vec<u8> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = std::env::temp_dir().join("signer-pocket-wasm");
@@ -157,7 +119,6 @@ fn install_signer(
     pic: &PocketIc,
     subnet: Principal,
     credits: Principal,
-    cycles: Principal,
     origins: Vec<String>,
     canister_cycles: u128,
 ) -> Principal {
@@ -181,7 +142,6 @@ fn install_signer(
     );
     let arg = Encode!(&InitArgs {
         credits_ledger: credits,
-        cycles_ledger: Some(cycles),
         alternative_origins: Some(origins),
     })
     .unwrap();
@@ -226,12 +186,11 @@ fn user(byte: u8) -> Principal {
     Principal::self_authenticating([byte; 32])
 }
 
-fn sign_args(scheme: Scheme, identifier: &[u8], digest: &[u8], payment: Payment) -> Vec<u8> {
+fn sign_args(scheme: Scheme, identifier: &[u8], digest: &[u8]) -> Vec<u8> {
     Encode!(&SignArgs {
         scheme,
         identifier: ByteBuf::from(identifier.to_vec()),
         digest: ByteBuf::from(digest.to_vec()),
-        payment,
     })
     .unwrap()
 }
@@ -283,21 +242,14 @@ fn header<'a>(response: &'a HttpResponse, name: &str) -> &'a str {
 fn pocketic_signs_and_serves_the_derivation_origin() {
     let (pic, subnet) = pic_with_keys();
     let credits_wasm = wasm("tests/credits-ledger/Cargo.toml", "credits-ledger", &[]);
-    let cycles_wasm = wasm("tests/cycles-ledger/Cargo.toml", "cycles-ledger", &[]);
-    let forwarder_wasm = wasm("tests/forwarder/Cargo.toml", "forwarder", &[]);
     let credits = pic.create_canister_on_subnet(None, None, subnet);
-    let cycles = pic.create_canister_on_subnet(None, None, subnet);
-    let forwarder = pic.create_canister_on_subnet(None, None, subnet);
-    pic.add_cycles(cycles, 50_000_000_000_000);
     pic.install_canister(credits, credits_wasm, vec![], None);
-    pic.install_canister(cycles, cycles_wasm, vec![], None);
-    pic.install_canister(forwarder, forwarder_wasm, vec![], None);
 
     let origins = vec![
         "https://app.example".to_string(),
         "https://www.example:8443".to_string(),
     ];
-    let signer = install_signer(&pic, subnet, credits, cycles, origins.clone(), 20_000_000_000_000);
+    let signer = install_signer(&pic, subnet, credits, origins.clone(), 20_000_000_000_000);
 
     let origin: String = query(&pic, signer, user(1), "derivation_origin", vec![]);
     assert_eq!(origin, DERIVATION_ORIGIN);
@@ -393,7 +345,7 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         signer,
         Principal::anonymous(),
         "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
+        sign_args(Scheme::Schnorr, b"alpha", &digest),
     );
     assert!(anonymous.contains("anonymous"), "{anonymous}");
 
@@ -402,14 +354,14 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         signer,
         alice,
         "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
+        sign_args(Scheme::Schnorr, b"alpha", &digest),
     );
     let alice_again = update::<SignResult>(
         &pic,
         signer,
         alice,
         "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
+        sign_args(Scheme::Schnorr, b"alpha", &digest),
     );
     assert_eq!(alice_schnorr.public_key, alice_again.public_key);
     assert_eq!(alice_schnorr.public_key.len(), 32);
@@ -419,13 +371,7 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         .verify_raw(&digest, &Signature::try_from(alice_schnorr.signature.as_ref()).unwrap())
         .unwrap();
 
-    let bob_schnorr = update::<SignResult>(
-        &pic,
-        signer,
-        bob,
-        "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
-    );
+    let bob_schnorr = update::<SignResult>(&pic, signer, bob, "sign", sign_args(Scheme::Schnorr, b"alpha", &digest));
     assert_ne!(alice_schnorr.public_key, bob_schnorr.public_key);
     let other_id = update::<ByteBuf>(
         &pic,
@@ -446,24 +392,14 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
 
     let before_falcon: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
     let before_falcon = credit_balance(before_falcon.unwrap());
-    let unprovisioned = rejected(
-        &pic,
-        signer,
-        alice,
-        "sign",
-        sign_args(Scheme::FnDsa, b"alpha", &digest, Payment::Credits),
-    );
+    let unprovisioned = rejected(&pic, signer, alice, "sign", sign_args(Scheme::FnDsa, b"alpha", &digest));
     assert!(unprovisioned.contains("not-ready"), "{unprovisioned}");
     let unprovisioned_key = rejected(
         &pic,
         signer,
         alice,
         "fn_dsa_public_key",
-        Encode!(&PublicKeyArgs {
-            identifier: ByteBuf::from(b"alpha".to_vec()),
-            payment: Payment::Credits,
-        })
-        .unwrap(),
+        Encode!(&ByteBuf::from(b"alpha".to_vec())).unwrap(),
     );
     assert!(unprovisioned_key.contains("not-ready"), "{unprovisioned_key}");
     let after_refusal: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
@@ -581,22 +517,10 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
     assert_eq!(still.state, HedgeState::Ready);
     assert_eq!(still.check_value.unwrap().as_slice(), check_value(&hedge).as_slice());
 
-    let falcon = update::<SignResult>(
-        &pic,
-        signer,
-        alice,
-        "sign",
-        sign_args(Scheme::FnDsa, b"alpha", &digest, Payment::Credits),
-    );
+    let falcon = update::<SignResult>(&pic, signer, alice, "sign", sign_args(Scheme::FnDsa, b"alpha", &digest));
     assert_eq!(falcon.public_key.len(), 1793);
     assert_ne!(falcon.public_key.len(), alice_schnorr.public_key.len());
-    let falcon_again = update::<SignResult>(
-        &pic,
-        signer,
-        alice,
-        "sign",
-        sign_args(Scheme::FnDsa, b"alpha", &digest, Payment::Credits),
-    );
+    let falcon_again = update::<SignResult>(&pic, signer, alice, "sign", sign_args(Scheme::FnDsa, b"alpha", &digest));
     assert_eq!(falcon.public_key, falcon_again.public_key);
     assert_ne!(falcon.signature, falcon_again.signature);
     let again_key = VerifyingKey1024::decode(&falcon_again.public_key).unwrap();
@@ -614,11 +538,7 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         signer,
         alice,
         "fn_dsa_public_key",
-        Encode!(&PublicKeyArgs {
-            identifier: ByteBuf::from(b"alpha".to_vec()),
-            payment: Payment::Credits,
-        })
-        .unwrap(),
+        Encode!(&ByteBuf::from(b"alpha".to_vec())).unwrap(),
     );
     assert_eq!(falcon.public_key.as_slice(), falcon_key.as_slice());
 
@@ -632,11 +552,11 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         signer,
         alice,
         "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
+        sign_args(Scheme::Schnorr, b"alpha", &digest),
     );
     assert!(poor.contains("payment"), "{poor}");
 
-    let low = install_signer(&pic, subnet, credits, cycles, vec![], 500_000_000_000);
+    let low = install_signer(&pic, subnet, credits, vec![], 500_000_000_000);
     update::<Result<Int, LedgerError>>(
         &pic,
         credits,
@@ -649,100 +569,8 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
         .unwrap(),
     )
     .unwrap();
-    let floor = rejected(
-        &pic,
-        low,
-        alice,
-        "sign",
-        sign_args(Scheme::Schnorr, b"alpha", &digest, Payment::Credits),
-    );
+    let floor = rejected(&pic, low, alice, "sign", sign_args(Scheme::Schnorr, b"alpha", &digest));
     assert!(floor.contains("floor"), "{floor}");
     let untouched: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
     assert_eq!(credit_balance(untouched.unwrap()), CREDIT_PRICE as i64);
-
-    pic.update_call(
-        cycles,
-        alice,
-        "mint",
-        Encode!(&ChargeRequest {
-            account: alice,
-            amount: Nat::from(50_000_000_000_000u128),
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    pic.update_call(
-        cycles,
-        alice,
-        "icrc2_approve",
-        Encode!(&ApproveArgs {
-            from_subaccount: None,
-            spender: Account {
-                owner: signer,
-                subaccount: None,
-            },
-            amount: Nat::from(50_000_000_000_000u128),
-            expected_allowance: None,
-            expires_at: None,
-            fee: Some(Nat::from(CYCLES_FEE)),
-            memo: None,
-            created_at_time: None,
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    let before: Nat = query(&pic, cycles, alice, "balance_of", Encode!(&alice).unwrap());
-    let paid = update::<SignResult>(
-        &pic,
-        signer,
-        alice,
-        "sign",
-        sign_args(Scheme::Schnorr, b"gamma", &digest, Payment::CyclesLedger),
-    );
-    VerifyingKey::from_slice(&paid.public_key)
-        .unwrap()
-        .verify_raw(&digest, &Signature::try_from(paid.signature.as_ref()).unwrap())
-        .unwrap();
-    let after: Nat = query(&pic, cycles, alice, "balance_of", Encode!(&alice).unwrap());
-    let before = u128::try_from(before.0).unwrap();
-    let after = u128::try_from(after.0).unwrap();
-    assert_eq!(before - after, TEST_KEY_COST + 2 * CYCLES_FEE);
-
-    let short = rejected(
-        &pic,
-        forwarder,
-        alice,
-        "forward",
-        Encode!(
-            &signer,
-            &"sign".to_string(),
-            &ByteBuf::from(sign_args(Scheme::Schnorr, b"delta", &digest, Payment::AttachedCycles)),
-            &1u128
-        )
-        .unwrap(),
-    );
-    assert!(short.contains("cycles"), "{short}");
-
-    let forwarded = update::<ByteBuf>(
-        &pic,
-        forwarder,
-        alice,
-        "forward",
-        Encode!(
-            &signer,
-            &"sign".to_string(),
-            &ByteBuf::from(sign_args(Scheme::Schnorr, b"delta", &digest, Payment::AttachedCycles)),
-            &30_000_000_000u128
-        )
-        .unwrap(),
-    );
-    let canister_signed = Decode!(&forwarded, SignResult).unwrap();
-    assert_ne!(canister_signed.public_key, paid.public_key);
-    VerifyingKey::from_slice(&canister_signed.public_key)
-        .unwrap()
-        .verify_raw(
-            &digest,
-            &Signature::try_from(canister_signed.signature.as_ref()).unwrap(),
-        )
-        .unwrap();
 }

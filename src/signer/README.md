@@ -6,13 +6,13 @@ The Candid service is `signer.did`.
 
 ## Calls
 
-`sign` takes `scheme`, `identifier`, `digest`, and `payment`. `scheme` is `schnorr-secp256k1` or `fn-dsa-1024-v0-4-0`. `identifier` is at most 128 bytes and is stored as given. `digest` is 32 bytes. The caller is `msg_caller`. The anonymous principal `2vxsx-fae` is rejected.
+`sign` takes `scheme`, `identifier`, and `digest`. `scheme` is `schnorr-secp256k1` or `fn-dsa-1024-v0-4-0`. `identifier` is at most 128 bytes and is stored as given. `digest` is 32 bytes. The caller is `msg_caller`. The anonymous principal `2vxsx-fae` is rejected.
 
 `sign` with `fn-dsa-1024-v0-4-0`, and `fn_dsa_public_key`, trap with `not-ready` before payment while the hedge secret is unset. Schnorr does not wait for it.
 
 `schnorr_public_key` takes an identifier and returns the 32-byte x-only BIP-340 key. It does not sign and it does not charge.
 
-`fn_dsa_public_key` takes an identifier and a payment. It returns the 1793-byte FN-DSA-1024 public key and charges the same USD price as a signature, because it uses vetKD.
+`fn_dsa_public_key` takes an identifier. It returns the 1793-byte FN-DSA-1024 public key and charges the same USD price as a signature, because it uses vetKD.
 
 `prices` is a free query. Each paid method costs `25000000` microcents, which is $0.25. Mainnet `sign_with_schnorr` and `vetkd_derive_key` on `key_1` cost `26153846153` cycles, about $0.036 when 1 XDR is $1.37. $0.25 is more than six times that cost.
 
@@ -38,15 +38,9 @@ Production key names are `key_1` for Schnorr and vetKD. A build can set `SCHNORR
 
 ## Payment
 
-`payment` on each paid call is one of `credits`, `cycles-ledger`, or `attached-cycles`. The canister uses that value and does not combine paths.
+Paid calls charge the teeVM USD-credit ledger named at install. The signer calls `charge` for `msg_caller` before vetKD or Schnorr. The debit records a reservation for this canister and that account. After the call, the signer calls `settle` with that reservation. Success passes `used` equal to the charge. Failure passes `used` of 0, and `settle` credits the difference back. The ledger id is an install argument and there is no method that changes it.
 
-`credits` is the primary path. The signer calls `charge` on the USD-credit ledger named at install, for `msg_caller`, before vetKD or Schnorr. The debit records a reservation for this canister and that account. After the call, the signer calls `settle` with that reservation. Success passes `used` equal to the charge. Failure passes `used` of 0, and `settle` credits the difference back. The ledger id is an install argument and there is no method that changes it.
-
-`cycles-ledger` is the fallback. The caller first calls `icrc2_approve` on the cycles ledger `um5iw-rqaaa-aaaaq-qaaba-cai` for the signer. The signer then calls `icrc2_transfer_from` from the caller account to its own account, and `withdraw` of the management-canister cost to itself, before vetKD or Schnorr. The transfer amount is the management cost plus one ledger fee. The user also pays the transfer fee. Both fees are the live `icrc1_fee` (100000000 cycles on the current ledger). Withdraw is per call, not batched. Install can replace the cycles ledger id for tests. Production leaves it unset and the default is `um5iw-rqaaa-aaaaq-qaaba-cai`.
-
-`attached-cycles` is for a canister caller. The signer accepts the management-canister cost with `msg_cycles_accept` and does not call either ledger. Ingress cannot attach cycles, so an Internet Identity user cannot use this path.
-
-The signer also refuses a paid call when its liquid cycle balance is under the floor. The floor is 1000000000000 cycles. A credit charge must leave the floor plus the management cost. Attached cycles and a cycles-ledger withdraw must leave the floor, because those paths add the management cost before it is spent.
+The signer refuses a paid call when its liquid cycle balance is under the floor. The floor is 1000000000000 cycles. A credit charge must leave the floor plus the management cost. Credit payments do not refill that balance.
 
 ## Internet Identity
 
@@ -66,7 +60,7 @@ Only list origins you control. Each listed origin can ask Internet Identity for 
 
 Do not install this module until security review. `scripts/deploy.sh` refuses a signer target, and the production environment in `icp.yaml` does not list it. The canister id is `7rqb7-fqaaa-aaaay-aafsa-cai`. The controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Leave that controller in place until the reviewed install.
 
-After review, install once, with the credit ledger id and the alternative-origin list. A controller then provisions S before any FN-DSA call. Then set the freezing threshold to `315360000` seconds before any blackhole step in `SECURITY.md`. A reinstall wipes stable memory, including S, and can change the init arguments. An upgrade keeps stable memory, including S, the ledger ids, and the origin list.
+After review, install once, with the credit ledger id and the alternative-origin list. A controller then provisions S before any FN-DSA call. Then set the freezing threshold to `315360000` seconds before any blackhole step in `SECURITY.md`. A reinstall wipes stable memory, including S, and can change the init arguments. An upgrade keeps stable memory, including S, the credit ledger id, and the origin list.
 
 Build without `SCHNORR_KEY_NAME` or `VETKD_KEY_NAME` so both names stay `key_1`.
 

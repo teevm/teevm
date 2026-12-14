@@ -603,9 +603,8 @@ On its main branch the call sites are:
   reserved.
 - `tests/credits-ledger/src/lib.rs`, the test ledger's `credit_unused`.
 
-The next signer build should settle a successful credit payment with `used` equal to the charged
-amount, and settle a failed one with `used` equal to zero. The signer falls back to the cycles
-ledger through ICRC-2.
+The signer settles a successful credit payment with `used` equal to the charged amount, and a
+failed one with `used` equal to zero. Credits are the only payment.
 
 The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
 so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before this
