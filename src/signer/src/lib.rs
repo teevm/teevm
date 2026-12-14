@@ -262,6 +262,7 @@ async fn sign(args: SignArgs) -> SignResult {
     if let Err(fail) = require_falcon_hedge(request.scheme) {
         fail.reject();
     }
+    let _ = payment::flush_refund().await;
     let (usd, meter) = match request.scheme {
         Scheme::SchnorrSecp256k1 => (prices::SCHNORR_SIGN, payment::Meter::Schnorr),
         Scheme::FnDsa1024V040 => (prices::FN_DSA_SIGN, payment::Meter::VetKd),

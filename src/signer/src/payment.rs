@@ -1,5 +1,6 @@
 use candid::{CandidType, Deserialize, Int, Nat, Principal};
 use ic_cdk::call::Call;
+use ic_stable_structures::Memory as _;
 use serde::de::DeserializeOwned;
 
 use crate::cycles;
@@ -210,6 +211,9 @@ enum WithdrawError {
 }
 
 async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
+    if !flush_refund().await {
+        return Err(Fail::Payment.into());
+    }
     let fee = cycles_fee().await?;
     let transfer_amount = cost.checked_add(fee).ok_or(Fail::Payment)?;
     let ledger = install::cycles_ledger();
@@ -251,14 +255,75 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
     match withdrawn {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(_)) | Err(_) => {
-            let _ = refund_cycles(caller, cost, fee).await;
+            remember_refund(caller, cost, fee);
+            let _ = flush_refund().await;
             Err(Fail::Payment.into())
         }
     }
 }
 
+const REFUND_MEMORY: u8 = 2;
+
+fn remember_refund(caller: Principal, amount: u128, fee: u128) {
+    let principal = caller.as_slice();
+    let mut bytes = Vec::with_capacity(1 + 1 + principal.len() + 32);
+    bytes.push(1);
+    bytes.push(u8::try_from(principal.len()).expect("principal length"));
+    bytes.extend(principal);
+    bytes.extend(amount.to_be_bytes());
+    bytes.extend(fee.to_be_bytes());
+    let memory = crate::hedge::memory(REFUND_MEMORY);
+    if memory.size() == 0 && memory.grow(1) < 0 {
+        panic!("refund memory");
+    }
+    memory.write(0, &bytes);
+}
+
+fn clear_refund() {
+    let memory = crate::hedge::memory(REFUND_MEMORY);
+    if memory.size() > 0 {
+        memory.write(0, &[0]);
+    }
+}
+
+fn load_refund() -> Option<(Principal, u128, u128)> {
+    let memory = crate::hedge::memory(REFUND_MEMORY);
+    if memory.size() == 0 {
+        return None;
+    }
+    let mut tag = [0u8; 1];
+    memory.read(0, &mut tag);
+    if tag[0] != 1 {
+        return None;
+    }
+    let mut len = [0u8; 1];
+    memory.read(1, &mut len);
+    let len = usize::from(len[0]);
+    let mut principal = vec![0u8; len];
+    memory.read(2, &mut principal);
+    let caller = Principal::try_from_slice(&principal).ok()?;
+    let mut amount = [0u8; 16];
+    let mut fee = [0u8; 16];
+    memory.read(2 + len as u64, &mut amount);
+    memory.read(2 + len as u64 + 16, &mut fee);
+    Some((caller, u128::from_be_bytes(amount), u128::from_be_bytes(fee)))
+}
+
+pub async fn flush_refund() -> bool {
+    let Some((caller, amount, fee)) = load_refund() else {
+        return true;
+    };
+    match refund_cycles(caller, amount, fee).await {
+        Ok(()) => {
+            clear_refund();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 async fn refund_cycles(caller: Principal, amount: u128, fee: u128) -> Result<(), SignError> {
-    let _: Result<Nat, TransferFromError> = ledger_call(
+    let result: Result<Nat, TransferFromError> = ledger_call(
         install::cycles_ledger(),
         "icrc1_transfer",
         TransferArgs {
@@ -274,7 +339,10 @@ async fn refund_cycles(caller: Principal, amount: u128, fee: u128) -> Result<(),
         },
     )
     .await?;
-    Ok(())
+    match result {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Fail::Payment.into()),
+    }
 }
 
 async fn cycles_fee() -> Result<u128, SignError> {
