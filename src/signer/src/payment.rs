@@ -211,16 +211,14 @@ enum WithdrawError {
 }
 
 async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
-    if !flush_refund().await || refund_busy() {
+    if !flush_refund().await {
         return Err(Fail::Payment.into());
     }
     let fee = cycles_fee().await?;
-    if !flush_refund().await || refund_busy() {
+    if load_refund().is_some() {
         return Err(Fail::Payment.into());
     }
     let transfer_amount = cost.checked_add(fee).ok_or(Fail::Payment)?;
-    let created_at_time = ic_cdk::api::time();
-    write_refund(2, caller, cost, fee, created_at_time);
     let ledger = install::cycles_ledger();
     let self_id = ic_cdk::api::canister_self();
     let transferred = match ledger_call::<_, Result<Nat, TransferFromError>>(
@@ -245,13 +243,9 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
     .await
     {
         Ok(value) => value,
-        Err(_) => {
-            clear_refund();
-            return Err(Fail::Payment.into());
-        }
+        Err(_) => return Err(Fail::Payment.into()),
     };
     if transferred.is_err() {
-        clear_refund();
         return Err(Fail::Payment.into());
     }
     let withdrawn = ledger_call::<WithdrawArgs, Result<Nat, WithdrawError>>(
@@ -266,12 +260,11 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
     )
     .await;
     match withdrawn {
-        Ok(Ok(_)) => {
-            clear_refund();
-            Ok(())
-        }
+        Ok(Ok(_)) => Ok(()),
         Ok(Err(_)) | Err(_) => {
-            write_refund(1, caller, cost, fee, created_at_time);
+            if load_refund().is_none() {
+                write_refund(caller, cost, fee, ic_cdk::api::time());
+            }
             let _ = flush_refund().await;
             Err(Fail::Payment.into())
         }
@@ -280,10 +273,6 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
 
 const REFUND_MEMORY: u8 = 2;
 
-fn refund_busy() -> bool {
-    refund_tag() == Some(2)
-}
-
 fn refund_tag() -> Option<u8> {
     let memory = crate::hedge::memory(REFUND_MEMORY);
     if memory.size() == 0 {
@@ -291,13 +280,13 @@ fn refund_tag() -> Option<u8> {
     }
     let mut tag = [0u8; 1];
     memory.read(0, &mut tag);
-    if tag[0] == 0 { None } else { Some(tag[0]) }
+    if tag[0] == 1 { Some(1) } else { None }
 }
 
-fn write_refund(tag: u8, caller: Principal, amount: u128, fee: u128, created_at_time: u64) {
+fn write_refund(caller: Principal, amount: u128, fee: u128, created_at_time: u64) {
     let principal = caller.as_slice();
     let mut bytes = Vec::with_capacity(1 + 1 + principal.len() + 40);
-    bytes.push(tag);
+    bytes.push(1);
     bytes.push(u8::try_from(principal.len()).expect("principal length"));
     bytes.extend(principal);
     bytes.extend(amount.to_be_bytes());
