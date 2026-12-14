@@ -336,12 +336,13 @@ pub async fn flush_refund() -> bool {
     let Some((caller, amount, fee, created_at_time)) = load_refund() else {
         return true;
     };
+    clear_refund();
     match refund_cycles(caller, amount, fee, created_at_time).await {
-        Ok(()) => {
-            clear_refund();
-            true
+        Ok(()) => true,
+        Err(_) => {
+            write_refund(caller, amount, fee, created_at_time);
+            false
         }
-        Err(_) => false,
     }
 }
 
