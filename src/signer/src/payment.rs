@@ -14,6 +14,7 @@ pub enum Meter {
 pub struct Receipt {
     caller: Principal,
     credits: Option<u64>,
+    _hold: cycles::CycleHold,
 }
 
 impl Receipt {
@@ -29,26 +30,29 @@ impl Receipt {
 
 pub async fn collect(caller: Principal, payment: Payment, usd: u64, meter: Meter) -> Result<Receipt, SignError> {
     let cost = management_cost(meter)?;
-    let balance = ic_cdk::api::canister_liquid_cycle_balance();
-    match payment {
+    let hold = cycles::CycleHold::reserve(match payment {
+        Payment::Credits => cost,
+        Payment::AttachedCycles | Payment::CyclesLedger => 0,
+    })?;
+    let credits = match payment {
         Payment::Credits => {
-            cycles::reserve_ok(balance, cost)?;
             charge(caller, usd).await?;
-            Ok(Receipt {
-                caller,
-                credits: Some(usd),
-            })
+            Some(usd)
         }
         Payment::AttachedCycles => {
             cycles::accept_attached(cost)?;
-            Ok(Receipt { caller, credits: None })
+            None
         }
         Payment::CyclesLedger => {
-            cycles::reserve_ok(balance, 0)?;
             pull_cycles(caller, cost).await?;
-            Ok(Receipt { caller, credits: None })
+            None
         }
-    }
+    };
+    Ok(Receipt {
+        caller,
+        credits,
+        _hold: hold,
+    })
 }
 
 fn management_cost(meter: Meter) -> Result<u128, SignError> {
@@ -233,7 +237,7 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
     if transferred.is_err() {
         return Err(Fail::Payment.into());
     }
-    let withdrawn: Result<Nat, WithdrawError> = ledger_call(
+    let withdrawn = ledger_call::<WithdrawArgs, Result<Nat, WithdrawError>>(
         ledger,
         "withdraw",
         WithdrawArgs {
@@ -243,12 +247,14 @@ async fn pull_cycles(caller: Principal, cost: u128) -> Result<(), SignError> {
             created_at_time: None,
         },
     )
-    .await?;
-    if withdrawn.is_err() {
-        let _ = refund_cycles(caller, cost, fee).await;
-        return Err(Fail::Payment.into());
+    .await;
+    match withdrawn {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) | Err(_) => {
+            let _ = refund_cycles(caller, cost, fee).await;
+            Err(Fail::Payment.into())
+        }
     }
-    Ok(())
 }
 
 async fn refund_cycles(caller: Principal, amount: u128, fee: u128) -> Result<(), SignError> {

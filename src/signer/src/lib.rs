@@ -198,10 +198,16 @@ fn init(args: InitArgs) {
         Ok(origins) => origins,
         Err(message) => ic_cdk::trap(message),
     };
-    install::set(
-        args.credits_ledger,
-        args.cycles_ledger.unwrap_or_else(install::default_cycles_ledger),
-    );
+    let cycles_ledger = args.cycles_ledger.unwrap_or_else(install::default_cycles_ledger);
+    install::set(args.credits_ledger, cycles_ledger);
+    install::persist(args.credits_ledger, cycles_ledger, &origins);
+    http::certify(&origins);
+}
+
+#[ic_cdk::post_upgrade]
+fn post_upgrade() {
+    let (credits, cycles, origins) = install::load();
+    install::set(credits, cycles);
     http::certify(&origins);
 }
 
@@ -287,7 +293,14 @@ async fn schnorr_public_key(identifier: ByteBuf) -> ByteBuf {
         Ok(identifier) => identifier,
         Err(fail) => fail.reject(),
     };
-    reply(schnorr::public_key(derive::schnorr_derivation_path(&caller, identifier.as_bytes())).await)
+    let cost = ic_cdk::api::cost_sign_with_schnorr(SCHNORR_KEY_NAME, 0).unwrap_or(0);
+    let hold = match cycles::CycleHold::reserve(cost) {
+        Ok(hold) => hold,
+        Err(fail) => fail.reject(),
+    };
+    let result = schnorr::public_key(derive::schnorr_derivation_path(&caller, identifier.as_bytes())).await;
+    drop(hold);
+    reply(result)
 }
 
 #[ic_cdk::update]

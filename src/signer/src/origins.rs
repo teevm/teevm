@@ -31,14 +31,32 @@ pub fn body(origins: &[String]) -> Vec<u8> {
 }
 
 fn is_https_origin(origin: &str) -> bool {
-    let Some(host) = origin.strip_prefix("https://") else {
+    let Some(rest) = origin.strip_prefix("https://") else {
         return false;
     };
-    !host.is_empty()
-        && host.len() <= 200
-        && host.bytes().all(|byte| {
-            byte.is_ascii_graphic() && !matches!(byte, b'/' | b'?' | b'#' | b'@' | b'"' | b'\\' | b' ' | b'[' | b']')
+    if rest.is_empty()
+        || rest.len() > 200
+        || rest.bytes().any(|byte| {
+            !byte.is_ascii_graphic() || matches!(byte, b'/' | b'?' | b'#' | b'@' | b'"' | b'\\' | b' ' | b'[' | b']')
         })
+    {
+        return false;
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => (host, Some(port)),
+        Some(_) => return false,
+        None => (rest, None),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains(':') {
+        return false;
+    }
+    if !host.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => matches!(port.parse::<u16>(), Ok(port) if port > 0),
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +77,9 @@ mod tests {
         assert_eq!(body(&[]), br#"{"alternativeOrigins":[]}"#);
         assert!(parse(vec!["https://app.example/".to_string()]).is_err());
         assert!(parse(vec!["http://app.example".to_string()]).is_err());
+        assert!(parse(vec!["https://:443".to_string()]).is_err());
+        assert!(parse(vec!["https://app.example:99999".to_string()]).is_err());
+        assert!(parse(vec!["https://app.example:0".to_string()]).is_err());
         assert!(
             parse(vec![
                 "https://app.example".to_string(),

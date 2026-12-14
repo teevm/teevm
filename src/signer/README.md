@@ -64,9 +64,9 @@ Only list origins you control. Each listed origin can ask Internet Identity for 
 
 ## Install later
 
-Do not install this module until security review. `scripts/install.sh` refuses to install. `canister_ids.json` already names `7rqb7-fqaaa-aaaay-aafsa-cai`, so a later `dfx deploy --network ic` targets that canister instead of creating one. The controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Leave that controller in place until the reviewed install.
+Do not install this module until security review. `scripts/deploy.sh` refuses a signer target, and the production environment in `icp.yaml` does not list it. The canister id is `7rqb7-fqaaa-aaaay-aafsa-cai`. The controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Leave that controller in place until the reviewed install.
 
-After review, install once, with the credit ledger id and the alternative-origin list. A controller then provisions S before any FN-DSA call. Then set the freezing threshold to `315360000` seconds before any blackhole step in `SECURITY.md`. A reinstall wipes stable memory, including S, and can change the init arguments. An upgrade keeps stable memory, including S.
+After review, install once, with the credit ledger id and the alternative-origin list. A controller then provisions S before any FN-DSA call. Then set the freezing threshold to `315360000` seconds before any blackhole step in `SECURITY.md`. A reinstall wipes stable memory, including S, and can change the init arguments. An upgrade keeps stable memory, including S, the ledger ids, and the origin list.
 
 Build without `SCHNORR_KEY_NAME` or `VETKD_KEY_NAME` so both names stay `key_1`.
 

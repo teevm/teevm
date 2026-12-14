@@ -12,8 +12,6 @@ use teevm_hedge::{
 
 pub use teevm_hedge::{check_value, seal_provision};
 
-const HEDGE_MEMORY: MemoryId = MemoryId::new(0);
-
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +42,8 @@ thread_local! {
     static PROVISIONING: RefCell<ProvisioningKey> = const { RefCell::new(ProvisioningKey::missing()) };
 }
 
-fn memory() -> Memory {
-    MEMORY_MANAGER.with(|manager| manager.borrow().get(HEDGE_MEMORY))
+pub(crate) fn memory(id: u8) -> Memory {
+    MEMORY_MANAGER.with(|manager| manager.borrow().get(MemoryId::new(id)))
 }
 
 fn ensure_page(memory: &Memory) {
@@ -73,13 +71,13 @@ fn ready_status(secret: &[u8; SECRET_LEN]) -> HedgeStatus {
 
 fn set_hedge_secret(secret: &[u8; SECRET_LEN]) {
     let record = RecordBytes::provisioned(secret);
-    let memory = memory();
+    let memory = memory(0);
     ensure_page(&memory);
     memory.write(0, record.as_slice());
 }
 
 pub fn is_ready() -> bool {
-    let memory = memory();
+    let memory = memory(0);
     if memory.size() == 0 {
         return false;
     }
@@ -89,7 +87,7 @@ pub fn is_ready() -> bool {
 }
 
 pub fn load() -> Option<teevm_hedge::HedgeSecret> {
-    let memory = memory();
+    let memory = memory(0);
     if memory.size() == 0 {
         return None;
     }
