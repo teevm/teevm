@@ -591,20 +591,43 @@ The linker defines all 46 functions, so any accepted module also links.
 
 Guests are limited to 64 MiB of memory, one instance, and one memory.
 
-**Instruction limit.** Wasmi does not meter fuel. A guest runs until it returns or the subnet
-rejects the message at 40 billion instructions. The price uses `performance_counter(0)`, read once
-after key derivation and signing finish (or immediately when decryption or guest output checks
-fail). That counter is the instructions since the start of the current message execution. The
-upfront charge is an await, so the execution that decrypts the input, loads and runs the guest,
-derives the signing keys, and signs starts when that reply arrives, and the counter has been reset.
-It does not include earlier awaits; decrypting the private input, loading the module, running the
-guest, deriving the signing keys, and signing are all in that single execution and in the count. If
-decryption or guest output checks fail, the counter is read before returning the error (without
-unsealing the signing seed) and the unused part of the reservation is credited back.
+**Instruction limit.** Wasmi does not meter fuel. `run` does not execute the guest in its own
+message. After the charge and a successful decrypt, it calls `exec_guest` on itself and waits
+with no deadline. `exec_guest` is a hidden update. It is not in `teevm.did`. The first statement
+traps unless the caller is `canister_self()`. The method loads the module, runs it, and returns
+the stdout and that message's `performance_counter(0)`. A guest trap rejects `exec_guest` instead
+of returning. The subnet still stops a message at 40 billion instructions, and that limit now
+applies to `exec_guest`.
+
+The wait is unbounded because the guest may legally run until that limit. A deadline can produce
+reject code `SysUnknown` while `exec_guest` is still running. `run` does not retry. On every
+rejected self-call, including `SysUnknown`, a trap, a panic, and the instruction limit, `run`
+settles once with `used` equal to the reservation and returns `GuestFailed`. The caller pays the
+whole cap and the reservation is released.
+
+On a successful self-call the price is the sum of three counts. The first is `performance_counter(0)`
+in `run` after the charge await, read just before the self-call. The second is the count
+`exec_guest` returns. The third is `performance_counter(0)` in the execution that signs, plus the
+slice between the reply and `raw_rand` when a tape is drawn. Decryption failure still settles from
+the single post-charge count and does not call `exec_guest`. Guest output checks that come back as
+a reply, such as a non-zero exit, settle from the sum and do not unseal the signing seed.
+
+The private input is an argument of the self-call. The `Zeroizing` copy in `run` is dropped before
+that await. The remaining copy is the call argument on teeVM's message queue. teeVM runs on one
+SEV subnet, and this design assumes that queue stays on that subnet. `run` and `exec_guest` do not
+log the private input or stdout. The signing seed is still unsealed only in `run`, and only after
+a committed stdout. Signing remains in `run`. A trap there can leave the reservation. The bound
+on that work is about 1 billion instructions. There is no backstop for it in this change.
+
+`public_keys` is not split the same way. It does not run a guest. After its charge it draws
+`raw_rand`, then derives at most the four schemes and signs one short attestation. A `raw_rand`
+failure already settles. The cryptographic work cannot loop on caller input. It sits under the
+same about-1-billion-instruction bound as signing, and under the 40 billion instruction message
+limit. A panic in that code can still leave the reservation. There is no backstop for it here.
 
 The instruction term is $0.000250 per megacycle: 25,000 microcents per 1,000,000 instructions,
-`ceil(instructions × 25,000 / 1,000,000)`. `run` adds it to the $0.10 run base, with key derivation
-and signing included in the single instruction refund; `public_keys` reserves the 40-billion-instruction
+`ceil(instructions × 25,000 / 1,000,000)`. `run` adds it to the $0.10 run base. The instruction
+count is the sum described above, and key derivation and signing are in that sum. `public_keys` reserves the 40-billion-instruction
 term ($10.00) and refunds down to the greater of the $0.01 `public_key` floor and the instruction
 term from its own `performance_counter(0)` read after key derivation and Falcon-1024 attestation
 signing. Because Falcon-1024 attestation signing takes ~128M instructions on release wasm32
@@ -678,7 +701,7 @@ change them and only a new build does. Anyone can read them with the `prices` qu
 | `deploy` | $0.70 plus $1.00 per MB (10⁶ bytes) of raw Wasm, prorated per byte |
 | `prepare` | $0.01 |
 | `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents, from `performance_counter(0)` after key derivation and attestation signing ($10.00 reservation, credited down) |
-| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from `performance_counter(0)` after key derivation and signing |
+| `run` | $0.10 plus `ceil(instructions × 25,000 / 1,000,000)` microcents, from the sum of `performance_counter(0)` on the `run` message and on `exec_guest` |
 
 A pointless `claim_deposits` costs `POINTLESS_CLAIM_FEE`, $0.25, which is 25,000,000 microcents.
 That constant lives in the ledger API crate. It is a compile-time constant for the same reason
@@ -696,14 +719,15 @@ $0.000250. `numerator * instructions` is computed in 128 bits, and `deploy`, `pu
 price as a `u64`. The ledger still refuses the amount, where it converts `Nat` to `i64`, when that
 amount does not fit in a 64-bit balance.
 
-The instructions are `performance_counter(0)` at the moment above. A new message execution starts
-after an await, and the counter counts only that execution. For `public_keys` the priced execution
-is the one after `raw_rand`, which follows `charge`. For a `run` that does not draw `raw_rand`, the
-priced execution is the one after `charge`. For a hedged `run`, the priced count is that guest
-execution plus the execution after `raw_rand`. The subnet stops an execution at 40 billion
-instructions, so one read cannot be higher than that: exceeding the limit rejects the message
-before the read. A hedged sum can exceed one execution. `MAX_RUN_INSTRUCTIONS` is 40 billion, and
-the reservation is still one execution at that limit. A sum above the reservation credits nothing.
+The instructions are `performance_counter(0)` in each message, added together for `run`. A new
+message execution starts after an await, and one read counts only that execution. For `public_keys`
+the priced execution is the one after `raw_rand`, which follows `charge`. For `run`, the priced
+count adds the execution after `charge` (decrypt and the self-call setup), the `exec_guest`
+message, and the execution that signs. A hedged `run` also adds the slice before `raw_rand` and
+the execution after it. The subnet stops one execution at 40 billion instructions. A rejected
+`exec_guest` has no readable count, and `run` charges the whole reservation instead. A sum of the
+messages that do return can exceed one execution. `MAX_RUN_INSTRUCTIONS` is 40 billion, and the
+reservation is still one execution at that limit. A sum above the reservation credits nothing.
 The reservation is both terms at 40 billion: $0.10 plus exactly $10.00, 1,010,000,000
 microcents ($10.10), and
 it is what teeVM debits before the guest. A compile-time assertion checks that
@@ -730,8 +754,9 @@ the input and loading the module. Decryption and the guest run only if that call
 including when the balance after it is zero. A
 result below zero leaves the balance unchanged, neither decryption nor module load runs, and teeVM returns
 `BillingFailed` with the ledger's reason. After decryption fails, guest output checks fail, or
-signing completes, it calls `settle` once for the charged reservation, including when `used`
-equals that charge. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
+signing completes, or the `exec_guest` self-call is rejected, it calls `settle` once for the
+charged reservation, including when `used` equals that charge. A rejected self-call uses the whole
+reservation, so nothing is credited. Two paid calls from the same caller may overlap. Each call whose price still fits is charged,
 including one that lands on exactly zero. A later call whose price would go negative is refused.
 A `public_keys` call, a decrypt failure, a failed guest output check, or a finished run is then
 credited down to the instructions it actually used.
@@ -758,23 +783,25 @@ teeVM checks what costs it little first:
 | `deploy` | anonymous caller, not ready (`DK₀` or S missing) | decompressing gzip if present (`deploy_base` charged before decompression; corrupt, truncated, trailing-garbage, or oversized > 10 MiB gzip fails with `InvalidModule` and keeps `deploy_base` charged, as does a second-charge refusal for the remaining raw-byte fee), then validating the raw module, deriving and sealing `SS'` once via vetKD if absent, and storing the raw module. Deploy returns only `vk` and no public keys. Every `deploy` call is charged, including a repeat deploy of the same module (raw or gzipped, which validates and returns the same VK without calling vetKD again). An invalid module stays charged and is not stored. No account, and a first charge that would leave the balance below zero, are refused and nothing is debited |
 | `prepare` | anonymous caller, bad lengths, not ready (`DK₀` or S missing) | the encryption key, also before the module is deployed |
 | `public_keys` | anonymous caller, bad VK, a `signing_nonce` that is not 32 bytes, an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | deriving the public keys locally from the stored `SS'` and `signing_nonce` into a `BTreeMap` keyed by scheme and signing the Falcon-1024 attestation locally from the stored sealed attestation key (no vetKD), reserved with `charge` ($10.00) before derivation and credited down to `max($0.01, instruction term)` afterward |
-| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, running the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD), reserved with `charge` before decryption and module load and settled once afterward (or after decryption / guest output checks fail). No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor module load runs. A bad ciphertext is charged and settled down to the instructions used, stopping free HPKE work at teeVM's cost. A trap, panic, or instruction-limit reject before `settle` leaves the reservation |
+| `run` | anonymous caller, bad arguments (including a `signing_nonce` that is not 32 bytes, ECDSA without `committed` or with `committed` not 32 bytes, and `committed` larger than the 1 MiB stdout limit), an empty scheme set, an unknown scheme, not ready (`DK₀` or S missing), module not deployed, a reservation that does not fit in a 64-bit balance | decrypting the private input, calling `exec_guest` for the guest, and (when output checks pass) unsealing `SS'` locally to derive each requested scheme key and sign stdout (no vetKD). `charge` reserves the cap before decryption. `run` settles once after the self-call, after a decrypt failure, or after guest output checks fail. A rejected self-call, including a guest trap, a panic, and the instruction limit, settles with `used` equal to the reservation. No account and a charge that would leave the balance below zero are refused, nothing is debited, and neither decryption nor the guest runs. A bad ciphertext is charged and settled down to the instructions used. Signing in `run` can still trap before `settle` and leave the reservation. That gap is about 1 billion instructions and has no backstop here |
 
 `deploy` charges before it validates, because validation is the work the fee pays for. Every
 `deploy` call is charged, including a repeat deploy of the same bytes (which validates and skips
 vetKD).
 
-For `run`, the reservation is settled once when decryption fails, when guest output checks
-fail, or after key derivation and signing complete; for `public_keys`, it is settled once
-after key derivation and attestation signing complete. A bad ciphertext, a Wasm trap, a non-zero exit, output that does
-not fit, a wrong-length ECDSA output, or a stdout that does not match a provided `committed`
-(`InvalidOutput`) is charged for the base fee plus the instructions used. `deploy` and `prepare`
-settle each charge as fully used, so the balance stays debited and the reservation is released.
-`InvalidModule` and an internal unseal or signing error do the same. If the message hits the
-instruction limit, traps, or panics before `settle`, the reservation stays. If `settle` itself
-fails, the reservation also stays, and the call still returns its result. A debit is committed on
-the ledger as soon as that call replies, so a later trap in teeVM cannot undo it. Neither
-`public_keys` nor `run` calls vetKD; signing uses the sealed secrets stored in stable memory.
+For `run`, the reservation is settled once when decryption fails, when the `exec_guest` self-call
+is rejected, when guest output checks fail, or after key derivation and signing complete. For
+`public_keys`, it is settled once after key derivation and attestation signing complete. A bad
+ciphertext, a non-zero exit, output that does not fit, a wrong-length ECDSA output, or a stdout
+that does not match a provided `committed` (`InvalidOutput`) is charged for the base fee plus the
+instructions used. A guest trap, panic, or instruction-limit reject settles with `used` equal to
+the reservation, so nothing is credited and the reservation is released. `deploy` and `prepare`
+settle each charge as fully used. `InvalidModule` and an internal unseal or signing error do the
+same. Signing in `run`, and the bounded work in `public_keys`, can still trap before `settle` and
+leave the reservation. If `settle` itself fails, the reservation also stays, and the call still
+returns its result. A debit is committed on the ledger as soon as that call replies, so a later
+trap in teeVM cannot undo it. Neither `public_keys` nor `run` calls vetKD. Signing uses the sealed
+secrets stored in stable memory.
 
 The free checks cost about as much as reading the message, and teeVM already pays the ingress fee for
 every message it receives. A caller without credits can make teeVM pay for those, but for no key

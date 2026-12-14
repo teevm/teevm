@@ -42,8 +42,9 @@ mod p384_critical_section {
     }
 }
 
-use candid::Principal;
+use candid::{CandidType, Deserialize, Principal};
 use flate2::bufread::MultiGzDecoder;
+use ic_cdk::call::{Call, CallFailed, CallRejected, RejectCode};
 use ic_cdk::{init, post_upgrade, query, update};
 use ic_cdk_management_canister::raw_rand;
 use serde_bytes::ByteBuf;
@@ -1060,6 +1061,129 @@ const fn all_signatures_fit() -> bool {
 
 const _: () = assert!(all_signatures_fit());
 
+/// Argument of `exec_guest`. Not part of the public Candid service.
+///
+/// `stdin` is the decrypted private input. It crosses only this canister's self-call.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ExecGuestRequest {
+    pub vk: Vec<u8>,
+    pub stdin: Vec<u8>,
+    pub random_seed: [u8; 32],
+}
+
+/// What `exec_guest` finished. A guest trap does not use this type. That path rejects the call.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ExecGuestReply {
+    /// `performance_counter(0)` for the `exec_guest` message, read after the guest returns.
+    pub instructions: u64,
+    pub output: GuestOutput,
+}
+
+/// A guest message that returned. `Trap` is absent. `exec_guest` rejects the call instead.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum GuestOutput {
+    Stdout(Vec<u8>),
+    Exit(i32),
+    OutputTooLarge,
+    /// The module did not start. `run` charges the whole reservation.
+    NotStarted(String),
+    ModuleNotFound,
+}
+
+/// Runs the deployed module for `request.vk`. Only this canister may call it.
+///
+/// The caller check is the first statement. A trap, panic, or instruction-limit reject of this
+/// message rejects the self-call, and `run` settles the reservation.
+#[update(hidden = true)]
+fn exec_guest(request: ExecGuestRequest) -> ExecGuestReply {
+    if ic_cdk::api::msg_caller() != ic_cdk::api::canister_self() {
+        ic_cdk::trap("exec_guest accepts only a call from this canister");
+    }
+    let Some(vk) = parse_vk(&request.vk) else {
+        return ExecGuestReply {
+            instructions: execution_instructions(),
+            output: GuestOutput::NotStarted(format!("vk must be 32 bytes, got {}", request.vk.len())),
+        };
+    };
+    let wasm = match store::get_module(&vk) {
+        Some(DeployedModule::V0(module)) => module.wasm,
+        Some(DeployedModule::Updatable(module)) => module.wasm,
+        None => {
+            return ExecGuestReply {
+                instructions: execution_instructions(),
+                output: GuestOutput::ModuleNotFound,
+            };
+        }
+    };
+    let ran = guest::run(
+        &wasm,
+        GuestInput {
+            stdin: Zeroizing::new(request.stdin),
+            random_seed: Zeroizing::new(request.random_seed),
+        },
+    );
+    let instructions = execution_instructions();
+    let output = match ran {
+        Err(reason) => GuestOutput::NotStarted(reason),
+        Ok(guest::Ran { stdout: Ok(stdout) }) => GuestOutput::Stdout(stdout),
+        Ok(guest::Ran {
+            stdout: Err(guest::GuestError::Exit(code)),
+        }) => GuestOutput::Exit(code),
+        Ok(guest::Ran {
+            stdout: Err(guest::GuestError::OutputTooLarge),
+        }) => GuestOutput::OutputTooLarge,
+        Ok(guest::Ran {
+            stdout: Err(guest::GuestError::Trap(reason)),
+        }) => ic_cdk::trap(reason),
+    };
+    ExecGuestReply { instructions, output }
+}
+
+fn parse_vk(bytes: &[u8]) -> Option<Vk> {
+    bytes.try_into().ok()
+}
+
+/// One self-call to `exec_guest`, waited on without a deadline.
+///
+/// An unbounded wait is the choice. The guest may run until the subnet instruction limit, and a
+/// deadline can answer `SysUnknown` while that message is still running. Any failure, including
+/// an unknown result, is returned once. The caller settles once and does not call again.
+async fn call_exec_guest(request: ExecGuestRequest) -> (u64, Result<ExecGuestReply, Error>) {
+    let pending = Call::unbounded_wait(ic_cdk::api::canister_self(), "exec_guest").with_arg(request);
+    let setup = execution_instructions();
+    let result = match pending.await {
+        Ok(response) => response
+            .candid()
+            .map_err(|_| Error::GuestFailed("the guest call returned an unexpected reply".to_string())),
+        Err(error) => Err(guest_call_failed(error)),
+    };
+    (setup, result)
+}
+
+fn guest_call_failed(error: CallFailed) -> Error {
+    match error {
+        CallFailed::CallRejected(rejected) => guest_rejection(&rejected),
+        CallFailed::InsufficientLiquidCycleBalance(_) | CallFailed::CallPerformFailed(_) => {
+            Error::GuestFailed("the guest call was not performed".to_string())
+        }
+    }
+}
+
+fn guest_rejection(rejected: &CallRejected) -> Error {
+    if rejected.raw_reject_code() == RejectCode::SysUnknown as u32 {
+        return Error::GuestFailed("the guest call's result is unknown".to_string());
+    }
+    let message = rejected.reject_message();
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("instruction") && lower.contains("limit") {
+        return Error::GuestFailed("the guest hit the instruction limit".to_string());
+    }
+    if message.is_empty() {
+        return Error::GuestFailed("the guest trapped".to_string());
+    }
+    Error::GuestFailed(format!("the guest trapped: {message}"))
+}
+
 #[update]
 async fn run(request: RunRequest) -> RunResult {
     // A scheme this build does not define fails while the argument is decoded, before this
@@ -1082,8 +1206,8 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    // A trap, panic, or instruction-limit reject after this charge never reaches settle, so the
-    // reservation stays.
+    // A trap in this message after the charge never reaches settle, so the reservation stays.
+    // The guest runs in `exec_guest`, and that rejection settles below. Signing still runs here.
     let key = match held_decryption_key() {
         Ok(key) => key,
         Err(error) => {
@@ -1102,55 +1226,66 @@ async fn run(request: RunRequest) -> RunResult {
     // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
-    let (committed, sealed_signing_seed) = {
-        let (wasm, sealed_signing_seed) = match store::get_module(&vk) {
-            Some(DeployedModule::V0(module)) => (module.wasm, module.sealed_signing_seed),
-            Some(DeployedModule::Updatable(module)) => (module.wasm, module.sealed_signing_seed),
-            None => {
-                // The module was present before the charge. It is gone, so the guest does not
-                // start and the caller pays the whole reservation. A trap before this settle
-                // leaves it in place.
-                settle_spent(caller, cap).await;
-                return Err(Error::ModuleNotFound);
-            }
-        };
-        ic_cdk::println!("run loading");
-        let committed = match sealed_sign::commit_guest(
-            &wasm,
-            &request.schemes,
-            precommitted,
-            GuestInput {
-                stdin: private_input,
-                random_seed,
-            },
-        ) {
-            sealed_sign::GuestOutcome::Committed(committed) => committed,
-            sealed_sign::GuestOutcome::NotStarted(error) => {
-                // InvalidModule: the guest did not start. The caller pays the whole reservation.
-                // A trap before this settle leaves it in place.
-                settle_spent(caller, cap).await;
-                return Err(error);
-            }
-            sealed_sign::GuestOutcome::Rejected(error) => {
-                settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
-                return Err(error);
-            }
-        };
-        (committed, sealed_signing_seed)
+    let sealed_signing_seed = match store::get_module(&vk) {
+        Some(DeployedModule::V0(module)) => module.sealed_signing_seed,
+        Some(DeployedModule::Updatable(module)) => module.sealed_signing_seed,
+        None => {
+            // The module was present before the charge. It is gone, so the guest does not
+            // start and the caller pays the whole reservation. A trap before this settle
+            // leaves it in place.
+            settle_spent(caller, cap).await;
+            return Err(Error::ModuleNotFound);
+        }
+    };
+    ic_cdk::println!("run loading");
+    let guest_request = ExecGuestRequest {
+        vk: vk.to_vec(),
+        stdin: private_input.to_vec(),
+        random_seed: *random_seed,
+    };
+    drop(private_input);
+    drop(random_seed);
+    // `setup` is this message's counter after the charge await, including the candid image of
+    // the private input. The image is freed when the call is enqueued. The copy that remains
+    // is the self-call argument.
+    let (setup, guest_result) = call_exec_guest(guest_request).await;
+    let reply = match guest_result {
+        Ok(reply) => reply,
+        Err(error) => {
+            // The self-call was rejected, including a trap, a panic, the instruction limit, and
+            // an unknown result. Charge the whole reservation once. Do not call `exec_guest` again.
+            settle_spent(caller, cap).await;
+            return Err(error);
+        }
+    };
+    let carried = setup.saturating_add(reply.instructions);
+    let committed = match sealed_sign::commit_output(&request.schemes, precommitted, reply.output) {
+        sealed_sign::GuestOutcome::Committed(committed) => committed,
+        sealed_sign::GuestOutcome::NotStarted(error) => {
+            // The guest did not start. The caller pays the whole reservation.
+            // A trap before this settle leaves it in place.
+            settle_spent(caller, cap).await;
+            return Err(error);
+        }
+        sealed_sign::GuestOutcome::Rejected(error) => {
+            settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(carried)).await;
+            return Err(error);
+        }
     };
 
     let (prior, signing_rand) = if schemes_use_aux_rand(&request.schemes) {
         ic_cdk::println!("run raw_rand");
-        let earlier = execution_instructions();
+        let between = execution_instructions();
+        let so_far = PriorInstructions(carried.saturating_add(between));
         match consensus_signing_rand().await {
-            Ok(tape) => (PriorInstructions(earlier), Some(tape)),
+            Ok(tape) => (so_far, Some(tape)),
             Err(error) => {
-                settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(earlier)).await;
+                settle_reservation(caller, cap, "run", |n| PRICES.run(n), so_far).await;
                 return Err(error);
             }
         }
     } else {
-        (PriorInstructions::NONE, None)
+        (PriorInstructions(carried), None)
     };
 
     let sign_result = {
@@ -1284,9 +1419,11 @@ async fn settle_spent(caller: Principal, amount: u64) {
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
 /// not compile. [`public_keys`] returns only public halves and the canister attestation.
 mod sealed_sign {
+    #[cfg(test)]
+    use super::GuestInput;
     use super::{
-        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, GuestInput, PublicKeyResponse, RunResponse, SignatureScheme,
-        Vk, guest, signing,
+        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, PublicKeyResponse, RunResponse, SignatureScheme, Vk, guest,
+        signing,
     };
     use zeroize::Zeroizing;
 
@@ -1432,24 +1569,55 @@ mod sealed_sign {
         Tape(&'a [u8; 32]),
     }
 
+    #[cfg(test)]
     pub(super) fn commit_guest(
         wasm: &[u8],
         schemes: &BTreeSet<SignatureScheme>,
         precommitted: Option<&[u8]>,
         input: GuestInput,
     ) -> GuestOutcome {
-        #[cfg(test)]
         let unsealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
-        let ran = match guest::run(wasm, input) {
-            Ok(ran) => ran,
-            Err(error) => return GuestOutcome::NotStarted(Error::InvalidModule(error)),
-        };
-        #[cfg(test)]
+        let ran = guest::run(wasm, input);
         assert_eq!(
             super::UNSEAL_COUNT.with(std::cell::Cell::get),
             unsealed,
             "signing seed stays sealed while the guest runs"
         );
+        commit_ran(ran, schemes, precommitted)
+    }
+
+    /// Builds a [`Committed`] from a finished `exec_guest` reply. Does not run the guest and does
+    /// not unseal the signing seed.
+    pub(super) fn commit_output(
+        schemes: &BTreeSet<SignatureScheme>,
+        precommitted: Option<&[u8]>,
+        output: super::GuestOutput,
+    ) -> GuestOutcome {
+        let ran = match output {
+            super::GuestOutput::ModuleNotFound => return GuestOutcome::NotStarted(Error::ModuleNotFound),
+            super::GuestOutput::NotStarted(reason) => {
+                return GuestOutcome::NotStarted(Error::InvalidModule(reason));
+            }
+            super::GuestOutput::Stdout(stdout) => guest::Ran { stdout: Ok(stdout) },
+            super::GuestOutput::Exit(code) => guest::Ran {
+                stdout: Err(guest::GuestError::Exit(code)),
+            },
+            super::GuestOutput::OutputTooLarge => guest::Ran {
+                stdout: Err(guest::GuestError::OutputTooLarge),
+            },
+        };
+        commit_ran(Ok(ran), schemes, precommitted)
+    }
+
+    fn commit_ran(
+        ran: Result<guest::Ran, String>,
+        schemes: &BTreeSet<SignatureScheme>,
+        precommitted: Option<&[u8]>,
+    ) -> GuestOutcome {
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(error) => return GuestOutcome::NotStarted(Error::InvalidModule(error)),
+        };
         match Committed::from_ran(ran, schemes, precommitted) {
             Ok(committed) => GuestOutcome::Committed(committed),
             Err(error) => GuestOutcome::Rejected(error),
@@ -1973,6 +2141,44 @@ mod tests {
         let committed = include_str!("../teevm.did");
         service_equal(CandidSource::Text(committed), CandidSource::Text(&__export_service()))
             .expect("teevm.did is out of date; regenerate it with candid-extractor");
+    }
+
+    #[test]
+    fn exec_guest_is_not_in_the_public_interface() {
+        let service = __export_service();
+        assert!(
+            !service.contains("exec_guest"),
+            "exec_guest is internal and stays out of teevm.did: {service}"
+        );
+    }
+
+    #[test]
+    fn a_rejected_guest_call_maps_to_guest_failed() {
+        use ic_cdk::call::{CallRejected, RejectCode};
+
+        let unknown = CallRejected::with_rejection(RejectCode::SysUnknown as u32, "deadline".into());
+        assert_eq!(
+            super::guest_rejection(&unknown),
+            Error::GuestFailed("the guest call's result is unknown".to_string())
+        );
+        let limit = CallRejected::with_rejection(
+            RejectCode::CanisterError as u32,
+            "Canister exceeded the limit of 40000000000 instructions for single message execution".into(),
+        );
+        assert_eq!(
+            super::guest_rejection(&limit),
+            Error::GuestFailed("the guest hit the instruction limit".to_string())
+        );
+        let trap = CallRejected::with_rejection(RejectCode::CanisterError as u32, "unreachable".into());
+        assert_eq!(
+            super::guest_rejection(&trap),
+            Error::GuestFailed("the guest trapped: unreachable".to_string())
+        );
+        let empty = CallRejected::with_rejection(RejectCode::CanisterError as u32, String::new());
+        assert_eq!(
+            super::guest_rejection(&empty),
+            Error::GuestFailed("the guest trapped".to_string())
+        );
     }
 
     #[test]
