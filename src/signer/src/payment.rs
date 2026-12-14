@@ -341,6 +341,7 @@ pub async fn flush_refund() -> bool {
         Ok(()) => true,
         Err(_) => {
             write_refund(caller, amount, fee, created_at_time);
+            let _ = Call::bounded_wait(ic_cdk::api::canister_self(), "prices").await;
             false
         }
     }
