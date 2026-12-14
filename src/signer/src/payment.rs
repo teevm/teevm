@@ -336,14 +336,15 @@ pub async fn flush_refund() -> bool {
     let Some((caller, amount, fee, created_at_time)) = load_refund() else {
         return true;
     };
-    clear_refund();
     match refund_cycles(caller, amount, fee, created_at_time).await {
-        Ok(()) => true,
-        Err(_) => {
-            write_refund(caller, amount, fee, created_at_time);
+        Ok(()) => {
+            if load_refund() == Some((caller, amount, fee, created_at_time)) {
+                clear_refund();
+            }
             let _ = Call::bounded_wait(ic_cdk::api::canister_self(), "prices").await;
-            false
+            true
         }
+        Err(_) => false,
     }
 }
 

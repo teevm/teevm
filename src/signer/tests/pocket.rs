@@ -145,6 +145,7 @@ fn wasm(manifest: &str, package: &str, env: &[(&str, &str)]) -> Vec<u8> {
 
 fn pic_with_keys() -> (PocketIc, Principal) {
     let pic = PocketIcBuilder::new()
+        .with_nns_subnet()
         .with_test_threshold_keys_subnet()
         .with_application_subnet()
         .build();
@@ -239,6 +240,36 @@ fn credit_balance(value: Int) -> i64 {
     i64::try_from(value.0).unwrap()
 }
 
+fn certified_response(
+    pic: &PocketIc,
+    signer: Principal,
+    response: &HttpResponse,
+) -> Result<ic_response_verification::types::VerificationInfo, ic_response_verification::ResponseVerificationError> {
+    let root = pic.root_key().expect("nns root key");
+    let now = u128::from(pic.get_time().as_nanos_since_unix_epoch());
+    let request = ic_http_certification::HttpRequest::get("/.well-known/ii-alternative-origins").build();
+    let http_response = ic_http_certification::HttpResponse::builder()
+        .with_status_code(ic_http_certification::StatusCode::from_u16(response.status_code).unwrap())
+        .with_headers(response.headers.clone())
+        .with_body(response.body.as_ref().to_vec())
+        .build();
+    ic_response_verification::verify_request_response_pair(
+        request,
+        http_response,
+        signer.as_slice(),
+        now,
+        10 * 60 * 1_000_000_000,
+        &root,
+        2,
+    )
+}
+
+fn verify_certified_response(pic: &PocketIc, signer: Principal, response: &HttpResponse) {
+    let info = certified_response(pic, signer, response).expect("origins certificate");
+    let verified = info.response.expect("certified body");
+    assert_eq!(verified.body, response.body.as_ref());
+}
+
 fn header<'a>(response: &'a HttpResponse, name: &str) -> &'a str {
     response
         .headers
@@ -294,8 +325,14 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
     assert_eq!(response.upgrade, None);
     assert_eq!(header(&response, "Content-Type"), "application/json");
     assert_eq!(header(&response, "Access-Control-Allow-Origin"), "*");
-    assert!(header(&response, "IC-Certificate").contains("version=2"));
-    assert!(header(&response, "IC-Certificate").contains("certificate="));
+    verify_certified_response(&pic, signer, &response);
+    let tampered = HttpResponse {
+        status_code: response.status_code,
+        headers: response.headers.clone(),
+        body: ByteBuf::from(b"{}".to_vec()),
+        upgrade: response.upgrade,
+    };
+    assert!(certified_response(&pic, signer, &tampered).is_err());
     assert!(
         !response
             .headers
