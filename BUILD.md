@@ -17,3 +17,10 @@ sha256sum target/wasm32-unknown-unknown/release/signer.wasm
 ```
 
 The signer is its own Cargo workspace. `src/signer/Cargo.lock` selects its crate versions. A teeVM dependency update does not move that lockfile.
+
+The signer depends on hedge through `src/signer/hedge`, a symlink to `../hedge`, with `path = "hedge"`. A path dependency that leaves the signer workspace puts the absolute checkout path into that crate's metadata, and the signer wasm then differs between directories.
+
+These commands produce:
+
+- teeVM `dd93e4e7e6bfa062ede15ea1caef4fcc105470c64d542b7be4172a45da50815e` (4162676 bytes)
+- signer `3d7e7b85f3241522306a73b3f78c447f8517e300e182afa8063246443add0ff5` (1878738 bytes)

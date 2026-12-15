@@ -29,7 +29,7 @@ ic-vetkeys = "=0.9.0"
 rand_core = { version = "=0.6.4", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
-teevm-hedge = { path = "../hedge" }
+teevm-hedge = { path = "hedge" }
 zeroize = { version = "=1.9.2", features = ["alloc", "derive"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

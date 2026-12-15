@@ -1025,6 +1025,7 @@ const _: () = assert!(all_signatures_fit());
 #[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExecGuestRequest {
     pub vk: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub stdin: Vec<u8>,
     pub random_seed: [u8; 32],
 }
