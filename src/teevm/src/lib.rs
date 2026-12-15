@@ -1022,7 +1022,6 @@ const _: () = assert!(all_signatures_fit());
 /// Argument of `exec_guest`. Not part of the public Candid service.
 ///
 /// `stdin` is the decrypted private input. It crosses only this canister's self-call.
-/// `Debug` redacts `stdin` and `random_seed`. Dropping the value zeroizes both.
 #[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExecGuestRequest {
     pub vk: Vec<u8>,
@@ -1081,8 +1080,6 @@ pub enum GuestOutput {
 #[update(hidden = true)]
 fn exec_guest(mut request: ExecGuestRequest) -> ExecGuestReply {
     if ic_cdk::api::msg_caller() != ic_cdk::api::canister_self() {
-        // `ic0::trap` does not return, so it does not run `Drop`.
-        drop(request);
         ic_cdk::trap("exec_guest accepts only a call from this canister");
     }
     let Some(vk) = parse_vk(&request.vk) else {
@@ -1117,10 +1114,7 @@ fn exec_guest(mut request: ExecGuestRequest) -> ExecGuestReply {
         }) => GuestOutput::OutputTooLarge,
         Ok(guest::Ran {
             stdout: Err(guest::GuestError::Trap(reason)),
-        }) => {
-            drop(request);
-            ic_cdk::trap(reason);
-        }
+        }) => ic_cdk::trap(reason),
     };
     ExecGuestReply { instructions, output }
 }

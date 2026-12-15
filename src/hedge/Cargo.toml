@@ -10,7 +10,6 @@ publish = false
 blake3 = { version = "=1.8.9", default-features = false }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
 # These entries exist to pin versions. This package does not call hkdf or ml-kem.
-# hpke enables ml-kem's `zeroize` feature and leaves ml-kem's defaults off.
 hkdf = "=0.13.0"
 ml-kem = { version = "=0.3.8", default-features = false }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
