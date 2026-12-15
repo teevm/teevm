@@ -26,7 +26,7 @@ The signature uses fn-dsa 0.4.0, an empty context, and `HASH_ID_RAW` on the 32-b
 
 ## The credit ledger is only a gate
 
-Payment is `charge` on the teeVM USD-credit ledger, for `msg_caller`, before vetKD or Schnorr. The debit records a reservation. The signer then calls `settle` with `reserved` equal to that debit. Success passes `used` equal to the debit. Failure passes `used` of 0, which credits the debit back. A failed `settle` leaves the reservation in place. Key derivation does not use the ledger principal, the ledger balance, or any principal supplied by the ledger. A buggy or malicious ledger can allow unpaid calls or refuse calls. It cannot move a key to another principal.
+Payment is `charge` on the teeVM USD-credit ledger, for `msg_caller`, before vetKD or Schnorr. The debit records a reservation. The signer then calls `settle` with `reserved` equal to that debit. Success passes `used` equal to the debit. Failure passes `used` of 0, which credits the debit back. A failed `settle` leaves the reservation in place. A trap after `charge` returns and before `settle` runs strands that reservation. Key derivation does not use the ledger principal, the ledger balance, or any principal supplied by the ledger. A buggy or malicious ledger can allow unpaid calls or refuse calls. It cannot move a key to another principal.
 
 The ledger allows `charge` and `settle` from the canister named by `PUBLIC_CANISTER_ID:teevm` and from canister principals a controller has passed to `authorize_charger`. It will reject the signer until a controller authorizes `7rqb7-fqaaa-aaaay-aafsa-cai`.
 

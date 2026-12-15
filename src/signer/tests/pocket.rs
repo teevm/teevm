@@ -574,3 +574,104 @@ fn pocketic_signs_and_serves_the_derivation_origin() {
     let untouched: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
     assert_eq!(credit_balance(untouched.unwrap()), CREDIT_PRICE as i64);
 }
+
+#[test]
+fn pocketic_upgrade_keeps_the_secret_the_ledger_and_the_origins() {
+    let (pic, subnet) = pic_with_keys();
+    let credits_wasm = wasm("tests/credits-ledger/Cargo.toml", "credits-ledger", &[]);
+    let credits = pic.create_canister_on_subnet(None, None, subnet);
+    pic.install_canister(credits, credits_wasm, vec![], None);
+    let origins = vec![
+        "https://app.example".to_string(),
+        "https://www.example:8443".to_string(),
+    ];
+    let signer = install_signer(&pic, subnet, credits, origins.clone(), 20_000_000_000_000);
+    let alice = user(1);
+    let operator = user(9);
+    update::<Result<Int, LedgerError>>(
+        &pic,
+        credits,
+        alice,
+        "grant",
+        Encode!(&ChargeRequest {
+            account: alice,
+            amount: Nat::from(100_000_000u64),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let provisioning =
+        update::<Result<ByteBuf, HedgeError>>(&pic, signer, operator, "provisioning_key", vec![]).unwrap();
+    let hedge = [0x11u8; 32];
+    let mut rng = ChaCha20Rng::from_seed([0x33; 32]);
+    let sealed = seal_provision(provisioning.as_slice(), signer.as_slice(), &hedge, &mut rng).unwrap();
+    let ready = update::<Result<HedgeStatus, HedgeError>>(
+        &pic,
+        signer,
+        operator,
+        "provision",
+        Encode!(&ByteBuf::from(sealed)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ready.state, HedgeState::Ready);
+
+    let digest = [9u8; 32];
+    let signed = update::<SignResult>(&pic, signer, alice, "sign", sign_args(Scheme::FnDsa, b"alpha", &digest));
+    let balance_before: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
+    let reserved_before: Int = query(&pic, credits, alice, "reserved_of", Encode!(&alice).unwrap());
+    assert_eq!(credit_balance(balance_before.unwrap()), 75_000_000);
+    assert_eq!(credit_balance(reserved_before), 0);
+    let origins_before: HttpResponse = query(
+        &pic,
+        signer,
+        Principal::anonymous(),
+        "http_request",
+        Encode!(&HttpRequest {
+            method: "GET".to_string(),
+            url: "/.well-known/ii-alternative-origins".to_string(),
+            headers: vec![],
+            body: ByteBuf::new(),
+            certificate_version: Some(2),
+        })
+        .unwrap(),
+    );
+    verify_certified_response(&pic, signer, &origins_before);
+
+    let module = wasm(
+        "Cargo.toml",
+        "signer",
+        &[("SCHNORR_KEY_NAME", "dfx_test_key"), ("VETKD_KEY_NAME", "test_key_1")],
+    );
+    pic.upgrade_canister(signer, module, vec![], Some(operator)).unwrap();
+
+    let status = update::<Result<HedgeStatus, HedgeError>>(&pic, signer, operator, "hedge_status", vec![]).unwrap();
+    assert_eq!(status.state, HedgeState::Ready);
+    assert_eq!(status.check_value.unwrap().as_slice(), check_value(&hedge).as_slice());
+    let again = update::<SignResult>(&pic, signer, alice, "sign", sign_args(Scheme::FnDsa, b"alpha", &digest));
+    assert_eq!(again.public_key, signed.public_key);
+    let balance_after: Result<Int, LedgerError> = query(&pic, credits, alice, "balance_of", Encode!(&alice).unwrap());
+    let reserved_after: Int = query(&pic, credits, alice, "reserved_of", Encode!(&alice).unwrap());
+    assert_eq!(credit_balance(balance_after.unwrap()), 50_000_000);
+    assert_eq!(credit_balance(reserved_after), 0);
+    let origins_after: HttpResponse = query(
+        &pic,
+        signer,
+        Principal::anonymous(),
+        "http_request",
+        Encode!(&HttpRequest {
+            method: "GET".to_string(),
+            url: "/.well-known/ii-alternative-origins".to_string(),
+            headers: vec![],
+            body: ByteBuf::new(),
+            certificate_version: Some(2),
+        })
+        .unwrap(),
+    );
+    assert_eq!(origins_after.body, origins_before.body);
+    assert_eq!(
+        origins_after.body.as_ref(),
+        format!("{{\"alternativeOrigins\":[\"{}\",\"{}\"]}}", origins[0], origins[1]).as_bytes()
+    );
+    verify_certified_response(&pic, signer, &origins_after);
+}

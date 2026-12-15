@@ -40,10 +40,19 @@ pub fn check_value(secret: &[u8; SECRET_LEN]) -> [u8; 32] {
     blake3::derive_key(CHECK_DOMAIN, secret)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Accept<'a> {
     Store,
     Already(&'a [u8; SECRET_LEN]),
+}
+
+impl fmt::Debug for Accept<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store => f.write_str("Accept::Store"),
+            Self::Already(_) => f.write_str("Accept::Already(<redacted>)"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +138,10 @@ mod tests {
     #[test]
     fn debug_redacts_the_secret() {
         assert_eq!(format!("{:?}", HedgeSecret::new(S)), "HedgeSecret([REDACTED])");
+        let shown = format!("{:?}", accept(Some(&S), &S).unwrap());
+        assert_eq!(shown, "Accept::Already(<redacted>)");
+        assert!(!shown.contains("17"));
+        assert_eq!(format!("{:?}", Accept::Store), "Accept::Store");
     }
 
     #[test]

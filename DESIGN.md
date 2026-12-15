@@ -586,25 +586,23 @@ required for both, but a compromise of that one vetKey (together with S) exposes
 
 ## Signer billing
 
+The signer charges the teeVM credit ledger and nothing else. There is no cycles-ledger path, no
+ICRC-2 transfer, no attached-cycles acceptance, and no refund queue. `sign` takes `scheme`,
+`identifier`, and `digest`. `fn_dsa_public_key` takes an identifier blob. `InitArgs` is the credit
+ledger principal and the optional origin list. That Candid interface freezes at the first install:
+a later change to those argument types is not a plain upgrade.
+
+`charge` reserves the price for `msg_caller` before Schnorr or vetKD. `settle` runs once after the
+call. Success passes `used` equal to the reserved price. Failure passes `used` of 0, which credits
+the reservation back. A failed `settle` leaves the reservation in place. A trap after `charge`
+returns and before `settle` runs strands that reservation; nothing else clears it.
+
 The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` has no code installed and is not blackholed, so
 `charge` and `settle` are not frozen. `Error` still has exactly these seven variants:
 `Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
 and `PurchaseTooSmall`. A signer decodes replies with its own copy of those types. Adding a
-variant makes the decode fail. Billing fails safe, and a refund that was due is not paid. A new
-error needs a new method or a new type, not a new variant on this enum.
-
-`credit_unused` is removed. The signer repo still calls it, and that repo is not changed here.
-On its main branch the call sites are:
-
-- `src/payment.rs`, `credit_unused`, which calls the ledger method `credit_unused` with
-  `ChargeRequest { account, amount }`. `Receipt::refund` calls it with the full charged amount.
-- `src/lib.rs`, `sign` and `fn_dsa_public_key`, which call `receipt.refund()` only when the
-  result is an error. A successful credit payment drops the receipt and leaves the whole charge
-  reserved.
-- `tests/credits-ledger/src/lib.rs`, the test ledger's `credit_unused`.
-
-The signer settles a successful credit payment with `used` equal to the charged amount, and a
-failed one with `used` equal to zero. Credits are the only payment.
+variant makes the decode fail. A new error needs a new method or a new type, not a new variant on
+this enum.
 
 The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
 so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before this
