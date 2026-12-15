@@ -75,11 +75,11 @@ the guest emitted that digest, proving knowledge of a preimage without revealing
 ## Credits
 
 Every paid call (`deploy`, `prepare`, `public_keys`, and `run`) is charged to the caller's
-authenticated principal in USD credits held by a companion ledger canister. You can buy credits by
-sending USDC or USDT on Ethereum to your address from `deposit_address` and claiming finalized
-transactions with `claim_deposits`, or receive credits granted by a ledger controller. `deploy` and
-`prepare` charge fixed fees, while `public_keys` and `run` bill for the instructions executed. Call
-the `prices` query to read the current rates.
+authenticated principal in USD credits held by a companion ledger canister. A ledger controller
+opens an account by granting credits. Once an account exists, you can also buy credits by sending
+USDC or USDT on Ethereum to your address from `deposit_address` and claiming finalized transactions
+with `claim_deposits`. `deploy` and `prepare` charge fixed fees, while `public_keys` and `run` bill
+for the instructions executed. Call the `prices` query to read the current rates.
 
 ## What you are trusting
 
