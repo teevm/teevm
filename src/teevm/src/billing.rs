@@ -13,8 +13,7 @@ use teevm_ledger_api::{BalanceResult, ChargeRequest, Error as LedgerError, LEDGE
 
 use crate::api::Error;
 
-/// The caller of a paid method. The anonymous principal is shared by everyone, so it has no account.
-/// This does not read a balance.
+/// Returns the authenticated caller of a paid method, refusing the anonymous principal.
 pub fn caller() -> Result<Principal, Error> {
     let caller = ic_cdk::api::msg_caller();
     if caller == Principal::anonymous() {
@@ -48,10 +47,10 @@ pub async fn settle(account: Principal, reserved: u64, used: u64) -> Result<(), 
     call_ledger("settle", request).await.map(drop)
 }
 
-/// Calls a ledger method that answers with a balance.
+/// Calls a ledger method that answers with a balance using an unbounded wait so a rejected call
+/// guarantees no debit was committed.
 async fn call_ledger(method: &str, arg: impl CandidType) -> Result<Int, Error> {
     let ledger = ledger_id()?;
-    // An unbounded-wait call has no unknown outcome: when it fails, the ledger committed no debit.
     let response = Call::unbounded_wait(ledger, method)
         .with_arg(arg)
         .await

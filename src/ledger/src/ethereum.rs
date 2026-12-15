@@ -287,7 +287,8 @@ async fn rpc<T: DeserializeOwned>(
         .map_err(Error::PaymentFailed)
 }
 
-/// Makes a JSON-RPC call and returns why it failed, if it did.
+/// Makes a JSON-RPC call over HTTPS outcalls, redacting paths, queries, and API keys from
+/// any error message so only the host appears.
 async fn rpc_with<T: DeserializeOwned>(
     config: &EthereumPayments,
     method: &str,
@@ -295,8 +296,6 @@ async fn rpc_with<T: DeserializeOwned>(
     transform: TransformContext,
 ) -> Result<Option<T>, String> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    // The stored URL may contain an API key. Errors name the host and drop the rest of the URL,
-    // including when the replica's reject message quotes it. Nothing here is logged.
     let response = HttpRequest::new(&config.rpc_url)
         .with_method(HttpMethod::POST)
         .with_header("Content-Type", "application/json")
@@ -378,14 +377,11 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
-/// Credits the caller for the USDC and USDT transfers to its deposit address in the transactions
-/// `tx_hashes`, once each, if together they reach the minimum purchase. A transaction that is not
-/// mined, failed, or is not finalized yet adds nothing.
+/// Credits the caller for finalized USDC and USDT transfers to its deposit address in `tx_hashes`
+/// once each if their total reaches the minimum purchase. Debits `POINTLESS_CLAIM_FEE` from an
+/// existing account before outcalls and refunds it when any transfer is credited.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
-    // Unset payments are refused before any debit or outcall. A caller with no account is refused
-    // before any debit or outcall. An existing account is debited before the deposit-key derivation
-    // and every HTTPS outcall. A trap in one of them keeps the fee. A later credit adds it back.
     let config = payments_config()?;
     crate::charge_pointless_claim(buyer)?;
     let mut hashes: Vec<[u8; 32]> = Vec::new();
@@ -394,7 +390,6 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
         if hashes.contains(&hash) {
             continue;
         }
-        // Refusing at the first hash over the cap keeps deduplication linear in the list's length.
         if hashes.len() == MAX_CLAIM_TRANSACTIONS {
             return Err(Error::InvalidArgument(format!(
                 "a claim may name at most {MAX_CLAIM_TRANSACTIONS} distinct transactions"
@@ -411,8 +406,6 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     ];
     let address = deposit_address(&config, buyer).await?;
     check_chain(&config).await?;
-    // The finalized height is read before the receipts. A receipt read afterwards from a block at or
-    // below it comes from a block that can no longer be reorganized away.
     let finalized = finalized_height(&config).await?;
     let mut receipts = Vec::new();
     for hash in &hashes {
@@ -426,7 +419,6 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
         receipts.extend(receipt.map(|receipt| (hash, receipt)));
     }
 
-    // No await from here on, so a concurrent claim cannot credit the same deposit.
     if payments::config().ethereum.as_ref() != Some(&config) {
         return Err(Error::PaymentFailed(
             "the payment config changed during the claim".to_string(),
@@ -543,8 +535,6 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
         .map_err(Error::PaymentFailed)?;
     let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
     let send = transform_context_from_query(SEND_TRANSFORM_METHOD.to_string(), Vec::new());
-    // A failed reply does not prove the node dropped the transaction, so the error names it. A
-    // retry with the same nonce cannot send twice.
     rpc_with::<Value>(
         &config,
         "eth_sendRawTransaction",
@@ -567,7 +557,6 @@ mod tests {
 
     #[test]
     fn addresses_match_known_keys() {
-        // The secp256k1 generator, which is the public key of private key 1.
         let generator = hex::decode("0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798").unwrap();
         let address = address_from_public_key(&generator).unwrap();
         assert_eq!(checksummed(&address), "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf");

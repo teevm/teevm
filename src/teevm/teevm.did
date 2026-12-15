@@ -1,34 +1,26 @@
 type Signed = record {
-  // First deploy: at least 1. Update: strictly greater than the stored version.
-  // 0xffffffff freezes the module.
+  // At least 1 on first deploy, strictly greater than the stored version on update.
+  // 0xffffffff freezes the module against later updates.
   version : nat32;
-  // Immutable for this VK, the same way `public_key` is.
+  // Verifying scheme for `public_key`. Immutable for this VK.
   signature_scheme : SignatureScheme;
   // Verifying key for `signature_scheme`. Immutable for this VK.
   public_key : blob;
-  // Signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)). Every scheme signs those
-  // 32 bytes. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and fn_dsa::DOMAIN_NONE (b""), the same domain
-  // as run stdout. An external authorizing key should be dedicated to approvals. A dedicated
-  // signing_nonce does not isolate the approval key, because the caller chooses the nonce after
-  // the guest finishes and the guest cannot see it. The guest must treat every successful output
-  // as an approval, or use a separate approval-only program.
+  // Developer signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)).
+  // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and fn_dsa::DOMAIN_NONE (b"").
   signature : blob;
 };
 type DeployRequest = record {
-  // A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to 10 MiB decompressed;
-  // gzipped input charges `deploy_base` before decompression and the raw-byte fee after).
-  // An update sends the Wasm to keep or the Wasm to install.
+  // WASI preview 1 command module, raw or gzipped (magic 0x1f 0x8b, up to 10 MiB decompressed).
   wasm_module : blob;
-  // 32 bytes. Immutable: BLAKE3 of the decompressed Wasm.
-  // Updatable: BLAKE3(scheme_id || public_key). scheme_id is the UTF-8 scheme string.
+  // 32-byte module identifier: BLAKE3(decompressed wasm) when immutable, or
+  // BLAKE3(scheme_id || public_key) when updatable.
   vk : blob;
-  // null deploys an immutable module. Some deploys or updates an updatable module.
-  // A VK deployed with null can never later be Some, and the reverse is forbidden.
+  // null deploys an immutable module. Some deploys or updates a developer-signed updatable module.
   signed : opt Signed;
 };
 type DeployResponse = record {
-  // Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3(scheme_id || public_key).
-  // Deploy derives and seals the module's signing seed once and returns no public keys.
+  // 32-byte module VK.
   vk : blob;
 };
 type ModuleMetadata = variant {
@@ -44,33 +36,17 @@ type ModuleMetadataRequest = record { vk : blob };
 type ModuleMetadataResult = variant { Ok : ModuleMetadata; Err : Error };
 type PublicKeyRequest = record {
   vk : blob;
-  // 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use any
-  // nonce; a signature attests that this module produced this stdout, not who asked for it. Any
-  // other length is rejected before a key is derived and is not charged. The same module, scheme,
-  // and nonce always yield the same key. A different nonce yields a different key.
+  // 32-byte public label mixed into each scheme's signing-key derivation.
   signing_nonce : blob;
-  // Set of signature schemes to derive public keys for. At least one is required. An empty set is
-  // rejected before any key is derived and is not charged. Encoded in Candid as
-  // `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+  // Non-empty set of signature schemes to derive public keys for (duplicates deduplicate).
   schemes : vec SignatureScheme;
 };
 type PublicKeyResponse = record {
-  // Map from each requested scheme to its public key, ordered by ascending UTF-8 byte order of
-  // `scheme_id` (`ecdsa-secp256k1`, `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`).
+  // Requested scheme public keys, ordered by ascending UTF-8 byte order of `scheme_id`.
   keys : vec record { SignatureScheme; blob };
-  // 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
-  // signature from the canister's attestation key (returned by `attestation_key`) over:
-  // `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
-  // with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
-  // `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
-  // `Principal::as_slice()` and `scheme_id` is the UTF-8 official scheme string. Verifiers supply
-  // their own expected `canister_id`, `vk`, and `signing_nonce`, verify that `keys` contains the
-  // expected schemes, and check each key's length against its scheme.
-  //
-  // Trust assumption: the attestation key identifies canister + S, not code. It survives upgrades
-  // and a same-S reinstall reproduces it, so a bad upgrade keeps the same pin. Pin the canister
-  // principal and verify its `module_hash` and controller set before trusting `attestation_key`,
-  // and re-check `module_hash` per release. Rotating S requires a reinstall and changes the pin.
+  // 1280-byte Falcon-1024 signature from the canister attestation key (context
+  // `teevm/v0/public-keys`, HASH_ID_RAW) over the canonical `(vk, signing_nonce, canister_id, keys)`
+  // encoding.
   attestation : blob;
 };
 type Error = variant {
@@ -94,11 +70,7 @@ type Error = variant {
   Unauthorized : text;
   // The ledger has no account for the caller. The caller must buy credits or be granted them.
   NoCreditAccount;
-  // teeVM could not check or charge the call through the ledger, the run's reservation does not
-  // fit in a 64-bit balance, or the charge would take the balance below zero. Nothing was charged,
-  // except on a gzipped `deploy` whose second (per-byte) charge fails after `deploy_base` was
-  // already debited; in that case `deploy_base` stays charged. A credit that fails after
-  // decryption or the guest still returns that result; this variant is not used for that.
+  // Ledger charge failed or reservation exceeded available balance or i64 limits.
   BillingFailed : text;
 };
 type InitArgs = record {
@@ -147,29 +119,16 @@ type PublicKeyResult = variant { Ok : PublicKeyResponse; Err : Error };
 type RunResult = variant { Ok : RunResponse; Err : Error };
 type RunRequest = record {
   vk : blob;
-  // Prepare nonce: selects the HPKE input key. It is not a signing nonce and it is not the
-  // guest PRNG seed.
+  // 32-byte prepare nonce selecting the HPKE input key.
   nonce : blob;
-  // Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
-  // with this caller's principal in the HPKE `info`.
+  // Private input sealed to the `prepare` key for `(vk, nonce)` with the caller principal in `info`.
   encrypted_input : blob;
-  // Set of signature schemes to sign stdout with. At least one is required. An empty set is
-  // rejected before the guest starts and is not charged. Encoded in Candid as
-  // `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+  // Non-empty set of signature schemes to sign stdout with (duplicates deduplicate).
   schemes : vec SignatureScheme;
-  // 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
-  // `public_keys` uses. Any caller may use any nonce; not binding it to the caller is intentional,
-  // because a signature attests that this module produced this stdout, not who asked for it. Any
-  // other length is rejected before the guest starts and is not charged. It is not the prepare
-  // nonce, not stdin, not argv, and not the guest PRNG seed.
+  // 32-byte public label mixed into each scheme's signing-key derivation.
   signing_nonce : blob;
-  // Optional expected stdout. Required and must be 32 bytes, and not zero modulo the secp256k1
-  // order, when `schemes` includes `Ecdsa_Secp256k1`. That rules out 32 zero bytes and the
-  // 32-byte encoding of the order. For other schemes, if present, it may be up to the stdout
-  // limit. A missing ECDSA value, an out-of-bounds length, or a zero scalar with ECDSA is
-  // rejected before the guest starts and is not charged. It is not passed to the guest. Whenever
-  // `committed` is provided, the guest's stdout must equal these exact bytes after the guest
-  // finishes or the run fails with no signature, regardless of scheme.
+  // Optional expected stdout. Required (32 bytes, non-zero mod secp256k1 order) when `schemes`
+  // includes `Ecdsa_Secp256k1`. When present, stdout must match these exact bytes to be signed.
   committed : opt blob;
 };
 // What each paid method costs, in microcents ($10⁻⁸). Only a new build changes them.
@@ -195,7 +154,7 @@ type RunResponse = record {
 };
 type SignatureScheme = variant {
   // fn-dsa-1024-v0-4-0: fn-dsa 0.4.0, degree 1024, domain fn_dsa::DOMAIN_NONE (b"").
-  // Run stdout and updatable-program approval both use that domain. public_keys attestations
+  // Run stdout and signed programs both use that domain. public_keys attestations
   // use teevm/v0/public-keys.
   // Pre-1.0 best-guess FN-DSA draft; not round-3 Falcon and not FIPS 206. FIPS 206 will be a
   // separate scheme with separate keys.
@@ -207,18 +166,11 @@ type SignatureScheme = variant {
   Schnorr_Secp256k1;
 };
 service : (InitArgs) -> {
-  // The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and IC
-  // state-tree certificate, served as an uncharged query. Returns `NotReady` until S is
-  // provisioned and the key has been derived during hedging (never starts vetKD). Verifiers must
-  // check `certificate` against the IC root key, verify `/canister/<canister_id>/certified_data`
-  // equals `SHA-256("teevm/v0/certified-attestation-key" || public_key)`, and check the canister's
-  // `module_hash` and controller set. Identifies canister + S (not code); survives upgrades,
-  // same-S reinstall reproduces it, and rotating S via reinstall changes it.
+  // Canister-wide Falcon-1024 attestation verifying key and IC state-tree certificate.
   attestation_key : () -> (AttestationKeyResult) query;
-  // One method for an immutable deploy (`signed` null), a first updatable deploy, and an updatable
-  // update. An updatable call charges the `deploy` price. The stored public key verifies the signature.
+  // Deploys an immutable module (`signed` null), or deploys or updates a developer-signed module.
   deploy : (DeployRequest) -> (DeployResult);
-  // Uncertified query. Version 0xffffffff is frozen and rejects every later update.
+  // Uncertified query reporting whether `vk` is immutable or updatable.
   module_metadata : (ModuleMetadataRequest) -> (ModuleMetadataResult) query;
   // Controller-only and uncharged.
   hedge_status : () -> (HedgeStatusResult);

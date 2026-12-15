@@ -558,7 +558,6 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     );
 
     let usdt = anvil.send_tokens(USDT, &deposit, 4_500_001);
-    // 0.01 ETH.
     let eth = anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
     let unknown_token = anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 50_000_000);
     let to_bob = anvil.send_tokens(USDC, &bobs_deposit, 30_000_000);
@@ -728,7 +727,6 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
     let deposit = ledger.deposit_address(alice);
     anvil.send_tokens(USDC, &deposit, 25_000_000);
     anvil.send_tokens(USDT, &deposit, 4_500_000);
-    // 1 ETH, which the deposit address spends on gas.
     anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
 
     let request = |account, token, amount: u64, nonce| WithdrawRequest {
@@ -772,7 +770,6 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         assert_eq!(transaction["nonce"], format!("{nonce:#x}"));
     }
 
-    // A retry of a withdrawal that was in fact sent reuses its nonce, so it cannot send again.
     assert!(matches!(
         withdraw(ledger.controller, request(alice, Stablecoin::Usdc, 25_000_000, 0)),
         Err(Error::PaymentFailed(reason)) if reason.contains("nonce 0")

@@ -19,9 +19,8 @@ type SettleRequest = record {
   // the whole reservation.
   used : nat;
 };
-// Seven variants. A signer decodes replies with its own copy. A new variant makes that decode
-// fail. charge and settle are not frozen: the signer canister has no code installed and is not
-// blackholed. credit_unused is gone.
+// Ledger method errors. Kept at seven variants so external chargers decoding their own copy stay
+// compatible.
 type Error = variant {
   // The caller may not call this method.
   Unauthorized : text;

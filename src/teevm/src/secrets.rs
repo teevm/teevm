@@ -325,7 +325,6 @@ mod tests {
 
         assert_ne!(&sealed[..], b"signing secret");
         assert_eq!(sealed, dk.seal("v0/aa/ed25519", b"signing secret"));
-        // A change here leaves every signing key a deployed canister sealed unreadable.
         assert_eq!(
             hex::encode(&sealed),
             "1aeab9e34d6652b4f588e96b4425ea2ea06039d07bc24fb5b1d55b4ae82f"

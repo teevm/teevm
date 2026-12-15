@@ -21,7 +21,6 @@ type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
-// Memory 2 is unused.
 const HEDGE_MEMORY: MemoryId = MemoryId::new(3);
 const ATTESTATION_KEY_MEMORY: MemoryId = MemoryId::new(4);
 

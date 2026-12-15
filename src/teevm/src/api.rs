@@ -31,7 +31,7 @@ pub enum SignatureScheme {
     Schnorr_Secp256k1,
     Ed25519,
     /// `fn-dsa-1024-v0-4-0`: fn-dsa 0.4.0, degree 1024, domain `fn_dsa::DOMAIN_NONE` (`b""`).
-    /// Run stdout and updatable-program approval both use that domain. The canister
+    /// Run stdout and signed programs both use that domain. The canister
     /// `public_keys` attestation uses `teevm/v0/public-keys`. Pre-1.0 best-guess FN-DSA draft;
     /// not round-3 Falcon and not FIPS 206. FIPS 206 will be a separate scheme with separate keys.
     Fn_Dsa_1024_V0_4_0,
@@ -79,8 +79,7 @@ impl SignatureScheme {
     }
 }
 
-/// One signature over one immutable public key. A group uses its own threshold scheme and
-/// publishes the single verifying key.
+/// Developer signature for an updatable module under one immutable `(signature_scheme, public_key)`.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct Signed {
     /// At least 1 on the first deploy, and strictly greater than the stored version on an update.
@@ -90,35 +89,27 @@ pub struct Signed {
     pub signature_scheme: SignatureScheme,
     /// Verifying key for `signature_scheme`. It defines the VK and never changes.
     pub public_key: ByteBuf,
-    /// Signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under `signature_scheme`.
-    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
-    /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout. An external authorizing key
-    /// should be dedicated to approvals. A dedicated `signing_nonce` does not isolate the approval
-    /// key, because the caller chooses the nonce after the guest finishes and the guest cannot see
-    /// it. The guest must treat every successful output as an approval, or use a separate
-    /// approval-only program.
+    /// Developer signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under
+    /// `signature_scheme`. Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses
+    /// `HASH_ID_RAW` and `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
     pub signature: ByteBuf,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
-    /// A WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`).
-    /// Gzipped input is charged `deploy_base` before decompression up to
-    /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`], then the remaining raw-byte fee before validation,
-    /// hashing, and raw storage.
+    /// WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to
+    /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`] decompressed).
     pub wasm_module: ByteBuf,
-    /// Immutable: BLAKE3 of the decompressed Wasm. Updatable: BLAKE3 of the scheme id concatenated
-    /// with `signed.public_key`.
+    /// 32-byte module identifier: `BLAKE3(decompressed wasm)` when immutable, or
+    /// `BLAKE3(scheme_id || public_key)` when updatable.
     pub vk: ByteBuf,
-    /// Absent for an immutable module. Present to deploy or update an updatable module.
-    /// A VK deployed with `None` can never later be `Some`, and the reverse is forbidden.
+    /// `None` deploys an immutable module. `Some` deploys or updates a developer-signed module.
     pub signed: Option<Signed>,
 }
 
-/// The module VK. Deploy derives and seals the module's signing seed once and returns no public keys.
+/// Module VK returned by `deploy`.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
-    /// Immutable: BLAKE3 of the raw Wasm. Updatable: BLAKE3 of the scheme id and signing public key.
     pub vk: ByteBuf,
 }
 
@@ -148,74 +139,34 @@ pub type ModuleMetadataResult = Result<ModuleMetadata, Error>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct PublicKeyRequest {
     pub vk: ByteBuf,
-    /// 32-byte public label mixed into each scheme's signing-key derivation. Any caller may use
-    /// any nonce; a signature attests that this module produced this stdout, not who asked for it.
-    /// Any other length is rejected before a key is derived and is not charged. The same module,
-    /// scheme, and nonce always yield the same key. A different nonce yields a different key.
+    /// 32-byte public label mixed into each scheme's signing-key derivation.
     pub signing_nonce: ByteBuf,
-    /// Set of signature schemes to derive public keys for. At least one is required. An empty set
-    /// is rejected before any key is derived and is not charged. Encoded in Candid as
-    /// `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+    /// Non-empty set of signature schemes to derive public keys for.
     pub schemes: BTreeSet<SignatureScheme>,
 }
 
-/// Nonce-scoped public keys for a deployed module together with a canister-wide attestation.
+/// Nonce-scoped public keys for a deployed module together with a canister attestation.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeyResponse {
-    /// Map from each requested scheme to its public key, encoded in Candid as
-    /// `vec record { SignatureScheme; blob }` ordered by ascending UTF-8 byte order of
+    /// Requested scheme public keys, ordered by ascending UTF-8 byte order of
     /// [`SignatureScheme::id`].
     pub keys: BTreeMap<SignatureScheme, ByteBuf>,
-    /// 1280-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`, `HASH_ID_RAW`, context `teevm/v0/public-keys`)
-    /// signature from the canister's attestation key (returned by `attestation_key`) over:
-    ///
-    /// `vk (32) || signing_nonce (32) || u8(canister_id.len()) || canister_id || u8(keys.len()) || (u8(scheme_id.len()) || scheme_id || u16be(key.len()) || key)...`
-    ///
-    /// with map entries ordered by ascending UTF-8 byte order of `scheme_id` (`ecdsa-secp256k1`,
-    /// `ed25519`, `fn-dsa-1024-v0-4-0`, `schnorr-secp256k1`), where `canister_id` is
-    /// `Principal::as_slice()` and `scheme_id` is the UTF-8 bytes of [`SignatureScheme::id`]. The
-    /// keys are deterministic: identical `(canister_id, vk, signing_nonce, schemes)` under the
-    /// same `S` always yield the same keys map regardless of Candid wire order. The attestation
-    /// signature is hedged with that call's consensus `raw_rand`, so a repeated call signs the
-    /// same message with a fresh signature.
-    ///
-    /// Verifiers supply their own expected `canister_id`, `vk`, and `signing_nonce`,
-    /// verify that `keys` contains the expected schemes, and check each key's length against its scheme.
-    /// An output signature does not carry a module kind: an immutable program is checked by
-    /// comparing `vk` with BLAKE3 of the program binary.
-    /// Before trusting the pinned verifying key from a certified `attestation_key` call, verifiers
-    /// pin the canister principal and verify its `module_hash` and controller set.
-    ///
-    /// Trust assumption: the attestation key identifies `(canister_id, vetkd_key_name, S)`, not
-    /// code. It survives upgrades and a same-`S` reinstall reproduces it, so a bad upgrade keeps
-    /// the same pin; the controller set is part of the trust root and verifiers must re-check
-    /// `module_hash` per release. Rotating `S` requires a reinstall and changes the pinned key.
+    /// 1280-byte Falcon-1024 signature from the canister attestation key (context
+    /// `teevm/v0/public-keys`, `HASH_ID_RAW`) over the canonical
+    /// `(vk, signing_nonce, canister_id, keys)` encoding.
     pub attestation: ByteBuf,
 }
 
 pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
 
-/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key together with
-/// the IC state-tree certificate binding it to `/canister/<canister_id>/certified_data`.
-///
-/// Served from an uncharged query so anonymous callers cannot burn canister cycles on repeated
-/// reads. Before trusting `public_key`, verifiers must verify `certificate` against the IC root
-/// public key (checking subnet delegation and canister range for the pinned canister principal),
-/// check `/canister/<canister_id>/certified_data` equals
-/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`, and check the canister's
-/// `module_hash` and controller set via certified state.
-///
-/// The key identifies the canister and `S`, not code: it survives upgrades and a same-`S`
-/// reinstall reproduces it, so a bad upgrade keeps the same pin. The controller set is part of
-/// the trust root, and verifiers should re-check `module_hash` (and re-fetch the pin after any
-/// `S` rotation) on each release. Rotating `S` requires a reinstall and changes this key.
+/// Canister-wide Falcon-1024 attestation verifying key and IC state-tree certificate binding
+/// `/canister/<canister_id>/certified_data` to
+/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AttestationKeyResponse {
-    /// 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key that signs `public_keys`
-    /// responses under context `teevm/v0/public-keys`.
+    /// 1793-byte Falcon-1024 (`fn-dsa-1024-v0-4-0`) verifying key.
     pub public_key: ByteBuf,
-    /// CBOR-encoded IC state-tree certificate (`ic_cdk::api::data_certificate()`) certifying
-    /// `/canister/<canister_id>/certified_data = SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+    /// CBOR-encoded IC state-tree certificate from `ic_cdk::api::data_certificate()`.
     pub certificate: ByteBuf,
 }
 
@@ -245,29 +196,18 @@ pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct RunRequest {
     pub vk: ByteBuf,
-    /// Prepare nonce: selects the HPKE input key. It is not a signing nonce and it is not the
-    /// guest PRNG seed.
+    /// 32-byte prepare nonce selecting the HPKE input key.
     pub nonce: ByteBuf,
-    /// Private input sealed to the key `prepare` returns for the same `vk` and `nonce`,
-    /// with this caller's principal in the HPKE `info`.
+    /// Private input sealed to the `prepare` key for `(vk, nonce)` with the caller principal in
+    /// the HPKE `info`.
     pub encrypted_input: ByteBuf,
-    /// Set of signature schemes to sign stdout with. At least one is required. An empty set is
-    /// rejected before the guest starts and is not charged. Encoded in Candid as
-    /// `vec SignatureScheme`; order does not matter and repeated wire entries deduplicate.
+    /// Non-empty set of signature schemes to sign stdout with.
     pub schemes: BTreeSet<SignatureScheme>,
-    /// 32-byte public label mixed into each scheme's signing-key derivation, the same nonce
-    /// `public_keys` uses. Any caller may use any nonce; not binding it to the caller is
-    /// intentional, because a signature attests that this module produced this stdout, not who
-    /// asked for it. Any other length is rejected before the guest starts and is not charged. It
-    /// is not the prepare nonce, not stdin, not argv, and not the guest PRNG seed.
+    /// 32-byte public label mixed into each scheme's signing-key derivation.
     pub signing_nonce: ByteBuf,
-    /// Optional expected stdout. Required and must be 32 bytes, and not zero modulo the secp256k1
-    /// order, when `schemes` includes [`SignatureScheme::Ecdsa_Secp256k1`]. That rules out 32 zero
-    /// bytes and the 32-byte encoding of the order. For other schemes, if present, it may be up to
-    /// the stdout limit. A missing ECDSA value, an out-of-bounds length, or a zero scalar with
-    /// ECDSA is rejected before the guest starts and is not charged. It is not passed to the
-    /// guest. Whenever `committed` is provided, the guest's stdout must equal these exact bytes
-    /// after the guest finishes or the run fails with no signature, regardless of scheme.
+    /// Optional expected stdout. Required (32 bytes, non-zero mod secp256k1 order) when `schemes`
+    /// includes [`SignatureScheme::Ecdsa_Secp256k1`]. When present, guest stdout must match these
+    /// exact bytes to be signed.
     pub committed: Option<ByteBuf>,
 }
 
@@ -412,12 +352,7 @@ pub enum Error {
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
-    /// teeVM could not check or charge the call through the ledger, the run's reservation does not
-    /// fit in a 64-bit balance, or the charge would take the balance below zero. Nothing was
-    /// charged, except on a gzipped `deploy` whose second (per-byte) charge fails after
-    /// `deploy_base` was already debited; in that case `deploy_base` stays charged. A credit that
-    /// fails after decryption or the guest still returns that result; this variant is not used for
-    /// that.
+    /// Ledger charge failed or reservation exceeded available balance or `i64` limits.
     BillingFailed(String),
 }
 
@@ -544,8 +479,6 @@ mod tests {
 
     #[test]
     fn the_instruction_product_is_widened_before_it_is_divided() {
-        // `(1 << 32) * (1 << 32)` does not fit in `u64`. Dividing that product by `1 << 32`
-        // does, and a wrapping multiply would return 0.
         let prices = Prices {
             run_base: 0,
             run_instruction_numerator: 1 << 32,

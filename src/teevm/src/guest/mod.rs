@@ -103,7 +103,6 @@ fn execute(compiled: &Compiled, input: GuestInput) -> Result<Ran, String> {
 
     let linker = wasi::linker(&compiled.engine).expect("WASI functions are defined once");
     let result = match linker.instantiate_and_start(&mut store, &compiled.module) {
-        // `proc_exit` and traps from the Wasm start function are the guest returning.
         Err(error) if guest_returned(&error) || store.data().stdout_overflow => Err(error),
         Err(error) => return Err(error.to_string()),
         Ok(instance) => match instance.get_typed_func::<(), ()>(&store, "_start") {
@@ -316,9 +315,6 @@ mod tests {
 
     #[test]
     fn every_clock_reads_zero_and_never_advances() {
-        // Each call leaves `value: u64, errno: u8` in a slot that starts as all ones. Clocks 0-3 are
-        // read twice with busy work in between, then clock 4, which does not exist. After that come
-        // the resolutions of clocks 0-4.
         let wasm = wat::parse_str(
             r#"(module
                 (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
@@ -436,7 +432,6 @@ mod tests {
 
     #[test]
     fn closed_streams_are_bad_descriptors() {
-        // Records eight errnos at 100 and prints them; `$tail` runs after that.
         let guest = |tail: &str| {
             wat::parse_str(format!(
                 r#"(module

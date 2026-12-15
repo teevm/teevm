@@ -999,7 +999,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
             0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
         ]),
     );
-    // `prepare` inside the builders is charged. The rejected calls themselves are not.
     let balance = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm.public_keys_for(teevm.user, &vk, &[0x11; 31], &[scheme]),
@@ -1136,7 +1135,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
         &matched.signatures[&SignatureScheme::Ecdsa_Secp256k1]
     ));
 
-    // `committed` is not stdin, argv, or the guest seed. The prepare nonce is unchanged.
     let xor = deployed_vk(&teevm, &wat::parse_str(XOR_PAD).unwrap());
     let omitted = teevm
         .run(teevm.sealed_signing(teevm.user, &xor, &[7; 32], SECRET, &[scheme], &nonce_a, None))
@@ -1190,7 +1188,6 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
 
 #[test]
 fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
-    // PocketIC charges 10B cycles per `vetkd_derive_key` call on `test_key_1`.
     const ONE_VETKD_CALL_CYCLES: u128 = 10_000_000_000;
 
     let teevm = TeeVm::install();
@@ -1364,7 +1361,6 @@ fn run_commits_stdout_and_signs_it_with_the_module_key() {
         assert_eq!(response.committed.as_slice(), digest.as_slice());
         assert_signed(scheme, &public_key, &response);
 
-        // The prepare nonce only selects the HPKE key, so a different one signs the same bytes.
         let again = if scheme == SignatureScheme::Ecdsa_Secp256k1 {
             teevm
                 .prove_precommit(&vk, &[4; 32], SECRET, scheme, digest.as_slice())
@@ -1621,7 +1617,6 @@ fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
     let pk_result = decode_one::<PublicKeyResult>(&pk_reply).unwrap().unwrap();
     assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &canonical_pk, &pk_result);
 
-    // 4,000 repeated entries on the wire collapse to one entry and derive once.
     let single_ed_pk = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
     let many_dup_pk = teevm
         .pic
@@ -1640,7 +1635,6 @@ fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
     let many_dup_result = decode_one::<PublicKeyResult>(&many_dup_pk).unwrap().unwrap();
     assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &single_ed_pk, &many_dup_result);
 
-    // All four schemes serialize on the Candid wire in ascending `scheme_id` UTF-8 byte order.
     let all_pk_reply = teevm
         .pic
         .update_call(
@@ -1790,7 +1784,6 @@ fn reusing_a_nonce_with_other_input_draws_other_randomness() {
         "changing only the nonce must not change the guest random stream"
     );
 
-    // An attacker who copies the victim's VK and sends zeros learns only its own pad.
     let attacker_pad = padded(&vec![0; SECRET.len()]);
     let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
     assert_ne!(recovered, SECRET);
@@ -1816,7 +1809,6 @@ fn a_guest_that_loops_until_the_instruction_limit_is_charged_the_cap_and_release
     let before = teevm.credits(teevm.user).unwrap();
     let request = teevm.sealed_request(&vk, &[8; 32], b"", SignatureScheme::Ed25519);
 
-    // prepare inside sealed_request already charged $0.01.
     let prepared = teevm.credits(teevm.user).unwrap();
     assert_eq!(prepared, before - cents(1));
     teevm.assert_nothing_reserved(teevm.user);
@@ -1942,7 +1934,6 @@ fn nothing_is_served_or_charged_while_dk0_is_missing() {
     let teevm = TeeVm::install_unprovisioned();
     let guest = sha256_guest();
     let vk = module_hash(&guest);
-    // S arrives a few rounds before DK₀, so these refusals see S without DK₀.
     let provisioning_key = teevm.wait_for_provisioning_key();
     assert_eq!(
         teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
@@ -1963,7 +1954,6 @@ fn nothing_is_served_or_charged_while_dk0_is_missing() {
     let public_keys = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
     assert!(teevm.credits(teevm.user).unwrap() < balance, "served calls are charged");
 
-    // An upgrade keeps S and drops DK₀ until a timer fetches it again.
     teevm
         .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
         .unwrap();
@@ -1978,7 +1968,6 @@ fn nothing_is_served_or_charged_until_s_is_set() {
     let teevm = TeeVm::install_unprovisioned();
     let vk = module_hash(&sha256_guest());
     let provisioning_key = teevm.wait_for_provisioning_key();
-    // vetKD answers within a few rounds of the provisioning key.
     for _ in 0..20 {
         teevm.pic.tick();
     }
@@ -2071,8 +2060,6 @@ fn a_bad_sealed_secret_is_rejected_and_s_stays_unset() {
         );
     }
 
-    // The 1665-byte encapsulated key is a 1568-byte ML-KEM ciphertext, then a 97-byte P-384
-    // point. The 32-byte sealed S and its 16-byte tag follow.
     let flipped = |offset: usize| {
         let mut tampered = sealed.clone();
         tampered[offset] ^= 1;
@@ -2133,14 +2120,11 @@ fn s_is_write_once() {
     let nonce = [0x74; 32];
     let encryption_key = teevm.prepare(&vk, &nonce).unwrap();
 
-    // The initial ephemeral key was dropped on provision, and no timer draws another while S is set.
     for _ in 0..20 {
         teevm.pic.tick();
     }
     assert_eq!(teevm.provision(&initial_sealed), Err(Error::NotReady));
 
-    // Before upgrade: a controller call draws a new heap-only key; same S succeeds and drops it,
-    // while a different S returns InvalidArgument and leaves keys and check value unchanged.
     let retry_key = teevm.wait_for_provisioning_key();
     assert_eq!(retry_key.len(), 1665);
     assert_ne!(retry_key, initial_key);
@@ -2168,8 +2152,6 @@ fn s_is_write_once() {
     );
     assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
 
-    // After upgrade: S survives, no timer draws a provisioning key, pre-upgrade blobs fail with
-    // DecryptionFailed against a newly drawn key, and same-S / different-S behave identically.
     teevm
         .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
         .unwrap();
@@ -2409,8 +2391,6 @@ fn a_ciphertext_does_not_open_for_another_principal() {
         "a ciphertext sealed for someone else is charged base plus instructions and refunded ({bob_paid})"
     );
 
-    // The same principal may submit the ciphertext again. The guest is deterministic, so the
-    // stdout and the signature match. teeVM does not record the nonce.
     let again = teevm.run_as(alice, request).unwrap();
     assert_eq!(again.committed, first.committed);
     assert_eq!(again.signatures, first.signatures);
@@ -2449,7 +2429,6 @@ fn a_pre_caller_binding_ciphertext_does_not_open() {
 #[test]
 fn oversized_stdout_is_output_too_large() {
     let teevm = TeeVm::install();
-    // 1025 writes of 1024 bytes is past the 1 MiB stdout cap.
     let wasm = wat::parse_str(
         r#"(module
             (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
@@ -2937,7 +2916,6 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         countdown_variable > cat_variable && cents(10) + countdown_variable < run_cap(),
         "{countdown_variable}"
     );
-    // The spin spends the reservation, so it goes last.
     assert_guest_hit_instruction_limit(teevm.run_raw(alice, request(&spin)).unwrap());
     assert_eq!(charged(), run_cap());
     teevm.assert_nothing_reserved(alice);
@@ -3025,7 +3003,6 @@ fn a_run_the_ledger_cannot_debit_returns_no_result() {
     );
     teevm.pic.start_canister(teevm.ledger, Some(teevm.controller)).unwrap();
 
-    // Anyone may read a balance, but only teeVM may charge.
     teevm.set_env_var(teevm.ledger, TEEVM_ID_VAR, None);
     assert!(
         matches!(teevm.run(request.clone()), Err(Error::BillingFailed(_))),
@@ -3101,8 +3078,6 @@ fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
 fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    // The priced count is the sum of the message that decrypts and dispatches the guest and the
-    // `exec_guest` message, plus signing when that is the same execution as the settle.
     let request = teevm.sealed_request(&vk, &[44; 32], SECRET, SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
     assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
@@ -3136,7 +3111,6 @@ fn run_bills_key_derivation_and_signing_instructions() {
         committed: committed.map(bytes),
     };
 
-    // Committed mismatch runs the exact same guest but exits before unsealing, deriving, or signing.
     let before_no_sign = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm.run(make_request(SignatureScheme::Ed25519, Some(b"wrong"))),
@@ -3146,7 +3120,6 @@ fn run_bills_key_derivation_and_signing_instructions() {
     let no_sign_paid = before_no_sign - teevm.credits(teevm.user).unwrap();
     assert_eq!(no_sign_paid, i128::from(PRICES.run(no_sign_count)));
 
-    // Ed25519 signing runs the same guest plus Ed25519 key derivation and signing.
     let before_ed25519 = teevm.credits(teevm.user).unwrap();
     assert_eq!(
         teevm
@@ -3165,7 +3138,6 @@ fn run_bills_key_derivation_and_signing_instructions() {
     );
     assert!(ed25519_paid > no_sign_paid);
 
-    // Falcon-1024 adds >400M instructions of key derivation and signing on top of the same guest.
     let before_falcon = teevm.credits(teevm.user).unwrap();
     let falcon_response = teevm
         .run(make_request(SignatureScheme::Fn_Dsa_1024_V0_4_0, None))
@@ -3198,8 +3170,6 @@ fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
     );
     assert_eq!(teevm.credits(alice), Some(i128::from(short)));
 
-    // Landing on exactly zero during the reservation succeeds and refunds down to the measured
-    // instruction price (which includes the ~128M-instruction Falcon-1024 attestation signature).
     teevm.grant(alice, 1).unwrap();
     let before_ed25519 = teevm.credits(alice).unwrap();
     assert_eq!(before_ed25519, public_keys_cap());
@@ -3217,7 +3187,6 @@ fn public_keys_reserves_and_refunds_to_floor_or_instructions() {
         "Ed25519 plus Falcon-1024 attestation bills its instruction term above the $0.01 floor ({ed25519_paid})"
     );
 
-    // Falcon-1024 derivation adds >400M instructions on top of attestation signing.
     teevm.grant(alice, 100 * DOLLAR).unwrap();
     let before_falcon = teevm.credits(alice).unwrap();
     assert!(
@@ -3260,7 +3229,6 @@ fn an_older_ledger_keeps_the_reservation() {
 
 #[test]
 fn proc_exit_zero_from_start_succeeds_and_is_refunded() {
-    // `_start` is the Wasm start function. `proc_exit(0)` used to be swallowed as a setup error.
     let wasm = wat::parse_str(
         r#"(module
             (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -3346,15 +3314,11 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
         committed: None,
     };
 
-    // Charge runs before decrypt: a caller below the reservation gets BillingFailed, not
-    // DecryptionFailed, and pays nothing.
     let short = reservation() - 1;
     teevm.grant(alice, short).unwrap();
     assert_eq!(teevm.run_as(alice, bad_request.clone()), Err(uncovered()));
     assert_eq!(teevm.credits(alice), Some(i128::from(short)));
 
-    // Once the reservation fits, decrypt runs once after the charge, fails without loading the
-    // guest, and credits back the unused part of the reservation.
     teevm.grant(alice, 1).unwrap();
     let before = teevm.credits(alice).unwrap();
     assert_eq!(before, run_cap());
@@ -3588,7 +3552,6 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
     for (i, payload) in bad_payloads.iter().enumerate() {
         let base_nonce = 0x80u8 + (i as u8) * 10;
 
-        // ECDSA alone is rejected with InvalidOutput, charged for instructions used, and refunded.
         let req = teevm.sealed_signing(
             teevm.user,
             &vk,
@@ -3609,7 +3572,6 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
         assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
 
-        // A mixed list including ECDSA fails as a whole with InvalidOutput, charged and refunded.
         let mixed = teevm.sealed_signing(
             teevm.user,
             &vk,
@@ -3635,7 +3597,6 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
         assert!(paid > cents(10) && paid < run_cap(), "paid {paid}");
 
-        // The exact same payload signs cleanly under BIP-340, Ed25519, and fn-dsa (alone and together).
         for (j, scheme) in [
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ed25519,
@@ -3652,7 +3613,6 @@ fn ecdsa_length_rule_rejects_bad_lengths_charged_and_refunded_while_other_scheme
         }
     }
 
-    // A 32-byte stdout succeeds for ECDSA alone and for a mixed list including ECDSA.
     let valid32 = [0x5au8; 32];
     let single = teevm
         .prove_precommit(&vk, &[0xb0; 32], &valid32, SignatureScheme::Ecdsa_Secp256k1, &valid32)
@@ -3748,7 +3708,6 @@ fn btc_sighash_vectors_through_guest() {
     let vk = vk_of(&deployed);
     let secp = secp256k1::Secp256k1::verification_only();
 
-    // 1. BIP-143 Native P2WPKH example from BIP-143 text (input 1, SIGHASH_ALL = 1).
     {
         let tx_bytes = hex::decode(
             "0100000002fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f0000000000eeffffff\
@@ -3788,7 +3747,6 @@ fn btc_sighash_vectors_through_guest() {
         assert_eq!(resp.committed.as_slice(), rust_btc.to_byte_array().as_slice());
     }
 
-    // 2. BIP-143 Native P2WSH example from BIP-143 text (input 1, SIGHASH_SINGLE = 3, before and after OP_CODESEPARATOR).
     {
         let tx_bytes = hex::decode(
             "0100000002fe3dc9208094f3ffd12645477b3dc56f60ec4fa8e6f5d67c565d1c6b9216b36e0000000000ffffffff\
@@ -3845,7 +3803,6 @@ fn btc_sighash_vectors_through_guest() {
         }
     }
 
-    // 3. BIP-341 wallet-test-vectors.json key-path sigHash values (SigMsg with ext_flag = 0, all 7 hash types).
     {
         let tx_bytes = hex::decode(
             "02000000097de20cbff686da83a54981d2b9bab3586f4ca7e48f57f5b55963115f3b334e9c010000000000000000\
@@ -3973,8 +3930,6 @@ fn btc_sighash_vectors_through_guest() {
         }
     }
 
-    // 4. Tapscript (ext_flag = 1) vectors from Bitcoin Core qa-assets `script_assets_test.json`,
-    // covering hash types 0x00, 0x01, 0x02, 0x03, 0x81 (2 prevouts), and 0x82.
     {
         struct TapscriptVector {
             tx_hex: &'static str,
@@ -3987,7 +3942,6 @@ fn btc_sighash_vectors_through_guest() {
         }
 
         let tapscript_vectors = [
-            // Entry 699: sighash/scriptpath_hashtype_0
             TapscriptVector {
                 tx_hex: "0100000001ddb2d1de17f84bb3312c77e5e74a859e98747a5c2b4f50e6647c7a8807bcae70850000000057f30da7019a51c600000000001600140e8e3fbf119e09a5fc3f68e7b55bdfc60c826e0706020000",
                 input_index: 0,
@@ -3999,7 +3953,6 @@ fn btc_sighash_vectors_through_guest() {
                 ht_byte: 0x00,
                 tap_ht: TapSighashType::Default,
             },
-            // Entry 754: sighash/scriptpath_hashtype_1
             TapscriptVector {
                 tx_hex: "d998923e01bbf0669b77628b7b1b09916390e2652a19d81974fd743ea91e828b3a0dfd767e3a000000008cacf8c50176fd6200000000001976a914372319cd886a7ebbba82b245433db332d4d8da7a88ac3bef0848",
                 input_index: 0,
@@ -4011,7 +3964,6 @@ fn btc_sighash_vectors_through_guest() {
                 ht_byte: 0x01,
                 tap_ht: TapSighashType::All,
             },
-            // Entry 873: sighash/scriptpath_hashtype_2
             TapscriptVector {
                 tx_hex: "a9325e89012f2f3956ee8f92af56fe14143724a2e11497a2a1e799e21067dbaed072b6718c0301000000eff73dbb0197c67100000000001600145b36ef2f9073484572ad8151963058bedccde43cc5040000",
                 input_index: 0,
@@ -4023,7 +3975,6 @@ fn btc_sighash_vectors_through_guest() {
                 ht_byte: 0x02,
                 tap_ht: TapSighashType::None,
             },
-            // Entry 478: sighash/scriptpath_hashtype_3
             TapscriptVector {
                 tx_hex: "0100000001ef3d424333772f3a6faf02ee3a3e1549528c323f2d14561fa8a7428994f8c330f000000000eba6094b023f95b10100000000160014e6b66ae0a3ef58ff8fddb11ccd4b38476fb54b8158020000000000001600142518e01f07e65cb73c1c0295f6dcae64b0e3e7d24b000000",
                 input_index: 0,
@@ -4035,7 +3986,6 @@ fn btc_sighash_vectors_through_guest() {
                 ht_byte: 0x03,
                 tap_ht: TapSighashType::Single,
             },
-            // Entry 2185: sighash/scriptpath_hashtype_81 (2 prevouts)
             TapscriptVector {
                 tx_hex: "7adf833502a92dfe4b65a7bee4183a9853bcd600e582fb0ef4d568fcd55776497a9acbc28ceb01000000bf9e609287447e56572b7bf9514ce0399f9569ae114ce38e74e3ffc3fe384adf020b57aeef00000000d62ff98802cce2a2000000000017a9141dfd93168508ec47fa61c3ef08339f580beefe7e875802000000000000160014443290f2a242ecc85ccc736cdd189d591c79e3beffd6f43c",
                 input_index: 0,
@@ -4048,7 +3998,6 @@ fn btc_sighash_vectors_through_guest() {
                 ht_byte: 0x81,
                 tap_ht: TapSighashType::AllPlusAnyoneCanPay,
             },
-            // Entry 1986: sighash/scriptpath_hashtype_82
             TapscriptVector {
                 tx_hex: "0200000001745c5bf9b9cc590b021c19df533c4851efd1906f6dfa4a0f057510f1c36e1340000100000054cdc68c0360013c000000000016001449447fb3f07af22184ecb441024edcb652f2eb805802000000000000160014868dc3a7110e3d3ab3e731089bbaea7800549b93580200000000000017a9149e5d9e5fe330d1c8cad60ea80b1f64d1bc410f27878e000000",
                 input_index: 0,
@@ -4096,7 +4045,6 @@ fn btc_sighash_vectors_through_guest() {
                 &resp,
             );
 
-            // Cross-check against rust-bitcoin SighashCache.
             let leaf_hash = TapLeafHash::from_script(&ScriptBuf::from_bytes(tapscript.clone()), LeafVersion::TapScript);
             let mut cache = SighashCache::new(&tx);
             let rust_btc = cache
@@ -4113,7 +4061,6 @@ fn btc_sighash_vectors_through_guest() {
                 "tapscript vector {i} mismatched rust-bitcoin"
             );
 
-            // Verify the official Core witness signature over the guest's computed sighash.
             let wit_sig = hex::decode(vec.witness_sig_hex).unwrap();
             let xonly_pk = XOnlyPublicKey::from_slice(&tapscript[1..33]).unwrap();
             let sig = schnorr::Signature::from_slice(&wit_sig[..64]).unwrap();
@@ -4134,7 +4081,6 @@ fn dummy_outpoint(tag: u8) -> OutPoint {
 }
 
 fn receiver_script(tag: u8) -> ScriptBuf {
-    // P2WPKH to an arbitrary 20-byte program.
     let mut bytes = vec![0x00, 0x14];
     bytes.extend_from_slice(&[tag; 20]);
     ScriptBuf::from_bytes(bytes)
@@ -4152,7 +4098,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
     assert_eq!(ecdsa_pk_bytes.len(), 33);
     assert_eq!(bip340_pk_bytes.len(), 32);
 
-    // 1. P2WPKH end-to-end spend (ECDSA secp256k1).
     {
         let pubkey_hash = hash160::Hash::hash(&ecdsa_pk_bytes);
         let mut spk_bytes = vec![0x00, 0x14];
@@ -4209,7 +4154,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &signed_bytes, None, 0)
             .expect("P2WPKH spend must verify under libbitcoinconsensus");
 
-        // Negative case: tampering the output after signing must fail verification.
         let mut tampered = tx.clone();
         tampered.output[0].value = Amount::from_sat(89_999);
         assert!(
@@ -4218,7 +4162,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         );
     }
 
-    // 2. P2WSH end-to-end spend (`<P> OP_CHECKSIG`, ECDSA secp256k1).
     {
         let secp_pk = SecpPublicKey::from_slice(&ecdsa_pk_bytes).unwrap();
         let witness_script = ScriptBuilder::new()
@@ -4277,7 +4220,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &signed_bytes, None, 0)
             .expect("P2WSH spend must verify under libbitcoinconsensus");
 
-        // Negative case: tampering the output script after signing must fail verification.
         let mut tampered = tx.clone();
         tampered.output[0].script_pubkey = receiver_script(0xcc);
         assert!(
@@ -4286,9 +4228,7 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         );
     }
 
-    // 3. Taproot script-path end-to-end spend (BIP-341 / BIP-342 / BIP-340, NUMS internal key).
     {
-        // BIP-341 provably unspendable NUMS internal key.
         let nums_internal_key = XOnlyPublicKey::from_slice(
             &hex::decode("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0").unwrap(),
         )
@@ -4335,7 +4275,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             value: spent_amount as i64,
         }];
 
-        // 3a. SIGHASH_DEFAULT (0x00) -> 64-byte witness signature.
         let stdin_default = encode_bip342_tapscript_input(&TapscriptSighashInput {
             mode: 2,
             tx_bytes: &unsigned_bytes,
@@ -4360,7 +4299,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_default), Some(&utxos), 0)
             .expect("Taproot script-path SIGHASH_DEFAULT spend must verify under libbitcoinconsensus");
 
-        // 3b. SIGHASH_ALL (0x01) -> 65-byte witness signature (sig64 || 0x01).
         let stdin_all = encode_bip342_tapscript_input(&TapscriptSighashInput {
             mode: 2,
             tx_bytes: &unsigned_bytes,
@@ -4383,7 +4321,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
         bitcoinconsensus::verify(spk.as_bytes(), spent_amount, &serialize(&tx_all), Some(&utxos), 0)
             .expect("Taproot script-path SIGHASH_ALL spend must verify under libbitcoinconsensus");
 
-        // 3c. Negative case: tampering the output after signing must fail verification.
         let mut tampered = tx_default.clone();
         tampered.output[0].value = Amount::from_sat(289_999);
         assert!(
@@ -4391,8 +4328,6 @@ fn bitcoin_end_to_end_spends_verify_under_libbitcoinconsensus() {
             "tampered Taproot output must be rejected by libbitcoinconsensus"
         );
 
-        // 3d. Negative case: BIP-340-only guest writing `sighash || \n` (33 bytes) gets a valid
-        // canister signature, and Bitcoin rejects the spend.
         let stdin_newline = encode_bip342_tapscript_input(&TapscriptSighashInput {
             mode: 3,
             tx_bytes: &unsigned_bytes,
@@ -4783,7 +4718,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         "pre-S attestation_key queries burn zero canister cycles"
     );
 
-    // Even after DK₀ arrives, attestation_key stays NotReady until S is provisioned.
     let provisioning_key = teevm.wait_for_provisioning_key();
     for _ in 0..20 {
         teevm.pic.tick();
@@ -4792,16 +4726,12 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         assert_eq!(teevm.attestation_key_as(sender), Err(Error::NotReady));
     }
 
-    // Provisioning S hedges DK₀ and AS₀, derives/seals/stores/certifies the attestation key
-    // immediately, and drops AS' in the same step.
     assert_eq!(
         teevm.provision(&teevm.seal_secret(&provisioning_key, &TEST_HEDGE_SECRET)),
         Ok(test_secret_ready())
     );
     teevm.wait_until_ready();
 
-    // Even the first `attestation_key` call is a zero-cycle certified query, uncharged and open
-    // to any caller.
     let user_balance = teevm.credits(teevm.user);
     let before_first = teevm.pic.cycle_balance(teevm.id);
     let response = teevm.attestation_key_response_as(Principal::anonymous()).unwrap();
@@ -4812,7 +4742,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
     assert_eq!(att_key.len(), 1793);
     assert_eq!(att_key[0], 0x0A);
 
-    // Tampering `public_key` or checking another canister id against the certificate fails.
     let mut tampered_key = att_key.clone();
     tampered_key[10] ^= 0x01;
     assert_ne!(
@@ -4826,7 +4755,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         None
     );
 
-    // Calling the query method via update (replicated call, no data_certificate) is rejected cleanly.
     let as_update = update_candid_as::<_, (AttestationKeyResult,)>(
         &teevm.pic,
         teevm.id,
@@ -4843,7 +4771,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
         ))
     );
 
-    // Subsequent queries by any caller burn zero cycles and return the same certified key.
     let before_second = teevm.pic.cycle_balance(teevm.id);
     assert_eq!(teevm.attestation_key_as(teevm.user), Ok(att_key.clone()));
     assert_eq!(teevm.attestation_key_as(teevm.controller), Ok(att_key.clone()));
@@ -4855,9 +4782,6 @@ fn attestation_key_requires_s_is_derived_on_hedge_and_is_public() {
     );
     assert_eq!(teevm.credits(teevm.user), user_balance, "attestation_key is uncharged");
 
-    // When S is provisioned BEFORE DK₀ arrives, the vetKD fetch step hedges, generates, seals,
-    // stores, and certifies the attestation key immediately, so `public_keys` never runs keygen
-    // or vetKD and `attestation_key` queries burn zero cycles.
     let fresh = TeeVm::install();
     let vk = deployed_vk(&fresh, &wat::parse_str(CAT).unwrap());
     let before_first_pk = fresh.pic.cycle_balance(fresh.id);
@@ -4947,7 +4871,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
     assert_eq!(resp_a.attestation[0], 0x3A);
     assert_same_keys_fresh_attestation(&teevm, &vk, &nonce, &resp_a, &resp_b);
 
-    // Exact offline message encoding verifies directly with fn-dsa 0.4.0 and with `teevm::signing`.
     let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &resp_a.keys);
     assert_eq!(
         Some(exact_msg.clone()),
@@ -4963,7 +4886,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &resp_a.attestation,
     ));
 
-    // One-byte change to `vk` fails verification.
     for pos in [0, 15, 31] {
         let mut bad_vk = vk;
         bad_vk[pos] ^= 0x01;
@@ -4980,7 +4902,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         );
     }
 
-    // One-byte change to `signing_nonce` fails verification.
     for pos in [0, 15, 31] {
         let mut bad_nonce = nonce;
         bad_nonce[pos] ^= 0x01;
@@ -4997,7 +4918,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         );
     }
 
-    // Wrong, flipped, or truncated canister principal fails verification.
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
@@ -5025,7 +4945,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &resp_a.attestation,
     ));
 
-    // Swapping keys between two 32-byte schemes or dropping a scheme fails verification.
     let mut swapped_keys = resp_a.keys.clone();
     let ed_key = swapped_keys[&SignatureScheme::Ed25519].clone();
     let schnorr_key = swapped_keys[&SignatureScheme::Schnorr_Secp256k1].clone();
@@ -5050,7 +4969,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &resp_a.attestation,
     ));
 
-    // One-byte change to any returned key fails verification.
     for (&scheme, key) in &resp_a.keys {
         for pos in [0, key.len() - 1] {
             let mut bad_keys = resp_a.keys.clone();
@@ -5069,7 +4987,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         }
     }
 
-    // Scheme id swap on same-length (32-byte) keys fails verification.
     let single_ed = teevm
         .public_keys_for(teevm.user, &vk, &nonce, &[SignatureScheme::Ed25519])
         .unwrap();
@@ -5090,7 +5007,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &BTreeMap::from([(SignatureScheme::Schnorr_Secp256k1, ed_bytes.clone())]),
         &single_ed.attestation,
     ));
-    // Wrong key length for scheme fails verification.
     assert!(!signing::verify_public_keys_attestation(
         &att_key,
         &vk,
@@ -5100,7 +5016,6 @@ fn public_keys_attestation_verifies_and_rejects_any_tampering() {
         &single_ed.attestation,
     ));
 
-    // One-byte change to the attestation signature fails verification.
     let mut bad_sig = resp_a.attestation.clone();
     bad_sig[42] ^= 0x01;
     assert!(!signing::verify_public_keys_attestation(
@@ -5128,7 +5043,6 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
     let att_msg =
         signing::public_keys_attestation_message(&vk, &signing_nonce, teevm.id.as_slice(), &pub_resp.keys).unwrap();
 
-    // Have the CAT guest emit the exact attestation message bytes on stdout and sign with Falcon-1024.
     let run_resp = teevm
         .run(teevm.sealed_signing(
             teevm.user,
@@ -5143,7 +5057,6 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
     assert_eq!(run_resp.committed.as_slice(), att_msg.as_slice());
     let stdout_sig = &run_resp.signatures[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
 
-    // Each signature verifies only in its own domain and under its own key.
     assert!(signing::verify_public_keys_attestation_message(
         &att_key,
         &att_msg,
@@ -5156,7 +5069,6 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         stdout_sig,
     ));
 
-    // A stdout signature never verifies as a public_keys attestation (under either key).
     assert!(!signing::verify_public_keys_attestation_message(
         &att_key, &att_msg, stdout_sig,
     ));
@@ -5166,7 +5078,6 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         stdout_sig,
     ));
 
-    // A public_keys attestation never verifies as a stdout signature (under either key).
     assert!(!signing::verify(
         SignatureScheme::Fn_Dsa_1024_V0_4_0,
         &att_key,
@@ -5180,7 +5091,6 @@ fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
         &pub_resp.attestation,
     ));
 
-    // Stdout is DOMAIN_NONE. The attestation is not.
     assert!(VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
         stdout_sig,
         &DOMAIN_NONE,
@@ -5219,8 +5129,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         &resp_1.attestation,
     ));
 
-    // Surviving canister upgrades keeps and re-certifies the attestation key immediately,
-    // serving zero-cycle certified queries even before DK₀ refetches.
     for args in [encode_one(init_args()).unwrap(), encode_one(None::<InitArgs>).unwrap()] {
         teevm.upgrade_to(canister_wasm(), args).unwrap();
         let before_pre_ready = teevm.pic.cycle_balance(teevm.id);
@@ -5247,7 +5155,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
         );
     }
 
-    // Reinstall with the same S and upgrade before any getter call.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
     assert_eq!(teevm.provision_and_wait(&TEST_HEDGE_SECRET), test_secret_ready());
@@ -5260,7 +5167,6 @@ fn attestation_key_survives_upgrade_and_changes_when_s_rotates() {
     let after_reinstall = teevm.public_keys(&vk, &SignatureScheme::ALL).unwrap();
     assert_same_keys_fresh_attestation(&teevm, &vk, &SIGNING_NONCE, &resp_1, &after_reinstall);
 
-    // Rotating S via reinstall produces a new attestation key; old and new attestations do not cross-verify.
     teevm.reinstall(canister_wasm(), encode_one(init_args()).unwrap());
     assert_eq!(teevm.attestation_key(), Err(Error::NotReady));
     teevm.provision_and_wait(&OTHER_HEDGE_SECRET);
@@ -5349,8 +5255,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
             .count()
     };
 
-    // Provision S; by the time provisioning finishes, the initial 0s DK₀ timer has already failed
-    // once and started the 1s backoff window.
     teevm.provision_secret(&TEST_HEDGE_SECRET);
     for _ in 0..10 {
         if fetch_failure_count() >= 1 {
@@ -5361,8 +5265,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
     let initial_failures = fetch_failure_count();
     assert_eq!(initial_failures, 1, "initial timer should fail once");
 
-    // Repeated anonymous `attestation_key` queries while the key is not stored burn zero canister
-    // cycles, return NotReady, and never start vetKD.
     let before_spam = teevm.pic.cycle_balance(teevm.id);
     for _ in 0..20 {
         assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
@@ -5378,7 +5280,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
         "attestation_key queries must never trigger vetKD"
     );
 
-    // Ingress calls that reach `ready_keys()` (`prepare`) still obey the 1s -> 2s -> 4s backoff.
     let prepare_not_ready = |teevm: &TeeVm| {
         assert_eq!(
             teevm.prepare(&[0; 32], &[0; 32]),
@@ -5398,7 +5299,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
         "no extra vetKD fetch during 1s backoff"
     );
 
-    // Advancing past the 1s cooldown permits one retry, which doubles the cooldown to 2s.
     teevm.pic.advance_time(Duration::from_millis(600));
     let retry_1 = teevm.prepare(&[0; 32], &[0; 32]);
     assert!(
@@ -5417,7 +5317,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
         "at most one retry after 1s ({after_retry_1} vs {initial_failures})"
     );
 
-    // During the 2s cooldown, both `prepare` and anonymous `attestation_key` trigger zero vetKD calls.
     teevm.pic.advance_time(Duration::from_secs(1));
     for _ in 0..5 {
         prepare_not_ready(&teevm);
@@ -5425,7 +5324,6 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
     }
     assert_eq!(fetch_failure_count(), after_retry_1, "no vetKD fetch during 2s backoff");
 
-    // Advancing past the 2s cooldown permits one retry (doubling cooldown to 4s), then 3s stays blocked.
     teevm.pic.advance_time(Duration::from_secs(2));
     let retry_2 = teevm.prepare(&[0; 32], &[0; 32]);
     assert!(
@@ -5786,7 +5684,6 @@ fn every_scheme_can_sign_an_updatable_deploy() {
 fn a_programs_derived_key_approves_an_updatable_deploy() {
     let teevm = TeeVm::install();
     let governor = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    // The caller picks this nonce after CAT prints the approval hash. The guest never sees it.
     let authorizing_nonce = [0xA1; 32];
     let child = print_guest("ruled");
     let version = 1u32;
