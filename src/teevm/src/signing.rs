@@ -21,7 +21,9 @@ use k256::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::{api::SignatureScheme, chacha20::ZeroizingChaCha20, store::Vk};
+use teevm_hedge::ZeroizingChaCha20;
+
+use crate::{api::SignatureScheme, store::Vk};
 
 pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// fn-dsa release bound into the signing salt.
@@ -101,24 +103,20 @@ pub fn seed_path(vk: &Vk) -> String {
 /// The 32-byte seed [`derive`] expands into a scheme-specific key pair: the vetKey's seed
 /// `SS₀` hedged with S by [`hedge_seed`].
 pub fn seed_from_vetkey(vetkey: &VetKey, hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let bytes = Zeroizing::new(vetkey.derive_symmetric_key(VETKEY_SEED_DOMAIN, 32));
-    hedge_seed(bytes.as_slice().try_into().expect("requested 32 bytes"), hedge)
+    let seed = teevm_hedge::symmetric_key(vetkey, VETKEY_SEED_DOMAIN);
+    teevm_hedge::kdf(VETKEY_SEED_DOMAIN, &seed, hedge)
 }
 
 /// The 32-byte raw canister attestation seed `AS₀` derived from the canister decryption vetKey
 /// (`teevm:decryption-key`, `v0`) under [`ATTESTATION_VETKEY_DOMAIN`]. Must be hedged with `S`
 /// via [`hedge_seed`] before deriving the Falcon-1024 attestation key pair.
 pub fn raw_attestation_seed_from_vetkey(vetkey: &VetKey) -> Zeroizing<[u8; 32]> {
-    let bytes = Zeroizing::new(vetkey.derive_symmetric_key(ATTESTATION_VETKEY_DOMAIN, 32));
-    Zeroizing::new(bytes.as_slice().try_into().expect("requested 32 bytes"))
+    teevm_hedge::symmetric_key(vetkey, ATTESTATION_VETKEY_DOMAIN)
 }
 
 /// `SS' = BLAKE3-KDF("teevm/v0/signing-seed", SS₀ || S)`.
 pub fn hedge_seed(seed: &[u8; 32], hedge: &[u8; 32]) -> Zeroizing<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new_derive_key(VETKEY_SEED_DOMAIN);
-    hasher.update(seed);
-    hasher.update(hedge);
-    Zeroizing::new(*hasher.finalize().as_bytes())
+    teevm_hedge::kdf(VETKEY_SEED_DOMAIN, seed, hedge)
 }
 
 /// `SK = BLAKE3-KDF("teevm/v0/signing-nonce", SS' || signing_nonce || scheme.id())`.
@@ -694,6 +692,26 @@ mod tests {
         assert_eq!(
             deterministic_attestation_fingerprint(),
             DETERMINISTIC_ATTESTATION_FINGERPRINT
+        );
+    }
+
+    #[test]
+    fn hedged_public_keys_match_bytes_pinned_before_the_refactor() {
+        const S: [u8; 32] = [0x11; 32];
+        let hedged = hedge_seed(&SEED, &S);
+        assert_eq!(
+            hex::encode(hedged.as_slice()),
+            "7bac03dfcf6d787f30ebc96045de1b1b29b501d5cf79800152c77a8dfa143246"
+        );
+        let keys = SignatureScheme::ALL.map(|scheme| hex::encode(derive(scheme, &hedged).public_key));
+        assert_eq!(
+            keys,
+            [
+                "03b3c0915fa23903221df7b6fee8e9ca3d5bf455e9216d5f7274d5093136ed089d",
+                "b3c0915fa23903221df7b6fee8e9ca3d5bf455e9216d5f7274d5093136ed089d",
+                "dbb7fa5feebcf83b9b861a2549778de9d6d413afd9a3514001f5de940bc62d25",
+                "0a96c874e9bd505efbc3dae01ce18ed312c967d56d5d110f2415f1f2bbb517ba70953d50d64162a9eda293e2a844f09600a3fed041d3306a190cd4029506e43b3b1fd8114f501c850d0331cb392623a058449bc88d360bc978fa41399aa00ad237c2b60961c2391b7966cbd5de7244454363a55e00fdec74a6cb8781d9d51511c4b0aaa6be82169a2527b96535d0de5b90c1989b091125d6feb850c41c1c7755aa9599c65e77e78d8e85d55824f1113311974de106024e1086be7293700aa5a27b7611b642f8874da594e4b6c2d1b861ef5963a4ebe300251c7386cbabbb45614ac6d2968ac4ba13b5a881ea27ec2ef2018085f860b012656122d9e422596b82faaf3c3d35cf8773cf366a9f4de3f3983e192098e287403d82f660c7d139f83f522f01065911278413831570f931fd1eb631341a9e409e617175ed889914c05a17acb4ac2c70a9b7ed2b108c2313744a1a408e02a45cf951832e57f61ee612d45dbbcb3898b9ee0134d766fe329a61611454002a4398e2f117798a5f1e93eaaff64e04187bd5052128171af485c3615dd153b708d56c0171e4253234e10c90ada6c0f35480ae251dc8346d73b3afc4d7214c4e97535ee8187dafc8c112068f99b3ce875ec20c95963a128b7998316590c987a839f014be8fd1cbbc8a0175847786921801b200e1d0d16d61e42bd7f839f206abe3d5717375856c4e550780a4593aa1816bd1269eb667397047129d1b058ea3be3e9d97e9bdb34c4c0991233519e1589e039878f2428e14e75328750161b8c555597478aab3b295a9b4e2ae97f74b2ecb2dba1ca510e678c8fab7e7a42f10d1208e6445349bc6512930cf655679016e79136cb13c1208a40d99903630a04f5b538bff3058c0823648f39d4af16dc503d82576ca22a209154277f450861117e48a1c4cb1c2fbe4a5f1c5dd95c8fd54ef64d796863097e80ba96363ed4bfa19860454fd6475cd0e8aa40614a9a6e167a3800013ac62d3c8f975f85eaee8dee81ecfef236afbcd63520d2766adb9318705fe98b694a33194906324cd821e8c4b30b43d5e94063a20df00a8485a86a4a9d04eebeeec646a943807426a99aaa94c74a9ca7684d92dfe9ca8c64de9683ed67a03973699a356c1a1b0c066ed2e4ce12eb12f27afffbba73d5fc5cce7f1776295b9453885069e7a84a708f068695c0c65982bfff8bbe40bf7710d026d60c68821c60a10728a5d1180ddb6708e5c92c93d94c5e00e5543040b96a8a58029298c4e16ac87ce857f60698c8b563122c0abe8058bc511d24844852304b1399a0fc4a6766494e2a7a7f116aca8db9dc0208665c8e77f85051a4852869cf5939eb03229cf9748c6b7a0d246a2ee687973c7295746b539fc85d818cdc47f7d9687f4ba1d59589ec166cb79270caaa1a15a6676895a4075c4f506e36babd668517f73157ec0f4b22c61d29bd8f3aa2cf0d28846a722ad13c71a16df8a75a8901d14513a46341753cb966086659744a4c6269eb2654e8184b8ada908c2675af602f4a1e69858f5112348142339b8a69d4727d6a61520cc2a44a3a40a58279a9e419c8d613d698f85a8c990f9d51c1665106267d912cb0c096594cceab5b55d2febdd4daa5e650fd25e4bc7b9589a6c6a2a61f091a6375b44f485fa194a69fe33fa8ca375d79759915c95ace6246b2f6e48798d9a101f9c3c4c6c2db4aaec82dbc53ff5a409a0f8ee0504520e63324f58f876a48c226c2977aa3a443d2a61e42b527946c6943657e23b31aee36a307aacd01634f3ce328a074af735a201b199c2558381ed2bf6aa6c75f540811f241b32f6fd4a5ed9656baa29698b8a9519f0a1184e8887dbde8495628b5850a484104d8b8ca4481977592cc54b835c6df26a3064b34041f198ef2525647b71e844f74f32b6e3c7a356afd9bf99dc4990e896222c698f6420dab71f8c76e5962a124e86e732d83e1cf05238ba6b8698934c7f37a552af78633a6b68adb8b419fed85ea462874da0a083fa031442d5c08de2be420fb9654d5671865c6f280f7d42355df314c1164b95a67153883c7dc7a99f451a82b2acc588b05c5d77dd00f19717a825660785d5bc687bb92e90a4cad500cf5d85d21cdc4e2d6e1f04496055562adde65f582b20a3b851c759a42213f80bf25a458c83ce81afd604304976e975229719e845689308101fe6ed4134fc44ffcd9026830cbf2c41446bb20e83f810ffe6cc86bc532c4f311da2301d2228e7474d6c29035ce0a57d41449269b7bef01ced6360678bd66adbe27e296dd6238b18f55784c18d351223b8c7561648956423dd5d0c12a293c32adcaaa483f1550f1c268c1de0816ba191b9873e6afffc68954dae74dc5cac199433cbc08d7d3a97026a9e215cf59c93d04e383aa995dec289be4422465571580025e7ee1999b9012c6c4fa1d88ea83170e89205a5841fe05712a5f7ba74db4bf57088fd8aa88a46d28eedbd06e31cf2a1743ed6115c8bc21418c949fb77a98c601da903839e8287f68ce1989b19aa",
+            ]
         );
     }
 

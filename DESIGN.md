@@ -17,6 +17,13 @@
                                           (USD credits)            (vetKD)
 ```
 
+`src/hedge` (package `teevm-hedge`) is the hedge plumbing shared with the signer canister in
+`src/signer`. Both seal S with the same HPKE envelope, store the same 33-byte record payload, and
+mix a vetKD seed with S by `BLAKE3-KDF(domain, seed || S)`. teeVM keeps its stable-structures cell
+and its Candid service. The signer keeps its own stable page, its own Candid service, and its
+FN-DSA domain `teevm/signer/v0/fn-dsa-1024-v0-4-0/hedge`. Scheme key generation stays in each
+canister.
+
 - **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
   prices are constants in the build, and the `prices` query returns them. One free public certified
   query, `attestation_key`, returns the canister-wide Falcon-1024 verifying key and its IC
@@ -185,26 +192,23 @@ SegWit v0 sighash). When `committed` is provided for any scheme, `run` requires 
 
 ## Signer billing
 
+The signer charges the teeVM credit ledger and nothing else. There is no cycles-ledger path, no
+ICRC-2 transfer, no attached-cycles acceptance, and no refund queue. `sign` takes `scheme`,
+`identifier`, and `digest`. `fn_dsa_public_key` takes an identifier blob. `InitArgs` is the credit
+ledger principal and the optional origin list. That Candid interface freezes at the first install:
+a later change to those argument types is not a plain upgrade.
+
+`charge` reserves the price for `msg_caller` before Schnorr or vetKD. `settle` runs once after the
+call. Success passes `used` equal to the reserved price. Failure passes `used` of 0, which credits
+the reservation back. A failed `settle` leaves the reservation in place. A trap after `charge`
+returns and before `settle` runs strands that reservation; nothing else clears it.
+
 The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` has no code installed and is not blackholed, so
 `charge` and `settle` are not frozen. `Error` still has exactly these seven variants:
 `Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
 and `PurchaseTooSmall`. A signer decodes replies with its own copy of those types. Adding a
-variant makes the decode fail. Billing fails safe, and a refund that was due is not paid. A new
-error needs a new method or a new type, not a new variant on this enum.
-
-`credit_unused` is removed. The signer repo still calls it, and that repo is not changed here.
-On its main branch the call sites are:
-
-- `src/payment.rs`, `credit_unused`, which calls the ledger method `credit_unused` with
-  `ChargeRequest { account, amount }`. `Receipt::refund` calls it with the full charged amount.
-- `src/lib.rs`, `sign` and `fn_dsa_public_key`, which call `receipt.refund()` only when the
-  result is an error. A successful credit payment drops the receipt and leaves the whole charge
-  reserved.
-- `tests/credits-ledger/src/lib.rs`, the test ledger's `credit_unused`.
-
-The next signer build should settle a successful credit payment with `used` equal to the charged
-amount, and settle a failed one with `used` equal to zero. The signer falls back to the cycles
-ledger through ICRC-2.
+variant makes the decode fail. A new error needs a new method or a new type, not a new variant on
+this enum.
 
 The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
 so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before this

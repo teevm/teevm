@@ -9,7 +9,7 @@ use rand_core::RngCore;
 use wasmi::{Caller, Engine, Error, Extern, Linker, StoreLimits, ValType};
 use zeroize::Zeroizing;
 
-use crate::chacha20::ZeroizingChaCha20;
+use teevm_hedge::ZeroizingChaCha20;
 
 pub const MODULE: &str = "wasi_snapshot_preview1";
 

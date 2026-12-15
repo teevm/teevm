@@ -71,9 +71,16 @@ jobs:
         run: |
           cargo clippy --locked -p teevm -- -D warnings
           cargo clippy --locked -p teevm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p teevm-hedge --all-targets -- -D warnings
+          cargo clippy --locked -p teevm-hedge --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p signer --all-targets -- -D warnings
+          cargo clippy --locked -p signer --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p falcon-fingerprint --all-targets -- -D warnings
       - name: teevm unit tests
-        run: cargo test --locked -p teevm --lib
+        run: |
+          cargo test --locked -p teevm --lib
+          cargo test --locked -p teevm-hedge --lib
+          cargo test --locked -p signer --lib
 
   pocket-ic:
     name: Full test suite (PocketIC)

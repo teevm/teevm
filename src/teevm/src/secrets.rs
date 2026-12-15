@@ -42,10 +42,7 @@ impl RawDecryptionKey {
 
     /// `DK' = BLAKE3-KDF("teevm/v0/decryption-key", DK₀ || S)`.
     pub fn hedge(&self, secret: &[u8; 32]) -> DecryptionKey {
-        let mut hasher = blake3::Hasher::new_derive_key(VETKEY_DOMAIN);
-        hasher.update(&self.0);
-        hasher.update(secret);
-        DecryptionKey(*hasher.finalize().as_bytes())
+        DecryptionKey(*teevm_hedge::kdf(VETKEY_DOMAIN, &self.0, secret))
     }
 }
 
