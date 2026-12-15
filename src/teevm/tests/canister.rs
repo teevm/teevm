@@ -46,7 +46,7 @@ use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
-    ExecGuestRequest, MAX_DECOMPRESSED_WASM_BYTES,
+    MAX_DECOMPRESSED_WASM_BYTES,
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
         HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
@@ -54,7 +54,7 @@ use teevm::{
         ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
         RunResponse, RunResult, SignatureScheme, Signed,
     },
-    envelope, hedge, module_hash,
+    encode_exec_guest_args, envelope, hedge, module_hash,
     program::{self, FROZEN_VERSION},
     signing,
 };
@@ -1864,12 +1864,7 @@ fn a_normal_run_settles_the_instructions_it_used_and_releases_the_reservation() 
 fn exec_guest_refuses_any_caller_other_than_this_canister() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let request = ExecGuestRequest {
-        vk: vk.to_vec(),
-        stdin: b"secret input".to_vec(),
-        random_seed: [9; 32],
-    };
-    let arg = encode_one(request).unwrap();
+    let arg = encode_exec_guest_args(&vk, &[9; 32], b"secret input").to_vec();
     for sender in [teevm.user, teevm.controller, Principal::anonymous()] {
         let rejected = teevm
             .pic

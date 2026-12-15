@@ -1025,7 +1025,6 @@ const _: () = assert!(all_signatures_fit());
 #[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExecGuestRequest {
     pub vk: Vec<u8>,
-    #[serde(with = "serde_bytes")]
     pub stdin: Vec<u8>,
     pub random_seed: [u8; 32],
 }
@@ -1085,10 +1084,8 @@ fn exec_guest() -> ExecGuestReply {
         raw.zeroize();
         ic_cdk::trap("exec_guest accepts only a call from this canister");
     }
-    let mut raw = ic_cdk::api::msg_arg_data();
-    let decoded: Result<ExecGuestRequest, _> = candid::decode_one(&raw);
-    raw.zeroize();
-    let mut request = decoded.unwrap_or_else(|_| ic_cdk::trap("failed to decode exec_guest arguments"));
+    let mut request = decode_exec_guest_args(ic_cdk::api::msg_arg_data())
+        .unwrap_or_else(|_| ic_cdk::trap("failed to decode exec_guest arguments"));
     let Some(vk) = parse_vk(&request.vk) else {
         return ExecGuestReply {
             instructions: execution_instructions(),
@@ -1130,13 +1127,48 @@ fn parse_vk(bytes: &[u8]) -> Option<Vk> {
     bytes.try_into().ok()
 }
 
+/// Bytes for the hidden self-call: 32-byte vk, 32-byte seed, then stdin.
+pub fn encode_exec_guest_args(vk: &[u8; 32], random_seed: &[u8; 32], stdin: &[u8]) -> Zeroizing<Vec<u8>> {
+    let len = 64usize.checked_add(stdin.len()).expect("exec_guest arguments fit");
+    let mut args = Zeroizing::new(Vec::with_capacity(len));
+    let capacity = args.capacity();
+    args.extend_from_slice(vk);
+    args.extend_from_slice(random_seed);
+    args.extend_from_slice(stdin);
+    debug_assert_eq!(args.len(), len);
+    debug_assert_eq!(args.capacity(), capacity);
+    args
+}
+
+fn decode_exec_guest_args(mut raw: Vec<u8>) -> Result<ExecGuestRequest, ()> {
+    if raw.len() < 64 {
+        raw.zeroize();
+        return Err(());
+    }
+    let mut vk = [0u8; 32];
+    let mut random_seed = [0u8; 32];
+    vk.copy_from_slice(&raw[..32]);
+    random_seed.copy_from_slice(&raw[32..64]);
+    let mut stdin = Vec::with_capacity(raw.len() - 64);
+    stdin.extend_from_slice(&raw[64..]);
+    raw.zeroize();
+    let request = ExecGuestRequest {
+        vk: vk.to_vec(),
+        stdin,
+        random_seed,
+    };
+    random_seed.zeroize();
+    Ok(request)
+}
+
 /// One self-call to `exec_guest`, waited on without a deadline.
 ///
 /// An unbounded wait is the choice. The guest may run until the subnet instruction limit, and a
 /// deadline can answer `SysUnknown` while that message is still running. Any failure, including
 /// an unknown result, is returned once. The caller settles once and does not call again.
 async fn call_exec_guest(request: ExecGuestRequest) -> (u64, Result<ExecGuestReply, Error>) {
-    let args = Zeroizing::new(candid::encode_one(&request).expect("exec_guest arguments encode"));
+    let vk: [u8; 32] = request.vk.as_slice().try_into().expect("exec_guest vk is 32 bytes");
+    let args = encode_exec_guest_args(&vk, &request.random_seed, &request.stdin);
     drop(request);
     let pending = Call::unbounded_wait(ic_cdk::api::canister_self(), "exec_guest").with_raw_args(&args);
     let setup = execution_instructions();
@@ -1664,6 +1696,74 @@ fn schemes_argument(schemes: &BTreeSet<SignatureScheme>) -> Result<(), Error> {
 ic_cdk::export_candid!();
 
 #[cfg(test)]
+mod freed_scan {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::{Cell, RefCell};
+
+    pub struct Alloc;
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static FOUND: Cell<bool> = const { Cell::new(false) };
+        static STDIN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static SEED: RefCell<[u8; 32]> = const { RefCell::new([0; 32]) };
+    }
+
+    pub fn arm(stdin: &[u8], seed: &[u8; 32]) {
+        ARMED.with(|flag| flag.set(false));
+        STDIN.with(|needle| {
+            let mut needle = needle.borrow_mut();
+            needle.clear();
+            needle.extend_from_slice(stdin);
+        });
+        SEED.with(|needle| *needle.borrow_mut() = *seed);
+        FOUND.with(|flag| flag.set(false));
+        ARMED.with(|flag| flag.set(true));
+    }
+
+    pub fn found() -> bool {
+        FOUND.with(|flag| flag.get())
+    }
+
+    pub fn disarm() -> bool {
+        ARMED.with(|flag| flag.set(false));
+        found()
+    }
+
+    fn holds_secret(bytes: &[u8]) -> bool {
+        let stdin = STDIN.with(|needle| {
+            let needle = needle.borrow();
+            !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle.as_slice())
+        });
+        let seed = SEED.with(|needle| {
+            let needle = needle.borrow();
+            bytes.windows(needle.len()).any(|window| window == needle.as_slice())
+        });
+        stdin || seed
+    }
+
+    unsafe impl GlobalAlloc for Alloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if layout.size() > 0 && ARMED.with(|flag| flag.get()) {
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+                if holds_secret(bytes) {
+                    FOUND.with(|flag| flag.set(true));
+                }
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static FREED_SCAN: freed_scan::Alloc = freed_scan::Alloc;
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, io::Write};
 
@@ -1707,17 +1807,48 @@ mod tests {
     }
 
     #[test]
-    fn exec_guest_request_candid_roundtrip_keeps_the_fields() {
+    fn exec_guest_args_roundtrip_and_reject_a_short_buffer() {
+        let vk = [7u8; 32];
+        let random_seed = [0xab; 32];
+        let stdin = b"super-secret-stdin";
+        let args = encode_exec_guest_args(&vk, &random_seed, stdin);
+        assert_eq!(args.len(), 64 + stdin.len());
+        let decoded = decode_exec_guest_args(args.to_vec()).unwrap();
+        assert_eq!(decoded.vk, vk);
+        assert_eq!(decoded.stdin, stdin);
+        assert_eq!(decoded.random_seed, random_seed);
+
+        assert!(decode_exec_guest_args(Vec::new()).is_err());
+        assert!(decode_exec_guest_args(vec![0; 63]).is_err());
+        let empty = decode_exec_guest_args(encode_exec_guest_args(&vk, &random_seed, b"").to_vec()).unwrap();
+        assert!(empty.stdin.is_empty());
+        assert_eq!(empty.vk, vk);
+        assert_eq!(empty.random_seed, random_seed);
+    }
+
+    #[test]
+    fn freed_exec_guest_args_do_not_keep_the_secret() {
+        let marker = b"scanner-sees-this-marker!!";
+        freed_scan::arm(marker, &[0x11; 32]);
+        drop(marker.to_vec());
+        assert!(freed_scan::found(), "the scanner missed a freed block");
+        let stdin = b"exec-guest-stdin-secret-9f3a";
+        let random_seed = [0x5a; 32];
+        freed_scan::arm(stdin, &random_seed);
         let request = ExecGuestRequest {
-            vk: vec![1, 2, 3, 4],
-            stdin: b"super-secret-stdin".to_vec(),
-            random_seed: [0xab; 32],
+            vk: vec![7; 32],
+            stdin: stdin.to_vec(),
+            random_seed,
         };
-        let bytes = candid::encode_one(&request).unwrap();
-        let decoded: ExecGuestRequest = candid::decode_one(&bytes).unwrap();
-        assert_eq!(decoded.vk, request.vk);
-        assert_eq!(decoded.stdin, request.stdin);
-        assert_eq!(decoded.random_seed, request.random_seed);
+        let vk: [u8; 32] = request.vk.as_slice().try_into().unwrap();
+        let args = encode_exec_guest_args(&vk, &request.random_seed, &request.stdin);
+        let decoded = decode_exec_guest_args(args.to_vec()).unwrap();
+        drop(args);
+        assert_eq!(decoded.stdin, stdin);
+        assert_eq!(decoded.random_seed, random_seed);
+        drop(decoded);
+        drop(request);
+        assert!(!freed_scan::disarm(), "a freed block still held the guest secret");
     }
 
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
