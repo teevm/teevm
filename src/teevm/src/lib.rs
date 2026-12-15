@@ -1639,6 +1639,25 @@ mod tests {
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
 
+    #[test]
+    fn exec_guest_request_debug_redacts_stdin_and_random_seed() {
+        let stdin = b"super-secret-stdin".to_vec();
+        let random_seed = [0xabu8; 32];
+        let request = ExecGuestRequest {
+            vk: vec![1, 2, 3, 4],
+            stdin: stdin.clone(),
+            random_seed,
+        };
+        let rendered = format!("{request:?}");
+        assert!(!rendered.contains(&format!("{stdin:?}")), "{rendered}");
+        assert!(!rendered.contains(&format!("{random_seed:?}")), "{rendered}");
+        assert!(!rendered.contains("super-secret-stdin"), "{rendered}");
+        assert_eq!(
+            rendered,
+            "ExecGuestRequest { vk: [1, 2, 3, 4], stdin: [REDACTED], random_seed: [REDACTED] }"
+        );
+    }
+
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
         use std::task::{Context, Poll, Waker};
 
