@@ -9,9 +9,6 @@ publish = false
 [dependencies]
 blake3 = { version = "=1.8.9", default-features = false }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
-# Listed so this build keeps ml-kem's defaults off. The signer workspace pins exact versions.
-hkdf = "0.13.0"
-ml-kem = { version = "0.3.8", default-features = false }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
 ic-cdk-management-canister = "0.3.0"
 ic-vetkeys = "0.9.0"

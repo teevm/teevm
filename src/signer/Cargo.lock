@@ -3191,12 +3191,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20",
- "hkdf 0.13.0",
  "hpke",
  "ic-cdk-management-canister 0.3.0",
  "ic-dummy-getrandom-for-wasm",
  "ic-vetkeys",
- "ml-kem",
  "rand_core 0.10.1",
  "rand_core 0.6.4",
  "sha2 0.11.3",

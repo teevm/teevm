@@ -6,15 +6,6 @@ members = ["."]
 edition = "2024"
 license = "MIT"
 
-# Match the teeVM workspace so release wasm is built the same way.
-[profile.dev.package."*"]
-opt-level = 3
-
-[profile.release]
-lto = true
-codegen-units = 1
-opt-level = 3
-
 [package]
 name = "signer"
 version = "0.1.0"

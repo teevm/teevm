@@ -1,6 +1,4 @@
 #!/bin/sh
-# Prefix rustc with stable path remaps so release wasm does not embed the
-# builder's home, cargo registry, or toolchain directory.
 set -eu
 tool=$1
 shift
