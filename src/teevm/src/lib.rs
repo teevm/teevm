@@ -1078,10 +1078,16 @@ pub enum GuestOutput {
 /// The caller check is the first statement. A trap, panic, or instruction-limit reject of this
 /// message rejects the self-call, and `run` settles the reservation.
 #[update(hidden = true)]
-fn exec_guest(mut request: ExecGuestRequest) -> ExecGuestReply {
+fn exec_guest() -> ExecGuestReply {
     if ic_cdk::api::msg_caller() != ic_cdk::api::canister_self() {
+        let mut raw = ic_cdk::api::msg_arg_data();
+        raw.zeroize();
         ic_cdk::trap("exec_guest accepts only a call from this canister");
     }
+    let mut raw = ic_cdk::api::msg_arg_data();
+    let decoded: Result<ExecGuestRequest, _> = candid::decode_one(&raw);
+    raw.zeroize();
+    let mut request = decoded.unwrap_or_else(|_| ic_cdk::trap("failed to decode exec_guest arguments"));
     let Some(vk) = parse_vk(&request.vk) else {
         return ExecGuestReply {
             instructions: execution_instructions(),
@@ -1129,9 +1135,13 @@ fn parse_vk(bytes: &[u8]) -> Option<Vk> {
 /// deadline can answer `SysUnknown` while that message is still running. Any failure, including
 /// an unknown result, is returned once. The caller settles once and does not call again.
 async fn call_exec_guest(request: ExecGuestRequest) -> (u64, Result<ExecGuestReply, Error>) {
-    let pending = Call::unbounded_wait(ic_cdk::api::canister_self(), "exec_guest").with_arg(request);
+    let args = Zeroizing::new(candid::encode_one(&request).expect("exec_guest arguments encode"));
+    drop(request);
+    let pending = Call::unbounded_wait(ic_cdk::api::canister_self(), "exec_guest").with_raw_args(&args);
     let setup = execution_instructions();
-    let result = match pending.await {
+    let outcome = pending.await;
+    drop(args);
+    let result = match outcome {
         Ok(response) => response
             .candid()
             .map_err(|_| Error::GuestFailed("the guest call returned an unexpected reply".to_string())),
@@ -1693,6 +1703,20 @@ mod tests {
         assert!(request.stdin.is_empty());
         assert_eq!(request.random_seed, [0; 32]);
         assert_eq!(request.vk, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn exec_guest_request_candid_roundtrip_keeps_the_fields() {
+        let request = ExecGuestRequest {
+            vk: vec![1, 2, 3, 4],
+            stdin: b"super-secret-stdin".to_vec(),
+            random_seed: [0xab; 32],
+        };
+        let bytes = candid::encode_one(&request).unwrap();
+        let decoded: ExecGuestRequest = candid::decode_one(&bytes).unwrap();
+        assert_eq!(decoded.vk, request.vk);
+        assert_eq!(decoded.stdin, request.stdin);
+        assert_eq!(decoded.random_seed, request.random_seed);
     }
 
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {

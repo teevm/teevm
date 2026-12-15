@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "src/teevm",
-    "src/signer",
     "src/ledger",
     "src/ledger-api",
     "src/hedge",

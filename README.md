@@ -110,5 +110,6 @@ After a fresh `icp deploy`, provision the operator hedge secret `S` before calli
   trust model.
 - [IMPLEMENTATION.md](IMPLEMENTATION.md) covers wire formats, cryptographic parameters, billing
   mechanics, stable memory layouts, and mainnet deployment.
+- [BUILD.md](BUILD.md) covers the release wasm build and the published module hash.
 - [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
   define the Candid canister interfaces.
