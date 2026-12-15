@@ -1,0 +1,11 @@
+[build]
+rustc-wrapper = "scripts/rustc-remap.sh"
+
+# Guest execution and Falcon key generation are unusably slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

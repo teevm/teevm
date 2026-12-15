@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 # dependency features, which can hide a canister that does not build alone.
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
-cargo build --release --locked -p signer --target wasm32-unknown-unknown
+cargo build --release --locked --manifest-path src/signer/Cargo.toml --target wasm32-unknown-unknown --target-dir target
 cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
 cargo build --release --locked -p btc-sighash --target wasm32-wasip1
 
@@ -61,3 +61,4 @@ if [[ -z "${ANVIL_BIN:-}" ]]; then
 fi
 
 cargo test --locked --workspace "$@"
+cargo test --locked --manifest-path src/signer/Cargo.toml --target-dir target "$@"
