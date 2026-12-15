@@ -1,22 +1,91 @@
 # teeVM
 
-teeVM is an Internet Computer canister that runs WASI preview 1 (`wasm32-wasip1`) programs on
-encrypted private input and signs what the program writes to stdout. On a confidential (TEE-backed)
-ICP subnet, anyone holding a program's public key can verify that the program produced an output
-without seeing the private input.
+teeVM is an Internet Computer canister that runs a program on private input and signs what the
+program prints. Run on a confidential (TEE-backed) ICP subnet, it behaves like an emulated zkVM.
+You get a signature from a key that exists only inside the canister and belongs to one program VK.
+Anyone holding that program's public key can check that an output came from that program without
+seeing the private input.
 
-## What teeVM provides
+## How it works
 
-- **Immutable and updatable programs.** Deploy a fixed Wasm module identified by its BLAKE3 hash, or
-  a developer-signed updatable module identified by the developer's verifying key.
-- **Four signature schemes.** Sign program stdout with ECDSA secp256k1, BIP-340 Schnorr, Ed25519, or
-  `fn-dsa-1024-v0-4-0` (a pre-1.0 FN-DSA draft).
-- **Encrypted private input.** Clients seal private input to a canister-derived hybrid post-quantum
-  HPKE key bound to the caller principal and module VK.
-- **Attested public keys.** `public_keys` returns nonce-scoped module public keys signed by a
-  canister-wide attestation key certified in IC state.
-- **USD credit billing.** A companion ledger canister tracks per-principal USD balances funded with
-  USDC or USDT on Ethereum or granted by a ledger controller.
+Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
+
+1. **Deploy** the program as raw or gzipped Wasm. teeVM checks that it is a valid WASI command
+   module, derives a signing seed bound to the module's **VK**, and returns that VK. Call
+   `public_keys` with the VK, a `signing_nonce`, and the schemes you want to get the program's
+   public keys for that nonce together with a canister attestation from `attestation_key`. The same
+   module, scheme, and `signing_nonce` always yield the same public key.
+2. **Prepare** a run by sending the VK and a fresh nonce to get an encryption key for your private
+   input. `prepare` returns that key even before the module is deployed so you can encrypt early.
+   Seal the private input to the principal that will call `run`, because `run` opens the ciphertext
+   only for its immediate caller.
+3. **Run** the program with the VK, the prepare nonce, the encrypted input, the signature schemes
+   to sign with, and a `signing_nonce`. teeVM decrypts the private input inside the canister and
+   runs the program:
+
+   | The program sees | Comes from |
+   | --- | --- |
+   | `stdin` | the decrypted private input |
+   | `argv` | `["guest"]` |
+   | `stdout` | the **committed output**, signed directly |
+   | every clock | always 0 |
+
+   teeVM returns the raw stdout (`committed`) and one signature per requested scheme over those
+   exact bytes. When requesting ECDSA, the caller also passes the expected `committed` digest on
+   the request, and teeVM signs only when stdout matches it.
+
+## Immutable and updatable programs
+
+`deploy` supports two kinds of programs:
+
+- **Immutable programs** (`signed` null) bind the VK to one exact Wasm binary. Anyone can verify
+  the VK by hashing the decompressed Wasm.
+- **Updatable programs** (`signed` set) bind the VK to one developer verifying key and signature
+  scheme. The developer signs each revision with a strictly increasing version number. Updating the
+  module replaces the Wasm while keeping the same VK, encryption keys, and signing keys. Deploying
+  version `0xffffffff` freezes the program against further updates.
+
+`module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
+public key, and developer signature for an updatable module.
+
+## Signature schemes
+
+A single run can sign stdout under one or more of four schemes:
+
+- **ECDSA secp256k1.** Signs a raw prehash matching the caller's `committed` digest, attesting that
+  the program emitted a digest the verifier computed itself (such as a Bitcoin SegWit v0 sighash).
+- **Schnorr BIP-340 secp256k1.** Signs raw stdout of any length and attests that the program
+  emitted those bytes. When a guest prints a Bitcoin Taproot sighash, the signature goes straight
+  into a Taproot script-path witness.
+- **Ed25519.** Pure Ed25519 over raw stdout of any length, attesting that the program emitted those
+  bytes.
+- **`fn-dsa-1024-v0-4-0`.** Post-quantum Falcon-1024 (a pre-1.0 FN-DSA draft) over raw stdout of
+  any length, attesting that the program emitted those bytes.
+
+## Example guest
+
+[`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) reads a secret on stdin and writes
+its SHA-256 digest to stdout. A BIP-340, Ed25519, or `fn-dsa-1024-v0-4-0` signature attests that
+the guest emitted that digest, proving knowledge of a preimage without revealing it.
+
+> **Lock no coins to `guests/sha256-preimage`'s keys.** Because it prints `SHA-256(stdin)` for
+> arbitrary input, any caller can pass a Bitcoin SegWit v0 or Taproot sighash preimage and get a
+> valid signature under the module's keys.
+
+## Credits
+
+Every paid call (`deploy`, `prepare`, `public_keys`, and `run`) is charged to the caller's
+authenticated principal in USD credits held by a companion ledger canister. You can buy credits by
+sending USDC or USDT on Ethereum to your address from `deposit_address` and claiming finalized
+transactions with `claim_deposits`, or receive credits granted by a ledger controller. `deploy` and
+`prepare` charge fixed fees, while `public_keys` and `run` bill for the instructions executed. Call
+the `prices` query to read the current rates.
+
+## What you are trusting
+
+teeVM keeps private inputs and keys confidential only on a confidential (TEE-backed) ICP subnet,
+and signatures rest on the canister code, the canister's controllers, and an offline operator hedge
+secret mixed into every key. See [DESIGN.md](DESIGN.md#trust-model) for the full trust model.
 
 ## Quick start
 
@@ -24,7 +93,10 @@ Install Rust (the pinned toolchain in `rust-toolchain.toml` installs automatical
 [`icp` CLI](https://github.com/dfinity/icp-cli).
 
 ```bash
+# Run unit and PocketIC end-to-end tests
 ./scripts/test.sh
+
+# Start a local network, deploy teeVM and the ledger, and grant $11 of local credits
 icp network start -d && icp deploy
 icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_100_000_000 })"
 ```
@@ -32,11 +104,11 @@ icp canister call ledger grant "(record { account = principal \"$(icp identity p
 After a fresh `icp deploy`, provision the operator hedge secret `S` before calling paid methods
 (see [Provisioning S](IMPLEMENTATION.md#provisioning-s)).
 
-## Documentation and interfaces
+## Learn more
 
-- [DESIGN.md](DESIGN.md) covers the building blocks, key hierarchy, call flows, and trust model.
+- [DESIGN.md](DESIGN.md) covers the building blocks, key hierarchy, call flows, guest rules, and
+  trust model.
 - [IMPLEMENTATION.md](IMPLEMENTATION.md) covers wire formats, cryptographic parameters, billing
-  mechanics, stable memory layouts, and operational procedures.
+  mechanics, stable memory layouts, and mainnet deployment.
 - [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
   define the Candid canister interfaces.
-- [`guests/sha256-preimage`](guests/sha256-preimage/src/main.rs) is an example WASI guest program.
