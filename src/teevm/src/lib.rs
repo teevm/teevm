@@ -15,6 +15,7 @@ mod vetkd;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    fmt,
     io::Read,
     rc::Rc,
     time::Duration,
@@ -46,7 +47,7 @@ use ic_cdk::call::{Call, CallFailed, CallRejected, RejectCode};
 use ic_cdk::{init, post_upgrade, query, update};
 use ic_cdk_management_canister::raw_rand;
 use serde_bytes::ByteBuf;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     api::{
@@ -1021,12 +1022,38 @@ const _: () = assert!(all_signatures_fit());
 /// Argument of `exec_guest`. Not part of the public Candid service.
 ///
 /// `stdin` is the decrypted private input. It crosses only this canister's self-call.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// `Debug` redacts `stdin` and `random_seed`. Dropping the value zeroizes both.
+#[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExecGuestRequest {
     pub vk: Vec<u8>,
     pub stdin: Vec<u8>,
     pub random_seed: [u8; 32],
 }
+
+impl fmt::Debug for ExecGuestRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ExecGuestRequest {{ vk: {:?}, stdin: [REDACTED], random_seed: [REDACTED] }}",
+            self.vk
+        )
+    }
+}
+
+impl Zeroize for ExecGuestRequest {
+    fn zeroize(&mut self) {
+        self.stdin.zeroize();
+        self.random_seed.zeroize();
+    }
+}
+
+impl Drop for ExecGuestRequest {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ExecGuestRequest {}
 
 /// What `exec_guest` finished. A guest trap does not use this type. That path rejects the call.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1052,8 +1079,10 @@ pub enum GuestOutput {
 /// The caller check is the first statement. A trap, panic, or instruction-limit reject of this
 /// message rejects the self-call, and `run` settles the reservation.
 #[update(hidden = true)]
-fn exec_guest(request: ExecGuestRequest) -> ExecGuestReply {
+fn exec_guest(mut request: ExecGuestRequest) -> ExecGuestReply {
     if ic_cdk::api::msg_caller() != ic_cdk::api::canister_self() {
+        // `ic0::trap` does not return, so it does not run `Drop`.
+        drop(request);
         ic_cdk::trap("exec_guest accepts only a call from this canister");
     }
     let Some(vk) = parse_vk(&request.vk) else {
@@ -1072,13 +1101,10 @@ fn exec_guest(request: ExecGuestRequest) -> ExecGuestReply {
             };
         }
     };
-    let ran = guest::run(
-        &wasm,
-        GuestInput {
-            stdin: Zeroizing::new(request.stdin),
-            random_seed: Zeroizing::new(request.random_seed),
-        },
-    );
+    let stdin = Zeroizing::new(std::mem::take(&mut request.stdin));
+    let random_seed = Zeroizing::new(request.random_seed);
+    request.random_seed.zeroize();
+    let ran = guest::run(&wasm, GuestInput { stdin, random_seed });
     let instructions = execution_instructions();
     let output = match ran {
         Err(reason) => GuestOutput::NotStarted(reason),
@@ -1091,7 +1117,10 @@ fn exec_guest(request: ExecGuestRequest) -> ExecGuestReply {
         }) => GuestOutput::OutputTooLarge,
         Ok(guest::Ran {
             stdout: Err(guest::GuestError::Trap(reason)),
-        }) => ic_cdk::trap(reason),
+        }) => {
+            drop(request);
+            ic_cdk::trap(reason);
+        }
     };
     ExecGuestReply { instructions, output }
 }
@@ -1638,6 +1667,7 @@ mod tests {
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
+    use zeroize::Zeroize;
 
     #[test]
     fn exec_guest_request_debug_redacts_stdin_and_random_seed() {
@@ -1656,6 +1686,19 @@ mod tests {
             rendered,
             "ExecGuestRequest { vk: [1, 2, 3, 4], stdin: [REDACTED], random_seed: [REDACTED] }"
         );
+    }
+
+    #[test]
+    fn exec_guest_request_zeroize_clears_stdin_and_random_seed() {
+        let mut request = ExecGuestRequest {
+            vk: vec![1, 2, 3, 4],
+            stdin: b"super-secret-stdin".to_vec(),
+            random_seed: [0xab; 32],
+        };
+        request.zeroize();
+        assert!(request.stdin.is_empty());
+        assert_eq!(request.random_seed, [0; 32]);
+        assert_eq!(request.vk, vec![1, 2, 3, 4]);
     }
 
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {

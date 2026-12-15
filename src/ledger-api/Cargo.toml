@@ -6,5 +6,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-candid = "0.10.41"
+candid = "=0.10.41"
 serde = "1.0.229"

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 teevm-hedge = { path = "../src/hedge" }
-candid = "0.10.41"
+candid = "=0.10.41"
 getrandom = "0.4.3"
 hex = "0.4.3"
 rand_chacha = "0.10.0"
