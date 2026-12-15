@@ -7,7 +7,6 @@ mod transaction;
 
 use std::{borrow::Cow, cell::RefCell};
 
-// getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
@@ -28,10 +27,8 @@ use teevm_ledger_api::{
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
 const BALANCES_MEMORY: MemoryId = MemoryId::new(0);
-// 3 held scanned accounts. 4 held admitted runs. Both can still be populated after upgrade.
 const CHARGERS_MEMORY: MemoryId = MemoryId::new(5);
 const RESERVED_MEMORY: MemoryId = MemoryId::new(6);
-// Memories 1 and 2 belong to `payments`.
 
 /// Microcents. Below zero after a charge larger than the balance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,10 +241,8 @@ fn set_payment_config(config: PaymentConfig) -> SetPaymentConfigResult {
     payments::set_config(config)
 }
 
-/// Only a controller may read the payment config. `rpc_url` may contain an API key, so every
-/// other caller is refused with `Unauthorized`. The refusal does not include the URL. Reading an
-/// empty config, which is how the deployed ledger starts, is the same check and does not migrate
-/// stable memory.
+/// Returns the stored payment config to a controller. Refuses all other callers with
+/// `Unauthorized` without revealing `rpc_url`.
 #[query]
 fn payment_config() -> PaymentConfigResult {
     require_controller("read the payment config")?;
@@ -383,7 +378,6 @@ fn settle_for(charger: Principal, authorized: bool, account: Principal, reserved
         ));
     }
     let held = reserved_of(charger, account);
-    // Revocation removes the right to charge. A reservation already recorded can still be settled.
     if !authorized && held == 0 {
         return Err(Error::Unauthorized("only an authorized charger can settle".to_string()));
     }
@@ -961,8 +955,6 @@ mod tests {
 
     #[test]
     fn reserved_returns_across_random_charge_and_settle_sequences() {
-        // Calls overlap: several charges stay unsettled, then settle in another order.
-        // The ledger applies one call at a time. This checks that order.
         for (seed, tag_base) in [(1u64, 0x90u8), (2, 0x96), (7, 0x9C), (99, 0xA2), (1_000, 0xA8)] {
             run_reservation_sequence(seed, tag_base);
         }
@@ -1292,8 +1284,6 @@ mod tests {
         let refund = call.amount - used;
         assert_eq!(balance_of_i64(call.account), before_balance + refund);
         assert_eq!(reserved_of(call.charger, call.account), before_reserved - call.amount);
-        // The amount held before this settle no longer fits, even when another call of the same
-        // size is still open.
         let again = settle_for(call.charger, authorized, call.account, before_reserved, 0);
         assert!(again.is_err(), "seed {seed} step {step}: a second settle wrote");
         assert_eq!(balance_of_i64(call.account), before_balance + refund);

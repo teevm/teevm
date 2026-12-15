@@ -21,12 +21,11 @@ use std::{
     time::Duration,
 };
 
-// getrandom backend that always fails: replicated execution must never read OS randomness.
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
-// p384's basepoint table is a lazy static. Its lock needs a critical-section
-// implementation, and this target has none. A canister runs one message at a time.
+/// Single-threaded critical-section implementation required by `p384`'s lazy basepoint table on
+/// wasm32.
 #[cfg(target_family = "wasm")]
 mod p384_critical_section {
     use critical_section::RawRestoreState;
@@ -461,7 +460,6 @@ fn schedule_provisioning_key_fetch() {
             return;
         }
         match provisioning_public_key().await {
-            // `NotReady`: a call that arrived first is already drawing it.
             Ok(_) | Err(Error::NotReady) => {}
             Err(error) => ic_cdk::println!("teevm: drawing the provisioning key failed: {error:?}"),
         }
@@ -522,7 +520,6 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
-    // Read S only after vetKD returns, so it is not live across that await.
     let record = store::hedge_record();
     let hedge = match &record {
         HedgeRecord::Provisioned(secret) => secret,
@@ -532,13 +529,9 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     Ok(decryption_key.seal(&path, &*seed))
 }
 
-/// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and its IC
-/// state-tree certificate.
-///
-/// Uncharged query callable by anyone so integrators can verify and pin the key without burning
-/// canister cycles. Returns `NotReady` until S is provisioned and the key has been derived during
-/// hedging (never starts vetKD). Must be called as a query so the IC supplies a data certificate;
-/// calling as an update returns `InvalidArgument`.
+/// Returns the canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation verifying key and its
+/// IC state-tree certificate as an uncharged query. Returns `NotReady` until `S` is provisioned
+/// and the attestation key is stored.
 #[query]
 fn attestation_key() -> AttestationKeyResult {
     if matches!(store::hedge_record(), HedgeRecord::Unset) {
@@ -702,11 +695,9 @@ async fn deploy(request: DeployRequest) -> DeployResult {
     }
 }
 
+/// Deploys an immutable module: charges and decompresses `bytes`, validates WASI compliance,
+/// checks `vk == BLAKE3(wasm)`, and derives and seals `SS'` once via vetKD if `vk` is new.
 async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployResult {
-    // The decryption key is fetched for free. Every deploy call pays for decompression and
-    // validation, so an invalid module or bad gzip stays charged, and a repeat deploy of the same
-    // module pays the raw-byte deploy price again while skipping vetKD. The first deploy of a
-    // module derives and seals its hedged signing seed once via vetKD and returns only `vk`.
     if matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_))) {
         return Err(signed_required());
     }
@@ -839,25 +830,23 @@ fn frozen_module() -> Error {
     Error::InvalidArgument("updatable module is frozen".to_string())
 }
 
+/// Charges the deploy fee for `bytes` (charging `deploy_base` before gzip decompression and the
+/// remaining raw-byte fee after) and returns the raw Wasm bytes.
 async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
     if bytes.starts_with(&GZIP_MAGIC) {
         billing::charge(caller, PRICES.deploy_base).await?;
         let decoded = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES);
-        // deploy_base pays for the decompression attempt, including a decode error.
-        // A trap before this settle leaves that reservation in place.
         settle_spent(caller, PRICES.deploy_base).await;
         let wasm = decoded.map_err(Error::InvalidModule)?;
         let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
         if byte_fee > 0 {
             billing::charge(caller, byte_fee).await?;
-            // The raw-byte fee is fully used. A trap before this settle leaves it reserved.
             settle_spent(caller, byte_fee).await;
         }
         Ok(wasm)
     } else {
         let price = PRICES.deploy(bytes.len());
         billing::charge(caller, price).await?;
-        // The deploy fee is fully used. A trap before this settle leaves it reserved.
         settle_spent(caller, price).await;
         Ok(bytes)
     }
@@ -942,10 +931,10 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
     }
 }
 
+/// Derives nonce-scoped public keys for a deployed module locally, signs them with the canister
+/// attestation key, and settles the reservation to the instructions executed.
 #[update]
 async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
-    // A scheme this build does not define fails while the argument is decoded, before this
-    // function runs, so no signing key is derived and the caller is not charged.
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let signing_nonce = parse_bytes32("signing_nonce", &request.signing_nonce)?;
@@ -963,8 +952,6 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     };
     let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
     billing::charge(caller, cap).await?;
-    // A trap, panic, or instruction-limit reject after this charge never reaches settle, so the
-    // reservation stays.
     let signing_rand = match consensus_signing_rand().await {
         Ok(tape) => tape,
         Err(error) => {
@@ -993,8 +980,6 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         Ok(response) => response,
         Err(error) => {
             drop(signing_rand);
-            // Unseal or attestation signing failed. The caller pays the whole reservation.
-            // A trap before this settle leaves it in place.
             settle_spent(caller, cap).await;
             return Err(error);
         }
@@ -1011,6 +996,8 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
     Ok(response)
 }
 
+/// Charges the flat `prepare` fee and returns the HPKE public key for `(vk, nonce)`, carrying the
+/// key inside `PrepareError` when `vk` is not deployed yet.
 #[update]
 async fn prepare(request: PrepareRequest) -> PrepareResult {
     let without_key = |error| PrepareError {
@@ -1023,8 +1010,6 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let key = ready_keys().await.map_err(without_key)?.decryption_key;
 
     billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
-    // The prepare fee is fully used whether or not the module is deployed.
-    // A trap before this settle leaves the reservation in place.
     settle_spent(caller, PRICES.prepare).await;
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
@@ -1184,10 +1169,10 @@ fn guest_rejection(rejected: &CallRejected) -> Error {
     Error::GuestFailed(format!("the guest trapped: {message}"))
 }
 
+/// Reserves the maximum run price, decrypts the caller's private input, executes the deployed Wasm
+/// module, signs raw stdout under `(vk, signing_nonce, scheme)`, and settles the reservation.
 #[update]
 async fn run(request: RunRequest) -> RunResult {
-    // A scheme this build does not define fails while the argument is decoded, before this
-    // function runs, so the guest does not start and the caller is not charged.
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
     let nonce = parse_bytes32("nonce", &request.nonce)?;
@@ -1206,13 +1191,9 @@ async fn run(request: RunRequest) -> RunResult {
         ));
     };
     billing::charge(caller, cap).await?;
-    // A trap in this message after the charge never reaches settle, so the reservation stays.
-    // The guest runs in `exec_guest`, and that rejection settles below. Signing still runs here.
     let key = match held_decryption_key() {
         Ok(key) => key,
         Err(error) => {
-            // The key was required before the charge. This failure pays the whole reservation.
-            // A trap before this settle leaves it in place.
             settle_spent(caller, cap).await;
             return Err(error);
         }
@@ -1222,17 +1203,12 @@ async fn run(request: RunRequest) -> RunResult {
         settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
         return Err(Error::DecryptionFailed);
     };
-    // The prepare nonce and `committed` are not inputs. The guest seed follows the module and the
-    // private input only, so identical guest inputs repeat the same random bytes.
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
     let sealed_signing_seed = match store::get_module(&vk) {
         Some(DeployedModule::V0(module)) => module.sealed_signing_seed,
         Some(DeployedModule::Updatable(module)) => module.sealed_signing_seed,
         None => {
-            // The module was present before the charge. It is gone, so the guest does not
-            // start and the caller pays the whole reservation. A trap before this settle
-            // leaves it in place.
             settle_spent(caller, cap).await;
             return Err(Error::ModuleNotFound);
         }
@@ -1245,15 +1221,10 @@ async fn run(request: RunRequest) -> RunResult {
     };
     drop(private_input);
     drop(random_seed);
-    // `setup` is this message's counter after the charge await, including the candid image of
-    // the private input. The image is freed when the call is enqueued. The copy that remains
-    // is the self-call argument.
     let (setup, guest_result) = call_exec_guest(guest_request).await;
     let reply = match guest_result {
         Ok(reply) => reply,
         Err(error) => {
-            // The self-call was rejected, including a trap, a panic, the instruction limit, and
-            // an unknown result. Charge the whole reservation once. Do not call `exec_guest` again.
             settle_spent(caller, cap).await;
             return Err(error);
         }
@@ -1262,8 +1233,6 @@ async fn run(request: RunRequest) -> RunResult {
     let committed = match sealed_sign::commit_output(&request.schemes, precommitted, reply.output) {
         sealed_sign::GuestOutcome::Committed(committed) => committed,
         sealed_sign::GuestOutcome::NotStarted(error) => {
-            // The guest did not start. The caller pays the whole reservation.
-            // A trap before this settle leaves it in place.
             settle_spent(caller, cap).await;
             return Err(error);
         }
@@ -1313,8 +1282,6 @@ async fn run(request: RunRequest) -> RunResult {
             Ok(response)
         }
         Err(error) => {
-            // An internal unseal or signing error pays the whole reservation.
-            // A trap before this settle leaves it in place.
             settle_spent(caller, cap).await;
             Err(error)
         }
@@ -1395,8 +1362,6 @@ async fn settle_reservation(
     price: impl FnOnce(u64) -> u64,
     prior: PriorInstructions,
 ) {
-    // Counter 0 counts the execution that started when the previous await returned. An await
-    // resets it.
     let instructions = execution_instructions().saturating_add(prior.0);
     ic_cdk::println!("{label} instructions {instructions}");
     let used = price(instructions).min(reserved);
@@ -1463,8 +1428,6 @@ mod sealed_sign {
             {
                 return Err(Error::InvalidOutput("output does not match committed".to_string()));
             }
-            // The request check rejects these before the guest starts. This is the output path, so
-            // a guest that prints either encoding of z = 0 is not signed.
             if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) && signing::ecdsa_prehash_is_zero(&stdout) {
                 return Err(Error::InvalidOutput(
                     "ecdsa-secp256k1 output is zero modulo the secp256k1 order".to_string(),
@@ -1912,7 +1875,6 @@ mod tests {
         let ecdsa_only = BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]);
         super::UNSEAL_COUNT.with(|count| count.set(0));
         for payload in bad_payloads {
-            // ECDSA alone fails before unseal.
             assert!(
                 matches!(
                     drive(payload, &ecdsa_only, Some(&[0x11; 32])),
@@ -1921,7 +1883,6 @@ mod tests {
                 "payload len {}",
                 payload.len()
             );
-            // Mixed set containing ECDSA fails as a whole before unseal.
             assert!(
                 matches!(
                     drive(payload, &all_schemes, Some(&[0x11; 32])),
@@ -1937,8 +1898,6 @@ mod tests {
             "wrong-length ECDSA outputs must never unseal the signing seed"
         );
 
-        // Non-ECDSA schemes sign those exact payloads when committed is omitted or matches,
-        // and reject a mismatched committed before unsealing the signing seed.
         for payload in bad_payloads {
             for scheme in [
                 SignatureScheme::Schnorr_Secp256k1,
@@ -1973,7 +1932,6 @@ mod tests {
             }
         }
 
-        // A 32-byte stdout that is not the precommit fails with no signature and no unseal.
         let valid = [0x33u8; 32];
         let unsealed = super::UNSEAL_COUNT.with(Cell::get);
         for scheme in SignatureScheme::ALL {
@@ -1984,7 +1942,6 @@ mod tests {
         }
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), unsealed);
 
-        // Either encoding of z = 0 matches `committed` and is still not signed.
         let order: [u8; 32] = [
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xba, 0xae,
             0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
@@ -2024,7 +1981,6 @@ mod tests {
             }
         }
 
-        // Valid 32-byte output that matches committed succeeds for ECDSA alone and for all schemes.
         super::UNSEAL_COUNT.with(|count| count.set(0));
         let single = drive(&valid, &ecdsa_only, Some(&valid)).unwrap();
         assert_eq!(single.committed.as_slice(), valid.as_slice());
@@ -2292,12 +2248,10 @@ mod tests {
             ))
         };
         assert_eq!(super::parse_committed(Some(&zeros), &ecdsa), rejected());
-        // A mixed set includes ECDSA, so it is the same rejection.
         assert_eq!(
             super::parse_committed(Some(&zeros), &BTreeSet::from(SignatureScheme::ALL)),
             rejected()
         );
-        // Other schemes still accept 32 zero bytes.
         for scheme in [
             SignatureScheme::Schnorr_Secp256k1,
             SignatureScheme::Ed25519,
@@ -2309,7 +2263,6 @@ mod tests {
                 "{scheme:?}"
             );
         }
-        // Length is checked first: a short all-zero blob is the length error.
         let short_zeros = ByteBuf::from(vec![0; 31]);
         assert_eq!(
             super::parse_committed(Some(&short_zeros), &ecdsa),
@@ -2317,7 +2270,6 @@ mod tests {
                 "committed must be 32 bytes for ecdsa-secp256k1, got 31".to_string()
             ))
         );
-        // A 32-byte digest that is not 0 mod n is a normal ECDSA precommit.
         let mut almost = vec![0u8; signing::ECDSA_MESSAGE_LEN];
         almost[31] = 1;
         let almost = ByteBuf::from(almost);
@@ -2356,7 +2308,6 @@ mod tests {
                 "{scheme:?}"
             );
         }
-        // One more than the order is the scalar 1, which ECDSA may sign.
         let mut next = order.to_vec();
         next[31] += 1;
         let next = ByteBuf::from(next);
@@ -2434,8 +2385,6 @@ mod tests {
         assert_eq!(TEST_CERTIFIED_DATA.with_borrow(|slot| *slot), None);
 
         store::set_hedge_secret(S);
-        // Hedging derives, seals, stores, and certifies the attestation key immediately,
-        // dropping AS' without retaining it on the heap.
         let ready_dk = held_decryption_key().unwrap();
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))));
 
@@ -2466,7 +2415,6 @@ mod tests {
             })
         );
 
-        // Calling without a data certificate (e.g. as an update) fails cleanly.
         TEST_CERTIFIED_DATA.with_borrow_mut(|slot| *slot = None);
         assert!(matches!(attestation_key(), Err(Error::InvalidArgument(_))));
 
@@ -2628,15 +2576,12 @@ mod tests {
         DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
         DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
 
-        // Initial timer scheduled after init/post_upgrade; duplicate scheduling is suppressed.
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
-        // `prepare`/`deploy`/`attestation_key` starts fetching before the timer runs.
         assert!(claim_decryption_key_fetch(now));
         let ingress_guard = FetchGuard;
 
-        // Timer fires while the ingress fetch is in flight: must reschedule instead of stopping.
         assert_eq!(
             begin_decryption_key_timer_step(now),
             DecryptionKeyTimerStep::WaitForInFlight
@@ -2648,15 +2593,11 @@ mod tests {
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!reserve_decryption_key_fetch_timer());
 
-        // Ingress fetch fails; FetchGuard resets to Missing. Because the retry timer is already
-        // armed, the ingress error path does not stack a second timer, but it still records the
-        // failure and sets the 1s backoff cooldown.
         drop(ingress_guard);
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Missing)));
         assert_eq!(decryption_key_retry_after_ingress_failure(now), None);
         assert_eq!(DECRYPTION_KEY_FETCH_FAILURES.with(Cell::get), 1);
 
-        // During the 1s cooldown, neither ingress nor an early timer can trigger another vetKD call.
         assert!(!claim_decryption_key_fetch(now));
         assert!(!claim_decryption_key_fetch(now + SEC - 1));
         assert_eq!(
@@ -2672,7 +2613,6 @@ mod tests {
         );
         assert!(reserve_decryption_key_fetch_timer());
 
-        // Once the 1s cooldown expires, the timer fires, claims the fetch, and backs off to 2s on failure.
         now += SEC;
         assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
@@ -2683,7 +2623,6 @@ mod tests {
         assert!(reserve_decryption_key_fetch_timer());
         assert!(!claim_decryption_key_fetch(now + 2 * SEC - 1));
 
-        // After the 2s cooldown expires, another timer failure backs off to 4s.
         now += 2 * SEC;
         assert_eq!(begin_decryption_key_timer_step(now), DecryptionKeyTimerStep::FetchNow);
         drop(FetchGuard);
@@ -2692,8 +2631,6 @@ mod tests {
             Some(Duration::from_secs(4))
         );
 
-        // If an ingress fetch fails after the 4s cooldown while no timer is armed, background
-        // retries resume at 8s and ingress is blocked until then.
         assert!(!claim_decryption_key_fetch(now + 4 * SEC - 1));
         now += 4 * SEC;
         assert!(claim_decryption_key_fetch(now));
@@ -2705,7 +2642,6 @@ mod tests {
         assert!(!claim_decryption_key_fetch(now + 8 * SEC - 1));
         assert!(reserve_decryption_key_fetch_timer());
 
-        // Once the key is fetched, a pending timer stops cleanly and resets failures and cooldown.
         DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
         assert_eq!(
             begin_decryption_key_timer_step(now),
@@ -2738,7 +2674,6 @@ mod tests {
                 decryption_key_retry_after_ingress_failure(now),
                 Some(Duration::from_secs(expected_delay_secs))
             );
-            // Simulate timer not yet firing; ingress calls during cooldown get NotReady without fetching.
             TEST_TIME_NS.with(|clock| clock.set(now + expected_delay_secs * SEC - 1));
             assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady));
             assert_eq!(attestation_key(), Err(Error::NotReady));

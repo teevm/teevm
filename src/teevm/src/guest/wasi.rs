@@ -293,6 +293,7 @@ fn fd_write(
     write_u32(memory, nwritten, total)
 }
 
+/// Writes a 24-byte WASI preview 1 `fdstat` record for an open stdio descriptor.
 fn fd_fdstat_get(memory: &mut [u8], ctx: &WasiCtx, fd: i32, stat: i32) -> Result<(), Errno> {
     ctx.check_open(fd)?;
     let rights = match fd {
@@ -300,7 +301,6 @@ fn fd_fdstat_get(memory: &mut [u8], ctx: &WasiCtx, fd: i32, stat: i32) -> Result
         STDOUT | STDERR => RIGHT_FD_WRITE,
         _ => return Err(ERRNO_BADF),
     };
-    // fdstat { fs_filetype: u8, fs_flags: u16 @2, fs_rights_base: u64 @8, fs_rights_inheriting: u64 @16 }
     let out = bytes_mut(memory, stat, 24)?;
     out.fill(0);
     out[0] = FILETYPE_CHARACTER_DEVICE;
@@ -410,7 +410,6 @@ pub fn linker(engine: &Engine) -> Result<Linker<WasiCtx>, Error> {
     host!(linker, "fd_close", |caller, fd: i32| -> i32 {
         Ok(errno(fd_close(caller.data_mut(), fd)))
     });
-    // No preopened directories; wasi-libc stops scanning for preopens at the first EBADF.
     host!(linker, "fd_prestat_get", |caller, _: i32, _: i32| -> i32 {
         Ok(ERRNO_BADF)
     });

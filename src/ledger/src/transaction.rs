@@ -37,12 +37,11 @@ impl Eip1559Transaction {
         keccak256(&typed(&rlp_list(&self.fields())))
     }
 
-    /// The signed transaction, from a 64-byte `r ‖ s` signature of [`Self::signing_hash`] by
-    /// `public_key`. Ethereum also needs the parity of the signature's curve point, which threshold
-    /// ECDSA does not return, so it is found by recovering the key both ways.
+    /// Encodes the signed EIP-1559 transaction from a 64-byte `r ‖ s` signature of
+    /// [`Self::signing_hash`] by `public_key`, normalizing `s` to low-S and recovering the y-parity
+    /// bit against `public_key`.
     pub fn signed(&self, signature: &[u8], public_key: &[u8]) -> Result<Vec<u8>, String> {
         let signature = Signature::from_slice(signature).map_err(|error| format!("bad signature: {error}"))?;
-        // Ethereum accepts only the low-s form, whose parity is the other one.
         let signature = signature.normalize_s();
         let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|error| format!("bad public key: {error}"))?;
         let hash = self.signing_hash();

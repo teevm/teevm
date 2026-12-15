@@ -122,7 +122,6 @@ fn parse_tx(bytes: &[u8]) -> Transaction<'_> {
     let mut r = Reader::new(bytes);
     let version = r.u32_le();
 
-    // Detect BIP-141 segwit marker (0x00) + flag (0x01).
     let segwit = bytes.get(r.pos..r.pos + 2) == Some(&[0x00, 0x01]);
     if segwit {
         r.take(2);
@@ -251,11 +250,8 @@ fn bip341_sighash(
     let ext_flag: u8 = u8::from(tapscript_ext.is_some());
 
     let mut h = tagged_hasher(b"TapSighash");
-    // Epoch 0x00
     h.update([0x00]);
-    // Control
     h.update([hash_type]);
-    // Transaction data
     h.update(tx.version.to_le_bytes());
     h.update(tx.lock_time.to_le_bytes());
 
@@ -289,7 +285,6 @@ fn bip341_sighash(
         h.update(sha_outputs.finalize());
     }
 
-    // Data about this input (no annex)
     let spend_type = ext_flag << 1;
     h.update([spend_type]);
 
@@ -305,7 +300,6 @@ fn bip341_sighash(
         h.update((input_index as u32).to_le_bytes());
     }
 
-    // Data about this output
     if output_type == 0x03 {
         let out = &tx.outputs[input_index];
         let mut sha_single = Sha256::new();
@@ -315,7 +309,6 @@ fn bip341_sighash(
         h.update(sha_single.finalize());
     }
 
-    // BIP-342 tapscript extension
     if let Some((leaf_version, tapscript, codesep_pos)) = tapscript_ext {
         let mut leaf_h = tagged_hasher(b"TapLeaf");
         leaf_h.update([leaf_version]);
@@ -324,7 +317,6 @@ fn bip341_sighash(
         let tapleaf_hash = leaf_h.finalize();
 
         h.update(tapleaf_hash);
-        // key_version = 0x00
         h.update([0x00]);
         h.update(codesep_pos.to_le_bytes());
     }
@@ -357,15 +349,12 @@ fn main() {
         MODE_BIP143 => {
             let amount = r.u64_le();
             let script_code = r.bytes_u32();
-            // Test-only: reading sighash_type from stdin lets one guest exercise all BIP vectors.
-            // Real guests must hard-code the sighash type so callers cannot request ANYONECANPAY|NONE.
             let sighash_type = r.u32_le();
             assert_eq!(r.pos, input.len(), "trailing bytes in BIP-143 input");
             let digest = bip143_sighash(&tx, input_index, amount, script_code, sighash_type);
             stdout.write_all(&digest).expect("write sighash");
         }
         MODE_BIP341_KEYPATH => {
-            // Test-only: real guests must hard-code the sighash type (never read it from input).
             let hash_type = r.u8();
             let prevouts = read_prevouts(&mut r);
             assert_eq!(r.pos, input.len(), "trailing bytes in BIP-341 input");
@@ -373,7 +362,6 @@ fn main() {
             stdout.write_all(&digest).expect("write sighash");
         }
         MODE_BIP342_TAPSCRIPT | MODE_BIP342_TAPSCRIPT_WITH_NEWLINE => {
-            // Test-only: real guests must hard-code the sighash type (never read it from input).
             let hash_type = r.u8();
             let prevouts = read_prevouts(&mut r);
             let leaf_version = r.u8();

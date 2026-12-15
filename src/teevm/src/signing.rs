@@ -39,8 +39,8 @@ pub const FN_DSA_SIGNING_CONTEXT: &[u8] = DOMAIN_NONE.0;
 /// Same bytes as [`FN_DSA_SIGNING_CONTEXT`]. Deploy signs and verifies under this domain.
 pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = DOMAIN_NONE.0;
 /// Domain separation for `public_keys` attestations signed by the canister's Falcon-1024
-/// attestation key. Distinct from [`DOMAIN_NONE`], so a stdout or approval signature cannot
-/// verify as an attestation, and an attestation cannot verify as stdout.
+/// attestation key. Distinct from [`DOMAIN_NONE`], so a stdout or program signature cannot
+/// verify as an attestation, and an attestation cannot verify as stdout or a program signature.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
 const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
@@ -223,14 +223,10 @@ pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
     }
 }
 
-/// Signs a deploy approval. `message` is the 32-byte [`crate::program::signed_message`].
+/// Signs a program deploy or update. `message` is the 32-byte [`crate::program::signed_message`].
 ///
 /// Every scheme signs those bytes. `ecdsa-secp256k1` treats them as its prehash.
 /// `fn-dsa-1024-v0-4-0` signs them under [`DOMAIN_NONE`], the same domain as run stdout.
-/// An external authorizing key should be dedicated to approvals. A dedicated `signing_nonce` does
-/// not isolate the approval key, because the caller chooses the nonce after the guest finishes
-/// and the guest cannot see it. The guest must treat every successful output as an approval, or
-/// use a separate approval-only program.
 pub fn sign_deploy(
     scheme: SignatureScheme,
     secret_key: &[u8],
@@ -549,7 +545,6 @@ pub fn deterministic_attestation_fingerprint() -> String {
 pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
-            // Verifiers must check against a digest they computed themselves.
             if message.len() != ECDSA_MESSAGE_LEN {
                 return false;
             }
@@ -629,9 +624,6 @@ mod tests {
             hex::encode(Sha256::digest(&pair.public_key))
         };
 
-        // Golden values, identical on x86_64 and wasm32. The seed is mixed with
-        // `FINGERPRINT_SIGNING_NONCE` and `scheme` before `derive`, the same step a canister key
-        // takes, so a change here means nonce-derived keys would move.
         assert_eq!(
             SignatureScheme::ALL.map(fingerprint),
             [
@@ -668,12 +660,10 @@ mod tests {
             assert_ne!(key, other, "{scheme:?}");
             assert_eq!(key, derive(scheme, mixed).public_key, "{scheme:?}");
         }
-        // ECDSA and BIP-340 Schnorr both use secp256k1 and must not share a secret scalar.
         let ecdsa = derive(SignatureScheme::Ecdsa_Secp256k1, &mixed_all[0]);
         let schnorr = derive(SignatureScheme::Schnorr_Secp256k1, &mixed_all[1]);
         assert_ne!(*ecdsa.secret_key, *schnorr.secret_key);
 
-        // `Fn_Dsa_1024_V0_4_0` uses its official scheme id (`fn-dsa-1024-v0-4-0`), not `falcon-1024`.
         let mut by_id = blake3::Hasher::new_derive_key(SIGNING_NONCE_DOMAIN);
         by_id.update(&SEED);
         by_id.update(&FINGERPRINT_SIGNING_NONCE);
@@ -688,7 +678,6 @@ mod tests {
 
     #[test]
     fn out_of_range_secp256k1_seed_is_rehashed() {
-        // All-ones is above the group order, so this key comes from the rehash.
         let pair = derive(SignatureScheme::Ecdsa_Secp256k1, &[0xff; 32]);
         assert_eq!(
             hex::encode(Sha256::digest(&pair.public_key)),
@@ -763,7 +752,6 @@ mod tests {
 
     #[test]
     fn ecdsa_signs_prehash_matches_rfc6979_bip143_vectors() {
-        // Official BIP-143 Native P2WPKH and Native P2WSH RFC 6979 vectors.
         let vectors = [
             (
                 "619c335025c7f4012e556c2a58b2506e30b8511b53ade95ea316fd8c3286feb9",
@@ -789,7 +777,6 @@ mod tests {
             assert_eq!(hex::encode(&sig), expected_sig_hex);
             assert!(verify(SignatureScheme::Ecdsa_Secp256k1, &pubkey, &sighash, &sig));
 
-            // Cross-check with rust-bitcoin/secp256k1: verifies against raw 32 bytes, NOT SHA-256(msg).
             let secp_pk = SecpPublicKey::from_slice(&pubkey).unwrap();
             let secp_sig = SecpSignature::from_compact(&sig).unwrap();
             let raw_msg = Message::from_digest(sighash);
@@ -882,7 +869,6 @@ mod tests {
 
     #[test]
     fn bip340_matches_official_test_vectors() {
-        // BIP-340 vectors with aux_rand = 00..00 (index 0: 32-byte message; indices 15-17: variable lengths).
         let zero_aux_vectors = [
             (
                 "0000000000000000000000000000000000000000000000000000000000000003",
@@ -919,7 +905,6 @@ mod tests {
             assert!(verify(SignatureScheme::Schnorr_Secp256k1, &pubkey, &msg, &sig));
         }
 
-        // Additional official BIP-340 32-byte verify vectors (indices 1 and 3 valid; indices 7 and 14 invalid).
         let verify_vectors = [
             (
                 "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659",
@@ -1099,7 +1084,6 @@ mod tests {
         let unique: std::collections::BTreeSet<&str> = contexts.into_iter().collect();
         assert_eq!(unique.len(), contexts.len(), "signing KDF contexts must not collide");
 
-        // Same vetKey output under the two domains yields distinct 32-byte roots (AS₀ != DK₀).
         let g1_generator = hex::decode(
             "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb",
         )
@@ -1196,9 +1180,6 @@ mod tests {
             message
         ));
 
-        // Flipping a bit in the trailing 64-byte `hashed_vrfy_key` passes `SigningKey1024::decode`
-        // and `SigningKey1024::sign` (`Some(())`), producing a signature over the wrong `mu`.
-        // Calling `sign` directly proves the verify-after-sign check runs on the real code path.
         let mut wrong_hvk = pair.secret_key.to_vec();
         *wrong_hvk.last_mut().unwrap() ^= 0x01;
         assert!(
@@ -1210,8 +1191,6 @@ mod tests {
             other => panic!("expected verify-after-sign failure, got {other:?}"),
         }
 
-        // Single code path: `sign()` delegates to `sign_fn_dsa_with`, which rejects both `None`
-        // (leaving the 1280-byte buffer zeroed) and a corrupted signature buffer.
         assert!(matches!(
             sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |_, _, _| None),
             Err(SignError::SigningFailed(_))
@@ -1238,10 +1217,7 @@ mod tests {
                 &FN_DSA_PUBLIC_KEYS_DOMAIN,
                 message,
                 &FIXED_AUX,
-                |key, rng, sig| {
-                    // Wrong domain: a DOMAIN_NONE signature must fail verify-after-sign for public-keys.
-                    key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig)
-                }
+                |key, rng, sig| { key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig) }
             ),
             Err(SignError::SigningFailed(_))
         ));
@@ -1253,8 +1229,6 @@ mod tests {
         ));
     }
 
-    // The vectors are for `FN_DSA_IMPL_TAG`. Bumping fn-dsa requires bumping that tag.
-    // This fails when the signature bytes change and the vectors still name the old tag.
     #[test]
     fn falcon_golden_vectors_are_bound_to_the_implementation_tag() {
         let raw = include_str!("../testdata/fn-dsa-1024-v0-4-0.txt");
@@ -1349,7 +1323,6 @@ mod tests {
         }
         assert_eq!(encoded, expected);
 
-        // Oversized fields are rejected cleanly.
         assert_eq!(public_keys_attestation_message(&vk, &nonce, &[0u8; 256], &keys), None);
         assert_eq!(
             public_keys_attestation_message(
@@ -1446,7 +1419,6 @@ mod tests {
             &attestation
         ));
 
-        // Different or truncated canister principal fails verification.
         let mut other_canister = canister_id;
         other_canister[9] ^= 0x01;
         assert!(!verify_public_keys_attestation(
@@ -1466,8 +1438,6 @@ mod tests {
             &attestation
         ));
 
-        // Every single byte of the encoded message (vk, nonce, canister_id_len, canister_id, count,
-        // scheme_id, key_len, key_bytes) is bound.
         for i in 0..message.len() {
             let mut mutated = message.clone();
             mutated[i] ^= 0x01;
@@ -1477,7 +1447,6 @@ mod tests {
             );
         }
 
-        // Swapping keys between two 32-byte schemes or dropping a scheme fails verification.
         let mut swapped_keys = keys.clone();
         let ed = swapped_keys[&SignatureScheme::Ed25519].clone();
         let schnorr = swapped_keys[&SignatureScheme::Schnorr_Secp256k1].clone();
@@ -1502,7 +1471,6 @@ mod tests {
             &attestation
         ));
 
-        // Flipping a byte in the attestation signature fails.
         let mut bad_sig = attestation.clone();
         bad_sig[10] ^= 0x01;
         assert!(!verify_public_keys_attestation(
@@ -1514,8 +1482,6 @@ mod tests {
             &bad_sig
         ));
 
-        // L3: `verify_public_keys_attestation` rejects wrong key lengths for a scheme and an empty
-        // map, even if a signature over those raw encoded bytes is cryptographically valid.
         for (scheme, bad_len) in [
             (SignatureScheme::Ecdsa_Secp256k1, 32usize),
             (SignatureScheme::Schnorr_Secp256k1, 33),
@@ -1554,9 +1520,6 @@ mod tests {
             &empty_sig
         ));
 
-        // Same Falcon-1024 key and same message bytes. Stdout uses DOMAIN_NONE and verifies as
-        // an approval. It never verifies as an attestation. An attestation never verifies as
-        // stdout or under DOMAIN_NONE.
         let stdout_sig = sign_fixed(SignatureScheme::Fn_Dsa_1024_V0_4_0, &att_pair.secret_key, &message).unwrap();
         assert_ne!(stdout_sig, attestation);
         assert!(verify_program(&att_pair.public_key, &message, &stdout_sig));

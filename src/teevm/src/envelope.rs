@@ -150,8 +150,6 @@ mod tests {
 
     #[test]
     fn hpke_pq_05_a6_key_values_match() {
-        // draft-ietf-hpke-pq-05 Appendix A.6 (ikmR 14c036a5...7df1 -> skRm 0ba4a1ff...9b37).
-        // A.6 uses HKDF-SHA384 + AES-256-GCM, so only the KEM key values are pinned here.
         let sk_rm = hex::decode("0ba4a1ff718a4444da0016d59f449e28d8abdeac107ee105e5ac0dc1e8219b37").unwrap();
         let sk = PrivateKey::from_bytes(&sk_rm).unwrap();
         let pk_bytes = encode_public_key(&Kem::sk_to_pk(&sk));
@@ -185,7 +183,6 @@ mod tests {
         let (vk, nonce, caller) = ([2u8; 32], [3u8; 32], [0x02u8, 0xab]);
         let mut sealed = seal(&pk, &vk, &nonce, &caller, b"secret", &mut rng).unwrap();
 
-        // Flip LSB of Y in the uncompressed P-384 point at the end of `enc`.
         assert_eq!(sealed[MLKEM1024_CT_LEN], 0x04);
         sealed[ENCAPPED_KEY_LEN - 1] ^= 1;
 
