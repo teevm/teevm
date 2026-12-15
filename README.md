@@ -29,6 +29,9 @@ icp network start -d && icp deploy
 icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_100_000_000 })"
 ```
 
+After a fresh `icp deploy`, provision the operator hedge secret `S` before calling paid methods
+(see [Provisioning S](IMPLEMENTATION.md#provisioning-s)).
+
 ## Documentation and interfaces
 
 - [DESIGN.md](DESIGN.md) covers the building blocks, key hierarchy, call flows, and trust model.

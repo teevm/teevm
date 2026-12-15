@@ -103,13 +103,17 @@ viewers and subnet admins can read.
   `hedge_status` once `S` is set. Keys from `prepare` and `public_keys` also reproduce after a
   same-`S` reinstall.
 - **Operator procedure.** Keep at least two offline backups of `S`, and keep `S` out of `icp.yaml`,
-  environment variables, CI, and logs:
+  environment variables, CI, and logs.
 
-```bash
-scripts/hedge-provision gen <path>
-scripts/hedge-provision seal --canister <principal> --pk <key> --secret <path> --candid
-scripts/hedge-provision verify --secret <path> --check <hex>
-```
+  1. Generate `S` offline (mode `0600`) with `scripts/hedge-provision gen <path>`, which prints its
+     check value.
+  2. Read the canister's provisioning key with a certified `provisioning_key` update call from a
+     controller.
+  3. Seal `S` into a Candid argument with
+     `scripts/hedge-provision seal --canister <principal> --pk <key> --secret <path> --candid`,
+     then submit that printed argument to `icp canister call teevm provision`.
+  4. Confirm the check value returned by `provision` and `hedge_status` with
+     `scripts/hedge-provision verify --secret <path> --check <hex>`, which prints `ok` on a match.
 
 ## Encryption and at-rest sealing
 

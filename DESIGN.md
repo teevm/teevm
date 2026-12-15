@@ -59,9 +59,11 @@ vetKD master key (subnet)
 ```
 
 - **Hedge secret `S` and readiness.** `S` is generated offline by the operator and provisioned once
-  over HPKE to a heap-only provisioning key pair. teeVM serves paid calls and `attestation_key` only
-  after it holds both `DK₀` and `S`. Reinstalling with the same `S` reproduces all keys, while
-  rotating `S` requires a reinstall and produces new keys.
+  over HPKE to a heap-only provisioning key pair. Paid calls require both `DK₀` and `S` (except
+  updating an existing updatable module, which keeps its stored seed). `attestation_key` requires
+  `S` and a stored attestation key, so after an upgrade it serves the certified key before `DK₀`
+  finishes fetching. Reinstalling with the same `S` reproduces all keys, while rotating `S`
+  requires a reinstall and produces new keys.
 - **Canister decryption key `DK'`.** Held only on the heap. It derives input HPKE keys on demand,
   seals each module's signing seed and the attestation secret key for stable memory, and seeds guest
   randomness. Unsealing a module's signing seed only after guest execution commits keeps plaintext
