@@ -49,7 +49,8 @@ pub struct UpdatableModule {
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
-    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy and on a format-1 record.
+    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy and on a record
+    /// written before the field existed.
     /// Null means the signature is `BLAKE3(u32be(version) || BLAKE3(wasm))`.
     #[serde(default, with = "serde_bytes")]
     pub previous_hash: Option<Vec<u8>>,
@@ -388,13 +389,13 @@ mod tests {
     }
 
     #[test]
-    fn a_format_1_updatable_record_decodes_without_a_previous_hash() {
+    fn an_updatable_record_written_before_previous_hash_decodes() {
         #[derive(Serialize)]
-        enum Format1 {
-            Updatable(Format1Module),
+        enum Record {
+            Updatable(Module),
         }
         #[derive(Serialize)]
-        struct Format1Module {
+        struct Module {
             version: u32,
             signature_scheme: SignatureScheme,
             #[serde(with = "serde_bytes")]
@@ -407,7 +408,7 @@ mod tests {
             sealed_signing_seed: Vec<u8>,
         }
         let wasm = b"\0asmlegacy".to_vec();
-        let bytes = to_cbor(&Format1::Updatable(Format1Module {
+        let bytes = to_cbor(&Record::Updatable(Module {
             version: 1,
             signature_scheme: SignatureScheme::Ed25519,
             public_key: vec![7; 32],

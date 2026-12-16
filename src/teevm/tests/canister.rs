@@ -5932,10 +5932,10 @@ fn deploy_legacy(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> [
 }
 
 #[test]
-fn format_1_upgrade_keeps_programs_and_a_replacement_needs_the_current_hash() {
+fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash() {
     let teevm = TeeVm::install_with(
         artifact(
-            "TEEVM_FORMAT1_WASM",
+            "TEEVM_C320F92_WASM",
             "wasm32-unknown-unknown/release/teevm_c320f92.wasm",
         ),
         ledger_wasm(),
