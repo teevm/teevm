@@ -36,10 +36,10 @@ The signer depends on hedge through `src/signer/hedge`, a symlink to `../hedge`,
 
 Raw:
 
-- teeVM `78ce70f7875f9e1174aa387e96a17cb57854f44d134e213f7026eba6caed6d43` (4136207 bytes)
+- teeVM `bc764bf3464c832c33c834fdaee493ccbf91c89b45f279360a3f6a459612d1d4` (4139477 bytes)
 - signer `3d7e7b85f3241522306a73b3f78c447f8517e300e182afa8063246443add0ff5` (1878738 bytes)
 
 Deployed (`ic-wasm` 1.0.0, `gzip --no-name`):
 
-- teeVM `1bb7c7458068ea96e6f39d089289f201dc9df5c078e1f495f78d0bb404a78e54` (1118554 bytes)
+- teeVM `5237c91a8dddb6b8420ebf45067c46d9f6d2c879bd599f6cdd58dd034dde64ec` (1120485 bytes)
 - signer `fe9ca34854ceed1d4e842908430b45f066c1d460f14d835e6d8b5adc0b43521c` (574107 bytes)
