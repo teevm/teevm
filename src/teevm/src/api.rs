@@ -94,9 +94,8 @@ pub struct Signed {
     /// A replacement that omits this is rejected before charging.
     pub previous_hash: Option<ByteBuf>,
     /// Developer signature of [`crate::program::signed_message`] under `signature_scheme`.
-    /// That message is `BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || new_hash)`.
-    /// Tag `0` is a first deploy and is not followed by a previous hash. Tag `1` is a replacement
-    /// and is followed by BLAKE3 of the Wasm stored at `vk`.
+    /// With `previous_hash` absent, that message is `BLAKE3(u32be(version) || new_hash)`.
+    /// With it present, the message also appends that previous hash.
     /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
     /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
     pub signature: ByteBuf,
@@ -127,19 +126,10 @@ pub struct ModuleMetadataRequest {
     pub vk: ByteBuf,
 }
 
-/// How to rebuild the bytes a developer signed for an updatable module.
-#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum DeveloperSignatureFormat {
-    /// `BLAKE3(u32be(version) || BLAKE3(wasm))`. Records written before the tagged message omit this field.
-    #[default]
-    Legacy,
-    /// [`crate::program::signed_message`]. `previous_hash` is null on a first deploy and present on a replacement.
-    Tagged,
-}
-
 /// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
-/// signing key, its scheme, the developer signature, the previous Wasm hash when there was one,
-/// and [`DeveloperSignatureFormat`]. Version [`u32::MAX`] is frozen.
+/// signing key, its scheme, the developer signature, and the previous Wasm hash when there was one.
+/// A null `previous_hash` means the signature covers the version and the program hash. Version
+/// [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
     Immutable,
@@ -147,9 +137,9 @@ pub enum ModuleMetadata {
         version: u32,
         signature_scheme: SignatureScheme,
         public_key: ByteBuf,
-        /// BLAKE3 of the Wasm this signature replaced. Null on a first deploy and on a legacy record.
+        /// BLAKE3 of the Wasm this signature replaced. Null on a first deploy and on a record
+        /// written before this field, whose signature covers only the version and the program hash.
         previous_hash: Option<ByteBuf>,
-        signature_format: DeveloperSignatureFormat,
         signature: ByteBuf,
     },
 }

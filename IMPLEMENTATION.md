@@ -77,9 +77,9 @@ vetKD call.
 `store::STABLE_FORMAT_VERSION` are fixed at install. `post_upgrade` accepts absent or identical
 `vetkd_key_name` (because `icp` re-sends `init_args` on upgrade), traps on a mismatched key name or
 `stable_format_version`, and immediately re-certifies `ATTESTATION_KEY` if present.
-`STABLE_FORMAT_VERSION` stays 1. A format-1 updatable record has no `previous_hash` field and no
-`signature_format` field. It decodes as `previous_hash` null and `Legacy`. `post_upgrade` does not
-rewrite those records.
+`STABLE_FORMAT_VERSION` stays 1. A format-1 updatable record has no `previous_hash` field. It
+decodes as null, and that null means the stored signature is `BLAKE3(u32be(version) || BLAKE3(wasm))`,
+the same message as a first deploy. `post_upgrade` does not rewrite those records.
 
 ## Provisioning S
 
@@ -327,9 +327,8 @@ icp canister stop -e production teevm
 
 - **Memory 0 (`MODULES`):** `StableBTreeMap<[u8; 32], DeployedModule>` in externally tagged CBOR
   with byte strings: `{"V0": {"wasm", "sealed_signing_seed"}}` for immutable modules and
-  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "signature_format"?, "wasm", "sealed_signing_seed"}}`.
-  `previous_hash` and `signature_format` are absent on a format-1 record and decode as null and `Legacy`.
-  for developer-signed updatable modules.
+  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "wasm", "sealed_signing_seed"}}`
+  for developer-signed updatable modules. `previous_hash` is absent on a format-1 record and decodes as null.
 - **Memory 1 (`CONFIG`):** CBOR `Cell<Config>` holding `vetkd_key_name` and `stable_format_version`.
 - **Memory 3 (`HEDGE`):** bounded 33-byte `Cell<StoredHedgeRecord>` (`0` for unset, or `1 || S`).
 - **Memory 4 (`ATTESTATION_KEY`):** CBOR `Cell<AttestationKeyRecord>` (`Unset` or
@@ -340,11 +339,10 @@ deposit keys `(tx_hash || u32be(log_index))`, Memories 3 and 4 are retired (pre-
 Memory 5 authorized chargers, and Memory 6 `Reserved(charger, account)`.
 
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
-`public_key` must decode under `signature_scheme`. The developer signs
-`BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || BLAKE3(new wasm))`.
-Tag `0` is a first deploy and is not followed by a previous hash. Tag `1` is a replacement and is
-followed by BLAKE3 of the Wasm stored at `vk`. The canister computes that hash from the stored
-Wasm. A replacement that omits it is rejected before charging. Every scheme signs those 32 bytes.
+`public_key` must decode under `signature_scheme`. With `previous_hash` null, the developer signs
+`BLAKE3(u32be(version) || BLAKE3(new wasm))`. With it present, the preimage appends that previous
+hash. The canister computes the hash from the stored Wasm, not from the stored field. A replacement
+that omits it is rejected before charging. Every scheme signs those 32 bytes.
 `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`. `signing::sign_deploy`
 takes the signer's `aux_rand` for hedged schemes. ECDSA and Ed25519 ignore it, and verification
 takes only `(public_key, message, signature)`. Immutable deploys do not use this signature.

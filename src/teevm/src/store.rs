@@ -11,7 +11,7 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::api::{DeveloperSignatureFormat, SignatureScheme};
+use crate::api::SignatureScheme;
 
 /// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
 /// `BLAKE3(scheme_id || public_key)`.
@@ -40,7 +40,7 @@ pub struct ModuleV0 {
 }
 
 /// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
-/// later update. `signature_format` says which message the stored signature covers.
+/// later update. A null `previous_hash` means the signature covers the version and the program hash.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
     pub version: u32,
@@ -50,11 +50,9 @@ pub struct UpdatableModule {
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
     /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy and on a format-1 record.
+    /// Null means the signature is `BLAKE3(u32be(version) || BLAKE3(wasm))`.
     #[serde(default, with = "serde_bytes")]
     pub previous_hash: Option<Vec<u8>>,
-    /// Absent on a format-1 record, which decodes as [`DeveloperSignatureFormat::Legacy`].
-    #[serde(default)]
-    pub signature_format: DeveloperSignatureFormat,
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
@@ -421,7 +419,6 @@ mod tests {
             panic!("the record is updatable");
         };
         assert_eq!(module.previous_hash, None);
-        assert_eq!(module.signature_format, DeveloperSignatureFormat::Legacy);
         assert_eq!(module.wasm, wasm);
         assert_eq!(module.version, 1);
     }
@@ -435,7 +432,6 @@ mod tests {
             public_key: vec![0x21; 8],
             signature: vec![0x31; 8],
             previous_hash: None,
-            signature_format: DeveloperSignatureFormat::Tagged,
             wasm: vec![0x01, 0x02],
             sealed_signing_seed: vec![0x44; 8],
         });
@@ -448,7 +444,6 @@ mod tests {
             public_key: vec![0x21; 8],
             signature: vec![0x32; 8],
             previous_hash: Some(vec![0x66; 32]),
-            signature_format: DeveloperSignatureFormat::Tagged,
             wasm: vec![0x09],
             sealed_signing_seed: vec![0x44; 8],
         });

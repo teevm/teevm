@@ -8,11 +8,10 @@ type Signed = record {
   public_key : blob;
   // null on the first deploy. Some is BLAKE3 of the Wasm stored at `vk` on a replacement.
   // A replacement that omits this is rejected before charging.
+  // null means the signature is BLAKE3(u32be(version) || new_hash). Some appends this hash.
   previous_hash : opt blob;
-  // Developer signature of BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || new_hash).
-  // Tag 0 is a first deploy and is not followed by a previous hash. Tag 1 is a replacement and is
-  // followed by BLAKE3 of the Wasm stored at vk.
-  // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and fn_dsa::DOMAIN_NONE (b"").
+  // Developer signature of that message. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and
+  // fn_dsa::DOMAIN_NONE (b"").
   signature : blob;
 };
 type DeployRequest = record {
@@ -28,22 +27,15 @@ type DeployResponse = record {
   // 32-byte module VK.
   vk : blob;
 };
-type DeveloperSignatureFormat = variant {
-  // BLAKE3(u32be(version) || BLAKE3(wasm)). Records from before the tagged message omit the field.
-  Legacy;
-  // BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || new_hash).
-  // previous_hash is null on a first deploy and present on a replacement.
-  Tagged;
-};
 type ModuleMetadata = variant {
   Immutable;
   Updatable : record {
     version : nat32;
     signature_scheme : SignatureScheme;
     public_key : blob;
-    // BLAKE3 of the Wasm this signature replaced. null on a first deploy and on a legacy record.
+    // BLAKE3 of the Wasm this signature replaced. null on a first deploy and on a record written
+    // before this field. null means the signature covers the version and the program hash.
     previous_hash : opt blob;
-    signature_format : DeveloperSignatureFormat;
     signature : blob;
   };
 };

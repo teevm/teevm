@@ -1355,7 +1355,7 @@ mod tests {
 
     #[test]
     fn stdout_signature_verifies_the_same_bytes() {
-        let message = crate::program::signed_message(&[0x11; 32], 1, &[0x44; 32], None);
+        let message = crate::program::signed_message(1, &[0x44; 32], None);
         for scheme in SignatureScheme::ALL {
             let pair = derive(scheme, &SEED);
             let signature = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
@@ -1374,7 +1374,7 @@ mod tests {
         assert!(verify(scheme, &pair.public_key, &message, &program_signature));
         assert!(!verify_program(
             &pair.public_key,
-            &crate::program::signed_message(&[0x11; 32], 2, &[0x44; 32], None),
+            &crate::program::signed_message(2, &[0x44; 32], None),
             &stdout
         ));
         let key = VerifyingKey1024::decode(&pair.public_key).unwrap();

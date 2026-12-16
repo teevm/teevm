@@ -51,11 +51,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult,
-        DeveloperSignatureFormat, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS,
-        ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
-        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme, Signed,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
+        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureScheme, Signed,
     },
     guest::GuestInput,
     secrets::{DecryptionKey, RawDecryptionKey},
@@ -739,7 +739,6 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         verify_signed(
             scheme,
             public_key,
-            &vk,
             signed.version,
             &code_hash,
             previous_hash.as_ref(),
@@ -753,7 +752,6 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 previous_hash: previous_hash.map(|hash| hash.to_vec()),
-                signature_format: DeveloperSignatureFormat::Tagged,
                 wasm,
                 sealed_signing_seed: current.sealed_signing_seed,
             }),
@@ -781,7 +779,6 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         verify_signed(
             scheme,
             public_key,
-            &vk,
             signed.version,
             &code_hash,
             previous_hash.as_ref(),
@@ -796,7 +793,6 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 previous_hash: previous_hash.map(|hash| hash.to_vec()),
-                signature_format: DeveloperSignatureFormat::Tagged,
                 wasm,
                 sealed_signing_seed,
             }),
@@ -910,13 +906,12 @@ fn require_previous_hash(previous: Option<&[u8; 32]>, module: Option<&UpdatableM
 fn verify_signed(
     scheme: SignatureScheme,
     public_key: &[u8],
-    vk: &Vk,
     version: u32,
     code_hash: &[u8; 32],
     previous_hash: Option<&[u8; 32]>,
     signature: &[u8],
 ) -> Result<(), Error> {
-    let message = program::signed_message(vk, version, code_hash, previous_hash);
+    let message = program::signed_message(version, code_hash, previous_hash);
     if signing::verify_deploy(scheme, public_key, &message, signature) {
         Ok(())
     } else {
@@ -942,7 +937,6 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
             signature_scheme: module.signature_scheme,
             public_key: ByteBuf::from(module.public_key),
             previous_hash: module.previous_hash.map(ByteBuf::from),
-            signature_format: module.signature_format,
             signature: ByteBuf::from(module.signature),
         }),
     }

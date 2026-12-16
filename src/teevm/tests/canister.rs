@@ -48,11 +48,11 @@ use sha2::{Digest, Sha256};
 use teevm::{
     MAX_DECOMPRESSED_WASM_BYTES,
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult,
-        DeveloperSignatureFormat, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS,
-        ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest,
-        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
-        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme, Signed,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
+        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
+        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
+        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
+        RunResponse, RunResult, SignatureScheme, Signed,
     },
     encode_exec_guest_args, envelope, hedge, module_hash,
     program::{self, FROZEN_VERSION},
@@ -5376,12 +5376,11 @@ fn signer(scheme: SignatureScheme, seed: u8) -> Signer {
 
 fn developer_signature(
     signer: &Signer,
-    vk: &[u8; 32],
     version: u32,
     new_hash: &[u8; 32],
     previous_hash: Option<&[u8; 32]>,
 ) -> ByteBuf {
-    let message = program::signed_message(vk, version, new_hash, previous_hash);
+    let message = program::signed_message(version, new_hash, previous_hash);
     let signature = signing::sign_deploy(signer.scheme, &signer.secret, &message, &[0; 32]).unwrap();
     bytes(&signature)
 }
@@ -5409,7 +5408,7 @@ fn signed_request(
 
 fn deploy_signed(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
     let vk = program::updatable_vk(signer.scheme, &signer.public_key);
-    let signature = developer_signature(signer, &vk, version, &module_hash(wasm), None);
+    let signature = developer_signature(signer, version, &module_hash(wasm), None);
     let request = signed_request(signer, &vk, wasm, version, None, signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
@@ -5424,7 +5423,7 @@ fn update_signed(
     version: u32,
     previous_hash: &[u8; 32],
 ) -> DeployResult {
-    let signature = developer_signature(signer, vk, version, &module_hash(wasm), Some(previous_hash));
+    let signature = developer_signature(signer, version, &module_hash(wasm), Some(previous_hash));
     let request = signed_request(signer, vk, wasm, version, Some(previous_hash), signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
@@ -5468,7 +5467,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         &one,
         1,
         None,
-        developer_signature(&alice, &[0xff; 32], 1, &code_one, None),
+        developer_signature(&alice, 1, &code_one, None),
     );
     assert_eq!(
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong_vk,))
@@ -5488,7 +5487,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         ))
     );
     assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
-    let signature = developer_signature(&alice, &vk, 1, &code_one, None);
+    let signature = developer_signature(&alice, 1, &code_one, None);
     assert_eq!(
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
@@ -5496,7 +5495,6 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: None,
-            signature_format: DeveloperSignatureFormat::Tagged,
             signature: signature.clone(),
         })
     );
@@ -5527,7 +5525,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         &two,
         2,
         Some(&code_one),
-        developer_signature(&alice, &vk, 2, &code_one, Some(&code_one)),
+        developer_signature(&alice, 2, &code_one, Some(&code_one)),
     );
     assert_eq!(
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong,))
@@ -5567,8 +5565,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: Some(bytes(&code_one)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&alice, &vk, 2, &code_two, Some(&code_one)),
+            signature: developer_signature(&alice, 2, &code_two, Some(&code_one)),
         })
     );
 
@@ -5580,8 +5577,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: Some(bytes(&code_two)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&alice, &vk, FROZEN_VERSION, &code_two, Some(&code_two)),
+            signature: developer_signature(&alice, FROZEN_VERSION, &code_two, Some(&code_two)),
         })
     );
     assert_eq!(
@@ -5655,8 +5651,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&code_one)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 1, &code_two, Some(&code_one)),
+            signature: developer_signature(&developer, 1, &code_two, Some(&code_one)),
         })
     );
     let replaced = teevm.prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519).unwrap();
@@ -5677,8 +5672,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&code_two)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 2, &code_three, Some(&code_two)),
+            signature: developer_signature(&developer, 2, &code_three, Some(&code_two)),
         })
     );
     let upgraded = teevm.prove(&vk, &[4; 32], b"", SignatureScheme::Ed25519).unwrap();
@@ -5703,8 +5697,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&code_two)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 2, &code_three, Some(&code_two)),
+            signature: developer_signature(&developer, 2, &code_three, Some(&code_two)),
         })
     );
     let stayed = teevm.prove(&vk, &[5; 32], b"", SignatureScheme::Ed25519).unwrap();
@@ -5718,8 +5711,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&code_three)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 2, &code_one, Some(&code_three)),
+            signature: developer_signature(&developer, 2, &code_one, Some(&code_three)),
         })
     );
     let rolled = teevm.prove(&vk, &[6; 32], b"", SignatureScheme::Ed25519).unwrap();
@@ -5757,8 +5749,7 @@ fn updatable_records_survive_canister_upgrade() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: None,
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&alice, &live_vk, 1, &live_code, None),
+            signature: developer_signature(&alice, 1, &live_code, None),
         })
     );
     assert_eq!(
@@ -5768,8 +5759,7 @@ fn updatable_records_survive_canister_upgrade() {
             signature_scheme: bob.scheme,
             public_key: bytes(&bob.public_key),
             previous_hash: None,
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&bob, &frozen_vk, FROZEN_VERSION, &frozen_code, None,),
+            signature: developer_signature(&bob, FROZEN_VERSION, &frozen_code, None,),
         })
     );
     assert_eq!(
@@ -5792,8 +5782,7 @@ fn updatable_records_survive_canister_upgrade() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: Some(bytes(&live_code)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&alice, &live_vk, 2, &live_code, Some(&live_code)),
+            signature: developer_signature(&alice, 2, &live_code, Some(&live_code)),
         })
     );
     assert_eq!(
@@ -5822,8 +5811,7 @@ fn every_scheme_can_sign_an_updatable_deploy() {
                 signature_scheme: scheme,
                 public_key: bytes(&who.public_key),
                 previous_hash: Some(bytes(&code)),
-                signature_format: DeveloperSignatureFormat::Tagged,
-                signature: developer_signature(&who, &vk, 2, &code, Some(&code)),
+                signature: developer_signature(&who, 2, &code, Some(&code)),
             })
         );
     }
@@ -5845,7 +5833,7 @@ fn a_programs_derived_key_signs_an_updatable_deploy() {
         let public_key = &keys.keys[&scheme];
         let vk = program::updatable_vk(scheme, public_key);
         assert_ne!(vk, governor);
-        let message = program::signed_message(&vk, version, &code, None);
+        let message = program::signed_message(version, &code, None);
         assert!(!signing::ecdsa_prehash_is_zero(&message));
         let mut nonce = [0x21; 32];
         nonce[0] = u8::try_from(index).unwrap();
@@ -5889,7 +5877,6 @@ fn a_programs_derived_key_signs_an_updatable_deploy() {
                 signature_scheme: scheme,
                 public_key: public_key.clone(),
                 previous_hash: None,
-                signature_format: DeveloperSignatureFormat::Tagged,
                 signature: signature.clone(),
             })
         );
@@ -5901,10 +5888,7 @@ fn a_programs_derived_key_signs_an_updatable_deploy() {
 }
 
 fn legacy_signed_message(version: u32, code_hash: &[u8; 32]) -> [u8; 32] {
-    let mut preimage = [0u8; 36];
-    preimage[..4].copy_from_slice(&version.to_be_bytes());
-    preimage[4..].copy_from_slice(code_hash);
-    *blake3::hash(&preimage).as_bytes()
+    program::signed_message(version, code_hash, None)
 }
 
 #[derive(CandidType)]
@@ -6007,7 +5991,6 @@ fn format_1_upgrade_keeps_programs_and_a_replacement_needs_the_current_hash() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: None,
-            signature_format: DeveloperSignatureFormat::Legacy,
             signature: legacy.clone(),
         })
     );
@@ -6045,8 +6028,7 @@ fn format_1_upgrade_keeps_programs_and_a_replacement_needs_the_current_hash() {
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
             previous_hash: Some(bytes(&alice_hash)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&alice, &alice_vk, 1, &module_hash(&next), Some(&alice_hash)),
+            signature: developer_signature(&alice, 1, &module_hash(&next), Some(&alice_hash)),
         })
     );
     assert_eq!(
@@ -6078,7 +6060,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
         &before,
         1,
         Some(&nonzero),
-        developer_signature(&developer, &vk, 1, &before_hash, Some(&nonzero)),
+        developer_signature(&developer, 1, &before_hash, Some(&nonzero)),
     );
     assert_eq!(
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (bad_first,))
@@ -6095,7 +6077,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
     );
 
     deploy_signed(&teevm, &developer, &before, 1).unwrap();
-    let old_signature = developer_signature(&developer, &vk, 1, &before_hash, None);
+    let old_signature = developer_signature(&developer, 1, &before_hash, None);
     assert_eq!(
         teevm
             .prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519)
@@ -6134,8 +6116,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&before_hash)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 1, &fix_hash, Some(&before_hash)),
+            signature: developer_signature(&developer, 1, &fix_hash, Some(&before_hash)),
         })
     );
     assert_eq!(
@@ -6179,8 +6160,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&before_hash)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 1, &fix_hash, Some(&before_hash)),
+            signature: developer_signature(&developer, 1, &fix_hash, Some(&before_hash)),
         })
     );
     assert_eq!(
@@ -6200,8 +6180,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
             previous_hash: Some(bytes(&fix_hash)),
-            signature_format: DeveloperSignatureFormat::Tagged,
-            signature: developer_signature(&developer, &vk, 2, &later_hash, Some(&fix_hash)),
+            signature: developer_signature(&developer, 2, &later_hash, Some(&fix_hash)),
         })
     );
     assert_eq!(

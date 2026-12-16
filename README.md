@@ -46,10 +46,10 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   Developers replace an in-development build without a new version. They ship an emergency fix
   without bumping the version. Increment the version for every production deployment so clients
   and verifiers can tell releases apart.
-  A first deploy signs without a previous hash. A replacement must include `BLAKE3` of the Wasm
-  stored at that VK. Omitting it is rejected before charging, so an older signature cannot replace
-  the module. The signed bytes are `BLAKE3` of `teevm/v0/deploy`, a tag byte, the previous hash
-  when the tag is 1, the VK, the version, and the new Wasm hash. Tag 0 is a first deploy.
+  A first deploy signs the version and the program hash, and stores no previous hash. A record
+  written before that field does the same. A replacement must include `BLAKE3` of the Wasm stored
+  at that VK, and its signature covers the version, the new program hash, and that previous hash.
+  Omitting it is rejected before charging, so an older signature cannot replace the module.
   A client cannot hold `run` to one build of an updatable program. `run` takes only the VK, and a
   replacement can land before the call. Output signatures do not include the Wasm hash. Deploy an
   immutable program when the code must stay fixed.
@@ -57,10 +57,9 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   the program. A frozen program rejects every later deploy, including a redeploy of that version.
 
 `module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
-public key, previous Wasm hash, signature format, and developer signature for an updatable module.
-`Legacy` means the signature is `BLAKE3` of the version and the Wasm hash, which is how records
-written before the tagged message were signed. `previous_hash` is null for those records and for a
-tagged first deploy. A tagged replacement carries the hash it replaced.
+public key, previous Wasm hash, and developer signature for an updatable module. A null
+`previous_hash` means the signature is `BLAKE3` of the version and the program hash. A present
+hash is the Wasm that signature replaced, and the signature covers that hash as well.
 
 ## Signature schemes
 
