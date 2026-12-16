@@ -19,5 +19,5 @@ ic-wasm "$output" -o "$output" metadata "cargo:version" -d "$(cargo --version)" 
 ic-wasm "$output" -o "$output" metadata "template:type" -d "rust" --keep-name-section
 ic-wasm "$output" -o "$output" metadata "candid:service" -f "$candid" -v public --keep-name-section
 ic-wasm "$output" -o "$output" shrink --keep-name-section
-gzip --no-name "$output"
-mv "${output}.gz" "$output"
+gzip --no-name -c "$output" > "$output.tmp"
+mv "$output.tmp" "$output"
