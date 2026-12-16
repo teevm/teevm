@@ -94,7 +94,9 @@ pub struct Signed {
     /// A replacement that omits this is rejected before charging.
     pub previous_hash: Option<ByteBuf>,
     /// Developer signature of [`crate::program::signed_message`] under `signature_scheme`.
-    /// That message is `BLAKE3("teevm/v0/deploy" || vk || u32be(version) || new_hash || previous_hash)`.
+    /// That message is `BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || new_hash)`.
+    /// Tag `0` is a first deploy and is not followed by a previous hash. Tag `1` is a replacement
+    /// and is followed by BLAKE3 of the Wasm stored at `vk`.
     /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
     /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
     pub signature: ByteBuf,
