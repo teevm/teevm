@@ -104,7 +104,7 @@ signature, and why `run` does not pin an updatable build. Deploying version `0xf
 module. A frozen module rejects every later deploy, including another deploy of that version.
 `deploy` returns `vk`.
 `module_metadata(vk)` is an uncertified query that returns
-`Immutable` or `Updatable { version, signature_scheme, public_key, signature }`.
+`Immutable` or `Updatable { version, signature_scheme, public_key, previous_hash, signature }`.
 
 **`attestation_key()`.** Returns the canister-wide Falcon-1024 verifying key and its IC state-tree
 certificate as an uncharged query. Verifiers authenticate the certificate against the IC root key

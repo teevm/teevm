@@ -57,7 +57,8 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   the program. A frozen program rejects every later deploy, including a redeploy of that version.
 
 `module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
-public key, and developer signature for an updatable module.
+public key, previous Wasm hash, and developer signature for an updatable module. The previous hash
+is the one inside that signature, so a client who has the Wasm can check it.
 
 ## Signature schemes
 

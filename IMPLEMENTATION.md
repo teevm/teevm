@@ -323,7 +323,7 @@ icp canister stop -e production teevm
 
 - **Memory 0 (`MODULES`):** `StableBTreeMap<[u8; 32], DeployedModule>` in externally tagged CBOR
   with byte strings: `{"V0": {"wasm", "sealed_signing_seed"}}` for immutable modules and
-  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "wasm", "sealed_signing_seed"}}`
+  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash", "wasm", "sealed_signing_seed"}}`
   for developer-signed updatable modules.
 - **Memory 1 (`CONFIG`):** CBOR `Cell<Config>` holding `vetkd_key_name` and `stable_format_version`.
 - **Memory 3 (`HEDGE`):** bounded 33-byte `Cell<StoredHedgeRecord>` (`0` for unset, or `1 || S`).

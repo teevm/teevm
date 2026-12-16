@@ -49,6 +49,9 @@ pub struct UpdatableModule {
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    /// BLAKE3 of the Wasm this signature replaced, or 32 zero bytes on the first deploy.
+    #[serde(with = "serde_bytes")]
+    pub previous_hash: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
@@ -391,6 +394,7 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x31; 8],
+            previous_hash: vec![0x55; 32],
             wasm: vec![0x01, 0x02],
             sealed_signing_seed: vec![0x44; 8],
         });
@@ -402,6 +406,7 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x32; 8],
+            previous_hash: vec![0x66; 32],
             wasm: vec![0x09],
             sealed_signing_seed: vec![0x44; 8],
         });

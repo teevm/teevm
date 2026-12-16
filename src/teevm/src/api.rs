@@ -126,8 +126,8 @@ pub struct ModuleMetadataRequest {
 }
 
 /// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
-/// signing key, its scheme, the developer signature over [`crate::program::signed_message`], and the
-/// version. Version [`u32::MAX`] is frozen.
+/// signing key, its scheme, the developer signature over [`crate::program::signed_message`], the
+/// previous Wasm hash inside that signature, and the version. Version [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
     Immutable,
@@ -135,6 +135,8 @@ pub enum ModuleMetadata {
         version: u32,
         signature_scheme: SignatureScheme,
         public_key: ByteBuf,
+        /// BLAKE3 of the Wasm this signature replaced, or 32 zero bytes on the first deploy.
+        previous_hash: ByteBuf,
         signature: ByteBuf,
     },
 }

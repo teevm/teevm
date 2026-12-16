@@ -5496,6 +5496,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             version: 1,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: bytes(&program::FIRST_DEPLOY_PREVIOUS),
             signature: signature.clone(),
         })
     );
@@ -5565,6 +5566,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             version: 2,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: bytes(&code_one),
             signature: developer_signature(&alice, &vk, 2, &code_two, &code_one),
         })
     );
@@ -5576,6 +5578,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             version: FROZEN_VERSION,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: bytes(&code_two),
             signature: developer_signature(&alice, &vk, FROZEN_VERSION, &code_two, &code_two),
         })
     );
@@ -5649,6 +5652,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             version: 1,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&code_one),
             signature: developer_signature(&developer, &vk, 1, &code_two, &code_one),
         })
     );
@@ -5669,6 +5673,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             version: 2,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&code_two),
             signature: developer_signature(&developer, &vk, 2, &code_three, &code_two),
         })
     );
@@ -5693,6 +5698,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             version: 2,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&code_two),
             signature: developer_signature(&developer, &vk, 2, &code_three, &code_two),
         })
     );
@@ -5706,6 +5712,7 @@ fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
             version: 2,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&code_three),
             signature: developer_signature(&developer, &vk, 2, &code_one, &code_three),
         })
     );
@@ -5743,6 +5750,7 @@ fn updatable_records_survive_canister_upgrade() {
             version: 1,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: bytes(&program::FIRST_DEPLOY_PREVIOUS),
             signature: developer_signature(&alice, &live_vk, 1, &live_code, &program::FIRST_DEPLOY_PREVIOUS),
         })
     );
@@ -5752,6 +5760,7 @@ fn updatable_records_survive_canister_upgrade() {
             version: FROZEN_VERSION,
             signature_scheme: bob.scheme,
             public_key: bytes(&bob.public_key),
+            previous_hash: bytes(&program::FIRST_DEPLOY_PREVIOUS),
             signature: developer_signature(
                 &bob,
                 &frozen_vk,
@@ -5780,6 +5789,7 @@ fn updatable_records_survive_canister_upgrade() {
             version: 2,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: bytes(&live_code),
             signature: developer_signature(&alice, &live_vk, 2, &live_code, &live_code),
         })
     );
@@ -5808,6 +5818,7 @@ fn every_scheme_can_sign_an_updatable_deploy() {
                 version: 2,
                 signature_scheme: scheme,
                 public_key: bytes(&who.public_key),
+                previous_hash: bytes(&code),
                 signature: developer_signature(&who, &vk, 2, &code, &code),
             })
         );
@@ -5873,6 +5884,7 @@ fn a_programs_derived_key_signs_an_updatable_deploy() {
                 version,
                 signature_scheme: scheme,
                 public_key: public_key.clone(),
+                previous_hash: bytes(&program::FIRST_DEPLOY_PREVIOUS),
                 signature: signature.clone(),
             })
         );
@@ -5959,6 +5971,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             version: 1,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&before_hash),
             signature: developer_signature(&developer, &vk, 1, &fix_hash, &before_hash),
         })
     );
@@ -6002,6 +6015,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             version: 1,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&before_hash),
             signature: developer_signature(&developer, &vk, 1, &fix_hash, &before_hash),
         })
     );
@@ -6021,6 +6035,7 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             version: 2,
             signature_scheme: developer.scheme,
             public_key: bytes(&developer.public_key),
+            previous_hash: bytes(&fix_hash),
             signature: developer_signature(&developer, &vk, 2, &later_hash, &fix_hash),
         })
     );

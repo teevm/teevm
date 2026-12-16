@@ -32,6 +32,8 @@ type ModuleMetadata = variant {
     version : nat32;
     signature_scheme : SignatureScheme;
     public_key : blob;
+    // BLAKE3 of the Wasm this signature replaced, or 32 zero bytes on the first deploy.
+    previous_hash : blob;
     signature : blob;
   };
 };

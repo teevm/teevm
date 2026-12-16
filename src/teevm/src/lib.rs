@@ -749,6 +749,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
+                previous_hash: previous_hash.to_vec(),
                 wasm,
                 sealed_signing_seed: current.sealed_signing_seed,
             }),
@@ -790,6 +791,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
+                previous_hash: previous_hash.to_vec(),
                 wasm,
                 sealed_signing_seed,
             }),
@@ -932,6 +934,7 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
             version: module.version,
             signature_scheme: module.signature_scheme,
             public_key: ByteBuf::from(module.public_key),
+            previous_hash: ByteBuf::from(module.previous_hash),
             signature: ByteBuf::from(module.signature),
         }),
     }
