@@ -33,6 +33,27 @@ if [[ ! -f "$ledger_base_wasm" || "$(cat "$ledger_base_stamp" 2>/dev/null || tru
 fi
 export TEEVM_LEDGER_BASE_WASM="$PWD/$ledger_base_wasm"
 
+# teeVM at c320f92, before previous_hash, so an upgrade test can install that build.
+format1_rev=c320f923582aad5d2c74b808114de1e267aa80ec
+format1_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"
+format1_stamp="target/teevm-c320f92.rev"
+if [[ ! -f "$format1_wasm" || "$(cat "$format1_stamp" 2>/dev/null || true)" != "$format1_rev" ]]; then
+    format1_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-format1.XXXXXX")
+    cleanup_format1() {
+        git worktree remove --force "$format1_root/src" 2>/dev/null || true
+        rm -rf "$format1_root"
+    }
+    trap cleanup_format1 EXIT
+    git worktree add --detach "$format1_root/src" "$format1_rev"
+    cargo build --release --locked --manifest-path "$format1_root/src/Cargo.toml" -p teevm --target wasm32-unknown-unknown --target-dir "$format1_root/target"
+    mkdir -p "$(dirname "$format1_wasm")"
+    cp "$format1_root/target/wasm32-unknown-unknown/release/teevm.wasm" "$format1_wasm"
+    printf '%s\n' "$format1_rev" > "$format1_stamp"
+    cleanup_format1
+    trap - EXIT
+fi
+export TEEVM_FORMAT1_WASM="$PWD/$format1_wasm"
+
 # An anvil Ethereum devnet for the credit purchase tests. Set ANVIL_BIN to use your own build.
 foundry_version=1.10.0
 case "$(uname -s)-$(uname -m)" in

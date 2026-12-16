@@ -7,11 +7,11 @@
 #
 # Reinstalling the ledger is always refused: it would wipe balances and history.
 # Before deploying teeVM, this script inspects the deployed canister's candid:service
-# metadata. A pre-hedge or pre-nonce teeVM (missing `provision` or `signing_nonce`),
-# or a stable format 1 teeVM (those methods present, `previous_hash` absent), cannot
-# be upgraded in place. Upgrade is refused and `--mode reinstall teevm` is required
-# (followed by provisioning S and redeploying modules). Reinstalling a teeVM canister
-# whose service already has `previous_hash` is refused to preserve stable memory.
+# metadata. A pre-hedge or pre-nonce teeVM (missing `provision` or `signing_nonce`)
+# cannot be upgraded in place; upgrade is refused and `--mode reinstall teevm` is
+# required (followed by provisioning S and redeploying modules). Reinstalling a
+# teeVM canister that already uses the current format is refused to preserve stable
+# memory.
 #
 # Stop teeVM and wait until it is stopped, so no run is in flight. Then upgrade the
 # ledger, then upgrade or reinstall teeVM:
@@ -100,7 +100,7 @@ else
 fi
 
 if [[ "$mode" == "reinstall" ]] && (( targets_ledger || targets_other || !targets_teevm )); then
-    printf 'refusing --mode reinstall\nreinstall is only permitted for teevm alone when migrating from a pre-hedge, pre-nonce, or stable format 1 service; ledger must never be reinstalled\n' >&2
+    printf 'refusing --mode reinstall\nreinstall is only permitted for teevm alone when migrating from a pre-hedge or pre-nonce format; ledger must never be reinstalled\n' >&2
     exit 1
 fi
 
@@ -130,25 +130,16 @@ if (( targets_teevm )); then
             stripped=$(printf '%s\n' "$candid" | sed 's|//.*||')
             has_provision=0
             has_signing_nonce=0
-            has_previous_hash=0
             if printf '%s\n' "$stripped" | grep -Eq '(^|[^[:alnum:]_])provision[[:space:]]*:'; then
                 has_provision=1
             fi
             if printf '%s\n' "$stripped" | grep -Eq '(^|[^[:alnum:]_])signing_nonce[[:space:]]*:'; then
                 has_signing_nonce=1
             fi
-            if printf '%s\n' "$stripped" | grep -Eq '(^|[^[:alnum:]_])previous_hash[[:space:]]*:'; then
-                has_previous_hash=1
-            fi
 
-            if (( has_provision && has_signing_nonce && has_previous_hash )); then
+            if (( has_provision && has_signing_nonce )); then
                 if [[ "$mode" == "reinstall" ]]; then
-                    printf 'refusing --mode reinstall\ndeployed teevm already stores previous_hash; upgrade in place to keep stable memory\n' >&2
-                    exit 1
-                fi
-            elif (( has_provision && has_signing_nonce )); then
-                if [[ "$mode" != "reinstall" ]]; then
-                    printf 'refusing in-place upgrade of teevm\ndeployed teevm is stable format 1 (candid:service has provision and signing_nonce, and no previous_hash)\nreinstall teevm instead, then provision S and redeploy modules:\n  %s --mode reinstall teevm\n' "$0" >&2
+                    printf 'refusing --mode reinstall\ndeployed teevm already uses the current hedged nonce-derived format; upgrade in place to keep stable memory\n' >&2
                     exit 1
                 fi
             else

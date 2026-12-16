@@ -51,11 +51,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
-        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
-        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
-        RunResponse, RunResult, SignatureScheme, Signed,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult,
+        DeveloperSignatureFormat, Error, HedgeState, HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS,
+        ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PRICES, PrepareError, PrepareRequest,
+        PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult, PublicKeyRequest,
+        PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SignatureScheme, Signed,
     },
     guest::GuestInput,
     secrets::{DecryptionKey, RawDecryptionKey},
@@ -708,20 +708,23 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
     program::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
-    let previous_hash = parse_bytes32("previous_hash", &signed.previous_hash)?;
+    let previous_hash = match signed.previous_hash.as_ref() {
+        None => None,
+        Some(bytes) => Some(parse_bytes32("previous_hash", bytes)?),
+    };
     let updating = match store::get_module(&vk) {
         None => {
             if vk != program::updatable_vk(scheme, public_key) {
                 return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
             }
             require_initial_version(signed.version)?;
-            require_previous_hash(&previous_hash, None)?;
+            require_previous_hash(previous_hash.as_ref(), None)?;
             false
         }
         Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
         Some(DeployedModule::Updatable(module)) => {
             reject_stale_update(&module, scheme, public_key, signed.version)?;
-            require_previous_hash(&previous_hash, Some(&module))?;
+            require_previous_hash(previous_hash.as_ref(), Some(&module))?;
             true
         }
     };
@@ -732,14 +735,14 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     if updating {
         let current = current_updatable(&vk)?;
         reject_stale_update(&current, scheme, public_key, signed.version)?;
-        require_previous_hash(&previous_hash, Some(&current))?;
+        require_previous_hash(previous_hash.as_ref(), Some(&current))?;
         verify_signed(
             scheme,
             public_key,
             &vk,
             signed.version,
             &code_hash,
-            &previous_hash,
+            previous_hash.as_ref(),
             signed.signature.as_slice(),
         )?;
         let replaced = store::replace_module(
@@ -749,7 +752,8 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
-                previous_hash: previous_hash.to_vec(),
+                previous_hash: previous_hash.map(|hash| hash.to_vec()),
+                signature_format: DeveloperSignatureFormat::Tagged,
                 wasm,
                 sealed_signing_seed: current.sealed_signing_seed,
             }),
@@ -762,7 +766,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             None => {}
             Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
             Some(DeployedModule::Updatable(module)) => {
-                require_previous_hash(&previous_hash, Some(&module))?;
+                require_previous_hash(previous_hash.as_ref(), Some(&module))?;
                 return Err(Error::InvalidArgument(
                     "updatable module is already deployed".to_string(),
                 ));
@@ -773,14 +777,14 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 "a first updatable deploy holds the decryption key".to_string(),
             ));
         };
-        require_previous_hash(&previous_hash, None)?;
+        require_previous_hash(previous_hash.as_ref(), None)?;
         verify_signed(
             scheme,
             public_key,
             &vk,
             signed.version,
             &code_hash,
-            &previous_hash,
+            previous_hash.as_ref(),
             signed.signature.as_slice(),
         )?;
         let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk).await?;
@@ -791,7 +795,8 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
-                previous_hash: previous_hash.to_vec(),
+                previous_hash: previous_hash.map(|hash| hash.to_vec()),
+                signature_format: DeveloperSignatureFormat::Tagged,
                 wasm,
                 sealed_signing_seed,
             }),
@@ -886,17 +891,19 @@ fn reject_stale_update(
     reject_lower_version(version, module.version)
 }
 
-fn require_previous_hash(previous: &[u8; 32], module: Option<&UpdatableModule>) -> Result<(), Error> {
-    let expected = match module {
-        Some(module) => module_hash(&module.wasm),
-        None => program::FIRST_DEPLOY_PREVIOUS,
-    };
-    if *previous == expected {
-        Ok(())
-    } else {
-        Err(Error::InvalidArgument(
+fn require_previous_hash(previous: Option<&[u8; 32]>, module: Option<&UpdatableModule>) -> Result<(), Error> {
+    match (module, previous) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(Error::InvalidArgument(
+            "previous wasm hash is not allowed on the first deploy".to_string(),
+        )),
+        (Some(_), None) => Err(Error::InvalidArgument(
+            "previous wasm hash is required to replace a deployed module".to_string(),
+        )),
+        (Some(module), Some(previous)) if *previous == module_hash(&module.wasm) => Ok(()),
+        (Some(_), Some(_)) => Err(Error::InvalidArgument(
             "previous wasm hash does not match the deployed module".to_string(),
-        ))
+        )),
     }
 }
 
@@ -906,7 +913,7 @@ fn verify_signed(
     vk: &Vk,
     version: u32,
     code_hash: &[u8; 32],
-    previous_hash: &[u8; 32],
+    previous_hash: Option<&[u8; 32]>,
     signature: &[u8],
 ) -> Result<(), Error> {
     let message = program::signed_message(vk, version, code_hash, previous_hash);
@@ -934,7 +941,8 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
             version: module.version,
             signature_scheme: module.signature_scheme,
             public_key: ByteBuf::from(module.public_key),
-            previous_hash: ByteBuf::from(module.previous_hash),
+            previous_hash: module.previous_hash.map(ByteBuf::from),
+            signature_format: module.signature_format,
             signature: ByteBuf::from(module.signature),
         }),
     }
@@ -2690,15 +2698,6 @@ mod tests {
             validate_upgrade_config(&legacy, None)
                 .unwrap_err()
                 .contains("incompatible stable-memory format version 0")
-        );
-        let before_previous_hash = Config {
-            vetkd_key_name: "test_key_1".to_string(),
-            stable_format_version: 1,
-        };
-        assert!(
-            validate_upgrade_config(&before_previous_hash, None)
-                .unwrap_err()
-                .contains("incompatible stable-memory format version 1")
         );
     }
 

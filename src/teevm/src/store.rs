@@ -11,7 +11,7 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::api::SignatureScheme;
+use crate::api::{DeveloperSignatureFormat, SignatureScheme};
 
 /// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
 /// `BLAKE3(scheme_id || public_key)`.
@@ -40,7 +40,7 @@ pub struct ModuleV0 {
 }
 
 /// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
-/// later update. The signature is over [`crate::program::signed_message`].
+/// later update. `signature_format` says which message the stored signature covers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
     pub version: u32,
@@ -49,9 +49,12 @@ pub struct UpdatableModule {
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
-    /// BLAKE3 of the Wasm this signature replaced, or 32 zero bytes on the first deploy.
-    #[serde(with = "serde_bytes")]
-    pub previous_hash: Vec<u8>,
+    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy and on a format-1 record.
+    #[serde(default, with = "serde_bytes")]
+    pub previous_hash: Option<Vec<u8>>,
+    /// Absent on a format-1 record, which decodes as [`DeveloperSignatureFormat::Legacy`].
+    #[serde(default)]
+    pub signature_format: DeveloperSignatureFormat,
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
@@ -78,9 +81,7 @@ pub enum AttestationKeyRecord {
 }
 
 /// Current stable-memory schema version written by `init` and enforced by `post_upgrade`.
-/// Version 2 stores `previous_hash` on each updatable module. Version 1 does not, so
-/// `post_upgrade` refuses it and the canister must be reinstalled.
-pub const STABLE_FORMAT_VERSION: u32 = 2;
+pub const STABLE_FORMAT_VERSION: u32 = 1;
 
 /// A config an earlier canister wrote may also hold prices and omit `stable_format_version`
 /// (which decodes as `0`, causing `post_upgrade` to refuse an incompatible in-place upgrade).
@@ -389,6 +390,43 @@ mod tests {
     }
 
     #[test]
+    fn a_format_1_updatable_record_decodes_without_a_previous_hash() {
+        #[derive(Serialize)]
+        enum Format1 {
+            Updatable(Format1Module),
+        }
+        #[derive(Serialize)]
+        struct Format1Module {
+            version: u32,
+            signature_scheme: SignatureScheme,
+            #[serde(with = "serde_bytes")]
+            public_key: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            signature: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            wasm: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            sealed_signing_seed: Vec<u8>,
+        }
+        let wasm = b"\0asmlegacy".to_vec();
+        let bytes = to_cbor(&Format1::Updatable(Format1Module {
+            version: 1,
+            signature_scheme: SignatureScheme::Ed25519,
+            public_key: vec![7; 32],
+            signature: vec![9; 64],
+            wasm: wasm.clone(),
+            sealed_signing_seed: vec![3; 48],
+        }));
+        let DeployedModule::Updatable(module) = DeployedModule::from_bytes(Cow::Borrowed(&bytes)) else {
+            panic!("the record is updatable");
+        };
+        assert_eq!(module.previous_hash, None);
+        assert_eq!(module.signature_format, DeveloperSignatureFormat::Legacy);
+        assert_eq!(module.wasm, wasm);
+        assert_eq!(module.version, 1);
+    }
+
+    #[test]
     fn updatable_module_roundtrips_and_replace_keeps_the_key() {
         let vk = [0x91; 32];
         let module = DeployedModule::Updatable(UpdatableModule {
@@ -396,7 +434,8 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x31; 8],
-            previous_hash: vec![0x55; 32],
+            previous_hash: None,
+            signature_format: DeveloperSignatureFormat::Tagged,
             wasm: vec![0x01, 0x02],
             sealed_signing_seed: vec![0x44; 8],
         });
@@ -408,7 +447,8 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x32; 8],
-            previous_hash: vec![0x66; 32],
+            previous_hash: Some(vec![0x66; 32]),
+            signature_format: DeveloperSignatureFormat::Tagged,
             wasm: vec![0x09],
             sealed_signing_seed: vec![0x44; 8],
         });

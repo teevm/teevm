@@ -77,9 +77,9 @@ vetKD call.
 `store::STABLE_FORMAT_VERSION` are fixed at install. `post_upgrade` accepts absent or identical
 `vetkd_key_name` (because `icp` re-sends `init_args` on upgrade), traps on a mismatched key name or
 `stable_format_version`, and immediately re-certifies `ATTESTATION_KEY` if present.
-`STABLE_FORMAT_VERSION` is 2 because each updatable module stores `previous_hash`. `post_upgrade`
-refuses format 1, so this build is installed with a reinstall rather than an upgrade over modules
-that lack the field.
+`STABLE_FORMAT_VERSION` stays 1. A format-1 updatable record has no `previous_hash` field and no
+`signature_format` field. It decodes as `previous_hash` null and `Legacy`. `post_upgrade` does not
+rewrite those records.
 
 ## Provisioning S
 
@@ -276,7 +276,7 @@ exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes, ~$0.
 
 | Method | Checked free before `charge` | Paid work |
 | --- | --- | --- |
-| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and 32 zero `previous_hash`. On update, unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
+| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
 | `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key |
 | `public_keys` | authenticated caller, 32-byte `vk` and `signing_nonce`, non-empty defined `schemes`, readiness (`DK₀`, `S`, and attestation key), deployed module, `i64` reservation fit | `raw_rand`, local key derivation from `SS'`, Falcon-1024 attestation signing, and settlement |
 | `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module, `i64` reservation fit | HPKE open, `exec_guest` self-call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
@@ -309,9 +309,9 @@ uncertain broadcast with the same Ethereum nonce cannot double-send.
 `thdmq-qqaaa-aaaay-aae4a-cai` for ledger) live in `.icp/data/mappings/production.ids.json`.
 `scripts/deploy.sh` pins `--subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`
 for new canisters, always refuses reinstalling `ledger`, inspects deployed teeVM's `candid:service`
-metadata to require `--mode reinstall teevm` when upgrading from an incompatible pre-hedge,
-pre-nonce, or stable format 1 service (`provision` and `signing_nonce` present, `previous_hash`
-absent), and refuses reinstalling a teeVM whose service already has `previous_hash`. Because teeVM holds an in-flight
+metadata to require `--mode reinstall teevm` when upgrading from an incompatible pre-hedge or
+pre-nonce format, and refuses reinstalling a teeVM that already has `provision` and
+`signing_nonce`. Because teeVM holds an in-flight
 run's reservation cap on the heap, stop teeVM and wait for it to reach `stopped` before upgrading
 the ledger or teeVM:
 
@@ -327,7 +327,8 @@ icp canister stop -e production teevm
 
 - **Memory 0 (`MODULES`):** `StableBTreeMap<[u8; 32], DeployedModule>` in externally tagged CBOR
   with byte strings: `{"V0": {"wasm", "sealed_signing_seed"}}` for immutable modules and
-  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash", "wasm", "sealed_signing_seed"}}`
+  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "signature_format"?, "wasm", "sealed_signing_seed"}}`.
+  `previous_hash` and `signature_format` are absent on a format-1 record and decode as null and `Legacy`.
   for developer-signed updatable modules.
 - **Memory 1 (`CONFIG`):** CBOR `Cell<Config>` holding `vetkd_key_name` and `stable_format_version`.
 - **Memory 3 (`HEDGE`):** bounded 33-byte `Cell<StoredHedgeRecord>` (`0` for unset, or `1 || S`).
@@ -340,9 +341,10 @@ Memory 5 authorized chargers, and Memory 6 `Reserved(charger, account)`.
 
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
 `public_key` must decode under `signature_scheme`. The developer signs
-`BLAKE3("teevm/v0/deploy" || vk || u32be(version) || BLAKE3(new wasm) || previous)`.
-`previous` is BLAKE3 of the Wasm stored at `vk`, or 32 zero bytes on the first deploy.
-Every scheme signs those 32 bytes.
+`BLAKE3("teevm/v0/deploy" || tag || previous? || vk || u32be(version) || BLAKE3(new wasm))`.
+Tag `0` is a first deploy and is not followed by a previous hash. Tag `1` is a replacement and is
+followed by BLAKE3 of the Wasm stored at `vk`. The canister computes that hash from the stored
+Wasm. A replacement that omits it is rejected before charging. Every scheme signs those 32 bytes.
 `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`. `signing::sign_deploy`
 takes the signer's `aux_rand` for hedged schemes. ECDSA and Ed25519 ignore it, and verification
 takes only `(public_key, message, signature)`. Immutable deploys do not use this signature.
