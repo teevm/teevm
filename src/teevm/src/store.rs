@@ -49,8 +49,7 @@ pub struct UpdatableModule {
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
-    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy and on a record
-    /// written before the field existed.
+    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy.
     /// Null means the signature is `BLAKE3(u32be(version) || BLAKE3(wasm))`.
     #[serde(default, with = "serde_bytes")]
     pub previous_hash: Option<Vec<u8>>,
@@ -389,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn an_updatable_record_written_before_previous_hash_decodes() {
+    fn an_updatable_record_without_previous_hash_decodes() {
         #[derive(Serialize)]
         enum Record {
             Updatable(Module),

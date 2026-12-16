@@ -41,5 +41,5 @@ Raw:
 
 Deployed (`ic-wasm` 1.0.0, `gzip --no-name`):
 
-- teeVM `0c52ed809fadcae44cb374cacd430fdf6deee32709f8dfc9f0612c791559c470` (1122198 bytes)
+- teeVM `9553ed6a559f201c8bb84d3276f2e2ddde31c7682ef350b5da9a9e7ffde40837` (1122179 bytes)
 - signer `fe9ca34854ceed1d4e842908430b45f066c1d460f14d835e6d8b5adc0b43521c` (574107 bytes)

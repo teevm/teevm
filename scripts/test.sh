@@ -33,7 +33,7 @@ if [[ ! -f "$ledger_base_wasm" || "$(cat "$ledger_base_stamp" 2>/dev/null || tru
 fi
 export TEEVM_LEDGER_BASE_WASM="$PWD/$ledger_base_wasm"
 
-# teeVM at c320f92, before previous_hash existed, so an upgrade test can install that build.
+# teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec
 prior_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"
 prior_stamp="target/teevm-c320f92.rev"

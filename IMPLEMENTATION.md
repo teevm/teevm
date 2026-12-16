@@ -77,8 +77,8 @@ vetKD call.
 `store::STABLE_FORMAT_VERSION` are fixed at install. `post_upgrade` accepts absent or identical
 `vetkd_key_name` (because `icp` re-sends `init_args` on upgrade), traps on a mismatched key name or
 `stable_format_version`, and immediately re-certifies `ATTESTATION_KEY` if present.
-`STABLE_FORMAT_VERSION` stays 1. `previous_hash` is absent on a first deploy and on a record
-written before the field existed. It decodes as null, and that null means the stored signature is
+`STABLE_FORMAT_VERSION` stays 1. `previous_hash` is absent on a first deploy. It decodes as null,
+and that null means the stored signature is
 `BLAKE3(u32be(version) || BLAKE3(wasm))`. `post_upgrade` does not rewrite those records.
 
 ## Provisioning S
@@ -328,8 +328,7 @@ icp canister stop -e production teevm
 - **Memory 0 (`MODULES`):** `StableBTreeMap<[u8; 32], DeployedModule>` in externally tagged CBOR
   with byte strings: `{"V0": {"wasm", "sealed_signing_seed"}}` for immutable modules and
   `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "wasm", "sealed_signing_seed"}}`
-  for developer-signed updatable modules. `previous_hash` is absent on a first deploy and on a record
-  written before the field existed, and decodes as null.
+  for developer-signed updatable modules. `previous_hash` is absent on a first deploy and decodes as null.
 - **Memory 1 (`CONFIG`):** CBOR `Cell<Config>` holding `vetkd_key_name` and `stable_format_version`.
 - **Memory 3 (`HEDGE`):** bounded 33-byte `Cell<StoredHedgeRecord>` (`0` for unset, or `1 || S`).
 - **Memory 4 (`ATTESTATION_KEY`):** CBOR `Cell<AttestationKeyRecord>` (`Unset` or

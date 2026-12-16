@@ -32,8 +32,8 @@ pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
     *blake3::hash(&input).as_bytes()
 }
 
-/// `BLAKE3(u32be(version) || new_hash)` when `previous_hash` is absent, which is a first deploy
-/// and a record written before this field. `BLAKE3(u32be(version) || new_hash || previous_hash)`
+/// `BLAKE3(u32be(version) || new_hash)` when `previous_hash` is absent, which is a first deploy.
+/// `BLAKE3(u32be(version) || new_hash || previous_hash)`
 /// when it is present. Every scheme signs these 32 bytes. `fn-dsa-1024-v0-4-0` signs the digest
 /// under `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
 pub fn signed_message(version: u32, new_hash: &[u8; 32], previous_hash: Option<&[u8; 32]>) -> [u8; 32] {

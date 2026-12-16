@@ -46,8 +46,8 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   Developers replace an in-development build without a new version. They ship an emergency fix
   without bumping the version. Increment the version for every production deployment so clients
   and verifiers can tell releases apart.
-  A first deploy signs the version and the program hash, and stores no previous hash. A record
-  written before that field does the same. A replacement must include `BLAKE3` of the Wasm stored
+  A first deploy signs the version and the program hash, and stores no previous hash. A replacement
+  must include `BLAKE3` of the Wasm stored
   at that VK, and its signature covers the version, the new program hash, and that previous hash.
   Omitting it is rejected before charging, so an older signature cannot replace the module.
   A client cannot hold `run` to one build of an updatable program. `run` takes only the VK, and a

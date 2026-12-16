@@ -33,8 +33,8 @@ type ModuleMetadata = variant {
     version : nat32;
     signature_scheme : SignatureScheme;
     public_key : blob;
-    // BLAKE3 of the Wasm this signature replaced. null on a first deploy and on a record written
-    // before this field. null means the signature covers the version and the program hash.
+    // BLAKE3 of the Wasm this signature replaced. null on a first deploy.
+    // null means the signature covers the version and the program hash.
     previous_hash : opt blob;
     signature : blob;
   };

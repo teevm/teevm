@@ -137,8 +137,8 @@ pub enum ModuleMetadata {
         version: u32,
         signature_scheme: SignatureScheme,
         public_key: ByteBuf,
-        /// BLAKE3 of the Wasm this signature replaced. Null on a first deploy and on a record
-        /// written before this field, whose signature covers only the version and the program hash.
+        /// BLAKE3 of the Wasm this signature replaced. Null on a first deploy. That signature
+        /// covers only the version and the program hash.
         previous_hash: Option<ByteBuf>,
         signature: ByteBuf,
     },
