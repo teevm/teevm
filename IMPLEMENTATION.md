@@ -77,6 +77,9 @@ vetKD call.
 `store::STABLE_FORMAT_VERSION` are fixed at install. `post_upgrade` accepts absent or identical
 `vetkd_key_name` (because `icp` re-sends `init_args` on upgrade), traps on a mismatched key name or
 `stable_format_version`, and immediately re-certifies `ATTESTATION_KEY` if present.
+`STABLE_FORMAT_VERSION` is 2 because each updatable module stores `previous_hash`. `post_upgrade`
+refuses format 1, so this build is installed with a reinstall rather than an upgrade over modules
+that lack the field.
 
 ## Provisioning S
 

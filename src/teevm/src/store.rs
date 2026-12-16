@@ -78,7 +78,9 @@ pub enum AttestationKeyRecord {
 }
 
 /// Current stable-memory schema version written by `init` and enforced by `post_upgrade`.
-pub const STABLE_FORMAT_VERSION: u32 = 1;
+/// Version 2 stores `previous_hash` on each updatable module. Version 1 does not, so
+/// `post_upgrade` refuses it and the canister must be reinstalled.
+pub const STABLE_FORMAT_VERSION: u32 = 2;
 
 /// A config an earlier canister wrote may also hold prices and omit `stable_format_version`
 /// (which decodes as `0`, causing `post_upgrade` to refuse an incompatible in-place upgrade).

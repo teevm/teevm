@@ -2691,6 +2691,15 @@ mod tests {
                 .unwrap_err()
                 .contains("incompatible stable-memory format version 0")
         );
+        let before_previous_hash = Config {
+            vetkd_key_name: "test_key_1".to_string(),
+            stable_format_version: 1,
+        };
+        assert!(
+            validate_upgrade_config(&before_previous_hash, None)
+                .unwrap_err()
+                .contains("incompatible stable-memory format version 1")
+        );
     }
 
     #[test]
