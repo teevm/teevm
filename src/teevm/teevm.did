@@ -6,7 +6,10 @@ type Signed = record {
   signature_scheme : SignatureScheme;
   // Verifying key for `signature_scheme`. Immutable for this VK.
   public_key : blob;
-  // Developer signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)).
+  // BLAKE3 of the Wasm stored at `vk`, or 32 zero bytes on the first deploy.
+  // deploy rejects the call before charging when this does not match.
+  previous_hash : blob;
+  // Developer signature of BLAKE3("teevm/v0/deploy" || vk || u32be(version) || new_hash || previous_hash).
   // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and fn_dsa::DOMAIN_NONE (b"").
   signature : blob;
 };

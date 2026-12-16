@@ -94,13 +94,15 @@ vetKD master key (subnet)
 `deploy` charges through the ledger, decompresses gzipped input when present, and validates that the
 Wasm is a WASI preview 1 command module. For an immutable module, `vk` is the BLAKE3 hash of the
 decompressed Wasm. For an updatable module, `vk` is bound to the developer's scheme and verifying
-key, and `deploy` verifies the developer's signature over the version and Wasm hash. On the first
-deploy for a `vk`, `deploy` derives and seals `SS'` once via vetKD and stores the module. Updating
-an updatable module requires a `version` that is not lower than the stored version, under the same
-immutable `(signature_scheme, public_key)`. An equal version replaces the Wasm and the signature
-record and keeps `SS'`, input keys, and stdout signing keys. The README states why an equal version
-is allowed and what a client should pin. Deploying version `0xffffffff` freezes the module. A frozen
-module rejects every later deploy, including another deploy of that version. `deploy` returns `vk`.
+key, and `deploy` verifies the developer's signature over the VK, version, new Wasm hash, and
+previous Wasm hash. On the first deploy for a `vk`, `deploy` derives and seals `SS'` once via vetKD
+and stores the module. Updating an updatable module requires a `version` that is not lower than the
+stored version, under the same immutable `(signature_scheme, public_key)`, and a previous hash of
+the Wasm stored at that VK. An equal version replaces the Wasm and the signature record and keeps
+`SS'`, input keys, and stdout signing keys. The README states why the previous hash is in the
+signature, and why `run` does not pin an updatable build. Deploying version `0xffffffff` freezes the
+module. A frozen module rejects every later deploy, including another deploy of that version.
+`deploy` returns `vk`.
 `module_metadata(vk)` is an uncertified query that returns
 `Immutable` or `Updatable { version, signature_scheme, public_key, signature }`.
 

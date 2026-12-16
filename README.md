@@ -46,9 +46,13 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   Developers replace an in-development build without a new version. They ship an emergency fix
   without bumping the version. Increment the version for every production deployment so clients
   and verifiers can tell releases apart.
-  A client that pins a version cannot assume the Wasm behind that version stays fixed. Pin the
-  program hash. That hash is `BLAKE3` of the decompressed Wasm. The VK identifies the developer
-  key and stays the same when the Wasm changes.
+  The developer signs `BLAKE3` of `teevm/v0/deploy`, the VK, the version, the new Wasm hash, and
+  the previous Wasm hash. The previous hash is `BLAKE3` of the Wasm stored at that VK. The first
+  deploy uses 32 zero bytes. After a replacement, a signature over the older Wasm no longer
+  matches, because the previous hash changed.
+  A client cannot hold `run` to one build of an updatable program. `run` takes only the VK, and a
+  replacement can land before the call. Output signatures do not include the Wasm hash. Deploy an
+  immutable program when the code must stay fixed.
   An update keeps the VK, the encryption keys, and the signing keys. Version `0xffffffff` freezes
   the program. A frozen program rejects every later deploy, including a redeploy of that version.
 

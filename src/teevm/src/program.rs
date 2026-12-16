@@ -32,12 +32,23 @@ pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
     *blake3::hash(&input).as_bytes()
 }
 
-/// `BLAKE3(u32be(version) || code_hash)`. Every scheme signs these 32 bytes.
-/// `fn-dsa-1024-v0-4-0` signs them under `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
-pub fn signed_message(version: u32, code_hash: &[u8; 32]) -> [u8; 32] {
-    let mut preimage = [0u8; 36];
-    preimage[..4].copy_from_slice(&version.to_be_bytes());
-    preimage[4..].copy_from_slice(code_hash);
+/// Domain that separates an updatable deploy from every other BLAKE3 preimage.
+pub const DEPLOY_DOMAIN: &[u8] = b"teevm/v0/deploy";
+
+/// Previous Wasm hash for the first deploy of a VK. No Wasm is stored yet.
+pub const FIRST_DEPLOY_PREVIOUS: [u8; 32] = [0u8; 32];
+
+/// `BLAKE3("teevm/v0/deploy" || vk || u32be(version) || new_hash || previous_hash)`.
+/// Every scheme signs these 32 bytes. `previous_hash` is BLAKE3 of the Wasm stored at `vk`,
+/// or [`FIRST_DEPLOY_PREVIOUS`] on the first deploy. `fn-dsa-1024-v0-4-0` signs the 32-byte
+/// digest under `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
+pub fn signed_message(vk: &[u8; 32], version: u32, new_hash: &[u8; 32], previous_hash: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(DEPLOY_DOMAIN.len() + 32 + 4 + 32 + 32);
+    preimage.extend_from_slice(DEPLOY_DOMAIN);
+    preimage.extend_from_slice(vk);
+    preimage.extend_from_slice(&version.to_be_bytes());
+    preimage.extend_from_slice(new_hash);
+    preimage.extend_from_slice(previous_hash);
     *blake3::hash(&preimage).as_bytes()
 }
 
@@ -80,14 +91,22 @@ mod tests {
         assert_eq!(updatable_vk(scheme, &key), *blake3::hash(&prefixed).as_bytes());
         assert_ne!(updatable_vk(scheme, &key), updatable_vk(scheme, &other));
         assert_ne!(updatable_vk(scheme, &key), updatable_vk(SignatureScheme::Ed25519, &key));
+        let vk = [0x11; 32];
         let code = [0x44; 32];
-        let mut preimage = [0u8; 36];
-        preimage[..4].copy_from_slice(&4u32.to_be_bytes());
-        preimage[4..].copy_from_slice(&code);
-        let message = signed_message(4, &code);
+        let previous = [0x22; 32];
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(DEPLOY_DOMAIN);
+        preimage.extend_from_slice(&vk);
+        preimage.extend_from_slice(&4u32.to_be_bytes());
+        preimage.extend_from_slice(&code);
+        preimage.extend_from_slice(&previous);
+        let message = signed_message(&vk, 4, &code, &previous);
         assert_eq!(message, *blake3::hash(&preimage).as_bytes());
-        assert_ne!(signed_message(5, &code), message);
-        assert_ne!(signed_message(4, &[0x45; 32]), message);
+        assert_ne!(signed_message(&vk, 5, &code, &previous), message);
+        assert_ne!(signed_message(&vk, 4, &[0x45; 32], &previous), message);
+        assert_ne!(signed_message(&[0x12; 32], 4, &code, &previous), message);
+        assert_ne!(signed_message(&vk, 4, &code, &[0x23; 32]), message);
+        assert_eq!(signed_message(&vk, 1, &code, &FIRST_DEPLOY_PREVIOUS).len(), 32);
         assert_eq!(FROZEN_VERSION, 0xffff_ffff);
     }
 }

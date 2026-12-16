@@ -273,7 +273,7 @@ exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes, ~$0.
 
 | Method | Checked free before `charge` | Paid work |
 | --- | --- | --- |
-| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key`, matching `vk` and `version >= 1` on first deploy, or unfrozen (`< 0xffffffff`), matching scheme and key, and `version >= current` on update | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
+| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and 32 zero `previous_hash`. On update, unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
 | `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key |
 | `public_keys` | authenticated caller, 32-byte `vk` and `signing_nonce`, non-empty defined `schemes`, readiness (`DK₀`, `S`, and attestation key), deployed module, `i64` reservation fit | `raw_rand`, local key derivation from `SS'`, Falcon-1024 attestation signing, and settlement |
 | `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module, `i64` reservation fit | HPKE open, `exec_guest` self-call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
@@ -336,12 +336,17 @@ Memory 5 authorized chargers, and Memory 6 `Reserved(charger, account)`.
 
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
 `public_key` must decode under `signature_scheme`. The developer signs
-`BLAKE3(u32be(version) || BLAKE3(decompressed wasm))`. Every scheme signs those 32 bytes.
+`BLAKE3("teevm/v0/deploy" || vk || u32be(version) || BLAKE3(new wasm) || previous)`.
+`previous` is BLAKE3 of the Wasm stored at `vk`, or 32 zero bytes on the first deploy.
+Every scheme signs those 32 bytes.
 `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`. `signing::sign_deploy`
 takes the signer's `aux_rand` for hedged schemes. ECDSA and Ed25519 ignore it, and verification
-takes only `(public_key, message, signature)`. On updates, `deploy` checks `version >= current` both
-before charging and again after the charge await against the freshly read record so concurrent
-updates cannot regress versions. The README states the equal-version rule.
+takes only `(public_key, message, signature)`. Immutable deploys do not use this signature.
+On an update, `deploy` checks `version >= current` and `previous` against the stored Wasm hash both
+before charging and again after the charge await, against the freshly read record, so concurrent
+updates cannot regress the version or restore a replaced build. A previous-hash mismatch returns
+before charging. The README states why the previous hash is signed, and why `run` does not pin an
+updatable build.
 
 **Candid verification.** Unit tests in both canisters compare `teevm.did` and `ledger.did` against
 `__export_service()` via `candid_parser::utils::service_equal`.

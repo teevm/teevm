@@ -90,9 +90,13 @@ pub struct Signed {
     pub signature_scheme: SignatureScheme,
     /// Verifying key for `signature_scheme`. It defines the VK and never changes.
     pub public_key: ByteBuf,
-    /// Developer signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under
-    /// `signature_scheme`. Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses
-    /// `HASH_ID_RAW` and `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
+    /// BLAKE3 of the Wasm stored at `vk`, or 32 zero bytes on the first deploy.
+    /// `deploy` rejects the call before charging when this does not match.
+    pub previous_hash: ByteBuf,
+    /// Developer signature of [`crate::program::signed_message`] under `signature_scheme`.
+    /// That message is `BLAKE3("teevm/v0/deploy" || vk || u32be(version) || new_hash || previous_hash)`.
+    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
+    /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
     pub signature: ByteBuf,
 }
 
@@ -122,8 +126,8 @@ pub struct ModuleMetadataRequest {
 }
 
 /// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
-/// signing key, its scheme, the signature over `BLAKE3(version || BLAKE3(wasm))`, and the version. Version
-/// [`u32::MAX`] is frozen.
+/// signing key, its scheme, the developer signature over [`crate::program::signed_message`], and the
+/// version. Version [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
     Immutable,

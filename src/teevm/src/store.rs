@@ -40,7 +40,7 @@ pub struct ModuleV0 {
 }
 
 /// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
-/// later update. The signature is over `BLAKE3(u32be(version) || BLAKE3(wasm))`.
+/// later update. The signature is over [`crate::program::signed_message`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
     pub version: u32,
