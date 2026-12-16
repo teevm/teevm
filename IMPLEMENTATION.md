@@ -309,8 +309,9 @@ uncertain broadcast with the same Ethereum nonce cannot double-send.
 `thdmq-qqaaa-aaaay-aae4a-cai` for ledger) live in `.icp/data/mappings/production.ids.json`.
 `scripts/deploy.sh` pins `--subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`
 for new canisters, always refuses reinstalling `ledger`, inspects deployed teeVM's `candid:service`
-metadata to require `--mode reinstall teevm` when upgrading from an incompatible pre-hedge or
-pre-nonce format, and refuses reinstalling a current-format teeVM. Because teeVM holds an in-flight
+metadata to require `--mode reinstall teevm` when upgrading from an incompatible pre-hedge,
+pre-nonce, or stable format 1 service (`provision` and `signing_nonce` present, `previous_hash`
+absent), and refuses reinstalling a teeVM whose service already has `previous_hash`. Because teeVM holds an in-flight
 run's reservation cap on the heap, stop teeVM and wait for it to reach `stopped` before upgrading
 the ledger or teeVM:
 
