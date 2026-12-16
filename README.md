@@ -41,12 +41,25 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 - **Immutable programs** (`signed` null) bind the VK to one exact Wasm binary. Anyone can verify
   the VK by hashing the decompressed Wasm.
 - **Updatable programs** (`signed` set) bind the VK to one developer verifying key and signature
-  scheme. The developer signs each revision with a strictly increasing version number. Updating the
-  module replaces the Wasm while keeping the same VK, encryption keys, and signing keys. Deploying
-  version `0xffffffff` freezes the program against further updates.
+  scheme. A deploy cannot use a version lower than the stored version. An equal version replaces
+  the Wasm and the developer signature. A lower version is rejected.
+  Developers replace an in-development build without a new version. They ship an emergency fix
+  without bumping the version. Increment the version for every production deployment so clients
+  and verifiers can tell releases apart.
+  A first deploy signs the version and the program hash, and stores no previous hash. A replacement
+  must include `BLAKE3` of the Wasm stored
+  at that VK, and its signature covers the version, the new program hash, and that previous hash.
+  Omitting it is rejected before charging, so an older signature cannot replace the module.
+  A client cannot hold `run` to one build of an updatable program. `run` takes only the VK, and a
+  replacement can land before the call. Output signatures do not include the Wasm hash. Deploy an
+  immutable program when the code must stay fixed.
+  An update keeps the VK, the encryption keys, and the signing keys. Version `0xffffffff` freezes
+  the program. A frozen program rejects every later deploy, including a redeploy of that version.
 
 `module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
-public key, and developer signature for an updatable module.
+public key, previous Wasm hash, and developer signature for an updatable module. A null
+`previous_hash` means the signature is `BLAKE3` of the version and the program hash. A present
+hash is the Wasm that signature replaced, and the signature covers that hash as well.
 
 ## Signature schemes
 

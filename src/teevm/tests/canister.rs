@@ -5374,13 +5374,25 @@ fn signer(scheme: SignatureScheme, seed: u8) -> Signer {
     }
 }
 
-fn approval(signer: &Signer, version: u32, code_hash: &[u8; 32]) -> ByteBuf {
-    let message = program::signed_message(version, code_hash);
+fn developer_signature(
+    signer: &Signer,
+    version: u32,
+    new_hash: &[u8; 32],
+    previous_hash: Option<&[u8; 32]>,
+) -> ByteBuf {
+    let message = program::signed_message(version, new_hash, previous_hash);
     let signature = signing::sign_deploy(signer.scheme, &signer.secret, &message, &[0; 32]).unwrap();
     bytes(&signature)
 }
 
-fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, signature: ByteBuf) -> DeployRequest {
+fn signed_request(
+    signer: &Signer,
+    vk: &[u8; 32],
+    wasm: &[u8],
+    version: u32,
+    previous_hash: Option<&[u8; 32]>,
+    signature: ByteBuf,
+) -> DeployRequest {
     DeployRequest {
         wasm_module: bytes(wasm),
         vk: bytes(vk),
@@ -5388,6 +5400,7 @@ fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, sig
             version,
             signature_scheme: signer.scheme,
             public_key: bytes(&signer.public_key),
+            previous_hash: previous_hash.map(|hash| bytes(hash)),
             signature,
         }),
     }
@@ -5395,16 +5408,23 @@ fn signed_request(signer: &Signer, vk: &[u8; 32], wasm: &[u8], version: u32, sig
 
 fn deploy_signed(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
     let vk = program::updatable_vk(signer.scheme, &signer.public_key);
-    let signature = approval(signer, version, &module_hash(wasm));
-    let request = signed_request(signer, &vk, wasm, version, signature);
+    let signature = developer_signature(signer, version, &module_hash(wasm), None);
+    let request = signed_request(signer, &vk, wasm, version, None, signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
         .0
 }
 
-fn update_signed(teevm: &TeeVm, vk: &[u8; 32], signer: &Signer, wasm: &[u8], version: u32) -> DeployResult {
-    let signature = approval(signer, version, &module_hash(wasm));
-    let request = signed_request(signer, vk, wasm, version, signature);
+fn update_signed(
+    teevm: &TeeVm,
+    vk: &[u8; 32],
+    signer: &Signer,
+    wasm: &[u8],
+    version: u32,
+    previous_hash: &[u8; 32],
+) -> DeployResult {
+    let signature = developer_signature(signer, version, &module_hash(wasm), Some(previous_hash));
+    let request = signed_request(signer, vk, wasm, version, Some(previous_hash), signature);
     update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
         .unwrap()
         .0
@@ -5441,7 +5461,14 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
     );
     assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
 
-    let wrong_vk = signed_request(&alice, &[0xff; 32], &one, 1, approval(&alice, 1, &code_one));
+    let wrong_vk = signed_request(
+        &alice,
+        &[0xff; 32],
+        &one,
+        1,
+        None,
+        developer_signature(&alice, 1, &code_one, None),
+    );
     assert_eq!(
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong_vk,))
             .unwrap()
@@ -5452,19 +5479,22 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
 
     let deployed = deploy_signed(&teevm, &alice, &one, 1).unwrap();
     assert_eq!(vk_of(&deployed), vk);
+    let balance = teevm.credits(teevm.user);
     assert_eq!(
-        deploy_signed(&teevm, &alice, &two, 1),
+        deploy_signed(&teevm, &alice, &two, 0),
         Err(Error::InvalidArgument(
-            "version must be greater than 1, got 1".to_string()
+            "version must not be lower than 1, got 0".to_string()
         ))
     );
-    let signature = approval(&alice, 1, &code_one);
+    assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
+    let signature = developer_signature(&alice, 1, &code_one, None);
     assert_eq!(
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: 1,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
+            previous_hash: None,
             signature: signature.clone(),
         })
     );
@@ -5489,7 +5519,14 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         &first_run,
     );
 
-    let wrong = signed_request(&alice, &vk, &two, 2, approval(&alice, 2, &code_one));
+    let wrong = signed_request(
+        &alice,
+        &vk,
+        &two,
+        2,
+        Some(&code_one),
+        developer_signature(&alice, 2, &code_one, Some(&code_one)),
+    );
     assert_eq!(
         update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (wrong,))
             .unwrap()
@@ -5497,19 +5534,19 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         Err(Error::InvalidArgument("signature did not verify".to_string()))
     );
     assert_eq!(
-        update_signed(&teevm, &vk, &bob, &two, 2),
+        update_signed(&teevm, &vk, &bob, &two, 2, &code_one),
         Err(Error::InvalidArgument(
             "public key does not match the stored key".to_string()
         ))
     );
     assert_eq!(
-        update_signed(&teevm, &vk, &carol, &two, 2),
+        update_signed(&teevm, &vk, &carol, &two, 2, &code_one),
         Err(Error::InvalidArgument(
             "signature scheme does not match the stored scheme".to_string()
         ))
     );
 
-    let upgraded = update_signed(&teevm, &vk, &alice, &two, 2).unwrap();
+    let upgraded = update_signed(&teevm, &vk, &alice, &two, 2, &code_one).unwrap();
     assert_eq!(vk_of(&upgraded), vk);
     let keys_v2 = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
     assert_eq!(keys_v2.keys, keys_v1.keys);
@@ -5527,22 +5564,24 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
             version: 2,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
-            signature: approval(&alice, 2, &code_two),
+            previous_hash: Some(bytes(&code_one)),
+            signature: developer_signature(&alice, 2, &code_two, Some(&code_one)),
         })
     );
 
-    update_signed(&teevm, &vk, &alice, &two, FROZEN_VERSION).unwrap();
+    update_signed(&teevm, &vk, &alice, &two, FROZEN_VERSION, &code_two).unwrap();
     assert_eq!(
         module_metadata(&teevm, &vk),
         Ok(ModuleMetadata::Updatable {
             version: FROZEN_VERSION,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
-            signature: approval(&alice, FROZEN_VERSION, &code_two),
+            previous_hash: Some(bytes(&code_two)),
+            signature: developer_signature(&alice, FROZEN_VERSION, &code_two, Some(&code_two)),
         })
     );
     assert_eq!(
-        update_signed(&teevm, &vk, &alice, &one, FROZEN_VERSION),
+        update_signed(&teevm, &vk, &alice, &one, FROZEN_VERSION, &code_two),
         Err(Error::InvalidArgument("updatable module is frozen".to_string()))
     );
     assert_eq!(
@@ -5564,7 +5603,7 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         &immutable_keys.attestation,
     ));
     assert_eq!(
-        update_signed(&teevm, &immutable_vk, &alice, &one, 2),
+        update_signed(&teevm, &immutable_vk, &alice, &one, 2, &code_one),
         Err(Error::InvalidArgument(
             "signed is not allowed for an immutable module".to_string()
         ))
@@ -5583,6 +5622,104 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         ))
     );
     assert_eq!(module_metadata(&teevm, &[0xee; 32]), Err(Error::ModuleNotFound));
+}
+
+#[test]
+fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x51);
+    let one = print_guest("one");
+    let two = print_guest("two");
+    let three = print_guest("three");
+    let vk = program::updatable_vk(developer.scheme, &developer.public_key);
+    let code_one = module_hash(&one);
+    let code_two = module_hash(&two);
+    let code_three = module_hash(&three);
+
+    deploy_signed(&teevm, &developer, &one, 1).unwrap();
+    let keys = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let prepared = teevm.prepare(&vk, &[9; 32]).unwrap();
+    let sealed = teevm.sealed_request(&vk, &[3; 32], b"secret", SignatureScheme::Ed25519);
+    let first = teevm.prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(first.committed.as_slice(), b"one");
+
+    update_signed(&teevm, &vk, &developer, &two, 1, &code_one).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&code_one)),
+            signature: developer_signature(&developer, 1, &code_two, Some(&code_one)),
+        })
+    );
+    let replaced = teevm.prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(replaced.committed.as_slice(), b"two");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+    assert_eq!(teevm.prepare(&vk, &[9; 32]).unwrap(), prepared);
+    let continued = teevm.run(sealed).unwrap();
+    assert_eq!(continued.committed.as_slice(), b"two");
+
+    update_signed(&teevm, &vk, &developer, &three, 2, &code_two).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&code_two)),
+            signature: developer_signature(&developer, 2, &code_three, Some(&code_two)),
+        })
+    );
+    let upgraded = teevm.prove(&vk, &[4; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(upgraded.committed.as_slice(), b"three");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+
+    let balance = teevm.credits(teevm.user);
+    assert_eq!(
+        update_signed(&teevm, &vk, &developer, &one, 1, &code_three),
+        Err(Error::InvalidArgument(
+            "version must not be lower than 2, got 1".to_string()
+        ))
+    );
+    assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&code_two)),
+            signature: developer_signature(&developer, 2, &code_three, Some(&code_two)),
+        })
+    );
+    let stayed = teevm.prove(&vk, &[5; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(stayed.committed.as_slice(), b"three");
+
+    update_signed(&teevm, &vk, &developer, &one, 2, &code_three).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&code_three)),
+            signature: developer_signature(&developer, 2, &code_one, Some(&code_three)),
+        })
+    );
+    let rolled = teevm.prove(&vk, &[6; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(rolled.committed.as_slice(), b"one");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
 }
 
 #[test]
@@ -5611,7 +5748,8 @@ fn updatable_records_survive_canister_upgrade() {
             version: 1,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
-            signature: approval(&alice, 1, &live_code),
+            previous_hash: None,
+            signature: developer_signature(&alice, 1, &live_code, None),
         })
     );
     assert_eq!(
@@ -5620,7 +5758,8 @@ fn updatable_records_survive_canister_upgrade() {
             version: FROZEN_VERSION,
             signature_scheme: bob.scheme,
             public_key: bytes(&bob.public_key),
-            signature: approval(&bob, FROZEN_VERSION, &frozen_code),
+            previous_hash: None,
+            signature: developer_signature(&bob, FROZEN_VERSION, &frozen_code, None,),
         })
     );
     assert_eq!(
@@ -5632,17 +5771,18 @@ fn updatable_records_survive_canister_upgrade() {
         frozen_keys.keys
     );
     assert_eq!(
-        update_signed(&teevm, &frozen_vk, &bob, &frozen_wasm, FROZEN_VERSION),
+        update_signed(&teevm, &frozen_vk, &bob, &frozen_wasm, FROZEN_VERSION, &frozen_code),
         Err(Error::InvalidArgument("updatable module is frozen".to_string()))
     );
-    update_signed(&teevm, &live_vk, &alice, &live_wasm, 2).unwrap();
+    update_signed(&teevm, &live_vk, &alice, &live_wasm, 2, &live_code).unwrap();
     assert_eq!(
         module_metadata(&teevm, &live_vk),
         Ok(ModuleMetadata::Updatable {
             version: 2,
             signature_scheme: alice.scheme,
             public_key: bytes(&alice.public_key),
-            signature: approval(&alice, 2, &live_code),
+            previous_hash: Some(bytes(&live_code)),
+            signature: developer_signature(&alice, 2, &live_code, Some(&live_code)),
         })
     );
     assert_eq!(
@@ -5661,55 +5801,59 @@ fn every_scheme_can_sign_an_updatable_deploy() {
         prefixed.extend_from_slice(&who.public_key);
         let vk = program::updatable_vk(scheme, &who.public_key);
         assert_eq!(vk, *blake3::hash(&prefixed).as_bytes());
+        let code = module_hash(&wasm);
         assert_eq!(vk_of(&deploy_signed(&teevm, &who, &wasm, 1).unwrap()), vk);
-        update_signed(&teevm, &vk, &who, &wasm, 2).unwrap();
+        update_signed(&teevm, &vk, &who, &wasm, 2, &code).unwrap();
         assert_eq!(
             module_metadata(&teevm, &vk),
             Ok(ModuleMetadata::Updatable {
                 version: 2,
                 signature_scheme: scheme,
                 public_key: bytes(&who.public_key),
-                signature: approval(&who, 2, &module_hash(&wasm)),
+                previous_hash: Some(bytes(&code)),
+                signature: developer_signature(&who, 2, &code, Some(&code)),
             })
         );
     }
 }
 
 #[test]
-fn a_programs_derived_key_approves_an_updatable_deploy() {
+fn a_programs_derived_key_signs_an_updatable_deploy() {
     let teevm = TeeVm::install();
     let governor = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let authorizing_nonce = [0xA1; 32];
     let child = print_guest("ruled");
     let version = 1u32;
-    let message = program::signed_message(version, &module_hash(&child));
-    assert!(!signing::ecdsa_prehash_is_zero(&message));
-
+    let code = module_hash(&child);
     let keys = teevm
         .public_keys_for(teevm.user, &governor, &authorizing_nonce, &SignatureScheme::ALL)
         .unwrap();
-    let run = teevm
-        .run(teevm.sealed_signing(
-            teevm.user,
-            &governor,
-            &[0x21; 32],
-            &message,
-            &SignatureScheme::ALL,
-            &authorizing_nonce,
-            Some(&message),
-        ))
-        .unwrap();
-    assert_eq!(run.committed.as_slice(), message.as_slice());
 
-    for scheme in SignatureScheme::ALL {
+    for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
         let public_key = &keys.keys[&scheme];
+        let vk = program::updatable_vk(scheme, public_key);
+        assert_ne!(vk, governor);
+        let message = program::signed_message(version, &code, None);
+        assert!(!signing::ecdsa_prehash_is_zero(&message));
+        let mut nonce = [0x21; 32];
+        nonce[0] = u8::try_from(index).unwrap();
+        let run = teevm
+            .run(teevm.sealed_signing(
+                teevm.user,
+                &governor,
+                &nonce,
+                &message,
+                &[scheme],
+                &authorizing_nonce,
+                Some(&message),
+            ))
+            .unwrap();
+        assert_eq!(run.committed.as_slice(), message.as_slice());
         let signature = &run.signatures[&scheme];
         assert!(
             signing::verify_deploy(scheme, public_key, &message, signature),
-            "{scheme:?} stdout signature must approve the same bytes"
+            "{scheme:?} stdout signature must verify as a developer signature"
         );
-        let vk = program::updatable_vk(scheme, public_key);
-        assert_ne!(vk, governor);
         let request = DeployRequest {
             wasm_module: bytes(&child),
             vk: bytes(&vk),
@@ -5717,6 +5861,7 @@ fn a_programs_derived_key_approves_an_updatable_deploy() {
                 version,
                 signature_scheme: scheme,
                 public_key: public_key.clone(),
+                previous_hash: None,
                 signature: signature.clone(),
             }),
         };
@@ -5731,6 +5876,7 @@ fn a_programs_derived_key_approves_an_updatable_deploy() {
                 version,
                 signature_scheme: scheme,
                 public_key: public_key.clone(),
+                previous_hash: None,
                 signature: signature.clone(),
             })
         );
@@ -5739,4 +5885,310 @@ fn a_programs_derived_key_approves_an_updatable_deploy() {
             assert_eq!(ran.committed.as_slice(), b"ruled");
         }
     }
+}
+
+fn legacy_signed_message(version: u32, code_hash: &[u8; 32]) -> [u8; 32] {
+    program::signed_message(version, code_hash, None)
+}
+
+#[derive(CandidType)]
+struct LegacySigned {
+    version: u32,
+    signature_scheme: SignatureScheme,
+    public_key: ByteBuf,
+    signature: ByteBuf,
+}
+
+#[derive(CandidType)]
+struct LegacyDeploy {
+    wasm_module: ByteBuf,
+    vk: ByteBuf,
+    signed: Option<LegacySigned>,
+}
+
+fn legacy_signature(signer: &Signer, version: u32, code_hash: &[u8; 32]) -> ByteBuf {
+    let message = legacy_signed_message(version, code_hash);
+    bytes(&signing::sign_deploy(signer.scheme, &signer.secret, &message, &[0; 32]).unwrap())
+}
+
+fn deploy_legacy(teevm: &TeeVm, signer: &Signer, wasm: &[u8], version: u32) -> [u8; 32] {
+    let vk = program::updatable_vk(signer.scheme, &signer.public_key);
+    let request = LegacyDeploy {
+        wasm_module: bytes(wasm),
+        vk: bytes(&vk),
+        signed: Some(LegacySigned {
+            version,
+            signature_scheme: signer.scheme,
+            public_key: bytes(&signer.public_key),
+            signature: legacy_signature(signer, version, &module_hash(wasm)),
+        }),
+    };
+    let deployed = update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (request,))
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(vk_of(&deployed), vk);
+    vk
+}
+
+#[test]
+fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash() {
+    let teevm = TeeVm::install_with(
+        artifact(
+            "TEEVM_C320F92_WASM",
+            "wasm32-unknown-unknown/release/teevm_c320f92.wasm",
+        ),
+        ledger_wasm(),
+    );
+    let alice = signer(SignatureScheme::Ed25519, 0x91);
+    let bob = signer(SignatureScheme::Ed25519, 0x92);
+    let alice_wasm = print_guest("keep");
+    let bob_wasm = print_guest("also");
+    let alice_hash = module_hash(&alice_wasm);
+    let alice_vk = deploy_legacy(&teevm, &alice, &alice_wasm, 1);
+    let bob_vk = deploy_legacy(&teevm, &bob, &bob_wasm, 1);
+    let plain = teevm.deploy(&print_guest("plain")).unwrap();
+    let alice_keys = teevm.public_keys(&alice_vk, &[SignatureScheme::Ed25519]).unwrap();
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+
+    assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
+    assert_eq!(
+        teevm.public_keys(&alice_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        alice_keys.keys
+    );
+    assert_eq!(
+        teevm
+            .public_keys(&bob_vk, &[SignatureScheme::Ed25519])
+            .unwrap()
+            .keys
+            .len(),
+        1
+    );
+    assert_eq!(
+        teevm
+            .prove(&alice_vk, &[1; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"keep"
+    );
+    assert_eq!(
+        teevm
+            .prove(&bob_vk, &[2; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"also"
+    );
+    assert_eq!(module_metadata(&teevm, &vk_of(&plain)), Ok(ModuleMetadata::Immutable));
+    let legacy = legacy_signature(&alice, 1, &alice_hash);
+    assert_eq!(
+        module_metadata(&teevm, &alice_vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: alice.scheme,
+            public_key: bytes(&alice.public_key),
+            previous_hash: None,
+            signature: legacy.clone(),
+        })
+    );
+
+    let balance = teevm.credits(teevm.user);
+    let replay = signed_request(&alice, &alice_vk, &alice_wasm, 1, None, legacy);
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (replay,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument(
+            "previous wasm hash is required to replace a deployed module".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        balance,
+        "a rejected previous hash is not charged"
+    );
+
+    let next = print_guest("next");
+    update_signed(&teevm, &alice_vk, &alice, &next, 1, &alice_hash).unwrap();
+    assert_eq!(
+        teevm
+            .prove(&alice_vk, &[3; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"next"
+    );
+    assert_eq!(
+        module_metadata(&teevm, &alice_vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: alice.scheme,
+            public_key: bytes(&alice.public_key),
+            previous_hash: Some(bytes(&alice_hash)),
+            signature: developer_signature(&alice, 1, &module_hash(&next), Some(&alice_hash)),
+        })
+    );
+    assert_eq!(
+        teevm
+            .prove(&bob_vk, &[4; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"also"
+    );
+}
+
+#[test]
+fn old_developer_signature_cannot_restore_a_replaced_build() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x71);
+    let before = print_guest("before");
+    let fix = print_guest("fixed");
+    let later = print_guest("later");
+    let vk = program::updatable_vk(developer.scheme, &developer.public_key);
+    let before_hash = module_hash(&before);
+    let fix_hash = module_hash(&fix);
+    let later_hash = module_hash(&later);
+    let balance = teevm.credits(teevm.user);
+    let nonzero = [0xab; 32];
+    let bad_first = signed_request(
+        &developer,
+        &vk,
+        &before,
+        1,
+        Some(&nonzero),
+        developer_signature(&developer, 1, &before_hash, Some(&nonzero)),
+    );
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (bad_first,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument(
+            "previous wasm hash is not allowed on the first deploy".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        balance,
+        "a rejected previous hash is not charged"
+    );
+
+    deploy_signed(&teevm, &developer, &before, 1).unwrap();
+    let old_signature = developer_signature(&developer, 1, &before_hash, None);
+    assert_eq!(
+        teevm
+            .prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"before"
+    );
+
+    let balance = teevm.credits(teevm.user);
+    assert_eq!(
+        update_signed(&teevm, &vk, &developer, &fix, 1, &[0x11; 32]),
+        Err(Error::InvalidArgument(
+            "previous wasm hash does not match the deployed module".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        balance,
+        "a rejected previous hash is not charged"
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"before"
+    );
+
+    update_signed(&teevm, &vk, &developer, &fix, 1, &before_hash).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&before_hash)),
+            signature: developer_signature(&developer, 1, &fix_hash, Some(&before_hash)),
+        })
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[3; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"fixed"
+    );
+
+    let balance = teevm.credits(teevm.user);
+    let replay = signed_request(&developer, &vk, &before, 1, None, old_signature.clone());
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (replay,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument(
+            "previous wasm hash is required to replace a deployed module".to_string()
+        ))
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        balance,
+        "a rejected previous hash is not charged"
+    );
+
+    let balance = teevm.credits(teevm.user);
+    let replay_current = signed_request(&developer, &vk, &before, 1, Some(&fix_hash), old_signature);
+    assert_eq!(
+        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (replay_current,))
+            .unwrap()
+            .0,
+        Err(Error::InvalidArgument("signature did not verify".to_string()))
+    );
+    assert!(teevm.credits(teevm.user).unwrap() < balance.unwrap());
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&before_hash)),
+            signature: developer_signature(&developer, 1, &fix_hash, Some(&before_hash)),
+        })
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[4; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"fixed"
+    );
+
+    update_signed(&teevm, &vk, &developer, &later, 2, &fix_hash).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            previous_hash: Some(bytes(&fix_hash)),
+            signature: developer_signature(&developer, 2, &later_hash, Some(&fix_hash)),
+        })
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[5; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"later"
+    );
 }

@@ -82,16 +82,22 @@ impl SignatureScheme {
 /// Developer signature for an updatable module under one immutable `(signature_scheme, public_key)`.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct Signed {
-    /// At least 1 on the first deploy, and strictly greater than the stored version on an update.
-    /// [`u32::MAX`] (`0xffffffff`) freezes the module: no later version is greater.
+    /// At least 1 on the first deploy. On an update, the version must not be lower than the
+    /// stored version. An equal version replaces the module.
+    /// [`u32::MAX`] (`0xffffffff`) freezes the module, and a later deploy of that version is rejected.
     pub version: u32,
     /// Scheme of `public_key`. It is fixed for the VK, the same way the public key is.
     pub signature_scheme: SignatureScheme,
     /// Verifying key for `signature_scheme`. It defines the VK and never changes.
     pub public_key: ByteBuf,
-    /// Developer signature of `BLAKE3(u32be(version) || BLAKE3(decompressed wasm))` under
-    /// `signature_scheme`. Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses
-    /// `HASH_ID_RAW` and `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
+    /// `None` on the first deploy. `Some` is BLAKE3 of the Wasm stored at `vk` when replacing it.
+    /// A replacement that omits this is rejected before charging.
+    pub previous_hash: Option<ByteBuf>,
+    /// Developer signature of [`crate::program::signed_message`] under `signature_scheme`.
+    /// With `previous_hash` absent, that message is `BLAKE3(u32be(version) || new_hash)`.
+    /// With it present, the message also appends that previous hash.
+    /// Every scheme signs those 32 bytes. `fn-dsa-1024-v0-4-0` uses `HASH_ID_RAW` and
+    /// `fn_dsa::DOMAIN_NONE` (`b""`), the same domain as run stdout.
     pub signature: ByteBuf,
 }
 
@@ -121,7 +127,8 @@ pub struct ModuleMetadataRequest {
 }
 
 /// `Immutable` is a static module whose VK is BLAKE3 of its Wasm. `Updatable` reports the stored
-/// signing key, its scheme, the signature over `BLAKE3(version || BLAKE3(wasm))`, and the version. Version
+/// signing key, its scheme, the developer signature, and the previous Wasm hash when there was one.
+/// A null `previous_hash` means the signature covers the version and the program hash. Version
 /// [`u32::MAX`] is frozen.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
@@ -130,6 +137,9 @@ pub enum ModuleMetadata {
         version: u32,
         signature_scheme: SignatureScheme,
         public_key: ByteBuf,
+        /// BLAKE3 of the Wasm this signature replaced. Null on a first deploy. That signature
+        /// covers only the version and the program hash.
+        previous_hash: Option<ByteBuf>,
         signature: ByteBuf,
     },
 }

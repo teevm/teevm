@@ -708,17 +708,23 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
     program::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
+    let previous_hash = match signed.previous_hash.as_ref() {
+        None => None,
+        Some(bytes) => Some(parse_bytes32("previous_hash", bytes)?),
+    };
     let updating = match store::get_module(&vk) {
         None => {
             if vk != program::updatable_vk(scheme, public_key) {
                 return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
             }
             require_initial_version(signed.version)?;
+            require_previous_hash(previous_hash.as_ref(), None)?;
             false
         }
         Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
         Some(DeployedModule::Updatable(module)) => {
             reject_stale_update(&module, scheme, public_key, signed.version)?;
+            require_previous_hash(previous_hash.as_ref(), Some(&module))?;
             true
         }
     };
@@ -726,16 +732,18 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     let wasm = charge_wasm_bytes(caller, bytes).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let code_hash = module_hash(&wasm);
-    verify_signed(
-        scheme,
-        public_key,
-        signed.version,
-        &code_hash,
-        signed.signature.as_slice(),
-    )?;
     if updating {
         let current = current_updatable(&vk)?;
         reject_stale_update(&current, scheme, public_key, signed.version)?;
+        require_previous_hash(previous_hash.as_ref(), Some(&current))?;
+        verify_signed(
+            scheme,
+            public_key,
+            signed.version,
+            &code_hash,
+            previous_hash.as_ref(),
+            signed.signature.as_slice(),
+        )?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -743,6 +751,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
+                previous_hash: previous_hash.map(|hash| hash.to_vec()),
                 wasm,
                 sealed_signing_seed: current.sealed_signing_seed,
             }),
@@ -754,7 +763,8 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         match store::get_module(&vk) {
             None => {}
             Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
-            Some(DeployedModule::Updatable(_)) => {
+            Some(DeployedModule::Updatable(module)) => {
+                require_previous_hash(previous_hash.as_ref(), Some(&module))?;
                 return Err(Error::InvalidArgument(
                     "updatable module is already deployed".to_string(),
                 ));
@@ -765,6 +775,15 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 "a first updatable deploy holds the decryption key".to_string(),
             ));
         };
+        require_previous_hash(previous_hash.as_ref(), None)?;
+        verify_signed(
+            scheme,
+            public_key,
+            signed.version,
+            &code_hash,
+            previous_hash.as_ref(),
+            signed.signature.as_slice(),
+        )?;
         let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk).await?;
         let stored = store::insert_module_if_absent(
             vk,
@@ -773,6 +792,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 signature_scheme: scheme,
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
+                previous_hash: previous_hash.map(|hash| hash.to_vec()),
                 wasm,
                 sealed_signing_seed,
             }),
@@ -835,12 +855,12 @@ fn require_initial_version(version: u32) -> Result<(), Error> {
     }
 }
 
-fn require_newer_version(version: u32, current: u32) -> Result<(), Error> {
-    if version > current {
+fn reject_lower_version(version: u32, current: u32) -> Result<(), Error> {
+    if version >= current {
         Ok(())
     } else {
         Err(Error::InvalidArgument(format!(
-            "version must be greater than {current}, got {version}"
+            "version must not be lower than {current}, got {version}"
         )))
     }
 }
@@ -864,7 +884,23 @@ fn reject_stale_update(
             "public key does not match the stored key".to_string(),
         ));
     }
-    require_newer_version(version, module.version)
+    reject_lower_version(version, module.version)
+}
+
+fn require_previous_hash(previous: Option<&[u8; 32]>, module: Option<&UpdatableModule>) -> Result<(), Error> {
+    match (module, previous) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(Error::InvalidArgument(
+            "previous wasm hash is not allowed on the first deploy".to_string(),
+        )),
+        (Some(_), None) => Err(Error::InvalidArgument(
+            "previous wasm hash is required to replace a deployed module".to_string(),
+        )),
+        (Some(module), Some(previous)) if *previous == module_hash(&module.wasm) => Ok(()),
+        (Some(_), Some(_)) => Err(Error::InvalidArgument(
+            "previous wasm hash does not match the deployed module".to_string(),
+        )),
+    }
 }
 
 fn verify_signed(
@@ -872,9 +908,10 @@ fn verify_signed(
     public_key: &[u8],
     version: u32,
     code_hash: &[u8; 32],
+    previous_hash: Option<&[u8; 32]>,
     signature: &[u8],
 ) -> Result<(), Error> {
-    let message = program::signed_message(version, code_hash);
+    let message = program::signed_message(version, code_hash, previous_hash);
     if signing::verify_deploy(scheme, public_key, &message, signature) {
         Ok(())
     } else {
@@ -899,6 +936,7 @@ fn module_metadata(request: ModuleMetadataRequest) -> ModuleMetadataResult {
             version: module.version,
             signature_scheme: module.signature_scheme,
             public_key: ByteBuf::from(module.public_key),
+            previous_hash: module.previous_hash.map(ByteBuf::from),
             signature: ByteBuf::from(module.signature),
         }),
     }

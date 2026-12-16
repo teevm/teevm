@@ -1,13 +1,17 @@
 type Signed = record {
-  // At least 1 on first deploy, strictly greater than the stored version on update.
-  // 0xffffffff freezes the module against later updates.
+  // At least 1 on first deploy. On update, not lower than the stored version.
+  // An equal version replaces the module. 0xffffffff freezes the module.
   version : nat32;
   // Verifying scheme for `public_key`. Immutable for this VK.
   signature_scheme : SignatureScheme;
   // Verifying key for `signature_scheme`. Immutable for this VK.
   public_key : blob;
-  // Developer signature of BLAKE3(u32be(version) || BLAKE3(decompressed wasm)).
-  // fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and fn_dsa::DOMAIN_NONE (b"").
+  // null on the first deploy. Some is BLAKE3 of the Wasm stored at `vk` on a replacement.
+  // A replacement that omits this is rejected before charging.
+  // null means the signature is BLAKE3(u32be(version) || new_hash). Some appends this hash.
+  previous_hash : opt blob;
+  // Developer signature of that message. fn-dsa-1024-v0-4-0 uses HASH_ID_RAW and
+  // fn_dsa::DOMAIN_NONE (b"").
   signature : blob;
 };
 type DeployRequest = record {
@@ -29,6 +33,9 @@ type ModuleMetadata = variant {
     version : nat32;
     signature_scheme : SignatureScheme;
     public_key : blob;
+    // BLAKE3 of the Wasm this signature replaced. null on a first deploy.
+    // null means the signature covers the version and the program hash.
+    previous_hash : opt blob;
     signature : blob;
   };
 };

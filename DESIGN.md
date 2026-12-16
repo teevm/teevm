@@ -94,13 +94,18 @@ vetKD master key (subnet)
 `deploy` charges through the ledger, decompresses gzipped input when present, and validates that the
 Wasm is a WASI preview 1 command module. For an immutable module, `vk` is the BLAKE3 hash of the
 decompressed Wasm. For an updatable module, `vk` is bound to the developer's scheme and verifying
-key, and `deploy` verifies the developer's signature over the version and Wasm hash. On the first
-deploy for a `vk`, `deploy` derives and seals `SS'` once via vetKD and stores the module. Updating
-an updatable module requires a strictly increasing `version` under the same immutable
-`(signature_scheme, public_key)` and replaces the Wasm and signature record while preserving `SS'`,
-input keys, and stdout signing keys. Deploying version `0xffffffff` freezes the module against later
-updates. `deploy` returns `vk`. `module_metadata(vk)` is an uncertified query that returns
-`Immutable` or `Updatable { version, signature_scheme, public_key, signature }`.
+key, and `deploy` verifies the developer's signature. A null `previous_hash` means that signature
+covers the version and the program hash. A replacement also covers the previous program hash, and
+omitting it is rejected. On the first deploy for a `vk`, `deploy` derives and seals `SS'`
+once via vetKD and stores the module. Updating an updatable module requires a `version` that is not
+lower than the stored version, under the same immutable `(signature_scheme, public_key)`, and the
+hash of the Wasm stored at that VK. An equal version replaces the Wasm and the signature record and
+keeps `SS'`, input keys, and stdout signing keys. The README states the signature format, including
+why a null previous hash and a present one cover different bytes, and why `run` does not pin an
+updatable build. Deploying version `0xffffffff`
+freezes the module. A frozen module rejects every later deploy, including another deploy of that
+version. `deploy` returns `vk`. `module_metadata(vk)` is an uncertified query that returns
+`Immutable` or `Updatable { version, signature_scheme, public_key, previous_hash, signature }`.
 
 **`attestation_key()`.** Returns the canister-wide Falcon-1024 verifying key and its IC state-tree
 certificate as an uncharged query. Verifiers authenticate the certificate against the IC root key
@@ -187,8 +192,9 @@ SegWit v0 sighash). When `committed` is provided for any scheme, `run` requires 
   controller set via certified IC state on every release before trusting attested keys.
 - **Immutable versus updatable VK.** An immutable VK commits to exact Wasm checked by comparing `vk`
   against `BLAKE3(wasm)`. An updatable VK commits to one developer signing key. The developer who
-  holds that key can sign new Wasm (including re-signing earlier Wasm under a higher version) that
-  decrypts ciphertexts sealed to `vk` and signs stdout with the same keys.
+  holds that key can replace the Wasm at an equal or higher version. That Wasm decrypts ciphertexts
+  sealed to `vk` and signs stdout with the same keys. The README states the version rule and what a
+  client should pin.
 
 ## Signer billing
 

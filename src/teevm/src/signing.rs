@@ -1354,27 +1354,27 @@ mod tests {
     }
 
     #[test]
-    fn stdout_signature_approves_the_same_bytes() {
-        let message = crate::program::signed_message(1, &[0x44; 32]);
+    fn stdout_signature_verifies_the_same_bytes() {
+        let message = crate::program::signed_message(1, &[0x44; 32], None);
         for scheme in SignatureScheme::ALL {
             let pair = derive(scheme, &SEED);
             let signature = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
             assert!(
                 verify_deploy(scheme, &pair.public_key, &message, &signature),
-                "{scheme:?} stdout signature must approve the same bytes"
+                "{scheme:?} stdout signature must verify the same bytes"
             );
         }
 
         let scheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
         let pair = derive(scheme, &SEED);
-        let approval = sign_program(&pair.secret_key, &message, &FIXED_AUX).unwrap();
+        let program_signature = sign_program(&pair.secret_key, &message, &FIXED_AUX).unwrap();
         let stdout = sign(scheme, &pair.secret_key, &message, &FIXED_AUX).unwrap();
-        assert_eq!(approval, stdout);
+        assert_eq!(program_signature, stdout);
         assert!(verify_program(&pair.public_key, &message, &stdout));
-        assert!(verify(scheme, &pair.public_key, &message, &approval));
+        assert!(verify(scheme, &pair.public_key, &message, &program_signature));
         assert!(!verify_program(
             &pair.public_key,
-            &crate::program::signed_message(2, &[0x44; 32]),
+            &crate::program::signed_message(2, &[0x44; 32], None),
             &stdout
         ));
         let key = VerifyingKey1024::decode(&pair.public_key).unwrap();

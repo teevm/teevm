@@ -40,7 +40,7 @@ pub struct ModuleV0 {
 }
 
 /// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
-/// later update. The signature is over `BLAKE3(u32be(version) || BLAKE3(wasm))`.
+/// later update. A null `previous_hash` means the signature covers the version and the program hash.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UpdatableModule {
     pub version: u32,
@@ -49,6 +49,10 @@ pub struct UpdatableModule {
     pub public_key: Vec<u8>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    /// BLAKE3 of the Wasm this signature replaced. Absent on a first deploy.
+    /// Null means the signature is `BLAKE3(u32be(version) || BLAKE3(wasm))`.
+    #[serde(default, with = "serde_bytes")]
+    pub previous_hash: Option<Vec<u8>>,
     #[serde(with = "serde_bytes")]
     pub wasm: Vec<u8>,
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
@@ -384,6 +388,42 @@ mod tests {
     }
 
     #[test]
+    fn an_updatable_record_without_previous_hash_decodes() {
+        #[derive(Serialize)]
+        enum Record {
+            Updatable(Module),
+        }
+        #[derive(Serialize)]
+        struct Module {
+            version: u32,
+            signature_scheme: SignatureScheme,
+            #[serde(with = "serde_bytes")]
+            public_key: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            signature: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            wasm: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            sealed_signing_seed: Vec<u8>,
+        }
+        let wasm = b"\0asmlegacy".to_vec();
+        let bytes = to_cbor(&Record::Updatable(Module {
+            version: 1,
+            signature_scheme: SignatureScheme::Ed25519,
+            public_key: vec![7; 32],
+            signature: vec![9; 64],
+            wasm: wasm.clone(),
+            sealed_signing_seed: vec![3; 48],
+        }));
+        let DeployedModule::Updatable(module) = DeployedModule::from_bytes(Cow::Borrowed(&bytes)) else {
+            panic!("the record is updatable");
+        };
+        assert_eq!(module.previous_hash, None);
+        assert_eq!(module.wasm, wasm);
+        assert_eq!(module.version, 1);
+    }
+
+    #[test]
     fn updatable_module_roundtrips_and_replace_keeps_the_key() {
         let vk = [0x91; 32];
         let module = DeployedModule::Updatable(UpdatableModule {
@@ -391,6 +431,7 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x31; 8],
+            previous_hash: None,
             wasm: vec![0x01, 0x02],
             sealed_signing_seed: vec![0x44; 8],
         });
@@ -402,6 +443,7 @@ mod tests {
             signature_scheme: crate::api::SignatureScheme::Ed25519,
             public_key: vec![0x21; 8],
             signature: vec![0x32; 8],
+            previous_hash: Some(vec![0x66; 32]),
             wasm: vec![0x09],
             sealed_signing_seed: vec![0x44; 8],
         });
