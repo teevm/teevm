@@ -4,7 +4,7 @@ Two hashes matter. The raw hash is the SHA-256 of the release wasm from `cargo b
 
 teeVM uses the `@dfinity/rust@v3.4.0` recipe with `candid: src/teevm/teevm.did`, `shrink: true`, and `compress: true`. The ledger recipe sets `shrink: true` and `compress: true`, and the recipe extracts its Candid interface. The signer is a separate Cargo workspace, so its entry builds with `--manifest-path` and then runs `scripts/finish-canister-wasm.sh`. That script applies the same metadata, shrink, and gzip as the rust recipe. It requires `ic-wasm` 1.0.0. `gzip --no-name` omits the timestamp.
 
-The metadata is `cargo:version` (the output of `cargo --version`), `template:type` = `rust`, and public `candid:service` from the canister's `.did` file. On toolchain `1.100.0` that cargo line is `cargo 1.100.0 (3acc79c0c 2026-11-05)`.
+The metadata is `cargo:version` (the output of `cargo --version`), `template:type` = `rust`, and public `candid:service` from the canister's `.did` file. `ic_cdk::export_candid!` also compiles doc comments on the exported candid types and methods into the raw module, so editing one of those comments changes the raw hash. On toolchain `1.100.0` that cargo line is `cargo 1.100.0 (3acc79c0c 2026-11-05)`.
 
 The toolchain is `1.100.0` from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target.
 
@@ -36,10 +36,10 @@ The signer depends on hedge through `src/signer/hedge`, a symlink to `../hedge`,
 
 Raw:
 
-- teeVM `211cab37c270070a97f9a0f61f89afb7ea9b4f7d4d928511424333a3b315d60f` (4145219 bytes)
+- teeVM `ee6eff9e6f4a0aa8bf918a47d2d43517eda41eccc3541912c810c852a8f3df46` (4145157 bytes)
 - signer `3d7e7b85f3241522306a73b3f78c447f8517e300e182afa8063246443add0ff5` (1878738 bytes)
 
 Deployed (`ic-wasm` 1.0.0, `gzip --no-name`):
 
-- teeVM `9553ed6a559f201c8bb84d3276f2e2ddde31c7682ef350b5da9a9e7ffde40837` (1122179 bytes)
+- teeVM `7c7d62976ce638b0b5229094ea0047af9b267779ca06a766ebdda90d930c39fe` (1122079 bytes)
 - signer `fe9ca34854ceed1d4e842908430b45f066c1d460f14d835e6d8b5adc0b43521c` (574107 bytes)
