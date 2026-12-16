@@ -5452,12 +5452,14 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
 
     let deployed = deploy_signed(&teevm, &alice, &one, 1).unwrap();
     assert_eq!(vk_of(&deployed), vk);
+    let balance = teevm.credits(teevm.user);
     assert_eq!(
-        deploy_signed(&teevm, &alice, &two, 1),
+        deploy_signed(&teevm, &alice, &two, 0),
         Err(Error::InvalidArgument(
-            "version must be greater than 1, got 1".to_string()
+            "version must not be lower than 1, got 0".to_string()
         ))
     );
+    assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
     let signature = approval(&alice, 1, &code_one);
     assert_eq!(
         module_metadata(&teevm, &vk),
@@ -5583,6 +5585,97 @@ fn updatable_module_keeps_vk_and_keys_across_upgrade_and_freeze() {
         ))
     );
     assert_eq!(module_metadata(&teevm, &[0xee; 32]), Err(Error::ModuleNotFound));
+}
+
+#[test]
+fn equal_version_redeploy_replaces_wasm_and_keeps_keys() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x51);
+    let one = print_guest("one");
+    let two = print_guest("two");
+    let three = print_guest("three");
+    let vk = program::updatable_vk(developer.scheme, &developer.public_key);
+
+    deploy_signed(&teevm, &developer, &one, 1).unwrap();
+    let keys = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let prepared = teevm.prepare(&vk, &[9; 32]).unwrap();
+    let sealed = teevm.sealed_request(&vk, &[3; 32], b"secret", SignatureScheme::Ed25519);
+    let first = teevm.prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(first.committed.as_slice(), b"one");
+
+    update_signed(&teevm, &vk, &developer, &two, 1).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 1,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            signature: approval(&developer, 1, &module_hash(&two)),
+        })
+    );
+    let replaced = teevm.prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(replaced.committed.as_slice(), b"two");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+    assert_eq!(teevm.prepare(&vk, &[9; 32]).unwrap(), prepared);
+    let continued = teevm.run(sealed).unwrap();
+    assert_eq!(continued.committed.as_slice(), b"two");
+
+    update_signed(&teevm, &vk, &developer, &three, 2).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            signature: approval(&developer, 2, &module_hash(&three)),
+        })
+    );
+    let upgraded = teevm.prove(&vk, &[4; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(upgraded.committed.as_slice(), b"three");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+
+    let balance = teevm.credits(teevm.user);
+    assert_eq!(
+        update_signed(&teevm, &vk, &developer, &one, 1),
+        Err(Error::InvalidArgument(
+            "version must not be lower than 2, got 1".to_string()
+        ))
+    );
+    assert_eq!(teevm.credits(teevm.user), balance, "a rejected version is not charged");
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            signature: approval(&developer, 2, &module_hash(&three)),
+        })
+    );
+    let stayed = teevm.prove(&vk, &[5; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(stayed.committed.as_slice(), b"three");
+
+    update_signed(&teevm, &vk, &developer, &one, 2).unwrap();
+    assert_eq!(
+        module_metadata(&teevm, &vk),
+        Ok(ModuleMetadata::Updatable {
+            version: 2,
+            signature_scheme: developer.scheme,
+            public_key: bytes(&developer.public_key),
+            signature: approval(&developer, 2, &module_hash(&one)),
+        })
+    );
+    let rolled = teevm.prove(&vk, &[6; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert_eq!(rolled.committed.as_slice(), b"one");
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
 }
 
 #[test]

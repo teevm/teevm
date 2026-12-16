@@ -5,7 +5,6 @@ use crate::api::SignatureScheme;
 pub const FN_DSA_1024_V040_VERIFYING_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 const _: () = assert!(FN_DSA_1024_V040_VERIFYING_KEY_LEN == 1793);
 
-/// No `u32` version is greater, so a module stored at this version accepts no later update.
 pub const FROZEN_VERSION: u32 = u32::MAX;
 
 pub fn validate_public_key(scheme: SignatureScheme, bytes: &[u8]) -> Result<(), String> {

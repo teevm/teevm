@@ -82,8 +82,9 @@ impl SignatureScheme {
 /// Developer signature for an updatable module under one immutable `(signature_scheme, public_key)`.
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct Signed {
-    /// At least 1 on the first deploy, and strictly greater than the stored version on an update.
-    /// [`u32::MAX`] (`0xffffffff`) freezes the module: no later version is greater.
+    /// At least 1 on the first deploy. On an update, the version must not be lower than the
+    /// stored version. An equal version replaces the module.
+    /// [`u32::MAX`] (`0xffffffff`) freezes the module, and a later deploy of that version is rejected.
     pub version: u32,
     /// Scheme of `public_key`. It is fixed for the VK, the same way the public key is.
     pub signature_scheme: SignatureScheme,

@@ -41,9 +41,16 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
 - **Immutable programs** (`signed` null) bind the VK to one exact Wasm binary. Anyone can verify
   the VK by hashing the decompressed Wasm.
 - **Updatable programs** (`signed` set) bind the VK to one developer verifying key and signature
-  scheme. The developer signs each revision with a strictly increasing version number. Updating the
-  module replaces the Wasm while keeping the same VK, encryption keys, and signing keys. Deploying
-  version `0xffffffff` freezes the program against further updates.
+  scheme. A deploy cannot use a version lower than the stored version. An equal version replaces
+  the Wasm and the developer signature. A lower version is rejected.
+  Developers replace an in-development build without a new version. They ship an emergency fix
+  without bumping the version. Increment the version for every production deployment so clients
+  and verifiers can tell releases apart.
+  A client that pins a version cannot assume the Wasm behind that version stays fixed. Pin the
+  program hash. That hash is `BLAKE3` of the decompressed Wasm. The VK identifies the developer
+  key and stays the same when the Wasm changes.
+  An update keeps the VK, the encryption keys, and the signing keys. Version `0xffffffff` freezes
+  the program. A frozen program rejects every later deploy, including a redeploy of that version.
 
 `module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
 public key, and developer signature for an updatable module.

@@ -1,6 +1,6 @@
 type Signed = record {
-  // At least 1 on first deploy, strictly greater than the stored version on update.
-  // 0xffffffff freezes the module against later updates.
+  // At least 1 on first deploy. On update, not lower than the stored version.
+  // An equal version replaces the module. 0xffffffff freezes the module.
   version : nat32;
   // Verifying scheme for `public_key`. Immutable for this VK.
   signature_scheme : SignatureScheme;

@@ -835,12 +835,12 @@ fn require_initial_version(version: u32) -> Result<(), Error> {
     }
 }
 
-fn require_newer_version(version: u32, current: u32) -> Result<(), Error> {
-    if version > current {
+fn reject_lower_version(version: u32, current: u32) -> Result<(), Error> {
+    if version >= current {
         Ok(())
     } else {
         Err(Error::InvalidArgument(format!(
-            "version must be greater than {current}, got {version}"
+            "version must not be lower than {current}, got {version}"
         )))
     }
 }
@@ -864,7 +864,7 @@ fn reject_stale_update(
             "public key does not match the stored key".to_string(),
         ));
     }
-    require_newer_version(version, module.version)
+    reject_lower_version(version, module.version)
 }
 
 fn verify_signed(
