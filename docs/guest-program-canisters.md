@@ -27,18 +27,19 @@ For a developer-signed update on an existing updatable `vk`, teeVM holds an in-m
 
 An IC canister declares at most one Wasm memory and imports only `ic0` functions. The transform merges the guest with a small WASI shim compiled once and embedded in teeVM.
 
-The transform makes six edits to the guest module:
+The transform makes seven edits to the guest module:
 
+- Replaces the guest export section so the canister exports only `canister_update exec` and `canister_inspect_message`.
 - Replaces all 46 `wasi_snapshot_preview1` imports with direct calls to shim functions matching `src/teevm/src/guest/wasi.rs`.
 - Strips `icp:` custom sections and removes any Wasm `start` section. If a guest had a `start` function, `exec` calls it before `_start`.
 - Keeps shim functions out of the guest function table so `call_indirect` cannot jump into shim or `ic0` code.
 - Rewrites guest `memory.size` and `memory.grow` to shim functions that track logical `guest_pages` and cap growth at `GUEST_MEMORY_LIMIT`, which is 64 MiB.
 - Sets minimum linear memory to at least one 64 KiB page. `exec` uses page 0 as scratch before guest init and after guest wipe.
-- Converts active data and element segments to passive segments for per-run restore, and rewrites `data.drop` and `elem.drop` to `nop`.
+- Converts active data and element segments to passive segments for per-run restore. Tracks per-run dropped flags in Wasm globals for `data.drop`, `elem.drop`, `memory.init`, and `table.init` so dropped segments still trap on reuse.
 
 The IC has no WebAssembly exception handling, and any trap discards `ic0.msg_reply`. Neither `proc_exit` nor `STDOUT_LIMIT` overflow can trap without losing the reply and instruction counter. The transform inserts an exit-flag check after calls that can reach `proc_exit` or `fd_write`. When set, each frame returns dummy zero values until control reaches the shim. Real traps such as out-of-bounds access, division by zero, and `unreachable` still trap and reject the call.
 
-Wasm globals hold all shim state: `exit_code`, `exited`, `stdout_len`, `stdout_overflow`, `guest_pages`, `stdin_offset`, stdio close flags, and the ChaCha20 state. Stable memory stages `stdin` and `stdout`. The shim reserves no linear memory above 64 MiB.
+Wasm globals hold all shim state: `exit_code`, `exited`, `stdout_len`, `stdout_overflow`, `guest_pages`, `stdin_offset`, stdio close flags, segment drop flags, and the ChaCha20 state. Stable memory stages `stdin` and `stdout`. The shim reserves no linear memory above 64 MiB.
 
 ### Run and state reset
 
@@ -51,11 +52,11 @@ Same-subnet calls travel through the subnet's internal canister queues and do no
 Each `exec` call runs seven steps in order:
 
 1. Check `ic0.msg_caller` against teeVM's principal and trap on any mismatch.
-2. Copy `random_seed` and `stdin` from `ic0.msg_arg_data` into Wasm globals and stable memory, then zero scratch page 0.
-3. Initialize guest memory and tables from passive segments and reset mutable guest globals.
+2. Reset shim control globals, seed the ChaCha20 globals and stage `stdin` in stable memory from `ic0.msg_arg_data`, then zero scratch page 0.
+3. Initialize guest memory and tables from passive segments, mark converted active segments dropped, and reset mutable guest globals.
 4. Call the guest entry point. `fd_read` and `fd_write` transfer directly between validated guest pointers and stable memory up to `STDOUT_LIMIT`, which is 1 MiB.
-5. Zero all allocated linear memory with `memory.fill`, reset mutable guest globals and tables, and wipe `stdin` in stable memory.
-6. Append the output tag and stream `stdout` from stable memory with `ic0.msg_reply_data_append`, then wipe `stdout` in stable memory.
+5. Zero all allocated linear memory with `memory.fill`, reset mutable guest globals and tables, and wipe `stdin` in stable memory and ChaCha20 globals.
+6. Append the output tag and stream `stdout` from stable memory with `ic0.msg_reply_data_append`, wipe `stdout` in stable memory, and reset remaining shim globals.
 7. Accept replenishment cycles, read `ic0.performance_counter(0)`, append `instructions`, zero scratch page 0, and call `ic0.msg_reply`.
 
 A `canister_update` commits Wasm state on reply. Steps 5 through 7 leave committed state free of private input and dirty guest state. On a guest trap or instruction-limit abort, the IC rolls back the entire message to that same clean committed state.
@@ -72,7 +73,7 @@ On each `exec`, teeVM attaches cycles. Before `ic0.msg_reply`, the shim compares
 
 Four rules govern access, confidentiality, and isolation:
 
-- **Caller check blocks callers.** Controller status lets only teeVM install, reinstall, stop, and delete a program canister. On the IC, controller status does not block other principals from calling exported update methods. `canister_update exec` checks `ic0.msg_caller` against teeVM's embedded principal first and traps on any other caller. An empty `canister_inspect_message` that never calls `ic0.accept_message` rejects external ingress calls before consensus so strangers cannot drain cycles. Inter-canister calls bypass `canister_inspect_message`, so `exec` always enforces the caller check.
+- **Caller check blocks callers.** Controller status lets only teeVM install, reinstall, stop, and delete a program canister. On the IC, controller status does not block other principals from calling exported update methods. Because the transform replaces all guest exports, no other canister entry point exists. `canister_update exec` checks `ic0.msg_caller` against teeVM's embedded principal first and traps on any other caller. An empty `canister_inspect_message` that never calls `ic0.accept_message` rejects external ingress calls before consensus so strangers cannot drain cycles. Inter-canister calls bypass `canister_inspect_message`, so `exec` always enforces the caller check.
 - **Same-subnet confidentiality.** Plaintext `stdin` and `random_seed` leave teeVM only in same-subnet inter-canister calls. Both canisters run inside the same confidential subnet's TEEs, so plaintext never crosses to another subnet, and committed memory between runs holds no private input.
 - **Key and memory isolation.** Program canisters hold no keys. A guest escape cannot read `S`, `DK'`, `SS'`, the attestation key, or another program's memory. Inside a program canister, guest loads and stores cannot address Wasm globals, and the guest has no `ic0` imports to reach stable memory.
 - **Controllers.** teeVM's controllers stay in the trust boundary because they control teeVM, and teeVM controls every program canister.
