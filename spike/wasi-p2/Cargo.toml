@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "wasi-p2-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Throwaway measurement of a WASI preview 2 guest against the preview 1 deploy path"
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+sha2 = "0.11.3"
+wasmi = { version = "=2.0.4", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
+wasmi_collections = "=2.0.4"
+wasmi_core = "=2.0.4"
+wasmi_ir = "=2.0.4"
+wasmparser = "=0.239.0"

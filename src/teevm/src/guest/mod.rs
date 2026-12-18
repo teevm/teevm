@@ -5,6 +5,8 @@ mod shim;
 mod transform;
 mod wasi;
 
+#[cfg(feature = "spike-measure")]
+pub use transform::describe_guest_image;
 pub(crate) use transform::transform_guest;
 
 use wasmi::{CompilationMode, Config, Engine, ExternType, Module, Store, StoreLimitsBuilder};

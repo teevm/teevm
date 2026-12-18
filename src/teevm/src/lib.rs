@@ -5,6 +5,8 @@ pub mod api;
 mod billing;
 pub mod envelope;
 mod guest;
+#[cfg(feature = "spike-measure")]
+pub use guest::describe_guest_image;
 mod program_canister;
 pub use teevm_hedge as hedge;
 pub mod program;

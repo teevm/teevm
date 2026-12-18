@@ -8,6 +8,14 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+spike-measure = []
+
+[[bin]]
+name = "spike-measure"
+path = "src/bin/spike-measure.rs"
+required-features = ["spike-measure"]
+
 [dependencies]
 # ICP
 candid = "0.10.41"

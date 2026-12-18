@@ -1,7 +1,11 @@
 //! Turns a WASI command into a program canister Wasm module.
 
 use std::borrow::Cow;
+#[cfg(any(test, feature = "spike-measure"))]
+use std::io::Write;
 
+#[cfg(any(test, feature = "spike-measure"))]
+use flate2::{Compression, GzBuilder};
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
     CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements, Encode, EntityType, ExportKind,
@@ -1356,6 +1360,56 @@ impl Reencode for Map {
     }
 }
 
+#[cfg(any(test, feature = "spike-measure"))]
+pub fn describe_guest_image(wasm: &[u8]) -> String {
+    let validated = super::validate(wasm);
+    let validate_line = match &validated {
+        Ok(()) => "validate=ok\n".to_string(),
+        Err(error) => format!("validate=err {error}\n"),
+    };
+    const PRINCIPAL: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let first = transform_guest(wasm, PRINCIPAL);
+    let second = transform_guest(wasm, PRINCIPAL);
+    let body = match (&first, &second) {
+        (Ok(left), Ok(right)) => {
+            assert_eq!(left.wasm, right.wasm, "transform is not deterministic");
+            let code = code_section_size(&left.wasm);
+            let gzip = gzip_like_install(&left.wasm);
+            format!(
+                "status=ok\ninput_bytes={}\nimage_bytes={}\ncode_section_bytes={code}\ngzip_bytes={}\ninitial_pages={}\nprincipal_len={}\n",
+                wasm.len(),
+                left.wasm.len(),
+                gzip.len(),
+                left.initial_pages,
+                PRINCIPAL.len()
+            )
+        }
+        (Err(left), Err(right)) => {
+            assert_eq!(left, right, "transform error is not deterministic");
+            format!("status=err\ninput_bytes={}\nmessage={left}\n", wasm.len())
+        }
+        _ => panic!("transform succeeded once and failed once"),
+    };
+    validate_line + &body
+}
+
+#[cfg(any(test, feature = "spike-measure"))]
+fn code_section_size(wasm: &[u8]) -> u32 {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Ok(Payload::CodeSectionStart { size, .. }) = payload {
+            return size;
+        }
+    }
+    panic!("transformed module has no code section");
+}
+
+#[cfg(any(test, feature = "spike-measure"))]
+fn gzip_like_install(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzBuilder::new().mtime(0).write(Vec::new(), Compression::new(9));
+    encoder.write_all(bytes).expect("gzip into memory");
+    encoder.finish().expect("gzip finish")
+}
+
 fn show(err: reencode::Error<String>) -> String {
     match err {
         reencode::Error::UserError(message) => message,
@@ -1971,5 +2025,17 @@ mod tests {
         assert_eq!(&session.store.data().stable[..8], &[0; 8]);
         let second = call(&mut session, &[0; 32], &[]).expect("second");
         assert_eq!(stdout(&second), &[3, 0, 0, 0x11, 0]);
+    }
+
+    /// Writes one transform of `TEEVM_MEASURE_GUEST` for the WASI preview 2 spike.
+    /// Inert in the normal suite.
+    #[test]
+    fn measure_guest_image_when_asked() {
+        let Ok(path) = std::env::var("TEEVM_MEASURE_GUEST") else {
+            return;
+        };
+        let wasm = std::fs::read(&path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let out = std::env::var("TEEVM_MEASURE_OUT").unwrap_or_else(|_| "/tmp/teevm-measure.txt".to_string());
+        std::fs::write(&out, super::describe_guest_image(&wasm)).unwrap_or_else(|error| panic!("write {out}: {error}"));
     }
 }

@@ -1,5 +1,6 @@
 /target
 src/signer/target
+spike/wasi-p2/target
 # Local icp-cli cache. Mainnet canister IDs in .icp/data/ are tracked.
 .icp/cache/
 

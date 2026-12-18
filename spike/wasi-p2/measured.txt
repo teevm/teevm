@@ -1,0 +1,103 @@
+WASI preview 2 guest spike, sha256-preimage, main 95eb73c67c1b2b13320a556c2985f2b89c960646
+
+Verdict
+Requiring WASI preview 2 guests does not simplify program-canister deployment.
+The uploaded file is a component. teeVM rejects it in guest::validate before transform.
+The component contains a core module that can run, and that module imports a canonical ABI.
+teeVM's transform rejects those imports. The IC rewrite in transform.rs and the exec lifecycle in shim.rs stay.
+wasm-tools 1.264.0 has no command that turns the component into one core module with those imports satisfied.
+
+Tools
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
+cargo build --release --locked -p sha256-preimage --target wasm32-wasip2
+wasm-tools 1.264.0 (9929c14cf 2026-12-02)
+wasmi 2.0.4, same features as the teevm crate
+wasmparser 0.239.0
+wasmtime 51.0.2 (64d947f7a 2026-12-17), stdout oracle only
+spike-measure: cargo build --locked -p teevm --features spike-measure --bin spike-measure
+Fuel harness: cargo run --release --locked --manifest-path spike/wasi-p2/Cargo.toml
+
+Guest bytes
+preview 1 raw 75075, blake3 f599f0b6cd193d882d99f91de077b0cbc0de50c27273bbe9715efee2dbc92a21
+preview 2 component raw 95808, blake3 87cd25e470c7fbb1bbd2fdf684a196e119d8c2885ee0f11f330459bacbbe46b8
+preview 1 wasm-tools strip --all 63979
+preview 2 wasm-tools strip --all 78277
+preview 1 gzip -n -9 of the raw file 28414
+preview 2 gzip -n -9 of the raw file 34257
+preview 1 code bodies 52046, 148 functions, 5 imports, memory minimum 17 pages, custom payload 11056
+embedded core module 0 raw 87491, strip --all 73965, gzip -n -9 32090
+core module 0 code bodies 60705, 193 functions, 24 imports, memory minimum 17 pages, custom payload 13486
+core module 1 raw 268, code bodies 108, 9 functions, no imports
+core module 2 raw 226, no code section, 10 imports
+component custom payload 3902
+code_section_bytes is wasmparser CodeSectionStart.size. That is the function bodies after the function-count integer.
+wasm-tools objdump reports 2 bytes more for these two modules because each function count is a 2-byte integer.
+check_code_section in transform.rs compares CodeSectionStart.size with 12 MiB.
+
+Deploy gates, real teeVM functions via spike-measure
+preview 1 validate=ok
+preview 1 transform status=ok input_bytes=75075 image_bytes=194446 code_section_bytes=181676 gzip_bytes=35299 initial_pages=17 principal_len=10
+The principal is the 10 bytes 01 02 03 04 05 06 07 08 09 0a.
+transform_guest ran twice and the bytes matched.
+gzip_bytes uses flate2 Compression level 9 and GzBuilder mtime 0, the same calls as program_canister::gzip_bytes.
+preview 2 component validate=err invalid Wasm: unknown binary version and encoding combination: 0xd and 0x1, note: encoded as a component but the WebAssembly component model feature is not enabled - enable the feature to allow component validation (at offset 0x0)
+preview 2 component transform message=component modules are not guest programs
+core module 0 validate=err import `wasi:io/error@0.2.12::[resource-drop]error` is not from `wasi_snapshot_preview1`
+core module 0 transform message is the same import error
+wasmparser 0.239.0 with WasmFeatures::default validates the component. Deploy does not use that as the input gate. guest::validate uses Wasmi 2.0.4, and Wasmi's default features do not enable the component model.
+
+Fuel
+Wasmi 2.0.4, CompilationMode::Eager, consume_fuel after instantiate_and_start.
+Default operator cost is 1. nop, drop, block, loop, unreachable, return, else, and end cost 0. Source: wasmi-2.0.4/src/engine/costs.rs default_cost.
+Copies cost 1 fuel per 64 bytes. Source: wasmi_core-2.0.4/src/fuel.rs DefaultFuelCosts::bytes_copied_per_fuel.
+Native host code is outside the meter. cabi_realloc is guest Wasm and is inside the meter.
+5 runs, preview 1 then preview 2, fresh store, one eager compile per module. min equals max on every input.
+Empty stdin, 0 bytes, both stdout e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  preview 1 fuel 11848, calls fd_read=1 fd_write=1, exit 0, stderr 0
+  preview 2 fuel 22956, calls get-stdin=1 get-stdout=1 input-stream.read=1 output-stream.check-write=1 output-stream.write=1 output-stream.blocking-flush=1, exit 0, stderr 0
+abc, 3 bytes, both stdout ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  preview 1 fuel 15184, calls fd_read=2 fd_write=1
+  preview 2 fuel 29760, calls input-stream.read=2 and the same other preview 2 calls as empty
+65536 zero bytes, both stdout de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31
+  python hashlib.sha256 of those bytes is the same digest
+  preview 1 fuel 5374464, calls fd_read=13 fd_write=1
+  preview 2 fuel 5425547, calls input-stream.read=13 and the same other preview 2 calls as empty
+Neither guest calls proc_exit or exit-with-code. The entry returns. fuel_before_trap is absent.
+wasmtime 51.0.2 run of the preview 1 module and of the component, for empty and abc, wrote those same 32-byte digests.
+
+What limits the fuel
+On 65536 bytes the hash loop limits the result. Preview 2 adds 51083 fuel, 0.95 percent.
+Empty to 65536 adds 5362616 fuel on preview 1 and 5402591 on preview 2.
+On empty input preview 2 is 11108 fuel higher, 1.94 times preview 1. That input does one hash block, so the canonical ABI glue is visible.
+The gap is not a second copy of SHA-256. Both sides do 13 reads at 65536 bytes.
+This is Wasmi fuel, not IC instructions. MAX_RUN_INSTRUCTIONS in src/teevm/src/api.rs is 40000000000. That constant was not measured here. These fuel totals are about 5.4 million Wasmi units.
+
+Lines on main, before this branch
+count_lines.py on git show main. A code line is non-empty and does not start with // after trim. The split is the first line #[cfg(test)].
+guest/mod.rs 143 physical, 106 code
+guest/wasi.rs 469 physical, 409 code
+guest/shim.rs 1529 physical, 1426 code
+guest/transform.rs 1366 physical, 1295 code
+guest/chacha_link.rs 350 physical, 323 code
+guest/chacha_layout.rs 1217 physical, 1135 code
+program_canister.rs 488 physical, 425 code
+src/teevm/build.rs 49 physical, 47 code
+src/guest-chacha/src/lib.rs 47 physical, 31 code
+Total production 5658 physical, 5197 code. Tests on those files 1434 physical, 1336 code.
+This branch deletes none of those production lines.
+shim.rs function bodies, counted from the opening brace to the matching close:
+  preview 1 table and emitters 604
+  random_get 64
+  memory size, grow, and the guest pointer check 69
+  exec, wipe, reply, and the flag helpers 414
+  three tiny store helpers 13
+host.rs on this branch is 555 physical lines. Brace bodies:
+  preview 2 link, drops, read, and write 229
+  preview 1 link, read, write, and iovecs 132
+  shared run and memory helpers 103
+The 229 lines are a native host for this guest's 24 imports. They are not a Wasm encoder and they do not cover wasi:filesystem or wasi:random.
+
+Canister Wasm
+The default teevm canister build does not enable spike-measure, and describe_guest_image is cfg'd to that feature or to tests.
+No release canister Wasm was rebuilt. The canister size delta of the default build is 0 by that cfg.
