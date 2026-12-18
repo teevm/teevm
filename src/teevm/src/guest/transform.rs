@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
     CodeSection, ConstExpr, DataCountSection, DataSection, ElementSection, Elements, Encode, EntityType, ExportKind,
-    ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemorySection,
-    MemoryType, Module, RefType, TableSection, TableType, TypeSection, ValType,
+    ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction, MemArg,
+    MemorySection, MemoryType, Module, RefType, TableSection, TableType, TypeSection, ValType,
 };
 use wasmparser::{
     DataKind, Element, ElementItems, ElementKind, Encoding, ExternalKind, FunctionBody, Operator, Parser, Payload,
@@ -549,14 +549,268 @@ fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], ty: u32) -> bool {
     })
 }
 
-fn uses_memory_init(body: &FunctionBody<'_>) -> bool {
+fn needs_memory_guard(body: &FunctionBody<'_>) -> bool {
     let Ok(reader) = body.get_operators_reader() else {
         return false;
     };
     reader
         .into_iter()
         .flatten()
-        .any(|op| matches!(op, Operator::MemoryInit { .. }))
+        .any(|op| is_guarded_memory(&op) || matches!(op, Operator::MemoryInit { .. }))
+}
+
+fn is_guarded_memory(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32Load { .. }
+            | Operator::I64Load { .. }
+            | Operator::F32Load { .. }
+            | Operator::F64Load { .. }
+            | Operator::I32Load8S { .. }
+            | Operator::I32Load8U { .. }
+            | Operator::I32Load16S { .. }
+            | Operator::I32Load16U { .. }
+            | Operator::I64Load8S { .. }
+            | Operator::I64Load8U { .. }
+            | Operator::I64Load16S { .. }
+            | Operator::I64Load16U { .. }
+            | Operator::I64Load32S { .. }
+            | Operator::I64Load32U { .. }
+            | Operator::I32Store { .. }
+            | Operator::I64Store { .. }
+            | Operator::F32Store { .. }
+            | Operator::F64Store { .. }
+            | Operator::I32Store8 { .. }
+            | Operator::I32Store16 { .. }
+            | Operator::I64Store8 { .. }
+            | Operator::I64Store16 { .. }
+            | Operator::I64Store32 { .. }
+            | Operator::MemoryFill { .. }
+            | Operator::MemoryCopy { .. }
+    )
+}
+
+fn emit_guarded_memory(function: &mut Function, pages: u32, scratch: u32, op: &Operator<'_>) -> Result<(), String> {
+    let addr = scratch;
+    let second = scratch + 1;
+    let third = scratch + 2;
+    let wide = scratch + 3;
+    let float32 = scratch + 4;
+    let float64 = scratch + 5;
+    match op.clone() {
+        Operator::MemoryFill { mem } => {
+            if mem != 0 {
+                return Err("memory.fill must use memory 0".to_string());
+            }
+            function.instruction(&Instruction::LocalSet(third));
+            function.instruction(&Instruction::LocalSet(second));
+            function.instruction(&Instruction::LocalSet(addr));
+            trap_if_dynamic(function, pages, addr, third);
+            function.instruction(&Instruction::LocalGet(addr));
+            function.instruction(&Instruction::LocalGet(second));
+            function.instruction(&Instruction::LocalGet(third));
+            function.instruction(&Instruction::MemoryFill(0));
+        }
+        Operator::MemoryCopy { dst_mem, src_mem } => {
+            if dst_mem != 0 || src_mem != 0 {
+                return Err("memory.copy must use memory 0".to_string());
+            }
+            function.instruction(&Instruction::LocalSet(third));
+            function.instruction(&Instruction::LocalSet(second));
+            function.instruction(&Instruction::LocalSet(addr));
+            trap_if_dynamic(function, pages, addr, third);
+            trap_if_dynamic(function, pages, second, third);
+            function.instruction(&Instruction::LocalGet(addr));
+            function.instruction(&Instruction::LocalGet(second));
+            function.instruction(&Instruction::LocalGet(third));
+            function.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
+        }
+        other => {
+            let (memarg, size, kind) = memory_access(&other)?;
+            if memarg.memory != 0 {
+                return Err("a guest memory instruction must use memory 0".to_string());
+            }
+            let offset = i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
+            if matches!(kind, Access::Load) {
+                function.instruction(&Instruction::LocalSet(addr));
+            } else {
+                function.instruction(&Instruction::LocalSet(value_local(
+                    kind, second, wide, float32, float64,
+                )));
+                function.instruction(&Instruction::LocalSet(addr));
+            }
+            if offset == 0 {
+                trap_if_fixed(function, pages, addr, size);
+            } else if matches!(kind, Access::Load) {
+                function.instruction(&Instruction::LocalGet(addr));
+                function.instruction(&Instruction::I32Const(offset));
+                function.instruction(&Instruction::I32Add);
+                function.instruction(&Instruction::LocalSet(third));
+                trap_if_fixed(function, pages, third, size);
+            } else {
+                function.instruction(&Instruction::LocalGet(addr));
+                function.instruction(&Instruction::I32Const(offset));
+                function.instruction(&Instruction::I32Add);
+                function.instruction(&Instruction::LocalSet(addr));
+                trap_if_fixed(function, pages, addr, size);
+            }
+            function.instruction(&Instruction::LocalGet(addr));
+            if !matches!(kind, Access::Load) {
+                function.instruction(&Instruction::LocalGet(value_local(
+                    kind, second, wide, float32, float64,
+                )));
+            }
+            let store_offset = if offset != 0 && !matches!(kind, Access::Load) {
+                0
+            } else {
+                memarg.offset
+            };
+            function.instruction(&access_insn(&other, store_offset)?);
+        }
+    }
+    Ok(())
+}
+
+fn value_local(kind: Access, i32_local: u32, i64_local: u32, f32_local: u32, f64_local: u32) -> u32 {
+    match kind {
+        Access::Load | Access::StoreI32 => i32_local,
+        Access::StoreI64 => i64_local,
+        Access::StoreF32 => f32_local,
+        Access::StoreF64 => f64_local,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Load,
+    StoreI32,
+    StoreI64,
+    StoreF32,
+    StoreF64,
+}
+
+fn memory_access(op: &Operator<'_>) -> Result<(wasmparser::MemArg, i32, Access), String> {
+    let load = |memarg, size| Ok((memarg, size, Access::Load));
+    match op.clone() {
+        Operator::I32Load { memarg }
+        | Operator::F32Load { memarg }
+        | Operator::I64Load32S { memarg }
+        | Operator::I64Load32U { memarg } => load(memarg, 4),
+        Operator::I64Load { memarg } | Operator::F64Load { memarg } => load(memarg, 8),
+        Operator::I32Load8S { memarg }
+        | Operator::I32Load8U { memarg }
+        | Operator::I64Load8S { memarg }
+        | Operator::I64Load8U { memarg } => load(memarg, 1),
+        Operator::I32Load16S { memarg }
+        | Operator::I32Load16U { memarg }
+        | Operator::I64Load16S { memarg }
+        | Operator::I64Load16U { memarg } => load(memarg, 2),
+        Operator::I32Store { memarg } => Ok((memarg, 4, Access::StoreI32)),
+        Operator::I32Store8 { memarg } => Ok((memarg, 1, Access::StoreI32)),
+        Operator::I32Store16 { memarg } => Ok((memarg, 2, Access::StoreI32)),
+        Operator::I64Store { memarg } => Ok((memarg, 8, Access::StoreI64)),
+        Operator::I64Store8 { memarg } => Ok((memarg, 1, Access::StoreI64)),
+        Operator::I64Store16 { memarg } => Ok((memarg, 2, Access::StoreI64)),
+        Operator::I64Store32 { memarg } => Ok((memarg, 4, Access::StoreI64)),
+        Operator::F32Store { memarg } => Ok((memarg, 4, Access::StoreF32)),
+        Operator::F64Store { memarg } => Ok((memarg, 8, Access::StoreF64)),
+        _ => Err("unsupported guest memory instruction".to_string()),
+    }
+}
+
+fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, String> {
+    let arg = |memarg: wasmparser::MemArg| MemArg {
+        offset,
+        align: u32::from(memarg.align),
+        memory_index: 0,
+    };
+    let insn = match op.clone() {
+        Operator::I32Load { memarg } => Instruction::I32Load(arg(memarg)),
+        Operator::I64Load { memarg } => Instruction::I64Load(arg(memarg)),
+        Operator::F32Load { memarg } => Instruction::F32Load(arg(memarg)),
+        Operator::F64Load { memarg } => Instruction::F64Load(arg(memarg)),
+        Operator::I32Load8S { memarg } => Instruction::I32Load8S(arg(memarg)),
+        Operator::I32Load8U { memarg } => Instruction::I32Load8U(arg(memarg)),
+        Operator::I32Load16S { memarg } => Instruction::I32Load16S(arg(memarg)),
+        Operator::I32Load16U { memarg } => Instruction::I32Load16U(arg(memarg)),
+        Operator::I64Load8S { memarg } => Instruction::I64Load8S(arg(memarg)),
+        Operator::I64Load8U { memarg } => Instruction::I64Load8U(arg(memarg)),
+        Operator::I64Load16S { memarg } => Instruction::I64Load16S(arg(memarg)),
+        Operator::I64Load16U { memarg } => Instruction::I64Load16U(arg(memarg)),
+        Operator::I64Load32S { memarg } => Instruction::I64Load32S(arg(memarg)),
+        Operator::I64Load32U { memarg } => Instruction::I64Load32U(arg(memarg)),
+        Operator::I32Store { memarg } => Instruction::I32Store(arg(memarg)),
+        Operator::I64Store { memarg } => Instruction::I64Store(arg(memarg)),
+        Operator::F32Store { memarg } => Instruction::F32Store(arg(memarg)),
+        Operator::F64Store { memarg } => Instruction::F64Store(arg(memarg)),
+        Operator::I32Store8 { memarg } => Instruction::I32Store8(arg(memarg)),
+        Operator::I32Store16 { memarg } => Instruction::I32Store16(arg(memarg)),
+        Operator::I64Store8 { memarg } => Instruction::I64Store8(arg(memarg)),
+        Operator::I64Store16 { memarg } => Instruction::I64Store16(arg(memarg)),
+        Operator::I64Store32 { memarg } => Instruction::I64Store32(arg(memarg)),
+        _ => return Err("unsupported guest memory instruction".to_string()),
+    };
+    Ok(insn)
+}
+
+fn trap_if_fixed(function: &mut Function, pages: u32, addr: u32, size: i32) {
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::I32LtS);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32Const(size));
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32LtU);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32Const(size));
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::GlobalGet(pages));
+    function.instruction(&Instruction::I32Const(65_536));
+    function.instruction(&Instruction::I32Mul);
+    function.instruction(&Instruction::I32GtU);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+}
+
+fn trap_if_dynamic(function: &mut Function, pages: u32, addr: u32, len: u32) {
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::I32LtS);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::I32LtS);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::I32LtU);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::LocalGet(addr));
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::I32Add);
+    function.instruction(&Instruction::GlobalGet(pages));
+    function.instruction(&Instruction::I32Const(65_536));
+    function.instruction(&Instruction::I32Mul);
+    function.instruction(&Instruction::I32GtU);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
 }
 
 fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch: u32) {
@@ -572,6 +826,7 @@ fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch
     function.instruction(&Instruction::I64And);
     function.instruction(&Instruction::I64Eqz);
     function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    trap_if_dynamic(function, map.guest_pages, scratch, len);
     function.instruction(&Instruction::LocalGet(scratch));
     function.instruction(&Instruction::LocalGet(src));
     function.instruction(&Instruction::LocalGet(len));
@@ -612,7 +867,7 @@ fn rewrite_bodies(
         let old = u32::try_from(guest.imports.len() + index).unwrap_or(0);
         let unwind = in_set[old as usize];
         let func_results = map.results_of(old)?;
-        let uses_init = uses_memory_init(body);
+        let guards = needs_memory_guard(body);
         let param_count = guest
             .types
             .get(map.func_types[index] as usize)
@@ -629,8 +884,11 @@ fn rewrite_bodies(
             locals.push((count, map.val_type(ty).map_err(show)?));
         }
         let scratch = param_count.saturating_add(declared);
-        if uses_init {
+        if guards {
             locals.push((3, ValType::I32));
+            locals.push((1, ValType::I64));
+            locals.push((1, ValType::F32));
+            locals.push((1, ValType::F64));
         }
         let mut function = Function::new(locals);
         for op in body
@@ -693,8 +951,12 @@ fn rewrite_bodies(
                 }
                 Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 other => {
-                    let insn = map.instruction(other).map_err(show)?;
-                    function.instruction(&insn);
+                    if is_guarded_memory(&other) {
+                        emit_guarded_memory(&mut function, map.guest_pages, scratch, &other)?;
+                    } else {
+                        let insn = map.instruction(other).map_err(show)?;
+                        function.instruction(&insn);
+                    }
                 }
             }
         }
@@ -834,7 +1096,8 @@ fn assemble(
     let mut memories = MemorySection::new();
     memories.memory(MemoryType {
         minimum,
-        maximum: Some(maximum),
+        // One page past the guest cap is the ChaCha20 guard page.
+        maximum: Some(maximum.saturating_add(1)),
         memory64: false,
         shared: false,
         page_size_log2: None,
@@ -857,7 +1120,7 @@ fn assemble(
         push_i32_global(&mut globals, true, value);
     }
     push_i64_global(&mut globals, 0);
-    for _ in 0..25 {
+    for _ in 0..27 {
         push_i32_global(&mut globals, true, 0);
     }
     for _ in &map.flag_globals {
@@ -1067,7 +1330,9 @@ fn show(err: reencode::Error<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use wasmi::{Caller, Engine, Extern, Linker, Memory, Module, Store};
+    use rand_core::RngCore;
+    use teevm_hedge::ZeroizingChaCha20;
+    use wasmi::{Caller, Engine, Extern, Func, Linker, Memory, Module, Store};
     use wasmparser::{ElementItems, Operator, Parser, Payload};
 
     use super::*;
@@ -1209,7 +1474,13 @@ mod tests {
             .unwrap();
     }
 
-    fn exec_guest(text: &str) -> Result<Vec<u8>, String> {
+    struct Session {
+        store: Store<Host>,
+        memory: Memory,
+        exec: Func,
+    }
+
+    fn open(text: &str) -> Result<Session, String> {
         let image = transform(&wat(text), b"aaaaa-aa", true)?;
         let engine = Engine::default();
         let module = Module::new(&engine, &image.wasm).map_err(|err| err.to_string())?;
@@ -1227,12 +1498,27 @@ mod tests {
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|err| err.to_string())?;
-        instance
+        let memory = instance.get_memory(&store, "memory").ok_or("missing memory")?;
+        let exec = instance
             .get_func(&store, "canister_update exec")
-            .ok_or("missing exec")?
-            .call(&mut store, &[], &mut [])
+            .ok_or("missing exec")?;
+        Ok(Session { store, memory, exec })
+    }
+
+    fn call(session: &mut Session, seed: &[u8; 32], stdin: &[u8]) -> Result<Vec<u8>, String> {
+        let host = session.store.data_mut();
+        host.arg = seed.to_vec();
+        host.arg.extend_from_slice(stdin);
+        host.reply.clear();
+        session
+            .exec
+            .call(&mut session.store, &[], &mut [])
             .map_err(|err| err.to_string())?;
-        Ok(store.into_data().reply)
+        Ok(session.store.data().reply.clone())
+    }
+
+    fn exec_guest(text: &str) -> Result<Vec<u8>, String> {
+        call(&mut open(text)?, &[0; 32], &[])
     }
 
     fn stdout(reply: &[u8]) -> &[u8] {
@@ -1350,6 +1636,7 @@ mod tests {
                     | Operator::TableCopy { .. }
                     | Operator::TableInit { .. }
                     | Operator::TableGrow { .. }
+                    | Operator::TableSize { .. }
             )
         }));
         let refs = ref_funcs(&image.wasm);
@@ -1492,5 +1779,142 @@ mod tests {
         assert_eq!(stdout(&at_size), b"ok");
         assert!(exec_guest(nonzero).is_err(), "a dropped segment is empty");
         assert!(exec_guest(past_end).is_err(), "destination past memory size traps");
+    }
+
+    #[test]
+    fn table_size_is_rejected() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func (export "_start")
+                    (drop (table.size))))"#);
+        let err = transform(&wasm, &[], false).expect_err("table.size");
+        assert!(err.contains("table instructions"), "{err}");
+    }
+
+    #[test]
+    fn call_indirect_cannot_reach_shim_functions() {
+        let guest = r#"(module
+                (type $t (func (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func $guest (type $t) (i32.const 7))
+                (func (export "_start")
+                    (i32.store8 (i32.const 8) (call_indirect (type $t) (i32.const 0)))
+                    (i32.store (i32.const 0) (i32.const 8))
+                    (i32.store (i32.const 4) (i32.const 1))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+                (elem (i32.const 0) $guest))"#;
+        let image = transform(&wat(guest), &[], false).expect("transform");
+        let refs = ref_funcs(&image.wasm);
+        assert!(!refs.is_empty());
+        for index in refs {
+            assert!(
+                (image.guest_lo..image.guest_hi).contains(&index),
+                "call_indirect element {index} is a shim"
+            );
+        }
+        assert!(has_table_op(&image.wasm, |op| {
+            matches!(op, Operator::CallIndirect { .. })
+        }));
+        let printed = exec_guest(guest).expect("call_indirect");
+        assert_eq!(stdout(&printed), &[7]);
+    }
+
+    #[test]
+    fn random_get_matches_the_chacha20_crate() {
+        let seeds = [
+            [0u8; 32],
+            [0x5a; 32],
+            {
+                let mut seed = [0u8; 32];
+                for (index, byte) in seed.iter_mut().enumerate() {
+                    *byte = index as u8;
+                }
+                seed
+            },
+            [0xff; 32],
+        ];
+        let lengths = [1usize, 3, 63, 64, 65, 100, 200, 257];
+        for seed in seeds {
+            for len in lengths {
+                let guest = format!(
+                    r#"(module
+                        (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
+                        (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+                        (memory (export "memory") 1)
+                        (func (export "_start")
+                            (if (call $r (i32.const 64) (i32.const {len})) (then unreachable))
+                            (i32.store (i32.const 0) (i32.const 64))
+                            (i32.store (i32.const 4) (i32.const {len}))
+                            (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#
+                );
+                let reply = call(&mut open(&guest).expect("open"), &seed, &[]).expect("random_get");
+                let mut rng = ZeroizingChaCha20::from_seed(&seed);
+                let mut expected = vec![0u8; len];
+                rng.fill_bytes(&mut expected);
+                assert_eq!(stdout(&reply), expected.as_slice(), "len {len}");
+            }
+        }
+        let continued = r#"(module
+                (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (if (call $r (i32.const 64) (i32.const 1)) (then unreachable))
+                    (if (call $r (i32.const 65) (i32.const 63)) (then unreachable))
+                    (if (call $r (i32.const 128) (i32.const 65)) (then unreachable))
+                    (if (call $r (i32.const 193) (i32.const 128)) (then unreachable))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 257))
+                    (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let seed = [0x5a; 32];
+        let reply = call(&mut open(continued).expect("open"), &seed, &[]).expect("continued");
+        let mut rng = ZeroizingChaCha20::from_seed(&seed);
+        let mut expected = vec![0u8; 257];
+        rng.fill_bytes(&mut expected);
+        assert_eq!(stdout(&reply), expected.as_slice());
+    }
+
+    #[test]
+    fn the_next_run_starts_with_clean_memory_globals_and_stable() {
+        let guest = r#"(module
+                (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (global $g (mut i32) (i32.const 3))
+                (data (i32.const 320) "\11\11\11\11\11\11\11\11")
+                (func (export "_start")
+                    (local $n i32)
+                    (i32.store (i32.const 0) (i32.const 320))
+                    (i32.store (i32.const 4) (i32.const 8))
+                    (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+                    (local.set $n (i32.load (i32.const 16)))
+                    (i32.store8 (i32.const 400) (global.get $g))
+                    (i32.store8 (i32.const 401) (i32.load8_u (i32.const 200)))
+                    (i32.store8 (i32.const 402) (local.get $n))
+                    (i32.store8 (i32.const 403) (i32.load8_u (i32.const 320)))
+                    (drop (memory.grow (i32.const 1)))
+                    (i32.store8 (i32.const 404) (i32.load8_u (i32.const 65536)))
+                    (global.set $g (i32.const 9))
+                    (i32.store8 (i32.const 200) (i32.const 171))
+                    (i32.store8 (i32.const 65536) (i32.const 205))
+                    (i32.store (i32.const 0) (i32.const 400))
+                    (i32.store (i32.const 4) (i32.const 5))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let mut session = open(guest).expect("open");
+        let first = call(&mut session, &[0; 32], b"SECRET!!").expect("first");
+        assert_eq!(stdout(&first), &[3, 0, 8, b'S', 0]);
+        let mut low = [0u8; 1];
+        let mut high = [0u8; 1];
+        session.memory.read(&session.store, 200, &mut low).expect("low");
+        session.memory.read(&session.store, 65536, &mut high).expect("high");
+        assert_eq!(low, [0]);
+        assert_eq!(high, [0]);
+        assert_eq!(&session.store.data().stable[..8], &[0; 8]);
+        let second = call(&mut session, &[0; 32], &[]).expect("second");
+        assert_eq!(stdout(&second), &[3, 0, 0, 0x11, 0]);
     }
 }

@@ -1,6 +1,8 @@
 //! WASI shim and `exec` for a program canister.
 //!
-//! Behavior matches `wasi.rs`. ChaCha20 state lives in globals, so a guest load cannot read it.
+//! Behavior matches `wasi.rs`. The ChaCha20 key and byte counter live in globals.
+//! `random_get` calls the `chacha20` crate compiled to Wasm. That code's stack
+//! sits on a guard page above `guest_pages` and is wiped before the call returns.
 //! Drop flags live in `i64` globals and are reset on every `exec`, so a Wasm `data.drop` is never
 //! executed: that bit would survive into the next run.
 
@@ -104,10 +106,12 @@ pub(super) struct Globals {
     pub cache_index: u32,
     pub key: u32,
     pub cache: u32,
+    pub chacha_sp: u32,
+    pub chacha_base: u32,
 }
 
 impl Globals {
-    pub(super) const FIXED: u32 = 34;
+    pub(super) const FIXED: u32 = 36;
 
     pub(super) fn at(base: u32) -> Self {
         Self {
@@ -123,6 +127,8 @@ impl Globals {
             cache_index: base + 9,
             key: base + 10,
             cache: base + 18,
+            chacha_sp: base + 34,
+            chacha_base: base + 35,
         }
     }
 }
@@ -465,7 +471,7 @@ impl Funcs {
         let memory_size = base + wasi_len();
         let memory_grow = memory_size + 1;
         let chacha_block = memory_grow + 1;
-        let exec = chacha_block + 1;
+        let exec = chacha_block + super::chacha_link::function_count();
         let inspect = exec + 1;
         Self {
             base,
@@ -538,7 +544,15 @@ pub(super) fn emit(layout: &Layout) -> ShimCode {
     }
     push(&[], &[I32], emit_memory_size(layout));
     push(&[I32], &[I32], emit_memory_grow(layout));
-    push(&[], &[], emit_chacha_block(layout));
+    for func in super::chacha_link::link(
+        layout.funcs.chacha_block,
+        layout.globals.chacha_sp,
+        layout.globals.chacha_base,
+    )
+    .expect("the chacha20 crate wasm failed to link")
+    {
+        push(&func.params, &func.results, func.body);
+    }
     push(&[], &[], emit_exec(layout));
     push(&[], &[], emit_inspect());
     debug_assert_eq!(bodies.len() as u32, layout.funcs.count);
@@ -912,131 +926,69 @@ fn emit_memory_grow(layout: &Layout) -> Function {
     b.finish()
 }
 
-fn emit_chacha_block(layout: &Layout) -> Function {
-    let mut b = B::new(&[(32, I32)]);
-    let constants = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-    for (index, word) in constants.iter().enumerate() {
-        b.const_i32(*word).local_set(index as u32);
-    }
-    for index in 0..8 {
-        b.global_get(layout.globals.key + index).local_set(4 + index);
-    }
-    b.global_get(layout.globals.counter)
-        .i(Instruction::I32WrapI64)
-        .local_set(12);
-    b.global_get(layout.globals.counter)
-        .const_i64(32)
-        .i(Instruction::I64ShrU)
-        .i(Instruction::I32WrapI64)
-        .local_set(13);
-    b.const_i32(0).local_set(14);
-    b.const_i32(0).local_set(15);
-    for index in 0..16 {
-        b.local_get(index).local_set(16 + index);
-    }
-    for _ in 0..10 {
-        quarter(&mut b, 0, 4, 8, 12);
-        quarter(&mut b, 1, 5, 9, 13);
-        quarter(&mut b, 2, 6, 10, 14);
-        quarter(&mut b, 3, 7, 11, 15);
-        quarter(&mut b, 0, 5, 10, 15);
-        quarter(&mut b, 1, 6, 11, 12);
-        quarter(&mut b, 2, 7, 8, 13);
-        quarter(&mut b, 3, 4, 9, 14);
-    }
-    for index in 0..16 {
-        b.local_get(index)
-            .local_get(16 + index)
-            .i(Instruction::I32Add)
-            .global_set(layout.globals.cache + index);
-    }
-    b.global_get(layout.globals.counter)
-        .const_i64(1)
-        .i(Instruction::I64Add)
-        .global_set(layout.globals.counter);
-    b.finish()
-}
-
-fn quarter(b: &mut B, a: u32, bb: u32, c: u32, d: u32) {
-    let add = |b: &mut B, dst: u32, src: u32| {
-        b.local_get(dst).local_get(src).i(Instruction::I32Add).local_set(dst);
-    };
-    let xor_rot = |b: &mut B, dst: u32, src: u32, bits: i32| {
-        b.local_get(dst).local_get(src).i(Instruction::I32Xor).local_set(dst);
-        b.local_get(dst).const_i32(bits).i(Instruction::I32Rotl).local_set(dst);
-    };
-    add(b, a, bb);
-    xor_rot(b, d, a, 16);
-    add(b, c, d);
-    xor_rot(b, bb, c, 12);
-    add(b, a, bb);
-    xor_rot(b, d, a, 8);
-    add(b, c, d);
-    xor_rot(b, bb, c, 7);
-}
-
 fn emit_random_get(layout: &Layout) -> Function {
-    // 0 buf, 1 len, 2 pos, 3 word index, 4 shift, 5 word.
-    let mut b = B::new(&[(4, I32)]);
+    // 0 buf, 1 len, 2 pages needed, 3 guard page address.
+    let mut b = B::new(&[(2, I32)]);
     if_exited_ret0(&mut b, layout);
-    require_guest(&mut b, layout, 0, 1, 3);
-    b.const_i32(0).local_set(2);
-    b.i(Instruction::Block(BlockType::Empty));
-    b.i(Instruction::Loop(BlockType::Empty));
-    b.local_get(2)
-        .local_get(1)
-        .i(Instruction::I32GeU)
-        .i(Instruction::BrIf(1));
-    b.global_get(layout.globals.cache_index)
-        .const_i32(64)
-        .i(Instruction::I32GeU);
-    b.i(Instruction::If(BlockType::Empty));
-    b.call(layout.funcs.chacha_block);
-    b.const_i32(0).global_set(layout.globals.cache_index);
-    b.i(Instruction::End);
-    b.global_get(layout.globals.cache_index)
-        .const_i32(2)
-        .i(Instruction::I32ShrU)
-        .local_set(3);
-    b.global_get(layout.globals.cache_index)
-        .const_i32(3)
-        .i(Instruction::I32And)
-        .const_i32(3)
-        .i(Instruction::I32Shl)
-        .local_set(4);
-    load_cache_word(&mut b, layout, 3, 5);
-    b.local_get(0)
-        .local_get(2)
-        .i(Instruction::I32Add)
-        .local_get(5)
-        .local_get(4)
-        .i(Instruction::I32ShrU)
-        .const_i32(0xff)
-        .i(Instruction::I32And)
-        .i(Instruction::I32Store8(mem(0, 0)));
-    b.global_get(layout.globals.cache_index)
+    require_guest(&mut b, layout, 0, 1, 2);
+    b.global_get(layout.globals.guest_pages)
         .const_i32(1)
         .i(Instruction::I32Add)
-        .global_set(layout.globals.cache_index);
-    b.local_get(2).const_i32(1).i(Instruction::I32Add).local_set(2);
-    b.i(Instruction::Br(0));
+        .local_tee(2);
+    b.i(Instruction::MemorySize(0)).i(Instruction::I32GtU);
+    b.i(Instruction::If(BlockType::Empty));
+    b.local_get(2)
+        .i(Instruction::MemorySize(0))
+        .i(Instruction::I32Sub)
+        .i(Instruction::MemoryGrow(0))
+        .const_i32(-1)
+        .i(Instruction::I32Eq);
+    b.i(Instruction::If(BlockType::Empty))
+        .i(Instruction::Unreachable)
+        .i(Instruction::End);
     b.i(Instruction::End);
-    b.i(Instruction::End);
+    b.global_get(layout.globals.guest_pages)
+        .const_i32(PAGE)
+        .i(Instruction::I32Mul)
+        .local_set(3);
+    b.local_get(3).global_set(layout.globals.chacha_base);
+    b.local_get(3)
+        .const_i32(PAGE)
+        .i(Instruction::I32Add)
+        .global_set(layout.globals.chacha_sp);
+    let sigma = super::chacha_link::sigma();
+    for (index, word) in sigma.as_chunks::<4>().0.iter().enumerate() {
+        let word = i32::from_le_bytes(*word);
+        b.local_get(3)
+            .const_i32((index * 4) as i32)
+            .i(Instruction::I32Add)
+            .const_i32(word)
+            .i(Instruction::I32Store(mem(0, 2)));
+    }
+    for index in 0..8 {
+        b.local_get(3)
+            .const_i32(16 + index * 4)
+            .i(Instruction::I32Add)
+            .global_get(layout.globals.key + u32::try_from(index).unwrap_or(0))
+            .i(Instruction::I32Store(mem(0, 2)));
+    }
+    b.local_get(3)
+        .const_i32(16)
+        .i(Instruction::I32Add)
+        .global_get(layout.globals.counter)
+        .local_get(0)
+        .local_get(1)
+        .call(layout.funcs.chacha_block + super::chacha_link::export_index());
+    b.global_get(layout.globals.counter)
+        .local_get(1)
+        .i(Instruction::I64ExtendI32U)
+        .i(Instruction::I64Add)
+        .global_set(layout.globals.counter);
+    b.local_get(3)
+        .const_i32(0)
+        .const_i32(PAGE)
+        .i(Instruction::MemoryFill(0));
     b.returning(ERRNO_SUCCESS)
-}
-
-fn load_cache_word(b: &mut B, layout: &Layout, word_index: u32, dest: u32) {
-    for index in 0..15 {
-        b.local_get(word_index).const_i32(index).i(Instruction::I32Eq);
-        b.i(Instruction::If(BlockType::Result(I32)));
-        b.global_get(layout.globals.cache + index as u32);
-        b.i(Instruction::Else);
-    }
-    b.global_get(layout.globals.cache + 15);
-    for _ in 0..15 {
-        b.i(Instruction::End);
-    }
-    b.local_set(dest);
 }
 
 fn emit_fd_read(layout: &Layout) -> Function {

@@ -1,5 +1,6 @@
 //! Guest programs: WASI preview 1 validation and execution in Wasmi.
 
+mod chacha_link;
 mod shim;
 mod transform;
 mod wasi;
