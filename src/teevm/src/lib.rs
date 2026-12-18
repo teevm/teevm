@@ -787,7 +787,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     let code_hash = module_hash(&wasm);
     let prepared = program_canister::prepare(&wasm)?;
     if exact_fields && updatable_wasm_matches(store::get_module(&vk).as_ref(), &wasm) {
-        return keep_updatable(vk, &wasm, &prepared).await;
+        return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
     }
     if updating {
         let _guard = program_canister::guard_vk(&vk).await;
@@ -796,7 +796,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             && updatable_wasm_matches(Some(&DeployedModule::Updatable(module)), &wasm)
         {
             drop(_guard);
-            return keep_updatable(vk, &wasm, &prepared).await;
+            return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
         }
         let current = current_updatable(&vk)?;
         reject_stale_update(&current, scheme, public_key, signed.version)?;
@@ -857,7 +857,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             {
                 drop(sealed_signing_seed);
                 drop(_guard);
-                return keep_updatable(vk, &wasm, &prepared).await;
+                return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
             }
             Some(DeployedModule::Updatable(_)) => {
                 return Err(Error::InvalidArgument(
@@ -917,11 +917,22 @@ fn updatable_wasm_matches(module: Option<&DeployedModule>, wasm: &[u8]) -> bool 
     }
 }
 
-async fn keep_updatable(vk: Vk, wasm: &[u8], prepared: &program_canister::Prepared) -> DeployResult {
+async fn keep_updatable(
+    vk: Vk,
+    wasm: &[u8],
+    signed: &Signed,
+    previous_hash: Option<[u8; 32]>,
+    prepared: &program_canister::Prepared,
+) -> DeployResult {
     let _guard = program_canister::guard_vk(&vk).await;
     let Some(DeployedModule::Updatable(module)) = store::get_module(&vk) else {
         return Err(Error::ModuleNotFound);
     };
+    if !signed_fields_match(&module, signed, previous_hash) {
+        return Err(Error::InvalidArgument(
+            "updatable module is already deployed".to_string(),
+        ));
+    }
     if !updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), wasm) {
         return Err(Error::InvalidArgument(
             "previous wasm hash is required to replace a deployed module".to_string(),

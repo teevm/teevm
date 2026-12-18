@@ -557,22 +557,6 @@ pub(super) fn flag_set_insns(globals: &[u32], bit: u32) -> Vec<Instruction<'stat
     ]
 }
 
-/// Stack-neutral. Traps when drop-flag `bit` is set.
-pub(super) fn flag_trap_if_set_insns(globals: &[u32], bit: u32) -> Vec<Instruction<'static>> {
-    let global = globals[(bit / 64) as usize];
-    let mask = (1u64 << (bit % 64)) as i64;
-    vec![
-        Instruction::GlobalGet(global),
-        Instruction::I64Const(mask),
-        Instruction::I64And,
-        Instruction::I64Eqz,
-        Instruction::I32Eqz,
-        Instruction::If(BlockType::Empty),
-        Instruction::Unreachable,
-        Instruction::End,
-    ]
-}
-
 struct B {
     f: Function,
 }

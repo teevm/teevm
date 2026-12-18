@@ -59,6 +59,7 @@ struct Map {
     /// Encoder result types, indexed like the guest type section.
     results: Vec<Vec<ValType>>,
     exited: u32,
+    guest_pages: u32,
 }
 
 pub(super) fn transform(wasm: &[u8], principal: &[u8], export_memory: bool) -> Result<ProgramImage, String> {
@@ -89,6 +90,7 @@ pub(super) fn transform(wasm: &[u8], principal: &[u8], export_memory: bool) -> R
         funcs,
         results: Vec::new(),
         exited: globals.exited,
+        guest_pages: globals.guest_pages,
     };
     for ty in &guest.types {
         let mut converted = Vec::new();
@@ -547,6 +549,57 @@ fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], ty: u32) -> bool {
     })
 }
 
+fn uses_memory_init(body: &FunctionBody<'_>) -> bool {
+    let Ok(reader) = body.get_operators_reader() else {
+        return false;
+    };
+    reader
+        .into_iter()
+        .flatten()
+        .any(|op| matches!(op, Operator::MemoryInit { .. }))
+}
+
+fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch: u32) {
+    let src = scratch + 1;
+    let len = scratch + 2;
+    function.instruction(&Instruction::LocalSet(len));
+    function.instruction(&Instruction::LocalSet(src));
+    function.instruction(&Instruction::LocalSet(scratch));
+    let global = map.flag_globals[(data_index / 64) as usize];
+    let mask = (1u64 << (data_index % 64)) as i64;
+    function.instruction(&Instruction::GlobalGet(global));
+    function.instruction(&Instruction::I64Const(mask));
+    function.instruction(&Instruction::I64And);
+    function.instruction(&Instruction::I64Eqz);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::LocalGet(scratch));
+    function.instruction(&Instruction::LocalGet(src));
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::MemoryInit { mem: 0, data_index });
+    function.instruction(&Instruction::Else);
+    // A dropped segment is empty. Source 0 and length 0 stay in bounds.
+    function.instruction(&Instruction::LocalGet(src));
+    function.instruction(&Instruction::I32Eqz);
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::I32Eqz);
+    function.instruction(&Instruction::I32And);
+    function.instruction(&Instruction::LocalGet(scratch));
+    function.instruction(&Instruction::I32Const(0));
+    function.instruction(&Instruction::I32GeS);
+    function.instruction(&Instruction::I32And);
+    function.instruction(&Instruction::LocalGet(scratch));
+    function.instruction(&Instruction::GlobalGet(map.guest_pages));
+    function.instruction(&Instruction::I32Const(65_536));
+    function.instruction(&Instruction::I32Mul);
+    function.instruction(&Instruction::I32LeU);
+    function.instruction(&Instruction::I32And);
+    function.instruction(&Instruction::I32Eqz);
+    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(&Instruction::Unreachable);
+    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::End);
+}
+
 fn rewrite_bodies(
     guest: &Guest<'_>,
     map: &mut Map,
@@ -559,13 +612,25 @@ fn rewrite_bodies(
         let old = u32::try_from(guest.imports.len() + index).unwrap_or(0);
         let unwind = in_set[old as usize];
         let func_results = map.results_of(old)?;
+        let uses_init = uses_memory_init(body);
+        let param_count = guest
+            .types
+            .get(map.func_types[index] as usize)
+            .map(|ty| ty.params().len())
+            .unwrap_or(0) as u32;
         let mut locals = Vec::new();
+        let mut declared = 0u32;
         for pair in body
             .get_locals_reader()
             .map_err(|err| format!("invalid locals: {err}"))?
         {
             let (count, ty) = pair.map_err(|err| format!("invalid locals: {err}"))?;
+            declared = declared.saturating_add(count);
             locals.push((count, map.val_type(ty).map_err(show)?));
+        }
+        let scratch = param_count.saturating_add(declared);
+        if uses_init {
+            locals.push((3, ValType::I32));
         }
         let mut function = Function::new(locals);
         for op in body
@@ -621,10 +686,10 @@ fn rewrite_bodies(
                     if mem != 0 {
                         return Err("memory.init must use memory 0".to_string());
                     }
-                    for insn in shim::flag_trap_if_set_insns(&map.flag_globals, data_index) {
-                        function.instruction(&insn);
+                    if data_index >= map.data_segments {
+                        return Err("memory.init uses an unknown data segment".to_string());
                     }
-                    function.instruction(&Instruction::MemoryInit { mem: 0, data_index });
+                    emit_memory_init(&mut function, map, data_index, scratch);
                 }
                 Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 other => {
@@ -1208,5 +1273,37 @@ mod tests {
             }
         }
         assert_eq!(names, ["canister_update exec", "canister_inspect_message"]);
+    }
+
+    #[test]
+    fn dropped_memory_init_keeps_a_zero_length_path() {
+        let wasm = wat(r#"(module
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data $blob (i32.const 64) "hi")
+                (func (export "_start")
+                    (data.drop $blob)
+                    (memory.init $blob (i32.const 0) (i32.const 0) (i32.const 0))
+                    (memory.init $blob (i32.const 0) (i32.const 0) (i32.const 2))
+                    (drop (call $fd_write
+                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#);
+        let image = transform(&wasm, b"aaaaa-aa", false).expect("transform");
+        let mut saw_init = false;
+        let mut saw_trap = false;
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            let Ok(Payload::CodeSectionEntry(body)) = payload else {
+                continue;
+            };
+            for op in body.get_operators_reader().expect("operators") {
+                match op.expect("op") {
+                    Operator::MemoryInit { .. } => saw_init = true,
+                    Operator::Unreachable => saw_trap = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_init, "a live segment still copies");
+        assert!(saw_trap, "an out-of-bounds dropped init still traps");
     }
 }

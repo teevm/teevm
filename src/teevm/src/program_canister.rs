@@ -152,27 +152,26 @@ pub(crate) async fn cycle_balance(canister: PrincipalId) -> Option<u128> {
 }
 
 /// Deposits what this exec removed, plus one eighth, and never more than one run.
-/// Returns the instruction counts around the status and deposit calls.
+/// Returns instruction counts for slices that have already ended. The caller counts the current slice.
 pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128, instructions: u64) -> u64 {
-    let mut counted = performance_counter(PerformanceCounterType::InstructionCounter);
+    let before_status = performance_counter(PerformanceCounterType::InstructionCounter);
     let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: canister }).await else {
-        return counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
+        return before_status;
     };
-    counted = counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
     let now = nat_u128(&status.cycles);
     let observed = before.saturating_sub(now);
     let priced = call_cost(subnet_self_node_count(), instructions);
     let spent = observed.min(priced);
     if spent == 0 {
-        return counted;
+        return before_status;
     }
-    counted = counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
+    let before_deposit = performance_counter(PerformanceCounterType::InstructionCounter);
     let _ = deposit_cycles(
         &DepositCyclesArgs { canister_id: canister },
         spent.saturating_add(spent / 8),
     )
     .await;
-    counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter))
+    before_status.saturating_add(before_deposit)
 }
 
 pub(crate) fn uploaded_hash(bytes: &[u8]) -> [u8; 32] {
