@@ -19,6 +19,11 @@ use crate::guest::{self, transform_guest};
 use crate::{ExecGuestReply, GuestOutput, Vk};
 
 const FREEZING_THRESHOLD_SECS: u64 = 60;
+
+/// Guest cap plus the one ChaCha20 scratch page above `guest_pages`.
+fn wasm_memory_limit() -> u64 {
+    guest::GUEST_MEMORY_LIMIT as u64 + 65_536
+}
 /// Longest span of three consecutive calendar months.
 const IDLE_HORIZON_DAYS: u128 = 92;
 const DAY_SECONDS: u128 = 24 * 60 * 60;
@@ -238,7 +243,7 @@ async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
     let settings = CanisterSettings {
         controllers: Some(vec![canister_self()]),
         freezing_threshold: Some(Nat::from(FREEZING_THRESHOLD_SECS)),
-        wasm_memory_limit: Some(Nat::from(guest::GUEST_MEMORY_LIMIT as u64)),
+        wasm_memory_limit: Some(Nat::from(wasm_memory_limit())),
         ..CanisterSettings::default()
     };
     let created = create_canister_with_extra_cycles(
@@ -336,7 +341,7 @@ async fn prepare_balance(id: PrincipalId, estimate: u128) -> Result<(), Error> {
         canister_id: id,
         settings: CanisterSettings {
             freezing_threshold: Some(Nat::from(FREEZING_THRESHOLD_SECS)),
-            wasm_memory_limit: Some(Nat::from(guest::GUEST_MEMORY_LIMIT as u64)),
+            wasm_memory_limit: Some(Nat::from(wasm_memory_limit())),
             ..CanisterSettings::default()
         },
     })

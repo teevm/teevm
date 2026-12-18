@@ -559,6 +559,34 @@ fn needs_memory_guard(body: &FunctionBody<'_>) -> bool {
         .any(|op| is_guarded_memory(&op) || matches!(op, Operator::MemoryInit { .. }))
 }
 
+fn is_simd_memory(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::V128Load { .. }
+            | Operator::V128Load8x8S { .. }
+            | Operator::V128Load8x8U { .. }
+            | Operator::V128Load16x4S { .. }
+            | Operator::V128Load16x4U { .. }
+            | Operator::V128Load32x2S { .. }
+            | Operator::V128Load32x2U { .. }
+            | Operator::V128Load8Splat { .. }
+            | Operator::V128Load16Splat { .. }
+            | Operator::V128Load32Splat { .. }
+            | Operator::V128Load64Splat { .. }
+            | Operator::V128Load32Zero { .. }
+            | Operator::V128Load64Zero { .. }
+            | Operator::V128Store { .. }
+            | Operator::V128Load8Lane { .. }
+            | Operator::V128Load16Lane { .. }
+            | Operator::V128Load32Lane { .. }
+            | Operator::V128Load64Lane { .. }
+            | Operator::V128Store8Lane { .. }
+            | Operator::V128Store16Lane { .. }
+            | Operator::V128Store32Lane { .. }
+            | Operator::V128Store64Lane { .. }
+    )
+}
+
 fn is_guarded_memory(op: &Operator<'_>) -> bool {
     matches!(
         op,
@@ -641,20 +669,25 @@ fn emit_guarded_memory(function: &mut Function, pages: u32, scratch: u32, op: &O
             }
             if offset == 0 {
                 trap_if_fixed(function, pages, addr, size);
-            } else if matches!(kind, Access::Load) {
                 function.instruction(&Instruction::LocalGet(addr));
-                function.instruction(&Instruction::I32Const(offset));
-                function.instruction(&Instruction::I32Add);
-                function.instruction(&Instruction::LocalSet(third));
-                trap_if_fixed(function, pages, third, size);
             } else {
+                // `i32.add` wraps, so a negative address plus a small offset can look in range.
                 function.instruction(&Instruction::LocalGet(addr));
                 function.instruction(&Instruction::I32Const(offset));
                 function.instruction(&Instruction::I32Add);
-                function.instruction(&Instruction::LocalSet(addr));
-                trap_if_fixed(function, pages, addr, size);
+                function.instruction(&Instruction::LocalTee(third));
+                function.instruction(&Instruction::LocalGet(addr));
+                function.instruction(&Instruction::I32LtU);
+                function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+                function.instruction(&Instruction::Unreachable);
+                function.instruction(&Instruction::End);
+                trap_if_fixed(function, pages, third, size);
+                if matches!(kind, Access::Load) {
+                    function.instruction(&Instruction::LocalGet(addr));
+                } else {
+                    function.instruction(&Instruction::LocalGet(third));
+                }
             }
-            function.instruction(&Instruction::LocalGet(addr));
             if !matches!(kind, Access::Load) {
                 function.instruction(&Instruction::LocalGet(value_local(
                     kind, second, wide, float32, float64,
@@ -951,6 +984,9 @@ fn rewrite_bodies(
                 }
                 Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 other => {
+                    if is_simd_memory(&other) {
+                        return Err("simd memory instructions are not allowed".to_string());
+                    }
                     if is_guarded_memory(&other) {
                         emit_guarded_memory(&mut function, map.guest_pages, scratch, &other)?;
                     } else {
@@ -1779,6 +1815,25 @@ mod tests {
         assert_eq!(stdout(&at_size), b"ok");
         assert!(exec_guest(nonzero).is_err(), "a dropped segment is empty");
         assert!(exec_guest(past_end).is_err(), "destination past memory size traps");
+    }
+
+    #[test]
+    fn a_wrapped_store_address_traps() {
+        let guest = r#"(module
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (i32.store8 offset=1 (i32.const -1) (i32.const 42))))"#;
+        assert!(exec_guest(guest).is_err(), "a wrapped store must trap");
+    }
+
+    #[test]
+    fn simd_memory_is_rejected() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (drop (v128.load (i32.const 0)))))"#);
+        let err = transform(&wasm, &[], false).expect_err("v128.load");
+        assert!(err.contains("simd memory"), "{err}");
     }
 
     #[test]
