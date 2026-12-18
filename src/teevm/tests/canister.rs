@@ -5398,7 +5398,11 @@ fn deploy_deposits_a_92_day_idle_horizon_and_runs_add_a_margin() {
     let daily = nat_u128(&status.idle_cycles_burned_per_day);
     let cycles = nat_u128(&status.cycles);
     assert!(daily > 0, "{daily}");
-    assert!(cycles >= daily.saturating_mul(92), "cycles {cycles} daily {daily}");
+    let freeze = daily.saturating_mul(60).div_ceil(86_400);
+    assert!(
+        cycles >= daily.saturating_mul(92).saturating_add(freeze),
+        "cycles {cycles} daily {daily} freeze {freeze}"
+    );
     assert_eq!(nat_u128(&status.settings.freezing_threshold), 60);
     let before = teevm.pic.cycle_balance(id);
     assert_eq!(
