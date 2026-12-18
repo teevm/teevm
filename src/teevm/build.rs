@@ -27,7 +27,23 @@ fn main() {
         panic!("guest-chacha wasm build failed");
     }
     let built = target_dir.join("wasm32-unknown-unknown/release/guest_chacha.wasm");
-    fs::copy(&built, out_dir.join("guest_chacha.wasm")).expect("copy guest_chacha.wasm");
-    println!("cargo:rerun-if-changed={}", guest_manifest.display());
-    println!("cargo:rerun-if-changed={}", guest_src.display());
+    let wasm_path = out_dir.join("guest_chacha.wasm");
+    fs::copy(&built, &wasm_path).expect("copy guest_chacha.wasm");
+    let wasm = fs::read(&wasm_path).expect("read guest_chacha.wasm");
+    if let Err(err) = chacha_layout::check_layout(&wasm) {
+        panic!("guest-chacha layout check failed: {err}");
+    }
+    let workspace = manifest_dir.join("../..");
+    for path in [
+        guest_manifest,
+        guest_src,
+        workspace.join("Cargo.lock"),
+        workspace.join("rust-toolchain.toml"),
+        workspace.join(".cargo/config.toml"),
+    ] {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 }
+
+#[path = "src/guest/chacha_layout.rs"]
+mod chacha_layout;

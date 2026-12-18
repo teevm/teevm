@@ -7,6 +7,9 @@ use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{Function, Instruction, MemArg, ValType};
 use wasmparser::{DataKind, Operator, Parser, Payload};
 
+#[path = "chacha_layout.rs"]
+mod chacha_layout;
+
 pub(super) struct Linked {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
@@ -51,6 +54,7 @@ pub(super) fn export_index() -> u32 {
 
 pub(super) fn link(func_base: u32, sp: u32, base: u32) -> Result<Vec<Linked>, String> {
     let wasm = include_bytes!(concat!(env!("OUT_DIR"), "/guest_chacha.wasm"));
+    chacha_layout::check_layout(wasm)?;
     let data_at = data_address(wasm)?;
     let (_, funcs) = module(wasm);
     let mut link = Link {
@@ -268,5 +272,224 @@ fn val_type(ty: wasmparser::ValType) -> Result<ValType, String> {
         wasmparser::ValType::F32 => Ok(ValType::F32),
         wasmparser::ValType::F64 => Ok(ValType::F64),
         other => Err(format!("guest-chacha has an unsupported local {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chacha_layout::check_layout;
+
+    fn wasm(text: &str) -> Vec<u8> {
+        wat::parse_str(text).expect("wat")
+    }
+
+    fn shell(extra: &str, body: &str) -> String {
+        format!(
+            r#"(module
+                (memory 1)
+                {extra}
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)
+                    {body}))"#
+        )
+    }
+
+    fn reject(text: &str, message: &str) {
+        let err = check_layout(&wasm(text)).expect_err("layout");
+        assert!(err.contains(message), "{err}");
+    }
+
+    #[test]
+    fn shipped_guest_chacha_matches_the_layout() {
+        let wasm = include_bytes!(concat!(env!("OUT_DIR"), "/guest_chacha.wasm"));
+        check_layout(wasm).expect("shipped guest-chacha");
+    }
+
+    #[test]
+    fn stack_seed_output_and_pool_accesses_are_allowed() {
+        let text = shell(
+            "",
+            r#"(drop (i64.load offset=1048576 (i32.const 0)))
+               (drop (i64.load offset=1048584 (i32.const 0)))
+               (drop (i32.load8_u offset=8 (local.get 0)))
+               (drop (i32.load offset=0 (local.get 2)))
+               (drop (i32.load offset=4 (global.get 0)))
+               (memory.fill (i32.add (global.get 0) (i32.const 4)) (i32.const 0) (i32.const 8))
+               (memory.copy (local.get 2) (global.get 0) (i32.const 4))"#,
+        );
+        check_layout(&wasm(&text)).expect("allowed accesses");
+    }
+
+    #[test]
+    fn an_import_is_rejected() {
+        reject(
+            r#"(module
+                (import "env" "f" (func))
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "must not import",
+        );
+    }
+
+    #[test]
+    fn a_missing_global_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one global",
+        );
+    }
+
+    #[test]
+    fn a_second_global_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (global (mut i32) (i32.const 0))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one global",
+        );
+    }
+
+    #[test]
+    fn an_immutable_global_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global i32 (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "mutable i32",
+        );
+    }
+
+    #[test]
+    fn a_stack_pointer_at_the_wrong_address_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 0))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "initialized to 1048576",
+        );
+    }
+
+    #[test]
+    fn a_missing_data_segment_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one data segment",
+        );
+    }
+
+    #[test]
+    fn a_second_data_segment_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (data (i32.const 0) "x")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one data segment",
+        );
+    }
+
+    #[test]
+    fn a_passive_data_segment_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "must be active",
+        );
+    }
+
+    #[test]
+    fn a_data_segment_at_the_wrong_address_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 0) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "active at 1048576",
+        );
+    }
+
+    #[test]
+    fn a_data_segment_with_the_wrong_bytes_is_rejected() {
+        reject(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte x")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "expand 32-byte k",
+        );
+    }
+
+    #[test]
+    fn a_pool_load_past_the_constant_is_rejected() {
+        reject(
+            &shell("", "(drop (i64.load offset=1048592 (i32.const 0)))"),
+            "outside the constant pool",
+        );
+    }
+
+    #[test]
+    fn a_pool_load_from_another_address_is_rejected() {
+        reject(
+            &shell("", "(drop (i64.load offset=1048576 (i32.const 1)))"),
+            "outside the constant pool",
+        );
+    }
+
+    #[test]
+    fn a_small_offset_from_a_constant_address_is_rejected() {
+        reject(
+            &shell("", "(drop (i32.load offset=0 (i32.const 4)))"),
+            "stack pointer, the seed, or the output",
+        );
+    }
+
+    #[test]
+    fn a_computed_constant_pool_address_is_rejected() {
+        reject(
+            &shell(
+                "",
+                "(drop (i32.load offset=0 (i32.add (i32.const 1048576) (i32.const 0))))",
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn memory_fill_from_a_constant_is_rejected() {
+        reject(
+            &shell("", "(memory.fill (i32.const 8) (i32.const 0) (i32.const 1))"),
+            "memory.fill address",
+        );
+    }
+
+    #[test]
+    fn memory_copy_from_a_constant_is_rejected() {
+        reject(
+            &shell("", "(memory.copy (global.get 0) (i32.const 16) (i32.const 1))"),
+            "memory.copy address",
+        );
     }
 }

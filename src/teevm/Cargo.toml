@@ -58,6 +58,9 @@ p384 = { version = "0.14.0", default-features = false, features = ["precomputed-
 primeorder = { version = "0.14.0", default-features = false, features = ["critical-section"] }
 critical-section = "1.2.0"
 
+[build-dependencies]
+wasmparser = "0.239.0"
+
 [dev-dependencies]
 bitcoin = "0.32.102"
 bitcoinconsensus = "0.106.0"
