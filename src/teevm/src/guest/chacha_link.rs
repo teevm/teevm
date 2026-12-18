@@ -189,8 +189,13 @@ fn encode_op(
         Operator::I32Load8U { memarg } => load(function, link, memarg, Instruction::I32Load8U),
         Operator::I32Load8S { memarg } => load(function, link, memarg, Instruction::I32Load8S),
         Operator::I32Load16U { memarg } => load(function, link, memarg, Instruction::I32Load16U),
+        Operator::I32Load16S { memarg } => load(function, link, memarg, Instruction::I32Load16S),
         Operator::I64Load8U { memarg } => load(function, link, memarg, Instruction::I64Load8U),
         Operator::I64Load8S { memarg } => load(function, link, memarg, Instruction::I64Load8S),
+        Operator::I64Load16S { memarg } => load(function, link, memarg, Instruction::I64Load16S),
+        Operator::I64Load16U { memarg } => load(function, link, memarg, Instruction::I64Load16U),
+        Operator::I64Load32S { memarg } => load(function, link, memarg, Instruction::I64Load32S),
+        Operator::I64Load32U { memarg } => load(function, link, memarg, Instruction::I64Load32U),
         Operator::I32Store { memarg } => store(function, link, memarg, scratch_i32, Instruction::I32Store),
         Operator::I64Store { memarg } => store(function, link, memarg, scratch_i64, Instruction::I64Store),
         Operator::I32Store8 { memarg } => store(function, link, memarg, scratch_i32, Instruction::I32Store8),
@@ -204,6 +209,9 @@ fn encode_op(
         }
         Operator::CallIndirect { .. } => Err("guest-chacha must not call indirectly".to_string()),
         other => {
+            if is_memory_load_or_store(&other) {
+                return Err(format!("guest-chacha load or store is not relocated: {other:?}"));
+            }
             let insn = reencode::utils::instruction(link, other).map_err(|err| err.to_string())?;
             function.instruction(&insn);
             Ok(())
@@ -265,6 +273,71 @@ fn arg(memarg: wasmparser::MemArg, offset: u64) -> MemArg {
     }
 }
 
+fn is_memory_load_or_store(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32Load { .. }
+            | Operator::I64Load { .. }
+            | Operator::F32Load { .. }
+            | Operator::F64Load { .. }
+            | Operator::I32Load8S { .. }
+            | Operator::I32Load8U { .. }
+            | Operator::I32Load16S { .. }
+            | Operator::I32Load16U { .. }
+            | Operator::I64Load8S { .. }
+            | Operator::I64Load8U { .. }
+            | Operator::I64Load16S { .. }
+            | Operator::I64Load16U { .. }
+            | Operator::I64Load32S { .. }
+            | Operator::I64Load32U { .. }
+            | Operator::I32Store { .. }
+            | Operator::I64Store { .. }
+            | Operator::F32Store { .. }
+            | Operator::F64Store { .. }
+            | Operator::I32Store8 { .. }
+            | Operator::I32Store16 { .. }
+            | Operator::I64Store8 { .. }
+            | Operator::I64Store16 { .. }
+            | Operator::I64Store32 { .. }
+            | Operator::V128Load { .. }
+            | Operator::V128Load8x8S { .. }
+            | Operator::V128Load8x8U { .. }
+            | Operator::V128Load16x4S { .. }
+            | Operator::V128Load16x4U { .. }
+            | Operator::V128Load32x2S { .. }
+            | Operator::V128Load32x2U { .. }
+            | Operator::V128Load8Splat { .. }
+            | Operator::V128Load16Splat { .. }
+            | Operator::V128Load32Splat { .. }
+            | Operator::V128Load64Splat { .. }
+            | Operator::V128Load32Zero { .. }
+            | Operator::V128Load64Zero { .. }
+            | Operator::V128Store { .. }
+            | Operator::V128Load8Lane { .. }
+            | Operator::V128Load16Lane { .. }
+            | Operator::V128Load32Lane { .. }
+            | Operator::V128Load64Lane { .. }
+            | Operator::V128Store8Lane { .. }
+            | Operator::V128Store16Lane { .. }
+            | Operator::V128Store32Lane { .. }
+            | Operator::V128Store64Lane { .. }
+            | Operator::I32AtomicLoad { .. }
+            | Operator::I64AtomicLoad { .. }
+            | Operator::I32AtomicLoad8U { .. }
+            | Operator::I32AtomicLoad16U { .. }
+            | Operator::I64AtomicLoad8U { .. }
+            | Operator::I64AtomicLoad16U { .. }
+            | Operator::I64AtomicLoad32U { .. }
+            | Operator::I32AtomicStore { .. }
+            | Operator::I64AtomicStore { .. }
+            | Operator::I32AtomicStore8 { .. }
+            | Operator::I32AtomicStore16 { .. }
+            | Operator::I64AtomicStore8 { .. }
+            | Operator::I64AtomicStore16 { .. }
+            | Operator::I64AtomicStore32 { .. }
+    )
+}
+
 fn val_type(ty: wasmparser::ValType) -> Result<ValType, String> {
     match ty {
         wasmparser::ValType::I32 => Ok(ValType::I32),
@@ -278,6 +351,8 @@ fn val_type(ty: wasmparser::ValType) -> Result<ValType, String> {
 #[cfg(test)]
 mod tests {
     use super::chacha_layout::check_layout;
+    use super::{Link, encode_op};
+    use wasm_encoder::Function;
 
     fn wasm(text: &str) -> Vec<u8> {
         wat::parse_str(text).expect("wat")
@@ -491,5 +566,192 @@ mod tests {
             &shell("", "(memory.copy (global.get 0) (i32.const 16) (i32.const 1))"),
             "memory.copy address",
         );
+    }
+
+    #[test]
+    fn a_pool_load_wider_than_the_constant_is_rejected() {
+        reject(
+            &shell("", "(drop (i64.load offset=1048588 (i32.const 0)))"),
+            "outside the constant pool",
+        );
+    }
+
+    #[test]
+    fn a_store_into_the_constant_pool_is_rejected() {
+        reject(
+            &shell("", "(i32.store offset=1048576 (i32.const 0) (i32.const 1))"),
+            "must not store into the constant pool",
+        );
+    }
+
+    #[test]
+    fn a_bitwise_and_of_the_stack_pointer_is_rejected() {
+        reject(
+            &shell("", "(drop (i32.load offset=0 (i32.and (global.get 0) (i32.const 0))))"),
+            "stack pointer, the seed, or the output",
+        );
+    }
+
+    #[test]
+    fn a_bitwise_or_cannot_retarget_the_stack_pointer() {
+        reject(
+            &shell(
+                "",
+                "(drop (i32.load offset=0 (i32.or (global.get 0) (i32.const 1048576))))",
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn an_if_joins_locals_from_both_arms() {
+        reject(
+            &shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (global.get 0))
+                   (if (local.get 3)
+                     (then (local.set 4 (i32.const 1048576))))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn an_if_else_joins_locals_from_both_arms() {
+        reject(
+            &shell(
+                "",
+                r#"(local i32)
+                   (if (local.get 3)
+                     (then (local.set 4 (i32.const 1048576)))
+                     (else (local.set 4 (global.get 0))))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn a_branch_joins_locals_at_the_block_end() {
+        reject(
+            &shell(
+                "",
+                r#"(local i32)
+                   (block
+                     (local.set 4 (i32.const 1048576))
+                     (br_if 0 (local.get 3))
+                     (local.set 4 (global.get 0)))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn a_loop_does_not_trust_a_local_across_the_back_edge() {
+        reject(
+            &shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (global.get 0))
+                   (loop
+                     (drop (i32.load offset=0 (local.get 4)))
+                     (local.set 4 (i32.const 1048576))
+                     (br 0))"#,
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn an_unreachable_nested_end_cannot_restore_the_stack_pointer() {
+        reject(
+            &shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (i32.const 1048576))
+                   (if (local.get 3)
+                     (then
+                       (unreachable)
+                       (block)
+                       (local.set 4 (global.get 0)))
+                     (else))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+    }
+
+    #[test]
+    fn a_two_bit_residue_or_stays_on_the_stack() {
+        let text = shell(
+            "",
+            r#"(local i32)
+               (local.set 4 (i32.and (local.get 3) (i32.const 3)))
+               (drop (i32.load offset=4
+                 (i32.or (i32.add (global.get 0) (i32.const 380)) (local.get 4))))"#,
+        );
+        check_layout(&wasm(&text)).expect("stack residue");
+    }
+
+    fn mem_arg(offset: u64) -> wasmparser::MemArg {
+        wasmparser::MemArg {
+            align: 0,
+            max_align: 0,
+            offset,
+            memory: 0,
+        }
+    }
+
+    fn encode(op: wasmparser::Operator<'static>) -> Result<Vec<u8>, String> {
+        let mut function = Function::new([]);
+        let mut link = Link {
+            func_base: 0,
+            sp: 1,
+            base: 9,
+            data_at: 1_048_576,
+        };
+        encode_op(&mut function, &mut link, 0, 1, op)?;
+        Ok(function.into_raw_body())
+    }
+
+    #[test]
+    fn partial_width_loads_are_relocated() {
+        for op in [
+            wasmparser::Operator::I32Load16S {
+                memarg: mem_arg(1_048_576),
+            },
+            wasmparser::Operator::I64Load16S {
+                memarg: mem_arg(1_048_576),
+            },
+            wasmparser::Operator::I64Load16U {
+                memarg: mem_arg(1_048_576),
+            },
+            wasmparser::Operator::I64Load32S {
+                memarg: mem_arg(1_048_576),
+            },
+            wasmparser::Operator::I64Load32U {
+                memarg: mem_arg(1_048_576),
+            },
+        ] {
+            let bytes = encode(op).expect("relocate");
+            assert!(bytes.windows(2).any(|word| word == [0x23, 9]), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn an_unhandled_load_or_store_is_rejected() {
+        for op in [
+            wasmparser::Operator::F32Load { memarg: mem_arg(0) },
+            wasmparser::Operator::F64Store { memarg: mem_arg(0) },
+            wasmparser::Operator::I32AtomicLoad { memarg: mem_arg(0) },
+            wasmparser::Operator::V128Load { memarg: mem_arg(0) },
+            wasmparser::Operator::V128Store { memarg: mem_arg(0) },
+        ] {
+            let err = encode(op).expect_err("unhandled memory op");
+            assert!(err.contains("not relocated"), "{err}");
+        }
     }
 }
