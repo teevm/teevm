@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use core::convert::Infallible;
+
 use candid::Principal;
 use ic_agent::identity::{BasicIdentity, Secp256k1Identity};
 use ic_agent::{Agent, Identity};
 use k256::SecretKey;
-use rand_chacha::ChaCha20Rng;
-use rand_chacha::rand_core::SeedableRng as _;
+use rand_core::{TryCryptoRng, TryRng};
 use teevm_core::{Client, Clock, Transport, TransportError};
 use zeroize::Zeroize;
 
@@ -182,13 +183,33 @@ impl<C: Clock> TeevmClient<C> {
     }
 
     pub async fn run(&self, input: &RunInput) -> Result<VerifiedRun, ClientError> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).map_err(|error| ClientError::Transport(error.to_string()))?;
-        let mut rng = ChaCha20Rng::from_seed(seed);
-        seed.zeroize();
-        self.inner.run(input, &mut rng).await
+        let mut probe = [0u8; 1];
+        getrandom::fill(&mut probe).map_err(|error| ClientError::Transport(error.to_string()))?;
+        probe.zeroize();
+        self.inner.run(input, &mut OsRng).await
     }
 }
+
+struct OsRng;
+
+impl TryRng for OsRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        rand_core::utils::next_word_via_fill(self)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        rand_core::utils::next_word_via_fill(self)
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::fill(dst).expect("operating system randomness");
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for OsRng {}
 
 fn principal(text: &str) -> Principal {
     Principal::from_text(text).unwrap_or_else(|_| panic!("canister id {text}"))

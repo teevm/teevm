@@ -10,7 +10,7 @@ candid = "0.10.41"
 getrandom = "0.3"
 ic-agent = { version = "0.50.0", default-features = false, features = ["pem"] }
 k256 = { version = "0.14.0", default-features = false }
-rand_chacha = "0.10.0"
+rand_core = { version = "0.10.1", default-features = false }
 teevm-core = { path = "../teevm-core" }
 thiserror = "2"
 url = "2"

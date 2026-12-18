@@ -1,8 +1,8 @@
 use candid::Principal;
 use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_size};
-use ic_cbor::CertificateToCbor as _;
+use ic_cbor::{CertificateToCbor as _, parse_cbor_principals_array};
 use ic_certificate_verification::VerifyCertificate as _;
-use ic_certification::{Certificate, LookupResult};
+use ic_certification::{Certificate, Delegation, HashTree, LookupResult, SubtreeLookupResult};
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
@@ -70,6 +70,9 @@ pub fn verify_attestation_key(
     parsed
         .verify(canister_id.as_slice(), root_key.as_bytes(), &now_ns, &max_age_ns)
         .map_err(|_| VerificationFailure::Certificate)?;
+    if let Some(delegation) = parsed.delegation.as_ref() {
+        delegation_covers(delegation, canister_id)?;
+    }
     let path: [&[u8]; 3] = [b"canister", canister_id.as_slice(), b"certified_data"];
     let LookupResult::Found(certified) = parsed.tree.lookup_path(&path) else {
         return Err(VerificationFailure::Certificate.into());
@@ -81,4 +84,65 @@ pub fn verify_attestation_key(
         return Err(VerificationFailure::AttestationBinding.into());
     }
     Ok(VerifiedAttestationKey::new(public_key.to_vec()))
+}
+
+/// A delegation is accepted only when `/canister_ranges/<subnet_id>` or the legacy
+/// `/subnet/<subnet_id>/canister_ranges` is a non-empty list of ranges that contain `canister_id`.
+/// A pruned, absent, or empty list is rejected.
+fn delegation_covers(delegation: &Delegation, canister_id: &Principal) -> Result<(), ClientError> {
+    let cert =
+        Certificate::from_cbor(delegation.certificate.as_slice()).map_err(|_| VerificationFailure::Certificate)?;
+    let ranges = match cert
+        .tree
+        .lookup_subtree(&[b"canister_ranges".as_slice(), delegation.subnet_id.as_slice()])
+    {
+        SubtreeLookupResult::Found(subtree) => ranges_under(&subtree)?,
+        SubtreeLookupResult::Absent => legacy_ranges(&cert, delegation.subnet_id.as_slice())?,
+        SubtreeLookupResult::Unknown => return Err(VerificationFailure::Certificate.into()),
+    };
+    if ranges.is_empty()
+        || !ranges
+            .iter()
+            .any(|(low, high)| canister_id >= low && canister_id <= high)
+    {
+        return Err(VerificationFailure::Certificate.into());
+    }
+    Ok(())
+}
+
+fn ranges_under(tree: &HashTree) -> Result<Vec<(Principal, Principal)>, ClientError> {
+    let paths = tree.list_paths();
+    if paths.is_empty() {
+        return Err(VerificationFailure::Certificate.into());
+    }
+    let mut ranges = Vec::new();
+    for path in paths {
+        let Some(key) = path.first() else {
+            return Err(VerificationFailure::Certificate.into());
+        };
+        let LookupResult::Found(data) = tree.lookup_path([key.as_bytes()]) else {
+            return Err(VerificationFailure::Certificate.into());
+        };
+        let parsed = parse_cbor_principals_array(data).map_err(|_| VerificationFailure::Certificate)?;
+        ranges.extend(parsed);
+    }
+    if ranges.is_empty() {
+        return Err(VerificationFailure::Certificate.into());
+    }
+    Ok(ranges)
+}
+
+fn legacy_ranges(cert: &Certificate, subnet_id: &[u8]) -> Result<Vec<(Principal, Principal)>, ClientError> {
+    let path = [b"subnet".as_slice(), subnet_id, b"canister_ranges".as_slice()];
+    let data = match cert.tree.lookup_path(path) {
+        LookupResult::Found(data) => data,
+        LookupResult::Absent | LookupResult::Unknown | LookupResult::Error => {
+            return Err(VerificationFailure::Certificate.into());
+        }
+    };
+    let ranges = parse_cbor_principals_array(data).map_err(|_| VerificationFailure::Certificate)?;
+    if ranges.is_empty() {
+        return Err(VerificationFailure::Certificate.into());
+    }
+    Ok(ranges)
 }
