@@ -1197,6 +1197,7 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let nonce_b = [0x72; 32];
 
     let before_first_deploy = teevm.pic.cycle_balance(teevm.id);
+    let derivations_before = signing_seed_derivations(&teevm);
     let vk = vk_of(&teevm.deploy(&guest).unwrap());
     let first_deploy_cycles = before_first_deploy - teevm.pic.cycle_balance(teevm.id);
     let peer = print_guest("vetkd-peer");
@@ -1211,6 +1212,11 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     assert!(
         first_deploy_cycles > ONE_VETKD_CALL_CYCLES,
         "a first deploy pays for a program canister as well as vetKD ({first_deploy_cycles})"
+    );
+    assert_eq!(
+        signing_seed_derivations(&teevm),
+        derivations_before + 2,
+        "each first deploy derives the signing seed once"
     );
 
     let before_redeploy = teevm.pic.cycle_balance(teevm.id);
@@ -5351,6 +5357,16 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
         assert_eq!(teevm.attestation_key_as(Principal::anonymous()), Err(Error::NotReady));
     }
     assert_eq!(fetch_failure_count(), after_retry_2, "no vetKD fetch during 4s backoff");
+}
+
+fn signing_seed_derivations(teevm: &TeeVm) -> usize {
+    let logs = teevm
+        .pic
+        .fetch_canister_logs(teevm.id, teevm.controller)
+        .expect("canister logs");
+    logs.iter()
+        .filter(|record| String::from_utf8_lossy(&record.content).contains("signing seed vetKD"))
+        .count()
 }
 
 fn nat_u128(value: &Nat) -> u128 {

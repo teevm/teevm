@@ -503,6 +503,7 @@ fn post_upgrade(args: Option<InitArgs>) {
 async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> Result<Vec<u8>, Error> {
     let path = signing::seed_path(vk);
     let key_name = store::config().vetkd_key_name;
+    ic_cdk::println!("signing seed vetKD");
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
@@ -790,6 +791,13 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
     }
     if updating {
         let _guard = program_canister::guard_vk(&vk).await;
+        if let Some(DeployedModule::Updatable(module)) = store::get_module(&vk)
+            && signed_fields_match(&module, &signed, previous_hash)
+            && updatable_wasm_matches(Some(&DeployedModule::Updatable(module)), &wasm)
+        {
+            drop(_guard);
+            return keep_updatable(vk, &wasm, &prepared).await;
+        }
         let current = current_updatable(&vk)?;
         reject_stale_update(&current, scheme, public_key, signed.version)?;
         require_previous_hash(previous_hash.as_ref(), Some(&current))?;
@@ -843,6 +851,14 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         match store::get_module(&vk) {
             None => {}
             Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+            Some(DeployedModule::Updatable(module))
+                if signed_fields_match(&module, &signed, previous_hash)
+                    && updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), &wasm) =>
+            {
+                drop(sealed_signing_seed);
+                drop(_guard);
+                return keep_updatable(vk, &wasm, &prepared).await;
+            }
             Some(DeployedModule::Updatable(_)) => {
                 return Err(Error::InvalidArgument(
                     "updatable module is already deployed".to_string(),
@@ -1442,25 +1458,32 @@ async fn run(request: RunRequest) -> RunResult {
         }
     };
     ic_cdk::println!("run loading");
-    let stdin = private_input.to_vec();
-    let seed = *random_seed;
+    let stdin = Zeroizing::new(private_input.to_vec());
+    let seed = Zeroizing::new(*random_seed);
     drop(private_input);
     drop(random_seed);
     let guest_call = if let Some(canister) = program {
-        let _guard = program_canister::guard_canister(canister).await;
+        let before_guard = execution_instructions();
+        let (_guard, suspended) = program_canister::guard_canister(canister).await;
+        let mut prior = execution_instructions();
+        if suspended {
+            prior = prior.saturating_add(before_guard);
+        }
         let before = program_canister::cycle_balance(canister).await;
-        let guest_call = program_canister::call_exec(canister, &seed, &stdin).await;
+        let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
+        guest_call.setup = guest_call.setup.saturating_add(prior);
         if guest_call.result.is_ok()
             && let Some(before) = before
         {
-            program_canister::replenish_spent(canister, before).await;
+            let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
+            guest_call.setup = guest_call.setup.saturating_add(tail);
         }
         guest_call
     } else {
         call_exec_guest(ExecGuestRequest {
             vk: vk.to_vec(),
-            stdin,
-            random_seed: seed,
+            stdin: stdin.as_slice().to_vec(),
+            random_seed: *seed,
         })
         .await
     };
@@ -1590,6 +1613,10 @@ async fn consensus_signing_rand() -> Result<Zeroizing<[u8; 32]>, Error> {
         .try_into()
         .map_err(|_| Error::KeyDerivationFailed(format!("raw_rand returned {} bytes", bytes.len())))?;
     Ok(Zeroizing::new(tape))
+}
+
+fn guest_call_instructions(call: &program_canister::GuestCall) -> u64 {
+    call.result.as_ref().map(|reply| reply.instructions).unwrap_or(0)
 }
 
 fn execution_instructions() -> u64 {

@@ -76,7 +76,9 @@ pub(crate) async fn install(
             Presence::Present if matches!(mode, InstallMode::Keep) => return Ok(id),
             Presence::Present => {
                 reinstall(id, prepared).await?;
-                fund_horizon(id, prepared).await?;
+                if let Err(error) = fund_horizon(id, prepared).await {
+                    ic_cdk::println!("teevm: program canister top-up failed: {error:?}");
+                }
                 return Ok(id);
             }
             Presence::Deleted => {}
@@ -135,10 +137,10 @@ pub(crate) async fn top_up_one_run(canister: PrincipalId) {
 }
 
 pub(crate) async fn guard_vk(vk: &Vk) -> Guard {
-    acquire(vk_key(vk)).await
+    acquire(vk_key(vk)).await.0
 }
 
-pub(crate) async fn guard_canister(id: PrincipalId) -> Guard {
+pub(crate) async fn guard_canister(id: PrincipalId) -> (Guard, bool) {
     acquire(canister_key(id)).await
 }
 
@@ -149,20 +151,28 @@ pub(crate) async fn cycle_balance(canister: PrincipalId) -> Option<u128> {
     Some(nat_u128(&status.cycles))
 }
 
-/// Deposits the cycles a successful exec removed, plus one eighth.
-pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128) {
-    let Some(now) = cycle_balance(canister).await else {
-        return;
+/// Deposits what this exec removed, plus one eighth, and never more than one run.
+/// Returns the instruction counts around the status and deposit calls.
+pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128, instructions: u64) -> u64 {
+    let mut counted = performance_counter(PerformanceCounterType::InstructionCounter);
+    let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: canister }).await else {
+        return counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
     };
-    let spent = before.saturating_sub(now);
+    counted = counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
+    let now = nat_u128(&status.cycles);
+    let observed = before.saturating_sub(now);
+    let priced = call_cost(subnet_self_node_count(), instructions);
+    let spent = observed.min(priced);
     if spent == 0 {
-        return;
+        return counted;
     }
+    counted = counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter));
     let _ = deposit_cycles(
         &DepositCyclesArgs { canister_id: canister },
         spent.saturating_add(spent / 8),
     )
     .await;
+    counted.saturating_add(performance_counter(PerformanceCounterType::InstructionCounter))
 }
 
 pub(crate) fn uploaded_hash(bytes: &[u8]) -> [u8; 32] {
@@ -180,7 +190,11 @@ pub(crate) fn idle_horizon_cycles(nodes: u32, memory_bytes: u128) -> u128 {
 }
 
 pub(crate) fn one_run_cycles(nodes: u32) -> u128 {
-    sev(UPDATE_BASE_13, nodes) + sev(CYCLES_PER_INSTRUCTION_13, nodes).max(1) * u128::from(MAX_RUN_INSTRUCTIONS)
+    call_cost(nodes, MAX_RUN_INSTRUCTIONS)
+}
+
+fn call_cost(nodes: u32, instructions: u64) -> u128 {
+    sev(UPDATE_BASE_13, nodes) + sev(CYCLES_PER_INSTRUCTION_13, nodes).max(1) * u128::from(instructions)
 }
 
 pub(crate) fn run_attachment(nodes: u32) -> u128 {
@@ -440,7 +454,8 @@ impl Drop for Guard {
     }
 }
 
-async fn acquire(key: Vec<u8>) -> Guard {
+async fn acquire(key: Vec<u8>) -> (Guard, bool) {
+    let mut suspended = false;
     loop {
         let won = HELD.with(|held| {
             let mut held = held.borrow_mut();
@@ -452,15 +467,20 @@ async fn acquire(key: Vec<u8>) -> Guard {
             }
         });
         if won {
-            return Guard { key };
+            return (Guard { key }, suspended);
         }
+        suspended = true;
         let _ = Call::unbounded_wait(canister_self(), "guard_yield").await;
     }
 }
 
 /// Lets a deploy or exec that holds a guard await without a timer task.
 #[ic_cdk::update(hidden = true)]
-fn guard_yield() {}
+fn guard_yield() {
+    if ic_cdk::api::msg_caller() != canister_self() {
+        ic_cdk::trap("guard_yield accepts only a call from this canister");
+    }
+}
 
 #[cfg(test)]
 mod tests {

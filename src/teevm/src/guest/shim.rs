@@ -1104,6 +1104,8 @@ fn emit_fd_read(layout: &Layout) -> Function {
     b.i(Instruction::Br(0));
     b.i(Instruction::End);
     b.i(Instruction::End);
+    b.const_i32(4).local_set(9);
+    require_guest(&mut b, layout, 3, 9, 9);
     store_i32_local(&mut b, 3, 8);
     b.returning(ERRNO_SUCCESS)
 }
@@ -1160,6 +1162,8 @@ fn emit_fd_write(layout: &Layout) -> Function {
     b.i(Instruction::Br(0));
     b.i(Instruction::End);
     b.i(Instruction::End);
+    b.const_i32(4).local_set(9);
+    require_guest(&mut b, layout, 3, 9, 9);
     store_i32_local(&mut b, 3, 8);
     b.returning(ERRNO_SUCCESS)
 }

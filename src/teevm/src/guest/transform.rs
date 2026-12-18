@@ -448,7 +448,13 @@ fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
                 Operator::CallIndirect { type_index, .. } | Operator::ReturnCallIndirect { type_index, .. } => {
                     indirect[func].push(type_index);
                 }
-                Operator::TableGrow { .. } => return Err("table.grow is not allowed".to_string()),
+                Operator::TableGet { .. }
+                | Operator::TableSet { .. }
+                | Operator::TableGrow { .. }
+                | Operator::TableSize { .. }
+                | Operator::TableFill { .. }
+                | Operator::TableCopy { .. }
+                | Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 _ => {}
             }
         }
@@ -477,7 +483,7 @@ fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
                 .any(|callee| in_set.get(*callee as usize).copied().unwrap_or(false));
             let indirect_exit = indirect[func]
                 .iter()
-                .any(|ty| (0..total).any(|other| in_set[other] && type_of(other) == *ty));
+                .any(|ty| (0..total).any(|other| in_set[other] && same_func_type(guest, type_of(other), *ty)));
             if calls_exit || indirect_exit {
                 in_set[func] = true;
                 changed = true;
@@ -519,15 +525,25 @@ fn block_types(guest: &Guest<'_>, in_set: &[bool], map: &mut Map) -> Result<Vec<
     Ok(extras)
 }
 
+fn same_func_type(guest: &Guest<'_>, left: u32, right: u32) -> bool {
+    let Some(a) = guest.types.get(left as usize) else {
+        return false;
+    };
+    let Some(b) = guest.types.get(right as usize) else {
+        return false;
+    };
+    a.params() == b.params() && a.results() == b.results()
+}
+
 fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], ty: u32) -> bool {
     let imports = guest.imports.len();
     (0..imports + guest.func_types.len()).any(|func| {
-        in_set[func]
-            && if func < imports {
-                guest.imports[func].1
-            } else {
-                guest.func_types[func - imports]
-            } == ty
+        let func_ty = if func < imports {
+            guest.imports[func].1
+        } else {
+            guest.func_types[func - imports]
+        };
+        in_set[func] && same_func_type(guest, func_ty, ty)
     })
 }
 
@@ -610,12 +626,7 @@ fn rewrite_bodies(
                     }
                     function.instruction(&Instruction::MemoryInit { mem: 0, data_index });
                 }
-                Operator::TableInit { elem_index, table } => {
-                    for insn in shim::flag_trap_if_set_insns(&map.flag_globals, map.data_segments + elem_index) {
-                        function.instruction(&insn);
-                    }
-                    function.instruction(&Instruction::TableInit { elem_index, table });
-                }
+                Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 other => {
                     let insn = map.instruction(other).map_err(show)?;
                     function.instruction(&insn);
@@ -947,7 +958,15 @@ impl Reencode for Map {
 
     fn instruction<'a>(&mut self, op: Operator<'a>) -> Result<Instruction<'a>, reencode::Error<String>> {
         match op {
-            Operator::TableGrow { .. } => Err(reencode::Error::UserError("table.grow is not allowed".to_string())),
+            Operator::TableGet { .. }
+            | Operator::TableSet { .. }
+            | Operator::TableGrow { .. }
+            | Operator::TableSize { .. }
+            | Operator::TableFill { .. }
+            | Operator::TableCopy { .. }
+            | Operator::TableInit { .. } => Err(reencode::Error::UserError(
+                "table instructions are not allowed".to_string(),
+            )),
             Operator::MemoryGrow { mem } if mem != 0 => {
                 Err(reencode::Error::UserError("memory.grow must use memory 0".to_string()))
             }
@@ -1078,10 +1097,7 @@ mod tests {
                 (memory (export "memory") 1)
                 (table 2 funcref)
                 (func $other)
-                (func (export "_start")
-                    (table.set (i32.const 0) (ref.func $other))
-                    (table.fill (i32.const 0) (ref.null func) (i32.const 1))
-                    (table.copy (i32.const 0) (i32.const 0) (i32.const 1)))
+                (func (export "_start"))
                 (elem (offset (i32.const 0)) funcref (item (ref.func $other)))
                 (elem declare func $other))"#);
         assert!(
@@ -1089,9 +1105,17 @@ mod tests {
             "the fixture must use an elem expression"
         );
         let image = transform(&wasm, &[9, 8, 7], false).expect("transform");
-        assert!(has_table_op(&image.wasm, |op| matches!(op, Operator::TableSet { .. })));
-        assert!(has_table_op(&image.wasm, |op| matches!(op, Operator::TableFill { .. })));
-        assert!(has_table_op(&image.wasm, |op| matches!(op, Operator::TableCopy { .. })));
+        assert!(!has_table_op(&image.wasm, |op| {
+            matches!(
+                op,
+                Operator::TableGet { .. }
+                    | Operator::TableSet { .. }
+                    | Operator::TableFill { .. }
+                    | Operator::TableCopy { .. }
+                    | Operator::TableInit { .. }
+                    | Operator::TableGrow { .. }
+            )
+        }));
         let refs = ref_funcs(&image.wasm);
         assert!(!refs.is_empty());
         for index in refs {
@@ -1112,7 +1136,41 @@ mod tests {
                 (func (export "_start")
                     (drop (table.grow (ref.null func) (i32.const 0)))))"#);
         let err = transform(&wasm, &[], false).expect_err("table.grow");
-        assert!(err.contains("table.grow"), "{err}");
+        assert!(err.contains("table instructions"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_indirect_type_still_checks_exit() {
+        let wasm = wat(r#"(module
+                (type $a (func))
+                (type $b (func))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func $wrap (type $a)
+                    (call $exit (i32.const 0)))
+                (func (export "_start")
+                    (call_indirect (type $b) (i32.const 0))
+                    (unreachable))
+                (elem (i32.const 0) $wrap))"#);
+        let image = transform(&wasm, &[], false).expect("transform");
+        let mut bodies = 0u32;
+        let mut saw_exit_check = false;
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            let Ok(Payload::CodeSectionEntry(body)) = payload else {
+                continue;
+            };
+            if bodies == 1 {
+                for op in body.get_operators_reader().expect("operators") {
+                    if matches!(op.expect("op"), Operator::GlobalGet { .. }) {
+                        saw_exit_check = true;
+                    }
+                }
+                break;
+            }
+            bodies += 1;
+        }
+        assert!(saw_exit_check, "the indirect exit check is missing");
     }
 
     #[test]
