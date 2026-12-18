@@ -37,6 +37,9 @@ pub struct ModuleV0 {
     /// The module's hedged signing seed `SS'` sealed under `DK'`.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
+    /// Program canister principal. Empty while this record still runs in `exec_guest`.
+    #[serde(default, with = "serde_bytes")]
+    pub canister: Vec<u8>,
 }
 
 /// A module whose VK is `BLAKE3(scheme_id || public_key)`. `version` [`u32::MAX`] accepts no
@@ -58,6 +61,12 @@ pub struct UpdatableModule {
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
+    /// Program canister principal. Empty while this record still runs in `exec_guest`.
+    #[serde(default, with = "serde_bytes")]
+    pub canister: Vec<u8>,
+    /// BLAKE3 of the guest Wasm. Empty until `canister` is set and `wasm` is cleared.
+    #[serde(default, with = "serde_bytes")]
+    pub code_hash: Vec<u8>,
 }
 
 /// The canister-wide Falcon-1024 (`fn-dsa-1024-v0-4-0`) attestation key pair.
@@ -294,6 +303,7 @@ mod tests {
         let module = DeployedModule::V0(ModuleV0 {
             wasm: b"\0asm\x01\0\0\0".to_vec(),
             sealed_signing_seed: vec![0x5a; 48],
+            canister: Vec::new(),
         });
 
         let bytes = module.to_bytes().into_owned();
@@ -306,6 +316,7 @@ mod tests {
         let module = DeployedModule::V0(ModuleV0 {
             wasm: vec![0xaa, 0xbb],
             sealed_signing_seed: vec![0xcc, 0xdd],
+            canister: Vec::new(),
         });
         let value: ciborium::Value = ciborium::from_reader(module.to_bytes().as_ref()).unwrap();
 
@@ -370,6 +381,7 @@ mod tests {
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![1, 2, 3],
                 sealed_signing_seed: vec![0x11; 48],
+                canister: Vec::new(),
             }),
         ));
         assert!(!insert_module_if_absent(
@@ -377,6 +389,7 @@ mod tests {
             DeployedModule::V0(ModuleV0 {
                 wasm: vec![9, 9, 9],
                 sealed_signing_seed: vec![0x99; 48],
+                canister: Vec::new(),
             }),
         ));
 
@@ -434,6 +447,8 @@ mod tests {
             previous_hash: None,
             wasm: vec![0x01, 0x02],
             sealed_signing_seed: vec![0x44; 8],
+            canister: Vec::new(),
+            code_hash: Vec::new(),
         });
         assert_eq!(module.to_bytes().len(), module.clone().into_bytes().len());
         assert_eq!(DeployedModule::from_bytes(module.to_bytes()), module);
@@ -446,6 +461,8 @@ mod tests {
             previous_hash: Some(vec![0x66; 32]),
             wasm: vec![0x09],
             sealed_signing_seed: vec![0x44; 8],
+            canister: Vec::new(),
+            code_hash: Vec::new(),
         });
         assert!(replace_module(&vk, replaced.clone()));
         assert_eq!(get_module(&vk), Some(replaced));

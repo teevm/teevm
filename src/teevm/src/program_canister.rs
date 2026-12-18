@@ -1,0 +1,501 @@
+//! Program canisters: one per deployed guest, controlled by teeVM, holding no keys.
+
+use std::{cell::RefCell, collections::BTreeSet, io::Write};
+
+use candid::Nat;
+use flate2::{Compression, GzBuilder};
+use ic_cdk::api::{PerformanceCounterType, canister_self, performance_counter, subnet_self_node_count};
+use ic_cdk::call::{Call, CallFailed, Error as CallError, RejectCode};
+use ic_cdk_management_canister::{
+    CanisterInstallMode, CanisterSettings, CanisterStatusArgs, ChunkHash, CreateCanisterArgs, DeleteCanisterArgs,
+    DepositCyclesArgs, InstallChunkedCodeArgs, InstallCodeArgs, StopCanisterArgs, UpdateSettingsArgs, UploadChunkArgs,
+    canister_status, create_canister_with_extra_cycles, delete_canister, deposit_cycles, install_chunked_code,
+    install_code, stop_canister, update_settings, upload_chunk,
+};
+use sha2::{Digest, Sha256};
+
+use crate::api::{Error, MAX_RUN_INSTRUCTIONS};
+use crate::guest::{self, transform_guest};
+use crate::{ExecGuestReply, GuestOutput, Vk};
+
+const FREEZING_THRESHOLD_SECS: u64 = 60;
+/// Longest span of three consecutive calendar months.
+const IDLE_HORIZON_DAYS: u128 = 92;
+const DAY_SECONDS: u128 = 24 * 60 * 60;
+/// 13-node application-subnet prices. Confidential subnets scale by `nodes / 7`.
+const BASE_PER_SECOND_13: u128 = 10_000;
+const GIB_PER_SECOND_13: u128 = 317_500;
+const UPDATE_BASE_13: u128 = 5_000_000;
+const CYCLES_PER_INSTRUCTION_13: u128 = 1;
+const GIB: u128 = 1024 * 1024 * 1024;
+const STABLE_STAGING: u128 = 2 * 1024 * 1024 + 1024 * 1024;
+const SINGLE_MESSAGE: usize = 1_500_000;
+const CHUNK: usize = 1024 * 1024;
+const REINSTALL_ATTEMPTS: u32 = 3;
+/// `install_code` reserves this many instructions up front and refunds what it does not run.
+const INSTALL_INSTRUCTIONS: u128 = 300_000_000_000;
+
+#[derive(Clone, Copy)]
+pub(crate) enum InstallMode {
+    /// Leave an existing canister in place. Create one when it is missing.
+    Keep,
+    /// Reinstall an existing canister. Create one when it is missing.
+    Replace,
+}
+
+pub(crate) struct Prepared {
+    gzip: Vec<u8>,
+    hash: [u8; 32],
+    memory_bytes: u128,
+}
+
+pub(crate) struct GuestCall {
+    pub setup: u64,
+    pub result: Result<ExecGuestReply, Error>,
+    pub never_ran: bool,
+}
+
+pub(crate) fn prepare(wasm: &[u8]) -> Result<Prepared, Error> {
+    let image = transform_guest(wasm, canister_self().as_slice()).map_err(Error::InvalidModule)?;
+    let gzip = gzip_bytes(&image.wasm);
+    let memory_bytes = image.wasm.len() as u128 + u128::from(image.initial_pages) * 65_536 + STABLE_STAGING;
+    Ok(Prepared {
+        hash: sha256(&gzip),
+        gzip,
+        memory_bytes,
+    })
+}
+
+pub(crate) async fn install(
+    existing: Option<PrincipalId>,
+    prepared: &Prepared,
+    mode: InstallMode,
+) -> Result<PrincipalId, Error> {
+    if let Some(id) = existing {
+        match lookup(id).await? {
+            Presence::Present if matches!(mode, InstallMode::Keep) => return Ok(id),
+            Presence::Present => {
+                reinstall(id, prepared).await?;
+                fund_horizon(id, prepared).await?;
+                return Ok(id);
+            }
+            Presence::Deleted => {}
+        }
+    }
+    create(prepared).await
+}
+
+pub(crate) async fn call_exec(canister: PrincipalId, random_seed: &[u8; 32], stdin: &[u8]) -> GuestCall {
+    let mut args = Vec::with_capacity(32 + stdin.len());
+    args.extend_from_slice(random_seed);
+    args.extend_from_slice(stdin);
+    let cycles = run_attachment(subnet_self_node_count());
+    let pending = Call::unbounded_wait(canister, "exec")
+        .with_raw_args(&args)
+        .with_cycles(cycles);
+    let setup = performance_counter(PerformanceCounterType::InstructionCounter);
+    let outcome = pending.await;
+    args.fill(0);
+    match outcome {
+        Ok(response) => match parse_reply(&response.into_bytes()) {
+            Ok((instructions, output)) => GuestCall {
+                setup,
+                result: Ok(ExecGuestReply { instructions, output }),
+                never_ran: false,
+            },
+            Err(error) => GuestCall {
+                setup,
+                result: Err(error),
+                never_ran: false,
+            },
+        },
+        Err(CallFailed::CallRejected(rejected)) => GuestCall {
+            setup,
+            never_ran: rejected.raw_reject_code() == RejectCode::SysTransient as u32,
+            result: Err(super::guest_rejection(&rejected)),
+        },
+        Err(_) => GuestCall {
+            setup,
+            never_ran: false,
+            result: Err(Error::GuestFailed("the guest call was not performed".to_string())),
+        },
+    }
+}
+
+pub(crate) async fn top_up_one_run(canister: PrincipalId) {
+    let _guard = acquire(canister_key(canister)).await;
+    let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: canister }).await else {
+        return;
+    };
+    let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
+    let cap = one_run_cycles(subnet_self_node_count());
+    if liquid < cap {
+        let _ = deposit_cycles(&DepositCyclesArgs { canister_id: canister }, cap - liquid).await;
+    }
+}
+
+pub(crate) async fn guard_vk(vk: &Vk) -> Guard {
+    acquire(vk_key(vk)).await
+}
+
+pub(crate) async fn guard_canister(id: PrincipalId) -> Guard {
+    acquire(canister_key(id)).await
+}
+
+pub(crate) async fn cycle_balance(canister: PrincipalId) -> Option<u128> {
+    let status = canister_status(&CanisterStatusArgs { canister_id: canister })
+        .await
+        .ok()?;
+    Some(nat_u128(&status.cycles))
+}
+
+/// Deposits the cycles a successful exec removed, plus one eighth.
+pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128) {
+    let Some(now) = cycle_balance(canister).await else {
+        return;
+    };
+    let spent = before.saturating_sub(now);
+    if spent == 0 {
+        return;
+    }
+    let _ = deposit_cycles(
+        &DepositCyclesArgs { canister_id: canister },
+        spent.saturating_add(spent / 8),
+    )
+    .await;
+}
+
+pub(crate) fn uploaded_hash(bytes: &[u8]) -> [u8; 32] {
+    sha256(bytes)
+}
+
+pub(crate) fn hash_matches(module_hash: Option<&[u8]>, uploaded: &[u8]) -> bool {
+    module_hash == Some(uploaded_hash(uploaded).as_slice())
+}
+
+pub(crate) fn idle_horizon_cycles(nodes: u32, memory_bytes: u128) -> u128 {
+    let per_second =
+        sev(BASE_PER_SECOND_13, nodes) + sev(GIB_PER_SECOND_13, nodes).saturating_mul(memory_bytes).div_ceil(GIB);
+    per_second.saturating_mul(IDLE_HORIZON_DAYS * DAY_SECONDS)
+}
+
+pub(crate) fn one_run_cycles(nodes: u32) -> u128 {
+    sev(UPDATE_BASE_13, nodes) + sev(CYCLES_PER_INSTRUCTION_13, nodes).max(1) * u128::from(MAX_RUN_INSTRUCTIONS)
+}
+
+pub(crate) fn run_attachment(nodes: u32) -> u128 {
+    let run = one_run_cycles(nodes);
+    run.saturating_add(run / 8)
+}
+
+/// Cycles `install_code` withdraws before it runs, plus the idle horizon.
+fn opening_deposit(nodes: u32, memory_bytes: u128) -> u128 {
+    idle_horizon_cycles(nodes, memory_bytes).max(install_prepayment(nodes))
+}
+
+fn install_prepayment(nodes: u32) -> u128 {
+    sev(UPDATE_BASE_13, nodes) + sev(CYCLES_PER_INSTRUCTION_13, nodes).max(1) * INSTALL_INSTRUCTIONS
+}
+
+fn sev(listed_13: u128, nodes: u32) -> u128 {
+    listed_13.saturating_mul(u128::from(nodes.max(1))).div_ceil(7)
+}
+
+type PrincipalId = candid::Principal;
+
+enum Presence {
+    Present,
+    Deleted,
+}
+
+async fn lookup(id: PrincipalId) -> Result<Presence, Error> {
+    match canister_status(&CanisterStatusArgs { canister_id: id }).await {
+        Ok(_) => Ok(Presence::Present),
+        Err(CallError::CallRejected(rejected))
+            if rejected.raw_reject_code() == RejectCode::DestinationInvalid as u32 =>
+        {
+            Ok(Presence::Deleted)
+        }
+        Err(error) => Err(failed("canister_status", &error)),
+    }
+}
+
+async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
+    let estimate = opening_deposit(subnet_self_node_count(), prepared.memory_bytes);
+    let settings = CanisterSettings {
+        controllers: Some(vec![canister_self()]),
+        freezing_threshold: Some(Nat::from(FREEZING_THRESHOLD_SECS)),
+        wasm_memory_limit: Some(Nat::from(guest::GUEST_MEMORY_LIMIT as u64)),
+        ..CanisterSettings::default()
+    };
+    let created = create_canister_with_extra_cycles(
+        &CreateCanisterArgs {
+            settings: Some(settings),
+        },
+        estimate,
+    )
+    .await
+    .map_err(|error| failed("create_canister", &error))?;
+    let id = created.canister_id;
+    // Install rejects while the canister is under the default 30-day freezing threshold.
+    // Put the low threshold and the idle deposit in place before installing.
+    if let Err(error) = prepare_balance(id, estimate).await {
+        discard(id).await;
+        return Err(error);
+    }
+    if let Err(error) = install_module(id, prepared, CanisterInstallMode::Install, false).await {
+        discard(id).await;
+        return Err(error);
+    }
+    if let Err(error) = fund_horizon(id, prepared).await {
+        discard(id).await;
+        return Err(error);
+    }
+    ic_cdk::println!("program canister {id}");
+    Ok(id)
+}
+
+async fn reinstall(id: PrincipalId, prepared: &Prepared) -> Result<(), Error> {
+    // A reinstall withdraws the same instruction prepayment. Top up first.
+    fund_horizon(id, prepared).await?;
+    install_module(id, prepared, CanisterInstallMode::Reinstall, true).await
+}
+
+async fn install_module(
+    id: PrincipalId,
+    prepared: &Prepared,
+    mode: CanisterInstallMode,
+    reconcile: bool,
+) -> Result<(), Error> {
+    for attempt in 0..REINSTALL_ATTEMPTS {
+        match send_module(id, &prepared.gzip, mode).await {
+            Ok(()) => return Ok(()),
+            Err(error) if reconcile && is_sys_unknown(&error) => {
+                if let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: id }).await
+                    && status.module_hash.as_deref() == Some(prepared.hash.as_slice())
+                    && hash_matches(status.module_hash.as_deref(), &prepared.gzip)
+                {
+                    return Ok(());
+                }
+                if attempt + 1 == REINSTALL_ATTEMPTS {
+                    return Err(failed("reinstall", &error));
+                }
+            }
+            Err(error) => return Err(failed("install", &error)),
+        }
+    }
+    Err(Error::BillingFailed("reinstall did not converge".to_string()))
+}
+
+async fn send_module(id: PrincipalId, gzip: &[u8], mode: CanisterInstallMode) -> Result<(), CallError> {
+    if gzip.len() <= SINGLE_MESSAGE {
+        install_code(&InstallCodeArgs {
+            mode,
+            canister_id: id,
+            wasm_module: gzip.to_vec(),
+            arg: Vec::new(),
+        })
+        .await
+    } else {
+        let mut hashes = Vec::new();
+        for chunk in gzip.chunks(CHUNK) {
+            let uploaded = upload_chunk(&UploadChunkArgs {
+                canister_id: id,
+                chunk: chunk.to_vec(),
+            })
+            .await?;
+            hashes.push(ChunkHash { hash: uploaded.hash });
+        }
+        install_chunked_code(&InstallChunkedCodeArgs {
+            mode,
+            target_canister: id,
+            store_canister: None,
+            chunk_hashes_list: hashes,
+            wasm_module_hash: sha256(gzip).to_vec(),
+            arg: Vec::new(),
+        })
+        .await
+    }
+}
+
+async fn prepare_balance(id: PrincipalId, estimate: u128) -> Result<(), Error> {
+    update_settings(&UpdateSettingsArgs {
+        canister_id: id,
+        settings: CanisterSettings {
+            freezing_threshold: Some(Nat::from(FREEZING_THRESHOLD_SECS)),
+            wasm_memory_limit: Some(Nat::from(guest::GUEST_MEMORY_LIMIT as u64)),
+            ..CanisterSettings::default()
+        },
+    })
+    .await
+    .map_err(|error| failed("update_settings", &error))?;
+    let status = canister_status(&CanisterStatusArgs { canister_id: id })
+        .await
+        .map_err(|error| failed("canister_status", &error))?;
+    let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
+    if liquid < estimate {
+        deposit_cycles(&DepositCyclesArgs { canister_id: id }, estimate - liquid)
+            .await
+            .map_err(|error| failed("deposit_cycles", &error))?;
+    }
+    Ok(())
+}
+
+async fn fund_horizon(id: PrincipalId, prepared: &Prepared) -> Result<(), Error> {
+    let status = canister_status(&CanisterStatusArgs { canister_id: id })
+        .await
+        .map_err(|error| failed("canister_status", &error))?;
+    let measured = nat_u128(&status.idle_cycles_burned_per_day).saturating_mul(IDLE_HORIZON_DAYS);
+    let nodes = subnet_self_node_count();
+    let estimate = idle_horizon_cycles(nodes, prepared.memory_bytes);
+    let need = measured.max(estimate).max(install_prepayment(nodes));
+    let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
+    if liquid < need {
+        deposit_cycles(&DepositCyclesArgs { canister_id: id }, need - liquid)
+            .await
+            .map_err(|error| failed("deposit_cycles", &error))?;
+    }
+    Ok(())
+}
+
+async fn discard(id: PrincipalId) {
+    let _ = stop_canister(&StopCanisterArgs { canister_id: id }).await;
+    let _ = delete_canister(&DeleteCanisterArgs { canister_id: id }).await;
+}
+
+fn is_sys_unknown(error: &CallError) -> bool {
+    matches!(error, CallError::CallRejected(rejected) if rejected.raw_reject_code() == RejectCode::SysUnknown as u32)
+}
+
+fn failed(context: &str, error: &impl std::fmt::Display) -> Error {
+    Error::BillingFailed(format!("{context}: {error}"))
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzBuilder::new().mtime(0).write(Vec::new(), Compression::new(9));
+    encoder.write_all(bytes).expect("gzip into memory");
+    encoder.finish().expect("gzip finish")
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn nat_u128(value: &Nat) -> u128 {
+    let digits = value.0.to_u64_digits();
+    match digits.as_slice() {
+        [] => 0,
+        [lo] => u128::from(*lo),
+        [lo, hi] => u128::from(*lo) | (u128::from(*hi) << 64),
+        _ => u128::MAX,
+    }
+}
+
+fn parse_reply(bytes: &[u8]) -> Result<(u64, GuestOutput), Error> {
+    if bytes.len() < 9 {
+        return Err(Error::GuestFailed(
+            "the guest call returned an unexpected reply".to_string(),
+        ));
+    }
+    let (body, tail) = bytes.split_at(bytes.len() - 8);
+    let instructions = u64::from_le_bytes(tail.try_into().unwrap_or([0; 8]));
+    let output = match body {
+        [0, stdout @ ..] => GuestOutput::Stdout(stdout.to_vec()),
+        [1, code @ ..] if code.len() == 4 => GuestOutput::Exit(i32::from_le_bytes(code.try_into().unwrap_or([0; 4]))),
+        [2] => GuestOutput::OutputTooLarge,
+        _ => {
+            return Err(Error::GuestFailed(
+                "the guest call returned an unexpected reply".to_string(),
+            ));
+        }
+    };
+    Ok((instructions, output))
+}
+
+fn vk_key(vk: &Vk) -> Vec<u8> {
+    let mut key = vec![0];
+    key.extend(vk);
+    key
+}
+
+fn canister_key(id: PrincipalId) -> Vec<u8> {
+    let mut key = vec![1];
+    key.extend(id.as_slice());
+    key
+}
+
+thread_local! {
+    static HELD: RefCell<BTreeSet<Vec<u8>>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+pub(crate) struct Guard {
+    key: Vec<u8>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        HELD.with(|held| {
+            held.borrow_mut().remove(&self.key);
+        });
+    }
+}
+
+async fn acquire(key: Vec<u8>) -> Guard {
+    loop {
+        let won = HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if held.contains(&key) {
+                false
+            } else {
+                held.insert(key.clone());
+                true
+            }
+        });
+        if won {
+            return Guard { key };
+        }
+        let _ = Call::unbounded_wait(canister_self(), "guard_yield").await;
+    }
+}
+
+/// Lets a deploy or exec that holds a guard await without a timer task.
+#[ic_cdk::update(hidden = true)]
+fn guard_yield() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uploaded_hash_is_the_gzip_bytes() {
+        let raw = b"\0asmnot-the-hash-input";
+        let gzip = gzip_bytes(raw);
+        assert_ne!(sha256(raw).as_slice(), sha256(&gzip).as_slice());
+        assert!(hash_matches(Some(&sha256(&gzip)), &gzip));
+        assert!(!hash_matches(Some(&sha256(raw)), &gzip));
+        assert_eq!(uploaded_hash(&gzip), sha256(&gzip));
+    }
+
+    #[test]
+    fn idle_horizon_covers_at_least_92_days_of_base_burn() {
+        let nodes = 13u32;
+        let base = sev(BASE_PER_SECOND_13, nodes) * IDLE_HORIZON_DAYS * DAY_SECONDS;
+        let with_memory = idle_horizon_cycles(nodes, STABLE_STAGING + 65_536);
+        assert!(with_memory > base);
+        assert!(with_memory / (IDLE_HORIZON_DAYS * DAY_SECONDS) > sev(BASE_PER_SECOND_13, nodes));
+    }
+
+    #[test]
+    fn opening_deposit_covers_the_install_prepayment() {
+        let nodes = 13;
+        assert!(install_prepayment(nodes) >= INSTALL_INSTRUCTIONS);
+        assert!(opening_deposit(nodes, STABLE_STAGING) >= install_prepayment(nodes));
+    }
+
+    #[test]
+    fn one_run_attachment_includes_the_margin() {
+        let run = one_run_cycles(13);
+        assert_eq!(run_attachment(13), run + run / 8);
+        assert!(run > u128::from(MAX_RUN_INSTRUCTIONS));
+    }
+}

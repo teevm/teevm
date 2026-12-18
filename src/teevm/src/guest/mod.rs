@@ -1,6 +1,10 @@
 //! Guest programs: WASI preview 1 validation and execution in Wasmi.
 
+mod shim;
+mod transform;
 mod wasi;
+
+pub(crate) use transform::transform_guest;
 
 use wasmi::{CompilationMode, Config, Engine, ExternType, Module, Store, StoreLimitsBuilder};
 use zeroize::Zeroizing;

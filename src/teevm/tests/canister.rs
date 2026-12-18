@@ -1199,9 +1199,18 @@ fn vetkd_runs_only_in_deploy_not_public_keys_or_run() {
     let before_first_deploy = teevm.pic.cycle_balance(teevm.id);
     let vk = vk_of(&teevm.deploy(&guest).unwrap());
     let first_deploy_cycles = before_first_deploy - teevm.pic.cycle_balance(teevm.id);
+    let peer = print_guest("vetkd-peer");
+    let before_peer = teevm.pic.cycle_balance(teevm.id);
+    let _peer = vk_of(&teevm.deploy(&peer).unwrap());
+    let peer_cycles = before_peer - teevm.pic.cycle_balance(teevm.id);
+    let gap = first_deploy_cycles.abs_diff(peer_cycles);
     assert!(
-        (ONE_VETKD_CALL_CYCLES..2 * ONE_VETKD_CALL_CYCLES).contains(&first_deploy_cycles),
-        "first deploy calls vetKD exactly once (spent {first_deploy_cycles} cycles)"
+        gap < ONE_VETKD_CALL_CYCLES / 2,
+        "two first deploys differ by {gap}, so each calls vetKD once ({first_deploy_cycles} vs {peer_cycles})"
+    );
+    assert!(
+        first_deploy_cycles > ONE_VETKD_CALL_CYCLES,
+        "a first deploy pays for a program canister as well as vetKD ({first_deploy_cycles})"
     );
 
     let before_redeploy = teevm.pic.cycle_balance(teevm.id);
@@ -5344,6 +5353,142 @@ fn anonymous_attestation_key_query_burns_no_cycles_and_ready_keys_respects_backo
     assert_eq!(fetch_failure_count(), after_retry_2, "no vetKD fetch during 4s backoff");
 }
 
+fn nat_u128(value: &Nat) -> u128 {
+    u128::try_from(value.0.clone()).unwrap_or(u128::MAX)
+}
+
+fn program_canister_ids(teevm: &TeeVm) -> Vec<Principal> {
+    let logs = teevm
+        .pic
+        .fetch_canister_logs(teevm.id, teevm.controller)
+        .expect("canister logs");
+    let mut ids = Vec::new();
+    for record in logs {
+        let text = String::from_utf8_lossy(&record.content);
+        if let Some(id) = text.strip_prefix("program canister ") {
+            ids.push(Principal::from_text(id.trim()).expect(id));
+        }
+    }
+    ids
+}
+
+#[test]
+fn deploy_deposits_a_92_day_idle_horizon_and_runs_add_a_margin() {
+    let teevm = TeeVm::install();
+    let wasm = print_guest("grow");
+    let vk = deployed_vk(&teevm, &wasm);
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    let status = teevm.pic.canister_status(id, Some(teevm.id)).unwrap();
+    let daily = nat_u128(&status.idle_cycles_burned_per_day);
+    let cycles = nat_u128(&status.cycles);
+    assert!(daily > 0, "{daily}");
+    assert!(cycles >= daily.saturating_mul(92), "cycles {cycles} daily {daily}");
+    assert_eq!(nat_u128(&status.settings.freezing_threshold), 60);
+    let before = teevm.pic.cycle_balance(id);
+    assert_eq!(
+        teevm
+            .prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"grow"
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"grow"
+    );
+    let after = teevm.pic.cycle_balance(id);
+    assert!(
+        after > before,
+        "successful runs replenish with a margin ({before} -> {after})"
+    );
+}
+
+#[test]
+fn a_trap_does_not_refill_the_program_canister() {
+    let teevm = TeeVm::install();
+    let trap = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
+    let vk = deployed_vk(&teevm, &trap);
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    let before = teevm.pic.cycle_balance(id);
+    let request = teevm.sealed_request(&vk, &[0x21; 32], b"x", SignatureScheme::Ed25519);
+    let result = teevm.run(request);
+    assert!(
+        matches!(result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
+        "{result:?}"
+    );
+    let after = teevm.pic.cycle_balance(id);
+    assert!(
+        after < before,
+        "a trap burns cycles and is not topped up ({before} -> {after})"
+    );
+}
+
+#[test]
+fn a_deleted_program_canister_is_recreated_by_the_same_deploy() {
+    let teevm = TeeVm::install();
+    let wasm = print_guest("alive");
+    let vk = deployed_vk(&teevm, &wasm);
+    let keys = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    teevm.pic.stop_canister(id, Some(teevm.id)).unwrap();
+    teevm.pic.delete_canister(id, Some(teevm.id)).unwrap();
+    let balance = teevm.credits(teevm.user).unwrap();
+    assert_eq!(vk_of(&teevm.deploy(&wasm).unwrap()), vk);
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(balance - i128::from(PRICES.deploy(wasm.len())))
+    );
+    let id2 = *program_canister_ids(&teevm).last().expect("recreated program canister");
+    assert_ne!(id, id2);
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[9; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"alive"
+    );
+}
+
+#[test]
+fn a_deleted_program_canister_is_replaced_by_a_fresh_one() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x44);
+    let before = print_guest("before");
+    let after = print_guest("after");
+    let vk = vk_of(&deploy_signed(&teevm, &developer, &before, 1).unwrap());
+    let keys = teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap();
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    teevm.pic.stop_canister(id, Some(teevm.id)).unwrap();
+    teevm.pic.delete_canister(id, Some(teevm.id)).unwrap();
+    update_signed(&teevm, &vk, &developer, &after, 1, &module_hash(&before)).unwrap();
+    let id2 = *program_canister_ids(&teevm)
+        .last()
+        .expect("replacement program canister");
+    assert_ne!(id, id2);
+    assert_eq!(
+        teevm.public_keys(&vk, &[SignatureScheme::Ed25519]).unwrap().keys,
+        keys.keys
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[3; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"after"
+    );
+}
+
 fn print_guest(text: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
@@ -5995,20 +6140,30 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
         })
     );
 
-    let balance = teevm.credits(teevm.user);
+    let balance = teevm.credits(teevm.user).unwrap();
     let replay = signed_request(&alice, &alice_vk, &alice_wasm, 1, None, legacy);
     assert_eq!(
-        update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (replay,))
-            .unwrap()
-            .0,
-        Err(Error::InvalidArgument(
-            "previous wasm hash is required to replace a deployed module".to_string()
-        ))
+        vk_of(
+            &update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (replay,))
+                .unwrap()
+                .0
+                .unwrap()
+        ),
+        alice_vk,
+        "the same signed bits install a program canister for the stored record"
     );
     assert_eq!(
         teevm.credits(teevm.user),
-        balance,
-        "a rejected previous hash is not charged"
+        Some(balance - i128::from(PRICES.deploy(alice_wasm.len()))),
+        "an idempotent deploy of a pre-canister record is charged"
+    );
+    assert_eq!(
+        teevm
+            .prove(&alice_vk, &[5; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"keep"
     );
 
     let next = print_guest("next");
