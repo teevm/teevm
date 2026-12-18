@@ -290,24 +290,51 @@ impl TeeVm {
     }
 
     fn install_unprovisioned_with_key_name(vetkd_key_name: &str) -> Self {
-        Self::install_with_unprovisioned_and_key_name(canister_wasm(), ledger_wasm(), vetkd_key_name)
+        Self::install_with_unprovisioned_and_key_name(canister_wasm(), ledger_wasm(), vetkd_key_name, None)
+    }
+
+    /// Installs and provisions teeVM with exactly `cycles`, not the usual 100T plus another 100T.
+    fn install_with_cycle_budget(cycles: u128) -> Self {
+        let teevm =
+            Self::install_with_unprovisioned_and_key_name(canister_wasm(), ledger_wasm(), KEY_NAME, Some(cycles));
+        teevm.provision_and_wait(&TEST_HEDGE_SECRET);
+        teevm
     }
 
     /// Installs teeVM with its ledger, each told the other's ID the way `icp deploy` does it, and
     /// grants [`TeeVm::user`] $1,000. Sets no S and runs no round after the install.
     fn install_with_unprovisioned(wasm: Vec<u8>, ledger_module: Vec<u8>) -> Self {
-        Self::install_with_unprovisioned_and_key_name(wasm, ledger_module, KEY_NAME)
+        Self::install_with_unprovisioned_and_key_name(wasm, ledger_module, KEY_NAME, None)
     }
 
-    fn install_with_unprovisioned_and_key_name(wasm: Vec<u8>, ledger_module: Vec<u8>, vetkd_key_name: &str) -> Self {
+    fn install_with_unprovisioned_and_key_name(
+        wasm: Vec<u8>,
+        ledger_module: Vec<u8>,
+        vetkd_key_name: &str,
+        teevm_cycles: Option<u128>,
+    ) -> Self {
         let pic = PocketIcBuilder::new()
             .with_test_threshold_keys_subnet()
             .with_application_subnet()
             .build();
         let controller = principal(0xC0);
-        let id = pic.create_canister_with_settings(Some(controller), None);
+        let id = match teevm_cycles {
+            None => {
+                let id = pic.create_canister_with_settings(Some(controller), None);
+                pic.add_cycles(id, 100_000_000_000_000);
+                id
+            }
+            Some(cycles) => pic
+                .create_canister_with_params(
+                    Some(controller),
+                    pocket_ic::CreateCanisterParams {
+                        cycles: Some(cycles),
+                        ..Default::default()
+                    },
+                )
+                .expect("create teeVM"),
+        };
         let ledger = pic.create_canister_with_settings(Some(controller), None);
-        pic.add_cycles(id, 100_000_000_000_000);
         let teevm = Self {
             pic,
             id,
@@ -5398,7 +5425,11 @@ fn deploy_deposits_a_92_day_idle_horizon_and_runs_add_a_margin() {
     let daily = nat_u128(&status.idle_cycles_burned_per_day);
     let cycles = nat_u128(&status.cycles);
     assert!(daily > 0, "{daily}");
-    assert!(cycles >= daily.saturating_mul(92), "cycles {cycles} daily {daily}");
+    let freeze = daily.saturating_mul(60).div_ceil(86_400);
+    assert!(
+        cycles >= daily.saturating_mul(92).saturating_add(freeze),
+        "cycles {cycles} daily {daily} freeze {freeze}"
+    );
     assert_eq!(nat_u128(&status.settings.freezing_threshold), 60);
     let before = teevm.pic.cycle_balance(id);
     assert_eq!(
@@ -5422,6 +5453,65 @@ fn deploy_deposits_a_92_day_idle_horizon_and_runs_add_a_margin() {
         after > before,
         "successful runs replenish with a margin ({before} -> {after})"
     );
+}
+
+#[test]
+fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
+    // Enough to install teeVM and derive the signing seed, not to attach the opening deposit.
+    let teevm = TeeVm::install_with_cycle_budget(500_000_000_000);
+    let credits = teevm.credits(teevm.user).unwrap();
+
+    let raw = print_guest("raw");
+    let raw_result = teevm.deploy(&raw);
+    assert!(
+        matches!(raw_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
+        "{raw_result:?}"
+    );
+    let base = i128::from(PRICES.deploy_base);
+    assert_eq!(teevm.credits(teevm.user), Some(credits - base));
+    teevm.assert_nothing_reserved(teevm.user);
+
+    let gzip_raw = print_guest("gzip");
+    let gzip_result = teevm.deploy_with_vk(teevm.user, &gzip_bytes(&gzip_raw), &module_hash(&gzip_raw));
+    assert!(
+        matches!(gzip_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
+        "{gzip_result:?}"
+    );
+    assert_eq!(teevm.credits(teevm.user), Some(credits - 2 * base));
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn a_failed_reinstall_keeps_the_deploy_fee() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x51);
+    let before = print_guest("before");
+    let after = print_guest("after");
+    let vk = vk_of(&deploy_signed(&teevm, &developer, &before, 1).unwrap());
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    teevm
+        .pic
+        .update_canister_settings(
+            id,
+            Some(teevm.id),
+            CanisterSettings {
+                freezing_threshold: Some(Nat::from(100 * 365 * 24 * 60 * 60u64)),
+                ..CanisterSettings::default()
+            },
+        )
+        .expect("raise the program canister freezing threshold");
+    let credits = teevm.credits(teevm.user).unwrap();
+    let result = update_signed(&teevm, &vk, &developer, &after, 2, &module_hash(&before));
+    assert!(matches!(result, Err(Error::BillingFailed(_))), "{result:?}");
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(credits - i128::from(PRICES.deploy(after.len())))
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+    match module_metadata(&teevm, &vk) {
+        Ok(ModuleMetadata::Updatable { version, .. }) => assert_eq!(version, 1),
+        other => panic!("the failed reinstall changed the stored module: {other:?}"),
+    }
 }
 
 #[test]

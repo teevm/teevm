@@ -71,25 +71,49 @@ pub(crate) fn prepare(wasm: &[u8]) -> Result<Prepared, Error> {
     })
 }
 
+pub(crate) enum CanisterFate {
+    CreateFailed,
+    UpdateFailed,
+}
+
+pub(crate) struct InstallFailure {
+    pub fate: CanisterFate,
+    pub error: Error,
+}
+
 pub(crate) async fn install(
     existing: Option<PrincipalId>,
     prepared: &Prepared,
     mode: InstallMode,
-) -> Result<PrincipalId, Error> {
+) -> Result<PrincipalId, InstallFailure> {
     if let Some(id) = existing {
-        match lookup(id).await? {
-            Presence::Present if matches!(mode, InstallMode::Keep) => return Ok(id),
-            Presence::Present => {
-                reinstall(id, prepared).await?;
+        match lookup(id).await {
+            Ok(Presence::Present) if matches!(mode, InstallMode::Keep) => return Ok(id),
+            Ok(Presence::Present) => {
+                if let Err(error) = reinstall(id, prepared).await {
+                    return Err(InstallFailure {
+                        fate: CanisterFate::UpdateFailed,
+                        error,
+                    });
+                }
                 if let Err(error) = fund_horizon(id, prepared).await {
                     ic_cdk::println!("teevm: program canister top-up failed: {error:?}");
                 }
                 return Ok(id);
             }
-            Presence::Deleted => {}
+            Ok(Presence::Deleted) => {}
+            Err(error) => {
+                return Err(InstallFailure {
+                    fate: CanisterFate::UpdateFailed,
+                    error,
+                });
+            }
         }
     }
-    create(prepared).await
+    create(prepared).await.map_err(|error| InstallFailure {
+        fate: CanisterFate::CreateFailed,
+        error,
+    })
 }
 
 pub(crate) async fn call_exec(canister: PrincipalId, random_seed: &[u8; 32], stdin: &[u8]) -> GuestCall {
@@ -188,9 +212,11 @@ pub(crate) fn hash_matches(module_hash: Option<&[u8]>, uploaded: &[u8]) -> bool 
 }
 
 pub(crate) fn idle_horizon_cycles(nodes: u32, memory_bytes: u128) -> u128 {
-    let per_second =
-        sev(BASE_PER_SECOND_13, nodes) + sev(GIB_PER_SECOND_13, nodes).saturating_mul(memory_bytes).div_ceil(GIB);
-    per_second.saturating_mul(IDLE_HORIZON_DAYS * DAY_SECONDS)
+    idle_per_second(nodes, memory_bytes).saturating_mul(IDLE_HORIZON_DAYS * DAY_SECONDS)
+}
+
+fn idle_per_second(nodes: u32, memory_bytes: u128) -> u128 {
+    sev(BASE_PER_SECOND_13, nodes) + sev(GIB_PER_SECOND_13, nodes).saturating_mul(memory_bytes).div_ceil(GIB)
 }
 
 pub(crate) fn one_run_cycles(nodes: u32) -> u128 {
@@ -206,9 +232,31 @@ pub(crate) fn run_attachment(nodes: u32) -> u128 {
     run.saturating_add(run / 8)
 }
 
-/// Cycles `install_code` withdraws before it runs, plus the idle horizon.
+fn freezing_reserve(nodes: u32, memory_bytes: u128) -> u128 {
+    idle_per_second(nodes, memory_bytes).saturating_mul(u128::from(FREEZING_THRESHOLD_SECS))
+}
+
+fn reserve_from_daily(daily: u128) -> u128 {
+    daily
+        .saturating_mul(u128::from(FREEZING_THRESHOLD_SECS))
+        .div_ceil(DAY_SECONDS)
+}
+
+fn install_margin(reserve: u128) -> u128 {
+    reserve / 8
+}
+
+fn funded_balance(nodes: u32, memory_bytes: u128, measured_daily: u128) -> u128 {
+    let reserve = freezing_reserve(nodes, memory_bytes).max(reserve_from_daily(measured_daily));
+    let horizon = measured_daily
+        .saturating_mul(IDLE_HORIZON_DAYS)
+        .max(idle_horizon_cycles(nodes, memory_bytes));
+    let install = install_prepayment(nodes).saturating_add(install_margin(reserve));
+    horizon.max(install).saturating_add(reserve)
+}
+
 fn opening_deposit(nodes: u32, memory_bytes: u128) -> u128 {
-    idle_horizon_cycles(nodes, memory_bytes).max(install_prepayment(nodes))
+    funded_balance(nodes, memory_bytes, 0)
 }
 
 fn install_prepayment(nodes: u32) -> u128 {
@@ -363,10 +411,9 @@ async fn fund_horizon(id: PrincipalId, prepared: &Prepared) -> Result<(), Error>
     let status = canister_status(&CanisterStatusArgs { canister_id: id })
         .await
         .map_err(|error| failed("canister_status", &error))?;
-    let measured = nat_u128(&status.idle_cycles_burned_per_day).saturating_mul(IDLE_HORIZON_DAYS);
+    let measured_daily = nat_u128(&status.idle_cycles_burned_per_day);
     let nodes = subnet_self_node_count();
-    let estimate = idle_horizon_cycles(nodes, prepared.memory_bytes);
-    let need = measured.max(estimate).max(install_prepayment(nodes));
+    let need = funded_balance(nodes, prepared.memory_bytes, measured_daily);
     let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
     if liquid < need {
         deposit_cycles(&DepositCyclesArgs { canister_id: id }, need - liquid)
@@ -513,7 +560,35 @@ mod tests {
     fn opening_deposit_covers_the_install_prepayment() {
         let nodes = 13;
         assert!(install_prepayment(nodes) >= INSTALL_INSTRUCTIONS);
-        assert!(opening_deposit(nodes, STABLE_STAGING) >= install_prepayment(nodes));
+        let deposit = opening_deposit(nodes, STABLE_STAGING);
+        let reserve = freezing_reserve(nodes, STABLE_STAGING);
+        assert!(deposit >= install_prepayment(nodes) + reserve + install_margin(reserve));
+    }
+
+    #[test]
+    fn a_seven_node_deposit_leaves_the_freezing_reserve_the_prepayment_does_not() {
+        let nodes = 7;
+        let prepay = install_prepayment(nodes);
+        assert_eq!(prepay, 300_005_000_000);
+        let observed_gap = 600_221u128;
+        assert_eq!(idle_horizon_cycles(nodes, 0).max(prepay), prepay);
+        assert_eq!(freezing_reserve(nodes, 0), 600_000);
+        assert_eq!(observed_gap - freezing_reserve(nodes, 0), 221);
+        assert!(freezing_reserve(nodes, 12_457) >= observed_gap);
+
+        let memory = STABLE_STAGING + 65_536;
+        let reserve = freezing_reserve(nodes, memory);
+        let horizon = idle_horizon_cycles(nodes, memory);
+        let deposit = opening_deposit(nodes, memory);
+        assert!(horizon < prepay);
+        assert!(deposit >= prepay + observed_gap);
+        assert!(deposit >= prepay + reserve + install_margin(reserve));
+        assert!(deposit >= horizon + reserve);
+
+        let measured_daily = horizon / IDLE_HORIZON_DAYS;
+        let after_install = funded_balance(nodes, memory, measured_daily);
+        assert!(after_install >= horizon + reserve);
+        assert!(after_install >= prepay + reserve);
     }
 
     #[test]

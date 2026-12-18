@@ -677,10 +677,16 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
         return Err(signed_required());
     }
     let keys = ready_keys().await?;
-    let wasm = charge_wasm_bytes(caller, bytes).await?;
+    let (wasm, charge) = charge_wasm_bytes(caller, bytes).await?;
+    charge.finish(deploy_immutable_charged(vk, wasm, keys).await).await
+}
+
+async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Result<DeployResponse, Settle> {
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     if module_hash(&wasm) != vk {
-        return Err(Error::InvalidArgument("vk does not match the wasm".to_string()));
+        return Err(Settle::Bill(Error::InvalidArgument(
+            "vk does not match the wasm".to_string(),
+        )));
     }
     let prepared = program_canister::prepare(&wasm)?;
     let response = DeployResponse {
@@ -696,7 +702,9 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
         drop(_guard);
         return keep_immutable(vk, &wasm, &prepared, response).await;
     }
-    let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep).await?;
+    let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
+        .await
+        .map_err(settle_fate)?;
     let stored = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
@@ -706,7 +714,7 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
         }),
     );
     if !stored && matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_))) {
-        return Err(signed_required());
+        return Err(Settle::Bill(signed_required()));
     }
     Ok(response)
 }
@@ -716,10 +724,10 @@ async fn keep_immutable(
     wasm: &[u8],
     prepared: &program_canister::Prepared,
     response: DeployResponse,
-) -> DeployResult {
+) -> Result<DeployResponse, Settle> {
     let _guard = program_canister::guard_vk(&vk).await;
     match store::get_module(&vk) {
-        Some(DeployedModule::Updatable(_)) => Err(signed_required()),
+        Some(DeployedModule::Updatable(_)) => Err(Settle::Bill(signed_required())),
         Some(DeployedModule::V0(module)) => {
             let same = if module.canister.is_empty() {
                 module.wasm == wasm
@@ -727,25 +735,28 @@ async fn keep_immutable(
                 module_hash(wasm) == vk
             };
             if !same {
-                return Err(Error::InvalidArgument("vk does not match the wasm".to_string()));
+                return Err(Settle::Bill(Error::InvalidArgument(
+                    "vk does not match the wasm".to_string(),
+                )));
             }
             let id = program_canister::install(
                 program_principal(&module.canister),
                 prepared,
                 program_canister::InstallMode::Keep,
             )
-            .await?;
+            .await
+            .map_err(settle_fate)?;
             if module.canister.as_slice() != id.as_slice() {
                 let mut module = module;
                 module.canister = id.as_slice().to_vec();
                 module.wasm.clear();
                 if !store::replace_module(&vk, DeployedModule::V0(module)) {
-                    return Err(Error::ModuleNotFound);
+                    return Err(Settle::Bill(Error::ModuleNotFound));
                 }
             }
             Ok(response)
         }
-        None => Err(Error::ModuleNotFound),
+        None => Err(Settle::Bill(Error::ModuleNotFound)),
     }
 }
 
@@ -782,7 +793,23 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         }
     };
     let ready = if updating { None } else { Some(ready_keys().await?) };
-    let wasm = charge_wasm_bytes(caller, bytes).await?;
+    let (wasm, charge) = charge_wasm_bytes(caller, bytes).await?;
+    charge
+        .finish(deploy_signed_charged(vk, wasm, signed, previous_hash, exact_fields, updating, ready).await)
+        .await
+}
+
+async fn deploy_signed_charged(
+    vk: Vk,
+    wasm: Vec<u8>,
+    signed: Signed,
+    previous_hash: Option<[u8; 32]>,
+    exact_fields: bool,
+    updating: bool,
+    ready: Option<ReadyKeys>,
+) -> Result<DeployResponse, Settle> {
+    let scheme = signed.signature_scheme;
+    let public_key = signed.public_key.as_slice();
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let code_hash = module_hash(&wasm);
     let prepared = program_canister::prepare(&wasm)?;
@@ -814,7 +841,8 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             &prepared,
             program_canister::InstallMode::Replace,
         )
-        .await?;
+        .await
+        .map_err(settle_fate)?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -830,13 +858,13 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             }),
         );
         if !replaced {
-            return Err(Error::ModuleNotFound);
+            return Err(Settle::Bill(Error::ModuleNotFound));
         }
     } else {
         let Some(ready) = ready else {
-            return Err(Error::KeyDerivationFailed(
+            return Err(Settle::Bill(Error::KeyDerivationFailed(
                 "a first updatable deploy holds the decryption key".to_string(),
-            ));
+            )));
         };
         verify_signed(
             scheme,
@@ -850,7 +878,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         let _guard = program_canister::guard_vk(&vk).await;
         match store::get_module(&vk) {
             None => {}
-            Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+            Some(DeployedModule::V0(_)) => return Err(Settle::Bill(signed_forbidden())),
             Some(DeployedModule::Updatable(module))
                 if signed_fields_match(&module, &signed, previous_hash)
                     && updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), &wasm) =>
@@ -860,12 +888,14 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
             }
             Some(DeployedModule::Updatable(_)) => {
-                return Err(Error::InvalidArgument(
+                return Err(Settle::Bill(Error::InvalidArgument(
                     "updatable module is already deployed".to_string(),
-                ));
+                )));
             }
         }
-        let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep).await?;
+        let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
+            .await
+            .map_err(settle_fate)?;
         let stored = store::insert_module_if_absent(
             vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -882,10 +912,10 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         );
         if !stored {
             return match store::get_module(&vk) {
-                Some(DeployedModule::V0(_)) => Err(signed_forbidden()),
-                _ => Err(Error::InvalidArgument(
+                Some(DeployedModule::V0(_)) => Err(Settle::Bill(signed_forbidden())),
+                _ => Err(Settle::Bill(Error::InvalidArgument(
                     "updatable module is already deployed".to_string(),
-                )),
+                ))),
             };
         }
     }
@@ -923,27 +953,28 @@ async fn keep_updatable(
     signed: &Signed,
     previous_hash: Option<[u8; 32]>,
     prepared: &program_canister::Prepared,
-) -> DeployResult {
+) -> Result<DeployResponse, Settle> {
     let _guard = program_canister::guard_vk(&vk).await;
     let Some(DeployedModule::Updatable(module)) = store::get_module(&vk) else {
-        return Err(Error::ModuleNotFound);
+        return Err(Settle::Bill(Error::ModuleNotFound));
     };
     if !signed_fields_match(&module, signed, previous_hash) {
-        return Err(Error::InvalidArgument(
+        return Err(Settle::Bill(Error::InvalidArgument(
             "updatable module is already deployed".to_string(),
-        ));
+        )));
     }
     if !updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), wasm) {
-        return Err(Error::InvalidArgument(
+        return Err(Settle::Bill(Error::InvalidArgument(
             "previous wasm hash is required to replace a deployed module".to_string(),
-        ));
+        )));
     }
     let id = program_canister::install(
         program_principal(&module.canister),
         prepared,
         program_canister::InstallMode::Keep,
     )
-    .await?;
+    .await
+    .map_err(settle_fate)?;
     if module.canister.as_slice() != id.as_slice() {
         let mut module = module;
         if module.code_hash.is_empty() {
@@ -952,7 +983,7 @@ async fn keep_updatable(
         module.canister = id.as_slice().to_vec();
         module.wasm.clear();
         if !store::replace_module(&vk, DeployedModule::Updatable(module)) {
-            return Err(Error::ModuleNotFound);
+            return Err(Settle::Bill(Error::ModuleNotFound));
         }
     }
     Ok(DeployResponse {
@@ -972,26 +1003,91 @@ fn frozen_module() -> Error {
     Error::InvalidArgument("updatable module is frozen".to_string())
 }
 
-/// Charges the deploy fee for `bytes` (charging `deploy_base` before gzip decompression and the
-/// remaining raw-byte fee after) and returns the raw Wasm bytes.
-async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
-    if bytes.starts_with(&GZIP_MAGIC) {
-        billing::charge(caller, PRICES.deploy_base).await?;
-        let decoded = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES);
-        settle_spent(caller, PRICES.deploy_base).await;
-        let wasm = decoded.map_err(Error::InvalidModule)?;
-        let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
-        if byte_fee > 0 {
-            billing::charge(caller, byte_fee).await?;
-            settle_spent(caller, byte_fee).await;
-        }
-        Ok(wasm)
-    } else {
-        let price = PRICES.deploy(bytes.len());
-        billing::charge(caller, price).await?;
-        settle_spent(caller, price).await;
-        Ok(bytes)
+enum Settle {
+    Bill(Error),
+    Unused(Error),
+}
+
+impl From<Error> for Settle {
+    fn from(error: Error) -> Self {
+        Settle::Bill(error)
     }
+}
+
+struct DeployCharge {
+    caller: Principal,
+    reserved: u64,
+}
+
+impl DeployCharge {
+    async fn finish(self, outcome: Result<DeployResponse, Settle>) -> DeployResult {
+        if self.reserved > 0 {
+            match &outcome {
+                Err(Settle::Unused(_)) => settle_unused(self.caller, self.reserved).await,
+                Ok(_) | Err(Settle::Bill(_)) => settle_spent(self.caller, self.reserved).await,
+            }
+        }
+        match outcome {
+            Ok(response) => Ok(response),
+            Err(Settle::Bill(error) | Settle::Unused(error)) => Err(error),
+        }
+    }
+}
+
+fn settle_fate(failure: program_canister::InstallFailure) -> Settle {
+    match failure.fate {
+        program_canister::CanisterFate::CreateFailed => Settle::Unused(failure.error),
+        program_canister::CanisterFate::UpdateFailed => Settle::Bill(failure.error),
+    }
+}
+
+#[cfg(test)]
+mod deploy_charge_tests {
+    use super::*;
+
+    #[test]
+    fn a_discarded_canister_releases_the_fee_and_a_kept_one_does_not() {
+        let absent = program_canister::InstallFailure {
+            fate: program_canister::CanisterFate::CreateFailed,
+            error: Error::BillingFailed("install".to_string()),
+        };
+        assert!(matches!(settle_fate(absent), Settle::Unused(Error::BillingFailed(_))));
+        let retained = program_canister::InstallFailure {
+            fate: program_canister::CanisterFate::UpdateFailed,
+            error: Error::BillingFailed("reinstall".to_string()),
+        };
+        assert!(matches!(settle_fate(retained), Settle::Bill(Error::BillingFailed(_))));
+    }
+}
+
+async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<(Vec<u8>, DeployCharge), Error> {
+    billing::charge(caller, PRICES.deploy_base).await?;
+    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+        match decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule) {
+            Ok(wasm) => wasm,
+            Err(error) => {
+                settle_spent(caller, PRICES.deploy_base).await;
+                return Err(error);
+            }
+        }
+    } else {
+        bytes
+    };
+    let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
+    if byte_fee > 0
+        && let Err(error) = billing::charge(caller, byte_fee).await
+    {
+        settle_spent(caller, PRICES.deploy_base).await;
+        return Err(error);
+    }
+    settle_spent(caller, PRICES.deploy_base).await;
+    Ok((
+        wasm,
+        DeployCharge {
+            caller,
+            reserved: byte_fee,
+        },
+    ))
 }
 
 fn require_initial_version(version: u32) -> Result<(), Error> {
