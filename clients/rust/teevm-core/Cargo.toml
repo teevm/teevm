@@ -1,0 +1,42 @@
+[package]
+name = "teevm-core"
+version = "0.1.0"
+description = "Transport-agnostic teeVM client: Candid types, input sealing, and offline verification"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false }
+candid = "0.10.41"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+fn-dsa = "=0.4.0"
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+ic-cbor = "=4.0.2"
+ic-certificate-verification = { version = "=4.0.2", default-features = false }
+ic-certification = { version = "=4.0.2", default-features = false }
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+sha2 = "0.11.3"
+thiserror = "2"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+ic-dummy-getrandom-for-wasm = "0.1.0"
+
+[dev-dependencies]
+candid = "0.10.41"
+ciborium = "0.2.2"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+fn-dsa = "=0.4.0"
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+ic-certification = { version = "=4.0.2", default-features = false }
+ic-verify-bls-signature = "=0.6.0"
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
+pollster = "0.4.0"
+rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
+rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
+serde_bytes = "0.11.19"
+sha2 = "0.11.3"

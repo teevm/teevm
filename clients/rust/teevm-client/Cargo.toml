@@ -1,0 +1,30 @@
+[package]
+name = "teevm-client"
+version = "0.1.0"
+description = "Native teeVM client backed by ic-agent"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+candid = "0.10.41"
+getrandom = "0.3"
+ic-agent = { version = "0.50.0", default-features = false, features = ["pem"] }
+k256 = { version = "0.14.0", default-features = false }
+rand_chacha = "0.10.0"
+teevm-core = { path = "../teevm-core" }
+thiserror = "2"
+url = "2"
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+candid = "0.10.41"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+fn-dsa = "=0.4.0"
+pocket-ic = "16.1.0"
+rand_chacha = "0.10.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+sha2 = "0.11.3"
+teevm-hedge = { path = "../../../src/hedge" }
+teevm-ledger-api = { path = "../../../src/ledger-api" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
