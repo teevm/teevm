@@ -1,0 +1,14 @@
+[package]
+name = "guest-chacha"
+version = "0.1.0"
+description = "ChaCha20 block compiled from the chacha20 crate for the guest shim"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+chacha20 = { version = "0.10.2", default-features = false, features = ["rng", "zeroize"] }
+rand_core = { version = "0.10.1", default-features = false }

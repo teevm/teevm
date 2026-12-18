@@ -5,6 +5,7 @@ pub mod api;
 mod billing;
 pub mod envelope;
 mod guest;
+mod program_canister;
 pub use teevm_hedge as hedge;
 pub mod program;
 mod secrets;
@@ -502,6 +503,7 @@ fn post_upgrade(args: Option<InitArgs>) {
 async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> Result<Vec<u8>, Error> {
     let path = signing::seed_path(vk);
     let key_name = store::config().vetkd_key_name;
+    ic_cdk::println!("signing seed vetKD");
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
@@ -677,31 +679,74 @@ async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployRe
     let keys = ready_keys().await?;
     let wasm = charge_wasm_bytes(caller, bytes).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
-    let code_hash = module_hash(&wasm);
-    if code_hash != vk {
+    if module_hash(&wasm) != vk {
         return Err(Error::InvalidArgument("vk does not match the wasm".to_string()));
     }
+    let prepared = program_canister::prepare(&wasm)?;
     let response = DeployResponse {
         vk: ByteBuf::from(vk.to_vec()),
     };
-    if let Some(existing) = store::get_module(&vk) {
-        return match existing {
-            DeployedModule::V0(_) => Ok(response),
-            DeployedModule::Updatable(_) => Err(signed_required()),
-        };
+    if store::contains_module(&vk) {
+        return keep_immutable(vk, &wasm, &prepared, response).await;
     }
     let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
-    if !store::insert_module_if_absent(
+    let _guard = program_canister::guard_vk(&vk).await;
+    if store::contains_module(&vk) {
+        drop(sealed_signing_seed);
+        drop(_guard);
+        return keep_immutable(vk, &wasm, &prepared, response).await;
+    }
+    let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep).await?;
+    let stored = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
-            wasm,
+            wasm: Vec::new(),
             sealed_signing_seed,
+            canister: id.as_slice().to_vec(),
         }),
-    ) && matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_)))
-    {
+    );
+    if !stored && matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_))) {
         return Err(signed_required());
     }
     Ok(response)
+}
+
+async fn keep_immutable(
+    vk: Vk,
+    wasm: &[u8],
+    prepared: &program_canister::Prepared,
+    response: DeployResponse,
+) -> DeployResult {
+    let _guard = program_canister::guard_vk(&vk).await;
+    match store::get_module(&vk) {
+        Some(DeployedModule::Updatable(_)) => Err(signed_required()),
+        Some(DeployedModule::V0(module)) => {
+            let same = if module.canister.is_empty() {
+                module.wasm == wasm
+            } else {
+                module_hash(wasm) == vk
+            };
+            if !same {
+                return Err(Error::InvalidArgument("vk does not match the wasm".to_string()));
+            }
+            let id = program_canister::install(
+                program_principal(&module.canister),
+                prepared,
+                program_canister::InstallMode::Keep,
+            )
+            .await?;
+            if module.canister.as_slice() != id.as_slice() {
+                let mut module = module;
+                module.canister = id.as_slice().to_vec();
+                module.wasm.clear();
+                if !store::replace_module(&vk, DeployedModule::V0(module)) {
+                    return Err(Error::ModuleNotFound);
+                }
+            }
+            Ok(response)
+        }
+        None => Err(Error::ModuleNotFound),
+    }
 }
 
 async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
@@ -712,27 +757,47 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         None => None,
         Some(bytes) => Some(parse_bytes32("previous_hash", bytes)?),
     };
-    let updating = match store::get_module(&vk) {
-        None => {
-            if vk != program::updatable_vk(scheme, public_key) {
-                return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
+    let exact_fields = match store::get_module(&vk) {
+        Some(DeployedModule::Updatable(module)) => signed_fields_match(&module, &signed, previous_hash),
+        _ => false,
+    };
+    let updating = if exact_fields {
+        true
+    } else {
+        match store::get_module(&vk) {
+            None => {
+                if vk != program::updatable_vk(scheme, public_key) {
+                    return Err(Error::InvalidArgument("vk does not match the signing key".to_string()));
+                }
+                require_initial_version(signed.version)?;
+                require_previous_hash(previous_hash.as_ref(), None)?;
+                false
             }
-            require_initial_version(signed.version)?;
-            require_previous_hash(previous_hash.as_ref(), None)?;
-            false
-        }
-        Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
-        Some(DeployedModule::Updatable(module)) => {
-            reject_stale_update(&module, scheme, public_key, signed.version)?;
-            require_previous_hash(previous_hash.as_ref(), Some(&module))?;
-            true
+            Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+            Some(DeployedModule::Updatable(module)) => {
+                reject_stale_update(&module, scheme, public_key, signed.version)?;
+                require_previous_hash(previous_hash.as_ref(), Some(&module))?;
+                true
+            }
         }
     };
     let ready = if updating { None } else { Some(ready_keys().await?) };
     let wasm = charge_wasm_bytes(caller, bytes).await?;
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let code_hash = module_hash(&wasm);
+    let prepared = program_canister::prepare(&wasm)?;
+    if exact_fields && updatable_wasm_matches(store::get_module(&vk).as_ref(), &wasm) {
+        return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
+    }
     if updating {
+        let _guard = program_canister::guard_vk(&vk).await;
+        if let Some(DeployedModule::Updatable(module)) = store::get_module(&vk)
+            && signed_fields_match(&module, &signed, previous_hash)
+            && updatable_wasm_matches(Some(&DeployedModule::Updatable(module)), &wasm)
+        {
+            drop(_guard);
+            return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
+        }
         let current = current_updatable(&vk)?;
         reject_stale_update(&current, scheme, public_key, signed.version)?;
         require_previous_hash(previous_hash.as_ref(), Some(&current))?;
@@ -744,6 +809,12 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             previous_hash.as_ref(),
             signed.signature.as_slice(),
         )?;
+        let id = program_canister::install(
+            program_principal(&current.canister),
+            &prepared,
+            program_canister::InstallMode::Replace,
+        )
+        .await?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -752,30 +823,21 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 previous_hash: previous_hash.map(|hash| hash.to_vec()),
-                wasm,
+                wasm: Vec::new(),
                 sealed_signing_seed: current.sealed_signing_seed,
+                canister: id.as_slice().to_vec(),
+                code_hash: code_hash.to_vec(),
             }),
         );
         if !replaced {
             return Err(Error::ModuleNotFound);
         }
     } else {
-        match store::get_module(&vk) {
-            None => {}
-            Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
-            Some(DeployedModule::Updatable(module)) => {
-                require_previous_hash(previous_hash.as_ref(), Some(&module))?;
-                return Err(Error::InvalidArgument(
-                    "updatable module is already deployed".to_string(),
-                ));
-            }
-        }
         let Some(ready) = ready else {
             return Err(Error::KeyDerivationFailed(
                 "a first updatable deploy holds the decryption key".to_string(),
             ));
         };
-        require_previous_hash(previous_hash.as_ref(), None)?;
         verify_signed(
             scheme,
             public_key,
@@ -785,6 +847,25 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
             signed.signature.as_slice(),
         )?;
         let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk).await?;
+        let _guard = program_canister::guard_vk(&vk).await;
+        match store::get_module(&vk) {
+            None => {}
+            Some(DeployedModule::V0(_)) => return Err(signed_forbidden()),
+            Some(DeployedModule::Updatable(module))
+                if signed_fields_match(&module, &signed, previous_hash)
+                    && updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), &wasm) =>
+            {
+                drop(sealed_signing_seed);
+                drop(_guard);
+                return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
+            }
+            Some(DeployedModule::Updatable(_)) => {
+                return Err(Error::InvalidArgument(
+                    "updatable module is already deployed".to_string(),
+                ));
+            }
+        }
+        let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep).await?;
         let stored = store::insert_module_if_absent(
             vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -793,8 +874,10 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                 public_key: signed.public_key.into_vec(),
                 signature: signed.signature.into_vec(),
                 previous_hash: previous_hash.map(|hash| hash.to_vec()),
-                wasm,
+                wasm: Vec::new(),
                 sealed_signing_seed,
+                canister: id.as_slice().to_vec(),
+                code_hash: code_hash.to_vec(),
             }),
         );
         if !stored {
@@ -804,6 +887,72 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
                     "updatable module is already deployed".to_string(),
                 )),
             };
+        }
+    }
+    Ok(DeployResponse {
+        vk: ByteBuf::from(vk.to_vec()),
+    })
+}
+
+fn signed_fields_match(module: &UpdatableModule, signed: &Signed, previous_hash: Option<[u8; 32]>) -> bool {
+    module.version == signed.version
+        && module.signature_scheme == signed.signature_scheme
+        && module.public_key.as_slice() == signed.public_key.as_slice()
+        && module.signature.as_slice() == signed.signature.as_slice()
+        && match (module.previous_hash.as_deref(), previous_hash) {
+            (None, None) => true,
+            (Some(stored), Some(requested)) => stored == requested,
+            _ => false,
+        }
+}
+
+fn updatable_wasm_matches(module: Option<&DeployedModule>, wasm: &[u8]) -> bool {
+    let Some(DeployedModule::Updatable(module)) = module else {
+        return false;
+    };
+    if module.canister.is_empty() {
+        module.wasm == wasm
+    } else {
+        module.code_hash.as_slice() == module_hash(wasm)
+    }
+}
+
+async fn keep_updatable(
+    vk: Vk,
+    wasm: &[u8],
+    signed: &Signed,
+    previous_hash: Option<[u8; 32]>,
+    prepared: &program_canister::Prepared,
+) -> DeployResult {
+    let _guard = program_canister::guard_vk(&vk).await;
+    let Some(DeployedModule::Updatable(module)) = store::get_module(&vk) else {
+        return Err(Error::ModuleNotFound);
+    };
+    if !signed_fields_match(&module, signed, previous_hash) {
+        return Err(Error::InvalidArgument(
+            "updatable module is already deployed".to_string(),
+        ));
+    }
+    if !updatable_wasm_matches(Some(&DeployedModule::Updatable(module.clone())), wasm) {
+        return Err(Error::InvalidArgument(
+            "previous wasm hash is required to replace a deployed module".to_string(),
+        ));
+    }
+    let id = program_canister::install(
+        program_principal(&module.canister),
+        prepared,
+        program_canister::InstallMode::Keep,
+    )
+    .await?;
+    if module.canister.as_slice() != id.as_slice() {
+        let mut module = module;
+        if module.code_hash.is_empty() {
+            module.code_hash = module_hash(wasm).to_vec();
+        }
+        module.canister = id.as_slice().to_vec();
+        module.wasm.clear();
+        if !store::replace_module(&vk, DeployedModule::Updatable(module)) {
+            return Err(Error::ModuleNotFound);
         }
     }
     Ok(DeployResponse {
@@ -887,6 +1036,18 @@ fn reject_stale_update(
     reject_lower_version(version, module.version)
 }
 
+fn stored_code_hash(module: &UpdatableModule) -> Result<[u8; 32], Error> {
+    if module.canister.is_empty() {
+        Ok(module_hash(&module.wasm))
+    } else {
+        module
+            .code_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidModule("a canister-backed module is missing its code hash".to_string()))
+    }
+}
+
 fn require_previous_hash(previous: Option<&[u8; 32]>, module: Option<&UpdatableModule>) -> Result<(), Error> {
     match (module, previous) {
         (None, None) => Ok(()),
@@ -896,10 +1057,13 @@ fn require_previous_hash(previous: Option<&[u8; 32]>, module: Option<&UpdatableM
         (Some(_), None) => Err(Error::InvalidArgument(
             "previous wasm hash is required to replace a deployed module".to_string(),
         )),
-        (Some(module), Some(previous)) if *previous == module_hash(&module.wasm) => Ok(()),
-        (Some(_), Some(_)) => Err(Error::InvalidArgument(
-            "previous wasm hash does not match the deployed module".to_string(),
-        )),
+        (Some(module), Some(previous)) => match stored_code_hash(module) {
+            Ok(hash) if hash == *previous => Ok(()),
+            Ok(_) => Err(Error::InvalidArgument(
+                "previous wasm hash does not match the deployed module".to_string(),
+            )),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -1204,7 +1368,7 @@ fn decode_exec_guest_args(mut raw: Vec<u8>) -> Result<ExecGuestRequest, ()> {
 /// An unbounded wait is the choice. The guest may run until the subnet instruction limit, and a
 /// deadline can answer `SysUnknown` while that message is still running. Any failure, including
 /// an unknown result, is returned once. The caller settles once and does not call again.
-async fn call_exec_guest(request: ExecGuestRequest) -> (u64, Result<ExecGuestReply, Error>) {
+async fn call_exec_guest(request: ExecGuestRequest) -> program_canister::GuestCall {
     let vk: [u8; 32] = request.vk.as_slice().try_into().expect("exec_guest vk is 32 bytes");
     let args = encode_exec_guest_args(&vk, &request.random_seed, &request.stdin);
     drop(request);
@@ -1212,13 +1376,25 @@ async fn call_exec_guest(request: ExecGuestRequest) -> (u64, Result<ExecGuestRep
     let setup = execution_instructions();
     let outcome = pending.await;
     drop(args);
-    let result = match outcome {
-        Ok(response) => response
-            .candid()
-            .map_err(|_| Error::GuestFailed("the guest call returned an unexpected reply".to_string())),
-        Err(error) => Err(guest_call_failed(error)),
-    };
-    (setup, result)
+    match outcome {
+        Ok(response) => program_canister::GuestCall {
+            setup,
+            never_ran: false,
+            result: response
+                .candid()
+                .map_err(|_| Error::GuestFailed("the guest call returned an unexpected reply".to_string())),
+        },
+        Err(CallFailed::CallRejected(rejected)) => program_canister::GuestCall {
+            setup,
+            never_ran: rejected.raw_reject_code() == RejectCode::SysTransient as u32,
+            result: Err(guest_rejection(&rejected)),
+        },
+        Err(error) => program_canister::GuestCall {
+            setup,
+            never_ran: false,
+            result: Err(guest_call_failed(error)),
+        },
+    }
 }
 
 fn guest_call_failed(error: CallFailed) -> Error {
@@ -1230,9 +1406,12 @@ fn guest_call_failed(error: CallFailed) -> Error {
     }
 }
 
-fn guest_rejection(rejected: &CallRejected) -> Error {
+pub(crate) fn guest_rejection(rejected: &CallRejected) -> Error {
     if rejected.raw_reject_code() == RejectCode::SysUnknown as u32 {
         return Error::GuestFailed("the guest call's result is unknown".to_string());
+    }
+    if rejected.raw_reject_code() == RejectCode::SysTransient as u32 {
+        return Error::GuestFailed("the guest call was not performed".to_string());
     }
     let message = rejected.reject_message();
     let lower = message.to_ascii_lowercase();
@@ -1281,27 +1460,56 @@ async fn run(request: RunRequest) -> RunResult {
     };
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
-    let sealed_signing_seed = match store::get_module(&vk) {
-        Some(DeployedModule::V0(module)) => module.sealed_signing_seed,
-        Some(DeployedModule::Updatable(module)) => module.sealed_signing_seed,
+    let (sealed_signing_seed, program) = match store::get_module(&vk) {
+        Some(DeployedModule::V0(module)) => (module.sealed_signing_seed, program_principal(&module.canister)),
+        Some(DeployedModule::Updatable(module)) => (module.sealed_signing_seed, program_principal(&module.canister)),
         None => {
             settle_spent(caller, cap).await;
             return Err(Error::ModuleNotFound);
         }
     };
     ic_cdk::println!("run loading");
-    let guest_request = ExecGuestRequest {
-        vk: vk.to_vec(),
-        stdin: private_input.to_vec(),
-        random_seed: *random_seed,
-    };
+    let stdin = Zeroizing::new(private_input.to_vec());
+    let seed = Zeroizing::new(*random_seed);
     drop(private_input);
     drop(random_seed);
-    let (setup, guest_result) = call_exec_guest(guest_request).await;
-    let reply = match guest_result {
+    let guest_call = if let Some(canister) = program {
+        let before_guard = execution_instructions();
+        let (_guard, suspended) = program_canister::guard_canister(canister).await;
+        let mut prior = execution_instructions();
+        if suspended {
+            prior = prior.saturating_add(before_guard);
+        }
+        let before = program_canister::cycle_balance(canister).await;
+        let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
+        guest_call.setup = guest_call.setup.saturating_add(prior);
+        if guest_call.result.is_ok()
+            && let Some(before) = before
+        {
+            let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
+            guest_call.setup = guest_call.setup.saturating_add(tail);
+        }
+        guest_call
+    } else {
+        call_exec_guest(ExecGuestRequest {
+            vk: vk.to_vec(),
+            stdin: stdin.as_slice().to_vec(),
+            random_seed: *seed,
+        })
+        .await
+    };
+    let setup = guest_call.setup;
+    let reply = match guest_call.result {
         Ok(reply) => reply,
         Err(error) => {
-            settle_spent(caller, cap).await;
+            if guest_call.never_ran {
+                if let Some(canister) = program {
+                    program_canister::top_up_one_run(canister).await;
+                }
+                settle_unused(caller, cap).await;
+            } else {
+                settle_spent(caller, cap).await;
+            }
             return Err(error);
         }
     };
@@ -1418,6 +1626,10 @@ async fn consensus_signing_rand() -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(Zeroizing::new(tape))
 }
 
+fn guest_call_instructions(call: &program_canister::GuestCall) -> u64 {
+    call.result.as_ref().map(|reply| reply.instructions).unwrap_or(0)
+}
+
 fn execution_instructions() -> u64 {
     ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter)
 }
@@ -1451,6 +1663,21 @@ async fn settle_reservation(
 async fn settle_spent(caller: Principal, amount: u64) {
     if let Err(error) = billing::settle(caller, amount, amount).await {
         ic_cdk::println!("teevm: settling the charge failed: {error:?}");
+    }
+}
+
+/// Releases a reservation the guest never started. `used` is 0.
+async fn settle_unused(caller: Principal, reserved: u64) {
+    if let Err(error) = billing::settle(caller, reserved, 0).await {
+        ic_cdk::println!("teevm: settling the reservation failed: {error:?}");
+    }
+}
+
+fn program_principal(bytes: &[u8]) -> Option<Principal> {
+    if bytes.is_empty() {
+        None
+    } else {
+        Principal::try_from(bytes).ok()
     }
 }
 
@@ -1810,7 +2037,25 @@ mod tests {
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
+    use ic_cdk::call::{CallRejected, RejectCode};
     use zeroize::Zeroize;
+
+    #[test]
+    fn sys_transient_never_ran_ignores_the_reject_message() {
+        let rejected = CallRejected::with_rejection(
+            RejectCode::SysTransient as u32,
+            "instruction limit exceeded: the guest trapped".to_string(),
+        );
+        assert_eq!(
+            guest_rejection(&rejected),
+            Error::GuestFailed("the guest call was not performed".to_string()),
+        );
+        let trapped = CallRejected::with_rejection(RejectCode::CanisterError as u32, "unreachable".to_string());
+        match guest_rejection(&trapped) {
+            Error::GuestFailed(reason) => assert!(reason.contains("trap"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn exec_guest_request_debug_redacts_stdin_and_random_seed() {

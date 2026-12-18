@@ -4,6 +4,7 @@ members = [
     "src/ledger",
     "src/ledger-api",
     "src/hedge",
+    "src/guest-chacha",
     "guests/btc-sighash",
     "guests/sha256-preimage",
     "falcon-fingerprint",
