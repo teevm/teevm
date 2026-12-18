@@ -1061,36 +1061,33 @@ mod deploy_charge_tests {
 }
 
 async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<(Vec<u8>, DeployCharge), Error> {
-    if bytes.starts_with(&GZIP_MAGIC) {
-        billing::charge(caller, PRICES.deploy_base).await?;
-        let decoded = decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES);
-        let wasm = match decoded.map_err(Error::InvalidModule) {
+    billing::charge(caller, PRICES.deploy_base).await?;
+    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+        match decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule) {
             Ok(wasm) => wasm,
             Err(error) => {
                 settle_spent(caller, PRICES.deploy_base).await;
                 return Err(error);
             }
-        };
-        let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
-        if byte_fee > 0
-            && let Err(error) = billing::charge(caller, byte_fee).await
-        {
-            settle_spent(caller, PRICES.deploy_base).await;
-            return Err(error);
         }
-        let reserved = PRICES.deploy(wasm.len());
-        Ok((wasm, DeployCharge { caller, reserved }))
     } else {
-        let price = PRICES.deploy(bytes.len());
-        billing::charge(caller, price).await?;
-        Ok((
-            bytes,
-            DeployCharge {
-                caller,
-                reserved: price,
-            },
-        ))
+        bytes
+    };
+    let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
+    if byte_fee > 0
+        && let Err(error) = billing::charge(caller, byte_fee).await
+    {
+        settle_spent(caller, PRICES.deploy_base).await;
+        return Err(error);
     }
+    settle_spent(caller, PRICES.deploy_base).await;
+    Ok((
+        wasm,
+        DeployCharge {
+            caller,
+            reserved: byte_fee,
+        },
+    ))
 }
 
 fn require_initial_version(version: u32) -> Result<(), Error> {

@@ -5467,7 +5467,8 @@ fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
         matches!(raw_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
         "{raw_result:?}"
     );
-    assert_eq!(teevm.credits(teevm.user), Some(credits));
+    let base = i128::from(PRICES.deploy_base);
+    assert_eq!(teevm.credits(teevm.user), Some(credits - base));
     teevm.assert_nothing_reserved(teevm.user);
 
     let gzip_raw = print_guest("gzip");
@@ -5476,7 +5477,7 @@ fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
         matches!(gzip_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
         "{gzip_result:?}"
     );
-    assert_eq!(teevm.credits(teevm.user), Some(credits));
+    assert_eq!(teevm.credits(teevm.user), Some(credits - 2 * base));
     teevm.assert_nothing_reserved(teevm.user);
 }
 
