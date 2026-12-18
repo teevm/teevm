@@ -17,7 +17,7 @@ mod verified;
 pub use certificate::{
     CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, ROOT_KEY_LEN, RootKey, attestation_key_hash, verify_attestation_key,
 };
-pub use client::{Client, RunInput};
+pub use client::{Client, RunInput, STDOUT_LIMIT};
 pub use deploy::{BuiltDeploy, MAX_WASM_BYTES, check_against_stored, immutable, updatable_first, updatable_replace};
 pub use error::{ArgumentError, ClientError, SealError, VerificationFailure};
 pub use ids::{Nonce, SigningNonce, Vk};

@@ -115,8 +115,11 @@ fn updatable_deploy_checks_the_signature_previous_hash_and_stored_version() {
         check_against_stored(Some(&frozen), &replace).unwrap_err(),
         ArgumentError::Frozen
     );
+    assert!(check_against_stored(Some(&stored), &first).is_ok());
+    let (_, signature_next) = sign(2, wasm2, None);
+    let next = updatable_first(wasm2, 2, SignatureScheme::Ed25519, &public, &signature_next, false).unwrap();
     assert_eq!(
-        check_against_stored(Some(&stored), &first).unwrap_err(),
+        check_against_stored(Some(&stored), &next).unwrap_err(),
         ArgumentError::PreviousHashRequired
     );
     assert_eq!(
@@ -136,4 +139,52 @@ fn updatable_deploy_checks_the_signature_previous_hash_and_stored_version() {
         immutable(&vec![0; MAX_WASM_BYTES + 1], false).unwrap_err(),
         ArgumentError::WasmTooLarge { .. }
     ));
+}
+
+#[test]
+fn an_exact_signed_retry_is_allowed_even_when_frozen() {
+    let wasm = b"module-v1";
+    let (public, signature) = sign(1, wasm, None);
+    let first = updatable_first(wasm, 1, SignatureScheme::Ed25519, &public, &signature, false).unwrap();
+    assert!(check_against_stored(Some(&metadata_from(&first)), &first).is_ok());
+
+    let (frozen_key, frozen_sig) = sign(u32::MAX, wasm, None);
+    let frozen_deploy = updatable_first(
+        wasm,
+        u32::MAX,
+        SignatureScheme::Ed25519,
+        &frozen_key,
+        &frozen_sig,
+        false,
+    )
+    .unwrap();
+    let frozen = metadata_from(&frozen_deploy);
+    assert!(check_against_stored(Some(&frozen), &frozen_deploy).is_ok());
+
+    let other = b"module-other";
+    let (_, other_sig) = sign(u32::MAX, other, None);
+    let different = updatable_first(
+        other,
+        u32::MAX,
+        SignatureScheme::Ed25519,
+        &frozen_key,
+        &other_sig,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        check_against_stored(Some(&frozen), &different).unwrap_err(),
+        ArgumentError::Frozen
+    );
+}
+
+fn metadata_from(deploy: &teevm_core::BuiltDeploy) -> ModuleMetadata {
+    let signed = deploy.request().signed.as_ref().unwrap();
+    ModuleMetadata::Updatable {
+        version: signed.version,
+        signature_scheme: signed.signature_scheme,
+        public_key: signed.public_key.clone(),
+        previous_hash: signed.previous_hash.clone(),
+        signature: signed.signature.clone(),
+    }
 }

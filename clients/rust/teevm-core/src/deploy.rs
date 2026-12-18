@@ -70,8 +70,9 @@ pub fn updatable_replace(
 
 /// Version, scheme, key, and `previous_hash` rules against stored metadata.
 ///
-/// `None` means the VK is not deployed. An equal version is allowed. `u32::MAX` stored freezes
-/// the module.
+/// `None` means the VK is not deployed. An equal version is allowed. An exact repeat of the
+/// stored signature is allowed, including after `u32::MAX` freezes the module. Any other signed
+/// deploy of a frozen module is rejected.
 pub fn check_against_stored(stored: Option<&ModuleMetadata>, deploy: &BuiltDeploy) -> Result<(), ArgumentError> {
     let Some(signed) = deploy.request.signed.as_ref() else {
         return match stored {
@@ -79,10 +80,18 @@ pub fn check_against_stored(stored: Option<&ModuleMetadata>, deploy: &BuiltDeplo
             Some(ModuleMetadata::Updatable { .. }) => Err(ArgumentError::SignedRequired),
         };
     };
+    if let Some(metadata) = stored
+        && signed_fields_match(metadata, signed)
+    {
+        return Ok(());
+    }
     if signed.version < 1 {
         return Err(ArgumentError::VersionTooLow {
             version: signed.version,
         });
+    }
+    if let Some(ModuleMetadata::Updatable { version: u32::MAX, .. }) = stored {
+        return Err(ArgumentError::Frozen);
     }
     match (stored, signed.previous_hash.as_ref()) {
         (None, Some(_)) => Err(ArgumentError::PreviousHashOnFirstDeploy),
@@ -105,9 +114,6 @@ pub fn check_against_stored(stored: Option<&ModuleMetadata>, deploy: &BuiltDeplo
                     got: previous.len(),
                 });
             }
-            if *version == u32::MAX {
-                return Err(ArgumentError::Frozen);
-            }
             if *signature_scheme != signed.signature_scheme {
                 return Err(ArgumentError::SchemeMismatch);
             }
@@ -123,6 +129,28 @@ pub fn check_against_stored(stored: Option<&ModuleMetadata>, deploy: &BuiltDeplo
             Ok(())
         }
     }
+}
+
+fn signed_fields_match(stored: &ModuleMetadata, signed: &Signed) -> bool {
+    let ModuleMetadata::Updatable {
+        version,
+        signature_scheme,
+        public_key,
+        previous_hash,
+        signature,
+    } = stored
+    else {
+        return false;
+    };
+    *version == signed.version
+        && *signature_scheme == signed.signature_scheme
+        && public_key.as_slice() == signed.public_key.as_slice()
+        && signature.as_slice() == signed.signature.as_slice()
+        && match (previous_hash, signed.previous_hash.as_ref()) {
+            (None, None) => true,
+            (Some(stored_hash), Some(requested)) => stored_hash.as_slice() == requested.as_slice(),
+            _ => false,
+        }
 }
 
 fn signed_deploy(

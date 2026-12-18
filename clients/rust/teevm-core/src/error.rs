@@ -38,6 +38,8 @@ pub enum ArgumentError {
     EcdsaLength { got: usize },
     #[error("ecdsa-secp256k1 rejects a zero digest")]
     EcdsaZero,
+    #[error("expected stdout must be at most {limit} bytes, got {got}")]
+    StdoutTooLarge { got: usize, limit: usize },
     #[error("anonymous principal cannot call a paid method")]
     Anonymous,
     #[error("gzip encode failed")]

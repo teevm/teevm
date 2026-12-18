@@ -12,8 +12,8 @@ use zeroize::Zeroize;
 
 pub use teevm_core::{
     ArgumentError, AttestationKeyResponse, AttestationKeyResult, BuiltDeploy, CERTIFICATE_MAX_AGE, ClientError,
-    Error as CanisterError, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, Prices, RootKey, RunInput, SignatureScheme,
-    SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun, Vk,
+    Error as CanisterError, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, Prices, RootKey, RunInput, STDOUT_LIMIT,
+    SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun, Vk,
     attestation_key_hash, immutable, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk,
     verify_attestation_key, verify_public_keys, verify_stdout,
 };

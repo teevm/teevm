@@ -21,6 +21,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 sha2 = "0.11.3"
 thiserror = "2"
+zeroize = { version = "1.9.2", features = ["alloc"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 ic-dummy-getrandom-for-wasm = "0.1.0"

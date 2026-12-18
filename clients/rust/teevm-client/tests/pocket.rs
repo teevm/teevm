@@ -300,7 +300,7 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
             vk,
             nonce: Nonce::new([0x09; 32]),
             signing_nonce,
-            plaintext: plaintext.to_vec(),
+            plaintext: plaintext.to_vec().into(),
             schemes,
             expected_stdout: expected.clone(),
         })

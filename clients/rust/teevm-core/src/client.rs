@@ -18,6 +18,7 @@ use crate::types::{
     Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, SignatureScheme,
 };
 use crate::verified::{VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun};
+use zeroize::Zeroizing;
 
 pub struct Client<T, C> {
     transport: T,
@@ -28,11 +29,13 @@ pub struct Client<T, C> {
     certificate_max_age: u128,
 }
 
+pub const STDOUT_LIMIT: usize = 1024 * 1024;
+
 pub struct RunInput {
     pub vk: Vk,
     pub nonce: Nonce,
     pub signing_nonce: SigningNonce,
-    pub plaintext: Vec<u8>,
+    pub plaintext: Zeroizing<Vec<u8>>,
     pub schemes: BTreeSet<SignatureScheme>,
     pub expected_stdout: Vec<u8>,
 }
@@ -201,11 +204,20 @@ where
         Ok(vk)
     }
 
-    /// Prepares, seals `plaintext` to the caller, runs, and verifies stdout offline.
+    /// Loads attested public keys, prepares, seals `plaintext` to the caller, runs, and verifies
+    /// stdout offline. The key lookup happens before `prepare`, so a billing failure there cannot
+    /// discard a guest run that already succeeded.
     pub async fn run<R: CryptoRng + Send>(&self, input: &RunInput, rng: &mut R) -> Result<VerifiedRun, ClientError> {
         self.paid()?;
         if input.schemes.is_empty() {
             return Err(ArgumentError::EmptySchemes.into());
+        }
+        if input.expected_stdout.len() > STDOUT_LIMIT {
+            return Err(ArgumentError::StdoutTooLarge {
+                got: input.expected_stdout.len(),
+                limit: STDOUT_LIMIT,
+            }
+            .into());
         }
         if input.schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
             if input.expected_stdout.len() != 32 {
@@ -218,6 +230,9 @@ where
                 return Err(ArgumentError::EcdsaZero.into());
             }
         }
+        let keys = self
+            .public_keys(&input.vk, &input.signing_nonce, &input.schemes)
+            .await?;
         let encryption_key = self.prepare(&input.vk, &input.nonce).await?;
         let encrypted = seal(
             &encryption_key,
@@ -241,9 +256,6 @@ where
         if response.committed.as_slice() != input.expected_stdout.as_slice() {
             return Err(VerificationFailure::Stdout.into());
         }
-        let keys = self
-            .public_keys(&input.vk, &input.signing_nonce, &input.schemes)
-            .await?;
         let mut signatures = BTreeMap::new();
         for scheme in &input.schemes {
             let Some(signature) = response.signatures.get(scheme) else {
@@ -314,4 +326,24 @@ where
 
 fn bytes32(bytes: &[u8]) -> ByteBuf {
     ByteBuf::from(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroize as _;
+
+    #[test]
+    fn run_input_wipes_plaintext() {
+        let mut input = RunInput {
+            vk: Vk::new([0; 32]),
+            nonce: Nonce::new([0; 32]),
+            signing_nonce: SigningNonce::new([0; 32]),
+            plaintext: Zeroizing::new(b"secret-bytes".to_vec()),
+            schemes: BTreeSet::new(),
+            expected_stdout: Vec::new(),
+        };
+        input.plaintext.zeroize();
+        assert!(input.plaintext.is_empty());
+    }
 }
