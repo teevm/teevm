@@ -131,6 +131,41 @@ func TestVerifyStdoutRejectsFlippedSignature(t *testing.T) {
 	}
 }
 
+func TestRunExpectedStdoutRules(t *testing.T) {
+	ctx := context.Background()
+	teevmID, err := ParsePrincipal(MainnetTeevm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerID, err := ParsePrincipal(MainnetLedger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Ed25519([32]byte{1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(ctx) })
+	_, err = client.Run(ctx, RunInput{
+		Schemes: []SignatureScheme{SchemeEcdsaSecp256k1},
+	})
+	if err == nil {
+		t.Fatal("expected ecdsa to require expected stdout")
+	}
+	if e, ok := err.(*Error); !ok || e.Kind != KindArgument {
+		t.Fatalf("got %v", err)
+	}
+	_, err = client.Run(ctx, RunInput{
+		Schemes: []SignatureScheme{SchemeEd25519},
+	})
+	if err == nil {
+		t.Fatal("expected transport failure after accepting nil expected stdout")
+	}
+	if e, ok := err.(*Error); ok && e.Kind == KindArgument {
+		t.Fatalf("nil expected stdout rejected: %v", err)
+	}
+}
+
 func TestAnonymousPaidCallFailsWithoutHTTP(t *testing.T) {
 	ctx := context.Background()
 	teevm, err := ParsePrincipal(MainnetTeevm)

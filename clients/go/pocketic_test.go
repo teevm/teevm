@@ -212,6 +212,27 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatal("schnorr stdout did not verify")
 	}
 
+	var openNonce Nonce
+	for i := range openNonce {
+		openNonce[i] = 0x0a
+	}
+	openRun, err := client.Run(ctx, RunInput{
+		VK:           vk,
+		Nonce:        openNonce,
+		SigningNonce: signingNonce,
+		Plaintext:    plaintext,
+		Schemes:      []SignatureScheme{SchemeEd25519},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(openRun.Committed(), sum[:]) {
+		t.Fatal("optional committed stdout mismatch")
+	}
+	if !VerifyStdout(SchemeEd25519, openRun.PublicKeys()[SchemeEd25519], openRun.Committed(), openRun.Signatures()[SchemeEd25519]) {
+		t.Fatal("optional run signature did not verify")
+	}
+
 	endBalance, err := client.LedgerBalance(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -38,7 +38,9 @@ vk, err := client.Deploy(ctx, built)
 
 ## Sealed run
 
-`Client.Run` loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks stdout and each signature.
+`Client.Run` loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over `committed`.
+
+`ExpectedStdout` is optional and matches `RunRequest.committed`. Leave it nil unless you need the canister to require those exact stdout bytes. ECDSA secp256k1 requires a 32-byte non-zero `ExpectedStdout`. When `ExpectedStdout` is set, `Run` also checks that `committed` equals those bytes.
 
 ```go
 ran, err := client.Run(ctx, teevm.RunInput{
@@ -47,11 +49,12 @@ ran, err := client.Run(ctx, teevm.RunInput{
     SigningNonce: signingNonce,
     Plaintext: privateInput,
     Schemes: []teevm.SignatureScheme{teevm.SchemeEd25519},
-    ExpectedStdout: expected,
 })
 ```
 
 Seal to `Client.Caller`. That principal is the immediate caller of `run`.
+
+`Prepare` returns the encryption key. When the module is not deployed, the error Kind is `KindPrepare` and `EncryptionKey` may still be set.
 
 ## Offline verification
 

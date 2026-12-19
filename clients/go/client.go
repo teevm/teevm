@@ -1,6 +1,7 @@
 package teevm
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -365,6 +366,7 @@ func decodeKeyMap(raw []byte) (map[SignatureScheme][]byte, []byte, error) {
 }
 
 // Prepare returns the HPKE encryption key for (vk, nonce).
+// When the module is not deployed, the error Kind is KindPrepare and EncryptionKey may still be set.
 func (c *Client) Prepare(ctx context.Context, vk VK, nonce Nonce) ([]byte, error) {
 	if err := c.paid(); err != nil {
 		return nil, err
@@ -423,6 +425,9 @@ func (c *Client) Deploy(ctx context.Context, built BuiltDeploy) (VK, error) {
 }
 
 // Run loads attested keys, prepares, seals plaintext to the caller, runs, and verifies stdout.
+// ExpectedStdout is optional and matches RunRequest.committed. Nil is allowed unless Schemes
+// includes ECDSA secp256k1. When ExpectedStdout is set, committed must equal those bytes.
+// Signatures are always checked over the response committed bytes.
 func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 	if err := c.paid(); err != nil {
 		return VerifiedRun{}, err
@@ -430,10 +435,13 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 	if len(input.Schemes) == 0 {
 		return VerifiedRun{}, argumentError("schemes must not be empty")
 	}
-	if len(input.ExpectedStdout) > StdoutLimit {
+	if input.ExpectedStdout != nil && len(input.ExpectedStdout) > StdoutLimit {
 		return VerifiedRun{}, argumentError(fmt.Sprintf("expected stdout must be at most %d bytes, got %d", StdoutLimit, len(input.ExpectedStdout)))
 	}
 	if containsScheme(input.Schemes, SchemeEcdsaSecp256k1) {
+		if input.ExpectedStdout == nil {
+			return VerifiedRun{}, argumentError("ecdsa-secp256k1 requires expected stdout")
+		}
 		if len(input.ExpectedStdout) != 32 {
 			return VerifiedRun{}, argumentError(fmt.Sprintf("ecdsa-secp256k1 requires a 32-byte digest, got %d", len(input.ExpectedStdout)))
 		}
@@ -472,7 +480,7 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 		w.str(string(scheme))
 	}
 	w.blob(input.SigningNonce[:])
-	w.optionalBlob(input.ExpectedStdout, true)
+	w.optionalBlob(input.ExpectedStdout, input.ExpectedStdout != nil)
 	args, err := c.wasm.call(opEncodeRun, w.buf)
 	if err != nil {
 		return VerifiedRun{}, err
@@ -491,7 +499,7 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 	if err != nil {
 		return VerifiedRun{}, err
 	}
-	if string(committed) != string(input.ExpectedStdout) {
+	if input.ExpectedStdout != nil && !bytes.Equal(committed, input.ExpectedStdout) {
 		return VerifiedRun{}, &Error{Kind: KindVerification, Message: "stdout did not match the expected bytes"}
 	}
 	for _, scheme := range input.Schemes {

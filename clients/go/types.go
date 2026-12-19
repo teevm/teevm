@@ -173,11 +173,13 @@ func (b BuiltDeploy) VK() VK { return b.vk }
 
 // RunInput is the input for one Run call.
 type RunInput struct {
-	VK             VK
-	Nonce          Nonce
-	SigningNonce   SigningNonce
-	Plaintext      []byte
-	Schemes        []SignatureScheme
+	VK           VK
+	Nonce        Nonce
+	SigningNonce SigningNonce
+	Plaintext    []byte
+	Schemes      []SignatureScheme
+	// ExpectedStdout is RunRequest.committed. Nil omits the field. ECDSA secp256k1 requires a
+	// 32-byte non-zero digest. When set, committed must equal these bytes.
 	ExpectedStdout []byte
 }
 
@@ -211,14 +213,15 @@ func (v VerifiedPublicKeys) Attestation() []byte {
 	return out
 }
 
-// VerifiedRun is stdout that matched the expected bytes, with verified signatures.
+// VerifiedRun is guest stdout with verified signatures. When ExpectedStdout was set, Committed
+// equals those bytes.
 type VerifiedRun struct {
 	committed  []byte
 	signatures map[SignatureScheme][]byte
 	publicKeys map[SignatureScheme][]byte
 }
 
-// Committed returns the guest stdout that matched ExpectedStdout.
+// Committed returns the guest stdout that the signatures cover.
 func (v VerifiedRun) Committed() []byte {
 	out := make([]byte, len(v.committed))
 	copy(out, v.committed)
