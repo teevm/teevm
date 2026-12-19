@@ -1,0 +1,232 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use teevm_core::SignatureScheme;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::identity::Identity;
+use crate::session::{Config, Session};
+
+wit_bindgen::generate!({
+    path: "wit",
+    world: "client",
+});
+
+use exports::teevm::client::api::Guest;
+use teevm::client::types;
+
+export!(Component);
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+pub struct Component;
+
+impl Guest for Component {
+    fn open(config: types::Config) -> Result<String, String> {
+        let session = Session::open(convert_config(config)?).map_err(|error| error.to_string())?;
+        let caller = session.caller();
+        *SESSION.lock().expect("session lock") = Some(session);
+        Ok(caller)
+    }
+
+    async fn attestation_key() -> Result<types::AttestationKeyResult, String> {
+        let session = take_session()?;
+        let result = session.attestation_key().await.map_err(|error| error.to_string());
+        put_session(session);
+        let key = result?;
+        Ok(types::AttestationKeyResult {
+            public_key: key.public_key,
+            certificate: key.certificate,
+        })
+    }
+
+    async fn public_keys(
+        vk: Vec<u8>,
+        signing_nonce: Vec<u8>,
+        schemes: Vec<types::SignatureScheme>,
+    ) -> Result<types::PublicKeysResult, String> {
+        let schemes = schemes.into_iter().map(convert_scheme).collect::<Vec<_>>();
+        let session = take_session()?;
+        let result = session
+            .public_keys(&vk, &signing_nonce, &schemes)
+            .await
+            .map_err(|error| error.to_string());
+        put_session(session);
+        let keys = result?;
+        Ok(types::PublicKeysResult {
+            keys: scheme_bytes(&keys.keys),
+            attestation: keys.attestation,
+        })
+    }
+
+    async fn prices() -> Result<types::PricesResult, String> {
+        let session = take_session()?;
+        let result = session.prices().await.map_err(|error| error.to_string());
+        put_session(session);
+        let prices = result?;
+        Ok(types::PricesResult {
+            deploy_base: prices.deploy_base,
+            deploy_per_byte: prices.deploy_per_byte,
+            prepare: prices.prepare,
+            public_key: prices.public_key,
+            run_base: prices.run_base,
+            run_instruction_numerator: prices.run_instruction_numerator,
+            run_instruction_denominator: prices.run_instruction_denominator,
+        })
+    }
+
+    async fn prepare(vk: Vec<u8>, nonce: Vec<u8>) -> Result<Vec<u8>, String> {
+        let session = take_session()?;
+        let result = session.prepare(&vk, &nonce).await.map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
+    async fn deploy_begin(wasm_len: u32, gzip: bool) -> Result<(), String> {
+        let mut session = take_session()?;
+        let result = session.deploy_begin(wasm_len, gzip).map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
+    async fn deploy_chunk(chunk: Vec<u8>) -> Result<(), String> {
+        let mut session = take_session()?;
+        let result = session.deploy_chunk(&chunk).map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
+    async fn deploy_finish() -> Result<Vec<u8>, String> {
+        let mut session = take_session()?;
+        let result = session.deploy_finish().await.map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
+    async fn run(request: types::RunRequest) -> Result<types::RunOutput, String> {
+        let schemes = request.schemes.iter().copied().map(convert_scheme).collect::<Vec<_>>();
+        let plaintext = Zeroizing::new(request.plaintext);
+        let session = take_session()?;
+        let result = session
+            .run(
+                &request.vk,
+                &request.nonce,
+                &request.signing_nonce,
+                &plaintext,
+                &schemes,
+                request.expected_stdout.as_deref(),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        put_session(session);
+        let output = result?;
+        Ok(types::RunOutput {
+            committed: output.committed,
+            signatures: scheme_bytes(&output.signatures),
+            public_keys: scheme_bytes(&output.public_keys),
+            attestation: output.attestation,
+        })
+    }
+
+    fn verify_attestation_key(request: types::VerifyAttestationRequest) -> Result<Vec<u8>, String> {
+        crate::verify_attestation(
+            &request.public_key,
+            &request.certificate,
+            &request.canister_id,
+            &request.root_key,
+            request.now_ns,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn verify_public_keys(request: types::VerifyPublicKeysRequest) -> Result<(), String> {
+        crate::verify_keys(
+            &request.attestation_key,
+            &request.vk,
+            &request.signing_nonce,
+            &request.canister_id,
+            &scheme_map(&request.keys)?,
+            &request.attestation,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn verify_run(request: types::VerifyRunRequest) -> Result<(), String> {
+        crate::verify_output(
+            &request.committed,
+            &scheme_map(&request.signatures)?,
+            &scheme_map(&request.public_keys)?,
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn take_session() -> Result<Session, String> {
+    SESSION
+        .lock()
+        .expect("session lock")
+        .take()
+        .ok_or_else(|| "session is not open".to_string())
+}
+
+fn put_session(session: Session) {
+    *SESSION.lock().expect("session lock") = Some(session);
+}
+
+fn convert_config(config: types::Config) -> Result<Config, String> {
+    let identity = match config.identity {
+        types::Identity::Anonymous => Identity::anonymous(),
+        types::Identity::Ed25519(mut seed) => Identity::ed25519(seed32(&mut seed, "ed25519")?),
+        types::Identity::Secp256k1(mut secret) => {
+            Identity::secp256k1(seed32(&mut secret, "secp256k1")?).map_err(|error| error.to_string())?
+        }
+    };
+    Ok(Config {
+        url: config.url,
+        canister_id: config.canister_id,
+        identity,
+        root_key: config.root_key,
+    })
+}
+
+fn seed32(bytes: &mut Vec<u8>, name: &str) -> Result<[u8; 32], String> {
+    let result = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{name} key must be 32 bytes"));
+    bytes.zeroize();
+    result
+}
+
+fn convert_scheme(scheme: types::SignatureScheme) -> SignatureScheme {
+    match scheme {
+        types::SignatureScheme::EcdsaSecp256k1 => SignatureScheme::Ecdsa_Secp256k1,
+        types::SignatureScheme::SchnorrSecp256k1 => SignatureScheme::Schnorr_Secp256k1,
+        types::SignatureScheme::Ed25519 => SignatureScheme::Ed25519,
+        types::SignatureScheme::FnDsa1024V040 => SignatureScheme::Fn_Dsa_1024_V0_4_0,
+    }
+}
+
+fn scheme_bytes(map: &BTreeMap<SignatureScheme, Vec<u8>>) -> Vec<types::SchemeBytes> {
+    map.iter()
+        .map(|(scheme, bytes)| types::SchemeBytes {
+            scheme: match scheme {
+                SignatureScheme::Ecdsa_Secp256k1 => types::SignatureScheme::EcdsaSecp256k1,
+                SignatureScheme::Schnorr_Secp256k1 => types::SignatureScheme::SchnorrSecp256k1,
+                SignatureScheme::Ed25519 => types::SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0 => types::SignatureScheme::FnDsa1024V040,
+            },
+            bytes: bytes.clone(),
+        })
+        .collect()
+}
+
+fn scheme_map(items: &[types::SchemeBytes]) -> Result<BTreeMap<SignatureScheme, Vec<u8>>, String> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        if map.insert(convert_scheme(item.scheme), item.bytes.clone()).is_some() {
+            return Err("duplicate scheme".to_string());
+        }
+    }
+    Ok(map)
+}

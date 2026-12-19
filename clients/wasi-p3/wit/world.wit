@@ -1,0 +1,199 @@
+package teevm:client@0.1.0;
+
+/// Types shared by the teeVM client component.
+interface types {
+    /// Signature scheme requested from `public-keys` and `run`.
+    ///
+    /// The Candid names use underscores. These labels are the scheme ids.
+    enum signature-scheme {
+        /// Raw 32-byte prehash. ECDSA rejects the scalar 0.
+        ecdsa-secp256k1,
+        /// BIP-340 over raw stdout.
+        schnorr-secp256k1,
+        /// Pure Ed25519 over raw stdout.
+        ed25519,
+        /// FN-DSA-1024 from fn-dsa 0.4.0 over raw stdout.
+        fn-dsa-1024-v0-4-0,
+    }
+
+    /// Caller identity used to sign IC HTTP requests.
+    variant identity {
+        /// Unsigned requests. Paid methods reject this principal.
+        anonymous,
+        /// 32-byte Ed25519 seed, RFC 8032.
+        ed25519(list<u8>),
+        /// 32-byte secp256k1 secret key.
+        secp256k1(list<u8>),
+    }
+
+    /// Connection settings for one teeVM canister.
+    record config {
+        /// IC HTTP boundary URL, for example `http://127.0.0.1:8000`.
+        url: string,
+        /// teeVM canister principal in text form.
+        canister-id: string,
+        /// Identity that signs query, call, and read-state requests.
+        identity: identity,
+        /// 133-byte DER IC root key. PocketIC prints this key. Mainnet uses the pinned root key when this list is empty.
+        root-key: list<u8>,
+    }
+
+    /// Paid-method prices in microcents.
+    record prices-result {
+        /// Fixed deploy charge.
+        deploy-base: u64,
+        /// Extra deploy charge per Wasm byte.
+        deploy-per-byte: u64,
+        /// Fixed prepare charge.
+        prepare: u64,
+        /// Fixed charge for one `public-keys` scheme.
+        public-key: u64,
+        /// Fixed run charge.
+        run-base: u64,
+        /// Numerator of the per-instruction run price.
+        run-instruction-numerator: u64,
+        /// Denominator of the per-instruction run price.
+        run-instruction-denominator: u64,
+    }
+
+    /// One scheme and its bytes.
+    record scheme-bytes {
+        /// Scheme that owns `bytes`.
+        scheme: signature-scheme,
+        /// Public key or signature for `scheme`.
+        bytes: list<u8>,
+    }
+
+    /// Attestation key after the IC certificate check.
+    record attestation-key-result {
+        /// 1793-byte Falcon-1024 verifying key.
+        public-key: list<u8>,
+        /// CBOR IC certificate that binds `public-key`.
+        certificate: list<u8>,
+    }
+
+    /// Scheme public keys after the Falcon attestation check.
+    record public-keys-result {
+        /// Requested keys.
+        keys: list<scheme-bytes>,
+        /// 1280-byte Falcon attestation over the canonical key message.
+        attestation: list<u8>,
+    }
+
+    /// Arguments for a sealed run.
+    record run-request {
+        /// 32-byte module VK.
+        vk: list<u8>,
+        /// 32-byte prepare nonce.
+        nonce: list<u8>,
+        /// 32-byte signing nonce.
+        signing-nonce: list<u8>,
+        /// Private guest input. The component seals it with X-Wing HPKE.
+        plaintext: list<u8>,
+        /// Non-empty scheme list.
+        schemes: list<signature-scheme>,
+        /// Expected stdout. Required when `schemes` includes ECDSA. When present, stdout must equal these bytes.
+        expected-stdout: option<list<u8>>,
+    }
+
+    /// Run output after signature verification.
+    record run-output {
+        /// Guest stdout.
+        committed: list<u8>,
+        /// Signatures over `committed`.
+        signatures: list<scheme-bytes>,
+        /// Attested public keys used for those signatures.
+        public-keys: list<scheme-bytes>,
+        /// Falcon attestation of `public-keys`.
+        attestation: list<u8>,
+    }
+
+    /// Offline attestation-key check.
+    record verify-attestation-request {
+        /// Candidate Falcon public key.
+        public-key: list<u8>,
+        /// CBOR IC certificate.
+        certificate: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// 133-byte DER root key. Empty selects the mainnet root key.
+        root-key: list<u8>,
+        /// Verification time in nanoseconds since the Unix epoch.
+        now-ns: u64,
+    }
+
+    /// Offline `public-keys` attestation check.
+    record verify-public-keys-request {
+        /// Attestation verifying key.
+        attestation-key: list<u8>,
+        /// 32-byte VK.
+        vk: list<u8>,
+        /// 32-byte signing nonce.
+        signing-nonce: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// Keys to check.
+        keys: list<scheme-bytes>,
+        /// Falcon attestation.
+        attestation: list<u8>,
+    }
+
+    /// Offline stdout signature check.
+    record verify-run-request {
+        /// Stdout bytes.
+        committed: list<u8>,
+        /// Signatures over `committed`.
+        signatures: list<scheme-bytes>,
+        /// Public keys for those schemes.
+        public-keys: list<scheme-bytes>,
+    }
+}
+
+/// teeVM client flow. Network results are returned only after the matching offline check passes.
+interface api {
+    use types.{
+        attestation-key-result, config, prices-result, public-keys-result, run-output, run-request, signature-scheme,
+        verify-attestation-request, verify-public-keys-request, verify-run-request,
+    };
+
+    /// Opens a session. Returns the caller principal in text form.
+    open: func(config: config) -> result<string, string>;
+
+    /// Certified attestation key. The IC certificate is checked before return.
+    attestation-key: async func() -> result<attestation-key-result, string>;
+
+    /// Scheme public keys. The Falcon attestation is checked before return.
+    public-keys: async func(vk: list<u8>, signing-nonce: list<u8>, schemes: list<signature-scheme>) -> result<public-keys-result, string>;
+
+    /// Uncertified prices query.
+    prices: async func() -> result<prices-result, string>;
+
+    /// Prepare nonce. Returns the 1665-byte HPKE public key.
+    prepare: async func(vk: list<u8>, nonce: list<u8>) -> result<list<u8>, string>;
+
+    /// Starts an immutable deploy upload. `wasm-len` is the uncompressed Wasm length.
+    deploy-begin: async func(wasm-len: u32, gzip: bool) -> result<_, string>;
+
+    /// Appends the next Wasm chunk. Chunks must arrive in order and must not exceed the length given to `deploy-begin`.
+    deploy-chunk: async func(chunk: list<u8>) -> result<_, string>;
+
+    /// Finishes the upload, deploys the module, and returns the 32-byte VK.
+    deploy-finish: async func() -> result<list<u8>, string>;
+
+    /// Loads attested keys, prepares, seals `plaintext`, runs, and verifies stdout signatures.
+    run: async func(request: run-request) -> result<run-output, string>;
+
+    /// Offline attestation-key check. Does not open a session.
+    verify-attestation-key: func(request: verify-attestation-request) -> result<list<u8>, string>;
+
+    /// Offline `public-keys` attestation check. Does not open a session.
+    verify-public-keys: func(request: verify-public-keys-request) -> result<_, string>;
+
+    /// Offline stdout signature check. Does not open a session.
+    verify-run: func(request: verify-run-request) -> result<_, string>;
+}
+
+/// WASI 0.3 client component. The host supplies HTTP, clocks, and randomness.
+world client {
+    export api;
+}

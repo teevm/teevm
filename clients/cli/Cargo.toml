@@ -1,0 +1,17 @@
+[package]
+name = "teevm-cli"
+version = "0.1.0"
+description = "WASI 0.3 teeVM CLI component for Wasmtime"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+teevm-core = { path = "../rust/teevm-core" }
+
+[target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
+teevm-wasi-p3 = { path = "../wasi-p3", default-features = false }
+wasip3 = "0.12.0"
+zeroize = { version = "1.9.2", features = ["alloc"] }

@@ -30,7 +30,7 @@
 //! Public items are re-exported at the crate root. The modules that define
 //! them are private.
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use ic_dummy_getrandom_for_wasm as _;
 
 mod certificate;
@@ -46,6 +46,7 @@ mod verified;
 
 pub use certificate::{
     CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, ROOT_KEY_LEN, RootKey, attestation_key_hash, verify_attestation_key,
+    verify_certificate,
 };
 pub use client::{Client, RunInput, STDOUT_LIMIT};
 pub use deploy::{BuiltDeploy, MAX_WASM_BYTES, check_against_stored, immutable, updatable_first, updatable_replace};

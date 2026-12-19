@@ -83,3 +83,4 @@ fi
 
 cargo test --locked --workspace "$@"
 cargo test --locked --manifest-path src/signer/Cargo.toml --target-dir target "$@"
+bash scripts/test-wasi.sh

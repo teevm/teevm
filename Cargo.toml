@@ -11,6 +11,9 @@ members = [
     "hedge-provision",
     "clients/rust/teevm-core",
     "clients/rust/teevm-client",
+    "clients/wasi-p3",
+    "clients/cli",
+    "clients/wasi-e2e",
 ]
 resolver = "3"
 
