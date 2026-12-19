@@ -119,20 +119,27 @@ After a fresh `icp deploy`, provision the operator hedge secret `S` before calli
 
 ## CLI
 
-Install [just](https://github.com/casey/just) and Wasmtime 46 or later. From the repository root:
+To install the CLI, install [just](https://github.com/casey/just) and Wasmtime 46 or later. From the repository root:
 
 ```bash
-just build
-just test
 just install
 ```
 
-`just build` compiles the workspace, canisters, guests, and clients. `just test` runs `scripts/test.sh`, the Python client tests, and the Go client tests. `just install` writes `teevm` and `tvm` to `$HOME/.local/bin`. Put that directory on `PATH`. Wasmtime must be on `PATH`.
+`just install` writes `teevm` and `tvm` to `$HOME/.local/bin`. Put that directory on `PATH`. Wasmtime must be on `PATH`.
 
 ```bash
 teevm --help
 tvm --help
 ```
+
+`just build` and `just test` also need Go, Python 3 with `venv`, and Node with WebAssembly JSPI.
+
+```bash
+just build
+just test
+```
+
+`just build` compiles the workspace, canisters, guests, and clients. `just test` runs `scripts/test.sh`, the Python client tests, and the Go client tests.
 
 [`clients/cli/README.md`](clients/cli/README.md) documents the flags and commands.
 

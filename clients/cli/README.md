@@ -14,7 +14,7 @@ The component is `target/wasm32-wasip3/release/teevm_cli.wasm`.
 
 ## Install
 
-From the repository root:
+Install [just](https://github.com/casey/just) and Wasmtime 46 or later. From the repository root:
 
 ```bash
 just install

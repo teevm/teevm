@@ -41,10 +41,27 @@ if ! command -v just >/dev/null 2>&1; then
     export PATH="$PWD/$tools:$PATH"
 fi
 
+wasmtime_shim=
+prefix=
+prefix_env=
+work=
+other=
+cleanup() {
+    rm -rf ${prefix:+"$prefix"} ${prefix_env:+"$prefix_env"} ${work:+"$work"} ${other:+"$other"} ${wasmtime_shim:+"$wasmtime_shim"}
+}
+trap cleanup EXIT
+
 if [[ -n "${TEEVM_WASMTIME:-}" ]]; then
-    case "$TEEVM_WASMTIME" in
-        */*) export PATH="$(cd "$(dirname "$TEEVM_WASMTIME")" && pwd):$PATH" ;;
+    wasmtime_src=$TEEVM_WASMTIME
+    case "$wasmtime_src" in
+        */*) ;;
+        *) wasmtime_src=$(command -v "$wasmtime_src") || { echo "TEEVM_WASMTIME is not executable: $TEEVM_WASMTIME" >&2; exit 1; } ;;
     esac
+    [[ -x "$wasmtime_src" ]] || { echo "TEEVM_WASMTIME is not executable: $TEEVM_WASMTIME" >&2; exit 1; }
+    wasmtime_src=$(cd "$(dirname "$wasmtime_src")" && pwd)/$(basename "$wasmtime_src")
+    wasmtime_shim=$(mktemp -d "${TMPDIR:-/tmp}/teevm-wasmtime-shim.XXXXXX")
+    ln -sf "$wasmtime_src" "$wasmtime_shim/wasmtime"
+    export PATH="$wasmtime_shim:$PATH"
 fi
 command -v wasmtime >/dev/null 2>&1 || { echo "wasmtime is required on PATH" >&2; exit 1; }
 command -v just >/dev/null 2>&1 || { echo "just is required on PATH" >&2; exit 1; }
@@ -63,10 +80,6 @@ prefix=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install.XXXXXX")
 prefix_env=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-env.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-cwd.XXXXXX")
 other=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-other.XXXXXX")
-cleanup() {
-    rm -rf "$prefix" "$prefix_env" "$work" "$other"
-}
-trap cleanup EXIT
 
 just install "$prefix"
 PREFIX="$prefix_env" just install
