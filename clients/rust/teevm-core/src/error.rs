@@ -66,6 +66,9 @@ pub enum ArgumentError {
     /// `public_keys` or `run` was called with an empty scheme set.
     #[error("schemes must not be empty")]
     EmptySchemes,
+    /// ECDSA `run` omitted `expected_stdout`.
+    #[error("ecdsa-secp256k1 requires expected stdout")]
+    EcdsaRequired,
     /// ECDSA `expected_stdout` was not 32 bytes.
     #[error("ecdsa-secp256k1 requires a 32-byte digest, got {got}")]
     EcdsaLength {
@@ -117,7 +120,7 @@ pub enum VerificationFailure {
         /// Scheme whose signature failed.
         scheme: SignatureScheme,
     },
-    /// `run` stdout did not equal `expected_stdout`.
+    /// `run` stdout did not equal the supplied `expected_stdout`.
     #[error("stdout did not match the expected bytes")]
     Stdout,
     /// `deploy` returned a VK that did not match [`crate::BuiltDeploy::vk`].

@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::{Principal, encode_args};
-use serde_bytes::ByteBuf;
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, Client, Nonce, Prices, RootKey, RunRequest, RunResult, STDOUT_LIMIT, SignatureScheme,
-    SigningNonce, Vk, ecdsa_prehash_is_zero, immutable, verify_attestation_key, verify_stdout,
+    CERTIFICATE_MAX_AGE, Client, Nonce, Prices, RootKey, RunInput, SignatureScheme, SigningNonce, Vk, immutable,
+    verify_attestation_key,
 };
+use zeroize::Zeroizing;
 
 use crate::clock::unix_time_ns;
 use crate::error::Error;
@@ -213,89 +213,27 @@ impl Session {
         schemes: &[SignatureScheme],
         expected_stdout: Option<&[u8]>,
     ) -> Result<RunOutput, Error> {
-        let vk = Vk::parse(vk)?;
-        let nonce = Nonce::parse(nonce)?;
-        let signing_nonce = SigningNonce::parse(signing_nonce)?;
-        let schemes = scheme_set(schemes)?;
-        check_run(&schemes, expected_stdout)?;
-        let keys = self.client.public_keys(&vk, &signing_nonce, &schemes).await?;
-        let encryption_key = self.client.prepare(&vk, &nonce).await?;
-        let encrypted = teevm_core::seal(
-            &encryption_key,
-            &vk,
-            &nonce,
-            &self.client.caller(),
-            plaintext,
-            &mut OsRng,
-        )?;
-        let request = RunRequest {
-            vk: ByteBuf::from(vk.as_bytes().to_vec()),
-            nonce: ByteBuf::from(nonce.as_bytes().to_vec()),
-            encrypted_input: ByteBuf::from(encrypted),
-            schemes: schemes.clone(),
-            signing_nonce: ByteBuf::from(signing_nonce.as_bytes().to_vec()),
-            committed: expected_stdout.map(|bytes| ByteBuf::from(bytes.to_vec())),
-        };
-        let bytes = self
+        let verified = self
             .client
-            .update_raw(
-                self.canister,
-                "run",
-                &encode_args((request,)).map_err(|_| Error::new("candid encode failed"))?,
+            .run(
+                &RunInput {
+                    vk: Vk::parse(vk)?,
+                    nonce: Nonce::parse(nonce)?,
+                    signing_nonce: SigningNonce::parse(signing_nonce)?,
+                    plaintext: Zeroizing::new(plaintext.to_vec()),
+                    schemes: scheme_set(schemes)?,
+                    expected_stdout: expected_stdout.map(|bytes| bytes.to_vec()),
+                },
+                &mut OsRng,
             )
             .await?;
-        let (result,): (RunResult,) = candid::decode_args(&bytes).map_err(|_| Error::new("candid decode failed"))?;
-        let response = result.map_err(|error| Error::new(error.to_string()))?;
-        if let Some(expected) = expected_stdout
-            && response.committed.as_slice() != expected
-        {
-            return Err(Error::new("stdout did not match the expected bytes"));
-        }
-        let mut signatures = BTreeMap::new();
-        for scheme in &schemes {
-            let signature = response
-                .signatures
-                .get(scheme)
-                .ok_or_else(|| Error::new(format!("{scheme} signature missing")))?;
-            let public_key = keys
-                .keys()
-                .get(scheme)
-                .ok_or_else(|| Error::new(format!("{scheme} public key missing")))?;
-            if !verify_stdout(*scheme, public_key, response.committed.as_slice(), signature) {
-                return Err(Error::new(format!("{scheme} signature did not verify")));
-            }
-            signatures.insert(*scheme, signature.to_vec());
-        }
         Ok(RunOutput {
-            committed: response.committed.into_vec(),
-            signatures,
-            public_keys: keys.keys().clone(),
-            attestation: keys.attestation().to_vec(),
+            committed: verified.committed().to_vec(),
+            signatures: verified.signatures().clone(),
+            public_keys: verified.public_keys().clone(),
+            attestation: verified.attestation().to_vec(),
         })
     }
-}
-
-fn check_run(schemes: &BTreeSet<SignatureScheme>, expected_stdout: Option<&[u8]>) -> Result<(), Error> {
-    if let Some(expected) = expected_stdout
-        && expected.len() > STDOUT_LIMIT
-    {
-        return Err(Error::new(format!(
-            "expected stdout is {} bytes; the limit is {STDOUT_LIMIT}",
-            expected.len()
-        )));
-    }
-    if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
-        let Some(expected) = expected_stdout else {
-            return Err(Error::new("ecdsa-secp256k1 requires expected stdout"));
-        };
-        if expected.len() != 32 {
-            return Err(Error::new("ecdsa expected stdout must be 32 bytes"));
-        }
-        if ecdsa_prehash_is_zero(expected) {
-            return Err(Error::new("ecdsa expected stdout must not be zero"));
-        }
-    }
-    Ok(())
 }
 
 fn scheme_set(schemes: &[SignatureScheme]) -> Result<BTreeSet<SignatureScheme>, Error> {

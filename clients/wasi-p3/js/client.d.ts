@@ -97,7 +97,7 @@ export interface RunRequest {
   plaintext: Uint8Array;
   /** Non-empty scheme list. */
   schemes: SignatureScheme[];
-  /** Expected stdout. Required for ECDSA. */
+  /** Expected stdout. Required when `schemes` includes ECDSA. When set, stdout must equal these bytes. */
   expectedStdout?: Uint8Array;
 }
 

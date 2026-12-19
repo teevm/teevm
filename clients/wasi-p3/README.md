@@ -59,7 +59,7 @@ for (let offset = 0; offset < wasm.length; offset += 65536) {
 const vk = await api.deployFinish();
 ```
 
-`run` seals the private input with the X-Wing HPKE suite from `prepare`, then checks the IC certificate path used by the update and the four stdout signature schemes, including `fn-dsa-1024-v0-4-0`.
+`run` seals the private input with the X-Wing HPKE suite from `prepare`, then checks the IC certificate path used by the update and the four stdout signature schemes, including `fn-dsa-1024-v0-4-0`. `expectedStdout` is optional. ECDSA requires it. When it is set, stdout must equal those bytes.
 
 Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, and `verifyRun`.
 

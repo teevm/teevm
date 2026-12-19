@@ -66,7 +66,7 @@ Version `0` is rejected. A version lower than the stored version is rejected. An
 
 ## Run with a sealed input
 
-`Client::run` loads attested public keys, calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks that stdout equals `expected_stdout` and that each signature verifies.
+`Client::run` loads attested public keys, calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks each requested signature over stdout. When `expected_stdout` is `Some`, stdout must equal those bytes.
 
 ```rust
 use std::collections::BTreeSet;
@@ -80,14 +80,14 @@ let ran = client
             signing_nonce: SigningNonce::new(signing_nonce),
             plaintext: private_input.into(),
             schemes: BTreeSet::from([SignatureScheme::Ed25519]),
-            expected_stdout: expected,
+            expected_stdout: Some(expected),
         },
         &mut rng,
     )
     .await?;
 ```
 
-Seal to the principal that will call `run`. A proxy canister is that caller for every user behind it. ECDSA requires a 32-byte `expected_stdout` that is not the secp256k1 scalar 0. `expected_stdout` must be at most [`STDOUT_LIMIT`](src/client.rs) bytes.
+Seal to the principal that will call `run`. A proxy canister is that caller for every user behind it. `expected_stdout` matches `RunRequest.committed`. Omit it with `None` unless the scheme set includes ECDSA. ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order. When `expected_stdout` is `Some`, it must be at most [`STDOUT_LIMIT`](src/client.rs) bytes.
 
 You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself. The canister can return an encryption key before the module is deployed. `Client::prepare` then returns `ClientError::Prepare`. Match that error and read `PrepareError::encryption_key`.
 

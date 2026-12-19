@@ -48,8 +48,12 @@ pub struct RunInput {
     pub plaintext: Zeroizing<Vec<u8>>,
     /// Schemes that must sign stdout. The set must not be empty.
     pub schemes: BTreeSet<SignatureScheme>,
-    /// Expected guest stdout. ECDSA requires 32 bytes that are not the scalar 0.
-    pub expected_stdout: Vec<u8>,
+    /// Expected guest stdout. `None` omits `RunRequest.committed`.
+    ///
+    /// ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order.
+    /// When `Some`, the value must be at most [`STDOUT_LIMIT`] bytes, and stdout must
+    /// equal those bytes.
+    pub expected_stdout: Option<Vec<u8>>,
 }
 
 impl<T, C> Client<T, C>
@@ -258,32 +262,19 @@ where
     /// stdout offline. The key lookup happens before `prepare`, so a billing failure there cannot
     /// discard a guest run that already succeeded.
     ///
-    /// `input.schemes` must not be empty. `expected_stdout` must be at most
-    /// [`STDOUT_LIMIT`] bytes. ECDSA also requires a 32-byte digest that is
-    /// not the secp256k1 scalar 0. `rng` must be a cryptographic RNG.
+    /// `input.schemes` must not be empty. When `expected_stdout` is `Some`, it
+    /// must be at most [`STDOUT_LIMIT`] bytes. ECDSA requires `Some` of a
+    /// 32-byte digest that is not zero modulo the secp256k1 order. `rng` must
+    /// be a cryptographic RNG.
+    ///
+    /// When `expected_stdout` is `None`, this method still verifies every
+    /// requested signature over `response.committed`.
     pub async fn run<R: CryptoRng + Send>(&self, input: &RunInput, rng: &mut R) -> Result<VerifiedRun, ClientError> {
         self.paid()?;
         if input.schemes.is_empty() {
             return Err(ArgumentError::EmptySchemes.into());
         }
-        if input.expected_stdout.len() > STDOUT_LIMIT {
-            return Err(ArgumentError::StdoutTooLarge {
-                got: input.expected_stdout.len(),
-                limit: STDOUT_LIMIT,
-            }
-            .into());
-        }
-        if input.schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
-            if input.expected_stdout.len() != 32 {
-                return Err(ArgumentError::EcdsaLength {
-                    got: input.expected_stdout.len(),
-                }
-                .into());
-            }
-            if ecdsa_prehash_is_zero(&input.expected_stdout) {
-                return Err(ArgumentError::EcdsaZero.into());
-            }
-        }
+        check_expected_stdout(&input.schemes, input.expected_stdout.as_deref())?;
         let keys = self
             .public_keys(&input.vk, &input.signing_nonce, &input.schemes)
             .await?;
@@ -302,12 +293,14 @@ where
             encrypted_input: ByteBuf::from(encrypted),
             schemes: input.schemes.clone(),
             signing_nonce: bytes32(input.signing_nonce.as_bytes()),
-            committed: Some(ByteBuf::from(input.expected_stdout.clone())),
+            committed: input.expected_stdout.as_deref().map(|b| ByteBuf::from(b.to_vec())),
         };
         let bytes = self.update("run", &encode(&request)?).await?;
         let result: RunResult = decode(&bytes)?;
         let response = result?;
-        if response.committed.as_slice() != input.expected_stdout.as_slice() {
+        if let Some(expected) = input.expected_stdout.as_deref()
+            && response.committed.as_slice() != expected
+        {
             return Err(VerificationFailure::Stdout.into());
         }
         let mut signatures = BTreeMap::new();
@@ -334,6 +327,7 @@ where
             response.committed.into_vec(),
             signatures,
             keys.keys().clone(),
+            keys.attestation().to_vec(),
         ))
     }
 
@@ -382,6 +376,31 @@ fn bytes32(bytes: &[u8]) -> ByteBuf {
     ByteBuf::from(bytes.to_vec())
 }
 
+fn check_expected_stdout(
+    schemes: &BTreeSet<SignatureScheme>,
+    expected_stdout: Option<&[u8]>,
+) -> Result<(), ArgumentError> {
+    let needs_ecdsa = schemes.contains(&SignatureScheme::Ecdsa_Secp256k1);
+    match expected_stdout {
+        Some(bytes) if needs_ecdsa => {
+            if bytes.len() != 32 {
+                return Err(ArgumentError::EcdsaLength { got: bytes.len() });
+            }
+            if ecdsa_prehash_is_zero(bytes) {
+                return Err(ArgumentError::EcdsaZero);
+            }
+            Ok(())
+        }
+        Some(bytes) if bytes.len() > STDOUT_LIMIT => Err(ArgumentError::StdoutTooLarge {
+            got: bytes.len(),
+            limit: STDOUT_LIMIT,
+        }),
+        Some(_) => Ok(()),
+        None if needs_ecdsa => Err(ArgumentError::EcdsaRequired),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +414,7 @@ mod tests {
             signing_nonce: SigningNonce::new([0; 32]),
             plaintext: Zeroizing::new(b"secret-bytes".to_vec()),
             schemes: BTreeSet::new(),
-            expected_stdout: Vec::new(),
+            expected_stdout: None,
         };
         input.plaintext.zeroize();
         assert!(input.plaintext.is_empty());
