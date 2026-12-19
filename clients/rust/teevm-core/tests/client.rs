@@ -21,9 +21,10 @@ use rand_chacha_010::rand_core::SeedableRng as _;
 use serde_bytes::ByteBuf;
 use teevm_core::{
     ArgumentError, AttestationKeyResponse, AttestationKeyResult, Client, ClientError, Clock, Nonce,
-    PUBLIC_KEYS_CONTEXT, PrepareResponse, PrepareResult, PublicKeyResponse, PublicKeyResult, ROOT_KEY_LEN, RootKey,
-    RunOptions, RunRequest, RunResponse, RunResult, STDOUT_LIMIT, SignatureScheme, SigningNonce, Transport,
-    TransportError, VerificationFailure, Vk, attestation_key_hash, public_keys_message,
+    PUBLIC_KEYS_CONTEXT, PrepareRequest, PrepareResponse, PrepareResult, PublicKeyRequest, PublicKeyResponse,
+    PublicKeyResult, ROOT_KEY_LEN, RootKey, RunOptions, RunRequest, RunResponse, RunResult, STDOUT_LIMIT,
+    SignatureScheme, SigningNonce, Transport, TransportError, VerificationFailure, Vk, attestation_key_hash,
+    public_keys_message,
 };
 
 type Kem = MlKem1024P384;
@@ -88,19 +89,17 @@ fn falcon_pair(seed: u8) -> (Vec<u8>, Vec<u8>) {
     (secret, public)
 }
 
-fn falcon_sign(secret: &[u8], message: &[u8]) -> Vec<u8> {
+fn falcon_sign_with_context(secret: &[u8], context: &[u8], message: &[u8]) -> Vec<u8> {
     let mut key = SigningKey1024::decode(secret).unwrap();
     let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
     let mut rng = FalconRng::from_seed([9u8; 32]);
-    key.sign(
-        &mut rng,
-        &DomainContext(PUBLIC_KEYS_CONTEXT),
-        &HASH_ID_RAW,
-        message,
-        &mut signature,
-    )
-    .unwrap();
+    key.sign(&mut rng, &DomainContext(context), &HASH_ID_RAW, message, &mut signature)
+        .unwrap();
     signature
+}
+
+fn falcon_sign(secret: &[u8], message: &[u8]) -> Vec<u8> {
+    falcon_sign_with_context(secret, PUBLIC_KEYS_CONTEXT, message)
 }
 
 fn leb128(mut n: u64) -> Vec<u8> {
@@ -494,6 +493,134 @@ fn ecdsa_rejects_omitted_expected_stdout_before_prepare() {
     .unwrap_err();
     assert_eq!(error, ClientError::Argument(ArgumentError::EcdsaRequired));
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
+    let canister = Principal::from_slice(&[0x0a, 0x0b]);
+    let caller = Principal::self_authenticating([7u8; 32]);
+    let secret = <Kem as hpke::Kem>::PrivateKey::from_bytes(&[9u8; 32]).unwrap();
+    let vk = Vk::new([2u8; 32]);
+    let expected = b"default-output".to_vec();
+
+    let (attestation_secret, attestation_public) = falcon_pair(2);
+    let (stdout_secret, stdout_public) = falcon_pair(5);
+    let (root, certificate) = certificate(&attestation_public, &canister);
+    let mut keys = BTreeMap::new();
+    keys.insert(SignatureScheme::Fn_Dsa_1024_V0_4_0, stdout_public);
+    let message = public_keys_message(&vk, &SigningNonce::zeros(), canister.as_slice(), &keys).unwrap();
+    let attestation = falcon_sign(&attestation_secret, &message);
+    let stdout_sig = falcon_sign_with_context(&stdout_secret, b"", &expected);
+    let mut signatures = BTreeMap::new();
+    signatures.insert(SignatureScheme::Fn_Dsa_1024_V0_4_0, ByteBuf::from(stdout_sig));
+    let encryption_key = Kem::sk_to_pk(&secret).to_bytes().to_vec();
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut replies = BTreeMap::new();
+    replies.insert(
+        "attestation_key".to_string(),
+        encode_args((AttestationKeyResult::Ok(AttestationKeyResponse {
+            public_key: ByteBuf::from(attestation_public),
+            certificate: ByteBuf::from(certificate),
+        }),))
+        .unwrap(),
+    );
+    replies.insert(
+        "public_keys".to_string(),
+        encode_args((PublicKeyResult::Ok(PublicKeyResponse {
+            keys: keys
+                .into_iter()
+                .map(|(scheme, key)| (scheme, ByteBuf::from(key)))
+                .collect(),
+            attestation: ByteBuf::from(attestation),
+        }),))
+        .unwrap(),
+    );
+    replies.insert(
+        "prepare".to_string(),
+        encode_args((PrepareResult::Ok(PrepareResponse {
+            encryption_key: ByteBuf::from(encryption_key),
+        }),))
+        .unwrap(),
+    );
+    replies.insert(
+        "run".to_string(),
+        encode_args((run_reply(expected.clone(), signatures),)).unwrap(),
+    );
+
+    let client = Client::new(
+        Mock {
+            caller,
+            log: Arc::clone(&log),
+            replies,
+        },
+        FixedClock,
+        canister,
+        Principal::from_slice(&[4]),
+        root,
+    );
+    let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
+    let first = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();
+    let second = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();
+
+    for verified in [&first, &second] {
+        assert_eq!(verified.committed(), expected.as_slice());
+        assert_eq!(
+            verified.signatures().keys().copied().collect::<Vec<_>>(),
+            vec![SignatureScheme::Fn_Dsa_1024_V0_4_0]
+        );
+        assert_eq!(
+            verified.public_keys().keys().copied().collect::<Vec<_>>(),
+            vec![SignatureScheme::Fn_Dsa_1024_V0_4_0]
+        );
+    }
+
+    let calls = log.lock().unwrap();
+    let pub_key_reqs: Vec<PublicKeyRequest> = calls
+        .iter()
+        .filter(|(method, _)| method == "public_keys")
+        .map(|(_, args)| candid::decode_args::<(PublicKeyRequest,)>(args).unwrap().0)
+        .collect();
+    let prepare_reqs: Vec<PrepareRequest> = calls
+        .iter()
+        .filter(|(method, _)| method == "prepare")
+        .map(|(_, args)| candid::decode_args::<(PrepareRequest,)>(args).unwrap().0)
+        .collect();
+    let run_reqs: Vec<RunRequest> = calls
+        .iter()
+        .filter(|(method, _)| method == "run")
+        .map(|(_, args)| candid::decode_args::<(RunRequest,)>(args).unwrap().0)
+        .collect();
+
+    assert_eq!(pub_key_reqs.len(), 2);
+    assert_eq!(prepare_reqs.len(), 2);
+    assert_eq!(run_reqs.len(), 2);
+
+    let expected_schemes = SignatureScheme::default_set();
+    for ((pk_req, prep_req), run_req) in pub_key_reqs.iter().zip(&prepare_reqs).zip(&run_reqs) {
+        assert_eq!(pk_req.signing_nonce.as_slice(), &[0u8; 32]);
+        assert_eq!(pk_req.schemes, expected_schemes);
+        assert_eq!(run_req.signing_nonce.as_slice(), &[0u8; 32]);
+        assert_eq!(run_req.schemes, expected_schemes);
+        assert_eq!(run_req.committed, None);
+        assert_eq!(prep_req.nonce.as_slice(), run_req.nonce.as_slice());
+
+        let nonce: [u8; 32] = run_req.nonce.as_slice().try_into().unwrap();
+        let bound = info(vk.as_bytes(), &nonce, caller.as_slice());
+        let (enc, ciphertext) = run_req.encrypted_input.split_at(1665);
+        let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(enc).unwrap();
+        let opened = hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
+            &OpModeR::Base,
+            &secret,
+            &enc,
+            &bound,
+            ciphertext,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(opened, b"secret");
+    }
+    assert_ne!(run_reqs[0].nonce.as_slice(), run_reqs[1].nonce.as_slice());
 }
 
 #[test]

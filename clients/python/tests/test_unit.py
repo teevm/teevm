@@ -92,15 +92,42 @@ def test_prepare_error_is_a_teevm_error() -> None:
 def test_ids_accept_hex() -> None:
     raw = bytes(range(32))
     hex_id = raw.hex()
-    assert teevm.Vk.parse(raw).as_bytes() == raw
-    client_vk = teevm.Vk.parse(raw)
-    assert bytes(client_vk) == raw
-    assert teevm.Nonce.parse(raw).as_bytes() == raw
-    assert teevm.SigningNonce.parse(raw).as_bytes() == raw
+    prefixed = "0x" + hex_id
+
+    assert teevm.Vk.parse(hex_id).as_bytes() == raw
+    assert teevm.Vk.parse(prefixed).as_bytes() == raw
+    assert bytes(teevm.Vk.parse(hex_id)) == raw
+    assert teevm.Nonce.parse(hex_id).as_bytes() == raw
+    assert teevm.Nonce.parse(prefixed).as_bytes() == raw
+    assert teevm.SigningNonce.parse(hex_id).as_bytes() == raw
+    assert teevm.SigningNonce.parse(prefixed).as_bytes() == raw
+
+    assert not teevm.verify_public_keys(
+        bytes(1793),
+        hex_id,
+        prefixed,
+        teevm.MAINNET_TEEVM,
+        {teevm.SignatureScheme.ED25519: bytes(32)},
+        bytes(1280),
+    )
+
     identity = teevm.identity_ed25519(bytes([4]) * 32)
     client = teevm.TeevmClient.mainnet(identity)
-    with pytest.raises(teevm.ArgumentError):
-        client.prepare("zz", hex_id)
+    with pytest.raises(teevm.ArgumentError, match="ecdsa-secp256k1"):
+        client.run(
+            hex_id,
+            b"input",
+            nonce=prefixed,
+            signing_nonce=hex_id,
+            schemes=[teevm.SignatureScheme.ECDSA_SECP256K1],
+        )
+
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run("zz", b"input")
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run(hex_id, b"input", nonce="zz")
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run(hex_id, b"input", signing_nonce="zz")
 
 
 def test_run_rejects_ecdsa_without_expected_stdout() -> None:

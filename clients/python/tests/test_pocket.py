@@ -133,6 +133,18 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
 
     plaintext = b"hello teevm"
     expected = hashlib.sha256(plaintext).digest()
+    default_ran = client.run(vk.as_bytes().hex(), plaintext)
+    assert default_ran.committed() == expected
+    assert set(default_ran.signatures().keys()) == {teevm.SignatureScheme.FN_DSA_1024_V0_4_0}
+    assert teevm.verify_public_keys(
+        attestation.public_key(),
+        vk.as_bytes().hex(),
+        bytes(32).hex(),
+        teevm_id,
+        default_ran.public_keys(),
+        default_ran.attestation(),
+    )
+
     ran = client.run(
         vk,
         plaintext,

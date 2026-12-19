@@ -90,8 +90,8 @@ class Vk:
     """32-byte module identifier."""
 
     @staticmethod
-    def parse(bytes: bytes) -> Vk:
-        """Parses a VK from 32 bytes."""
+    def parse(value: Vk | bytes | str) -> Vk:
+        """Parses a VK from 32 bytes or 64 hex characters."""
 
     def as_bytes(self) -> bytes:
         """VK bytes."""
@@ -103,8 +103,8 @@ class Nonce:
     """32-byte prepare nonce. Selects the HPKE input key."""
 
     @staticmethod
-    def parse(bytes: bytes) -> Nonce:
-        """Parses a prepare nonce from 32 bytes."""
+    def parse(value: Nonce | bytes | str) -> Nonce:
+        """Parses a prepare nonce from 32 bytes or 64 hex characters."""
 
     def as_bytes(self) -> bytes:
         """Nonce bytes."""
@@ -116,8 +116,8 @@ class SigningNonce:
     """32-byte public label mixed into signing-key derivation."""
 
     @staticmethod
-    def parse(bytes: bytes) -> SigningNonce:
-        """Parses a signing nonce from 32 bytes."""
+    def parse(value: SigningNonce | bytes | str) -> SigningNonce:
+        """Parses a signing nonce from 32 bytes or 64 hex characters."""
 
     def as_bytes(self) -> bytes:
         """Signing-nonce bytes."""

@@ -440,17 +440,3 @@ pub fn check_expected_stdout(
         None => Ok(()),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_run_options_are_empty() {
-        let options = RunOptions::default();
-        assert!(options.nonce.is_none());
-        assert!(options.signing_nonce.is_none());
-        assert!(options.schemes.is_none());
-        assert!(options.expected_stdout.is_none());
-    }
-}

@@ -13,11 +13,11 @@ pub struct Vk {
 
 #[pymethods]
 impl Vk {
-    /// Parses a VK from 32 bytes.
+    /// Parses a VK from 32 bytes or 64 hex characters.
     #[staticmethod]
-    fn parse(bytes: &[u8]) -> PyResult<Self> {
+    fn parse(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
-            inner: CoreVk::parse(bytes).map_err(from_argument)?,
+            inner: coerce_vk(value)?,
         })
     }
 
@@ -55,11 +55,11 @@ pub struct Nonce {
 
 #[pymethods]
 impl Nonce {
-    /// Parses a prepare nonce from 32 bytes.
+    /// Parses a prepare nonce from 32 bytes or 64 hex characters.
     #[staticmethod]
-    fn parse(bytes: &[u8]) -> PyResult<Self> {
+    fn parse(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
-            inner: CoreNonce::parse(bytes).map_err(from_argument)?,
+            inner: coerce_nonce(value)?,
         })
     }
 
@@ -93,11 +93,11 @@ pub struct SigningNonce {
 
 #[pymethods]
 impl SigningNonce {
-    /// Parses a signing nonce from 32 bytes.
+    /// Parses a signing nonce from 32 bytes or 64 hex characters.
     #[staticmethod]
-    fn parse(bytes: &[u8]) -> PyResult<Self> {
+    fn parse(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
-            inner: CoreSigningNonce::parse(bytes).map_err(from_argument)?,
+            inner: coerce_signing_nonce(value)?,
         })
     }
 

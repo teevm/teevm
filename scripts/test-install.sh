@@ -150,6 +150,55 @@ if [[ "$missing_out" == *"ic0.app"* || "$default_out" == *"ic0.app"* ]]; then
     exit 1
 fi
 
+icp_offline=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-offline.XXXXXX")
+icp_bin=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-bin.XXXXXX")
+export_tmp=$(mktemp -d "${TMPDIR:-/tmp}/teevm-export-tmp.XXXXXX")
+mkdir -p "$icp_offline/identity/keys"
+printf '%s\n' '{"v":1,"default":"keyring-id"}' > "$icp_offline/identity/identity_defaults.json"
+printf '%s\n' '{"v":1,"identities":{"keyring-id":{"kind":"keyring","algorithm":"secp256k1","principal":"aaaaa-aa"}}}' > "$icp_offline/identity/identity_list.json"
+cat > "$icp_bin/icp" <<'EOF'
+#!/bin/sh
+echo "icp export should not have been called" >&2
+exit 42
+EOF
+chmod +x "$icp_bin/icp"
+
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" --help >/dev/null
+set +e
+offline_verify=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" verify run --committed 00 --signature ed25519:00 --public-key ed25519:00 2>&1)
+set -e
+if [[ "$offline_verify" == *"icp export should not have been called"* ]]; then
+    echo "offline verify triggered icp identity export:" >&2
+    echo "$offline_verify" >&2
+    exit 1
+fi
+
+cat > "$icp_bin/icp" <<'EOF'
+#!/bin/sh
+cat <<'PEM'
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIMjE/+EsQZBcWJL1P3h+q7VFdimC7UNK38OvJb4RgdLD
+-----END PRIVATE KEY-----
+PEM
+EOF
+chmod +x "$icp_bin/icp"
+set +e
+empty_arg_out=$(TMPDIR="$export_tmp" PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" \
+    "$prefix/bin/teevm" --identity keyring-id run --vk zz --expected-stdout "" </dev/null 2>&1)
+empty_arg_status=$?
+set -e
+if [[ "$empty_arg_status" -eq 0 || "$empty_arg_out" != *"invalid hex"* || "$empty_arg_out" == *"ic0.app"* ]]; then
+    echo "expected empty --expected-stdout to survive identity rewrite and fail on --vk zz:" >&2
+    echo "$empty_arg_out" >&2
+    exit 1
+fi
+if [[ -n "$(ls -A "$export_tmp")" ]]; then
+    echo "exported identity temp file was left behind:" >&2
+    ls -la "$export_tmp" >&2
+    exit 1
+fi
+rm -rf "$icp_offline" "$icp_bin" "$export_tmp"
+
 mkdir -p "$other/dir with spaces" "$work/sub"
 printf 'short-root' > "$other/root.bin"
 printf 'short-root' > "$other/dir with spaces/root.bin"

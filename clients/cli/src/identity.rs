@@ -1,8 +1,15 @@
 use std::path::{Path, PathBuf};
 
+use pkcs8::der::{Decode as _, asn1::OctetStringRef};
+use pkcs8::{EncryptedPrivateKeyInfoRef, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument};
+use sec1::{EcParameters, EcPrivateKey};
 use serde::Deserialize;
 use teevm_wasi_p3::Identity;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
+
+const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const SECP256K1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.10");
 
 #[derive(Deserialize)]
 struct IdentityDefaults {
@@ -77,82 +84,91 @@ fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<Ide
 }
 
 fn identity_from_pem_file(path: &Path, password_file: Option<&str>) -> Result<Identity, String> {
-    let mut pem = std::fs::read(path).map_err(|error| format!("read identity {}: {error}", path.display()))?;
-    if pem_is_encrypted(&pem) {
-        pem.zeroize();
-        let _ = password_file;
-        return Err(format!(
-            "identity {} is encrypted; export a plaintext PEM with icp identity export",
-            path.display()
-        ));
-    }
-    let identity = identity_from_pem(&pem);
-    pem.zeroize();
-    identity
+    let pem =
+        Zeroizing::new(std::fs::read(path).map_err(|error| format!("read identity {}: {error}", path.display()))?);
+    let password = password_file.map(read_password).transpose()?;
+    identity_from_pem(&pem, password.as_deref().map(String::as_bytes))
+        .map_err(|error| format!("identity {}: {error}", path.display()))
 }
 
-fn identity_from_pem(pem: &[u8]) -> Result<Identity, String> {
-    let der = pem_der(pem)?;
-    if contains(&der, &[0x06, 0x03, 0x2b, 0x65, 0x70]) {
-        let mut seed = ed25519_seed(&der)?;
-        let identity = Identity::ed25519(seed);
-        seed.zeroize();
+fn read_password(path: &str) -> Result<Zeroizing<String>, String> {
+    let mut text = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|error| format!("read identity password {path}: {error}"))?,
+    );
+    while text.ends_with('\n') || text.ends_with('\r') {
+        text.pop();
+    }
+    Ok(text)
+}
+
+fn identity_from_pem(pem: &[u8], password: Option<&[u8]>) -> Result<Identity, String> {
+    let text = std::str::from_utf8(pem).map_err(|_| "identity PEM is not UTF-8".to_string())?;
+    let (label, doc) = SecretDocument::from_pem(text).map_err(|_| "identity file is not a valid PEM".to_string())?;
+    match label {
+        "PRIVATE KEY" => parse_pkcs8_der(doc.as_bytes()),
+        "ENCRYPTED PRIVATE KEY" => {
+            let password = password.ok_or_else(|| {
+                "identity is encrypted; pass --identity-password-file or export a plaintext PEM with icp identity export"
+                    .to_string()
+            })?;
+            let encrypted = EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes())
+                .map_err(|_| "invalid encrypted PKCS#8 private key".to_string())?;
+            let decrypted = encrypted
+                .decrypt(password)
+                .map_err(|_| "failed to decrypt identity PEM; check --identity-password-file".to_string())?;
+            parse_pkcs8_der(decrypted.as_bytes())
+        }
+        "EC PRIVATE KEY" => parse_sec1_der(doc.as_bytes(), true),
+        other => Err(format!("unsupported PEM label {other}; expected a private key")),
+    }
+}
+
+fn parse_pkcs8_der(der: &[u8]) -> Result<Identity, String> {
+    let info = PrivateKeyInfoRef::try_from(der).map_err(|_| "invalid PKCS#8 private key".to_string())?;
+    if info.algorithm.oid == ED25519_OID {
+        if info.algorithm.parameters.is_some() {
+            return Err("Ed25519 PKCS#8 private key must not have algorithm parameters".to_string());
+        }
+        let octet = <&OctetStringRef>::from_der(info.private_key.as_bytes())
+            .map_err(|_| "invalid Ed25519 PKCS#8 private key".to_string())?;
+        if octet.as_bytes().len() != 32 {
+            return Err("Ed25519 private key must be 32 bytes".to_string());
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(octet.as_bytes());
+        let identity = Identity::ed25519(*seed);
+        if let Some(public_key) = info.public_key {
+            let expected_der = identity.public_key_der().expect("ed25519");
+            let expected = &expected_der[expected_der.len() - 32..];
+            if public_key.raw_bytes() != expected {
+                return Err("Ed25519 PKCS#8 public key does not match private key".to_string());
+            }
+        }
         return Ok(identity);
     }
-    if contains(&der, &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a]) {
-        let mut secret = secp256k1_secret(&der)?;
-        let identity = Identity::secp256k1(secret).map_err(|error| error.to_string());
-        secret.zeroize();
-        return identity;
+    if info.algorithm.oid == EC_PUBLIC_KEY_OID {
+        if info.algorithm.parameters_oid() != Ok(SECP256K1_OID) {
+            return Err("EC private key curve must be secp256k1".to_string());
+        }
+        return parse_sec1_der(info.private_key.as_bytes(), false);
     }
     Err("PEM is not an Ed25519 or secp256k1 private key".to_string())
 }
 
-fn pem_is_encrypted(pem: &[u8]) -> bool {
-    pem.windows(b"BEGIN ENCRYPTED PRIVATE KEY".len())
-        .any(|window| window == b"BEGIN ENCRYPTED PRIVATE KEY")
-}
-
-fn pem_der(pem: &[u8]) -> Result<Vec<u8>, String> {
-    let text = std::str::from_utf8(pem).map_err(|_| "identity PEM is not UTF-8".to_string())?;
-    let mut body = String::new();
-    let mut inside = false;
-    for line in text.lines() {
-        if line.starts_with("-----BEGIN ") {
-            inside = true;
-            continue;
-        }
-        if line.starts_with("-----END ") {
-            break;
-        }
-        if inside {
-            body.push_str(line.trim());
-        }
+fn parse_sec1_der(der: &[u8], require_curve: bool) -> Result<Identity, String> {
+    let ec = EcPrivateKey::from_der(der).map_err(|_| "invalid secp256k1 private key".to_string())?;
+    match ec.parameters {
+        Some(EcParameters::NamedCurve(oid)) if oid == SECP256K1_OID => {}
+        None if !require_curve => {}
+        _ => return Err("EC private key curve must be secp256k1".to_string()),
     }
-    if body.is_empty() {
-        return Err("identity file is not a PEM private key".to_string());
+    if ec.private_key.is_empty() || ec.private_key.len() > 32 {
+        return Err("secp256k1 private key must be at most 32 bytes".to_string());
     }
-    decode_base64(&body)
-}
-
-fn ed25519_seed(der: &[u8]) -> Result<[u8; 32], String> {
-    if der.len() < 32 {
-        return Err("Ed25519 PEM is truncated".to_string());
-    }
-    der[der.len() - 32..]
-        .try_into()
-        .map_err(|_| "Ed25519 PEM is truncated".to_string())
-}
-
-fn secp256k1_secret(der: &[u8]) -> Result<[u8; 32], String> {
-    for window in der.windows(34) {
-        if window[0] == 0x04 && window[1] == 0x20 {
-            let mut secret = [0u8; 32];
-            secret.copy_from_slice(&window[2..]);
-            return Ok(secret);
-        }
-    }
-    Err("secp256k1 PEM does not contain a 32-byte secret".to_string())
+    let mut secret = Zeroizing::new([0u8; 32]);
+    let offset = 32 - ec.private_key.len();
+    secret[offset..].copy_from_slice(ec.private_key);
+    Identity::secp256k1(*secret).map_err(|error| error.to_string())
 }
 
 fn identity_dir() -> Result<PathBuf, String> {
@@ -185,39 +201,139 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pkcs8::der::Encode as _;
+    use pkcs8::der::asn1::{BitStringRef, OctetString};
+    use pkcs8::{AlgorithmIdentifierRef, LineEnding, PrivateKeyInfo};
 
-fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
-    fn val(byte: u8) -> Result<u8, String> {
-        match byte {
-            b'A'..=b'Z' => Ok(byte - b'A'),
-            b'a'..=b'z' => Ok(byte - b'a' + 26),
-            b'0'..=b'9' => Ok(byte - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("identity PEM base64 is invalid".to_string()),
-        }
+    #[test]
+    fn ed25519_pkcs8_v2_with_public_key_loads_seed_not_public_key() {
+        let seed = [0x42u8; 32];
+        let expected = Identity::ed25519(seed);
+        let pub_der = expected.public_key_der().unwrap();
+        let pub_bytes = &pub_der[pub_der.len() - 32..];
+        assert_ne!(pub_bytes, &seed);
+
+        let key_octet = OctetString::new(seed).unwrap();
+        let key_der = key_octet.to_der().unwrap();
+        let info = PrivateKeyInfo {
+            algorithm: AlgorithmIdentifierRef {
+                oid: ED25519_OID,
+                parameters: None,
+            },
+            private_key: OctetStringRef::new(&key_der).unwrap(),
+            public_key: Some(BitStringRef::from_bytes(pub_bytes).unwrap()),
+        };
+        let doc = SecretDocument::encode_msg(&info).unwrap();
+        let pem = doc.to_pem("PRIVATE KEY", LineEnding::LF).unwrap();
+
+        let loaded = identity_from_pem(pem.as_bytes(), None).unwrap();
+        assert_eq!(loaded.sender(), expected.sender());
     }
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let a = val(bytes[index])?;
-        let b = val(*bytes.get(index + 1).ok_or("identity PEM base64 is invalid")?)?;
-        out.push((a << 2) | (b >> 4));
-        if bytes.get(index + 2) == Some(&b'=') {
-            break;
-        }
-        let c = val(*bytes.get(index + 2).ok_or("identity PEM base64 is invalid")?)?;
-        out.push((b << 4) | (c >> 2));
-        if bytes.get(index + 3) == Some(&b'=') {
-            break;
-        }
-        let d = val(*bytes.get(index + 3).ok_or("identity PEM base64 is invalid")?)?;
-        out.push((c << 6) | d);
-        index += 4;
+
+    #[test]
+    fn public_key_pem_is_rejected() {
+        let seed = [0x11u8; 32];
+        let pub_der = Identity::ed25519(seed).public_key_der().unwrap();
+        let doc = SecretDocument::try_from(pub_der.as_slice()).unwrap();
+        let pem = doc.to_pem("PUBLIC KEY", LineEnding::LF).unwrap();
+
+        let error = identity_from_pem(pem.as_bytes(), None).err().unwrap();
+        assert!(error.contains("unsupported PEM label PUBLIC KEY"), "{error}");
     }
-    Ok(out)
+
+    #[test]
+    fn secp256k1_sec1_pem_loads_and_non_secp256k1_is_rejected() {
+        let secret = [0x22u8; 32];
+        let expected = Identity::secp256k1(secret).unwrap();
+
+        let ec = EcPrivateKey {
+            private_key: &secret,
+            parameters: Some(EcParameters::NamedCurve(SECP256K1_OID)),
+            public_key: None,
+        };
+        let doc = SecretDocument::encode_msg(&ec).unwrap();
+        let pem = doc.to_pem("EC PRIVATE KEY", LineEnding::LF).unwrap();
+        let loaded = identity_from_pem(pem.as_bytes(), None).unwrap();
+        assert_eq!(loaded.sender(), expected.sender());
+
+        let p256_oid = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+        let p256 = EcPrivateKey {
+            private_key: &secret,
+            parameters: Some(EcParameters::NamedCurve(p256_oid)),
+            public_key: None,
+        };
+        let p256_doc = SecretDocument::encode_msg(&p256).unwrap();
+        let p256_pem = p256_doc.to_pem("EC PRIVATE KEY", LineEnding::LF).unwrap();
+        let error = identity_from_pem(p256_pem.as_bytes(), None).err().unwrap();
+        assert!(error.contains("secp256k1"), "{error}");
+
+        let ec_inner = EcPrivateKey {
+            private_key: &secret,
+            parameters: None,
+            public_key: None,
+        };
+        let ec_inner_der = ec_inner.to_der().unwrap();
+        let params_der = SECP256K1_OID.to_der().unwrap();
+        let pkcs8_info = PrivateKeyInfo {
+            algorithm: AlgorithmIdentifierRef {
+                oid: EC_PUBLIC_KEY_OID,
+                parameters: Some(pkcs8::der::AnyRef::try_from(params_der.as_slice()).unwrap()),
+            },
+            private_key: OctetStringRef::new(&ec_inner_der).unwrap(),
+            public_key: None::<BitStringRef<'_>>,
+        };
+        let pkcs8_doc = SecretDocument::encode_msg(&pkcs8_info).unwrap();
+        let pkcs8_pem = pkcs8_doc.to_pem("PRIVATE KEY", LineEnding::LF).unwrap();
+        let pkcs8_loaded = identity_from_pem(pkcs8_pem.as_bytes(), None).unwrap();
+        assert_eq!(pkcs8_loaded.sender(), expected.sender());
+    }
+
+    #[test]
+    fn encrypted_pkcs8_pem_decrypts_with_password_file() {
+        let seed = [0x33u8; 32];
+        let expected = Identity::ed25519(seed);
+        let key_octet = OctetString::new(seed).unwrap();
+        let key_der = key_octet.to_der().unwrap();
+        let info = PrivateKeyInfo {
+            algorithm: AlgorithmIdentifierRef {
+                oid: ED25519_OID,
+                parameters: None,
+            },
+            private_key: OctetStringRef::new(&key_der).unwrap(),
+            public_key: None::<BitStringRef<'_>>,
+        };
+        let plain_doc = SecretDocument::encode_msg(&info).unwrap();
+        let params = pkcs8::pkcs5::pbes2::Parameters::generate_scrypt_aes256cbc(
+            pkcs8::pkcs5::scrypt::Params::new(4, 8, 1).unwrap(),
+            &[0xaa; 16],
+            [0xbb; 16],
+        )
+        .unwrap();
+        let encrypted_bytes = params.encrypt(b"s3cr3t", plain_doc.as_bytes()).unwrap();
+        let encrypted = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: params.into(),
+            encrypted_data: OctetStringRef::new(&encrypted_bytes).unwrap(),
+        };
+        let enc_doc = SecretDocument::encode_msg(&encrypted).unwrap();
+        let enc_pem = enc_doc.to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("teevm-cli-id-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem_path = dir.join("enc.pem");
+        let pw_path = dir.join("pw.txt");
+        let bad_pw_path = dir.join("bad_pw.txt");
+        std::fs::write(&pem_path, enc_pem.as_bytes()).unwrap();
+        std::fs::write(&pw_path, "s3cr3t\n").unwrap();
+        std::fs::write(&bad_pw_path, "wrong\n").unwrap();
+
+        assert!(load(Some(pem_path.to_str().unwrap()), None).is_err());
+        assert!(load(Some(pem_path.to_str().unwrap()), Some(bad_pw_path.to_str().unwrap())).is_err());
+        let loaded = load(Some(pem_path.to_str().unwrap()), Some(pw_path.to_str().unwrap())).unwrap();
+        assert_eq!(loaded.sender(), expected.sender());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

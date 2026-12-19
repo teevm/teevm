@@ -6,6 +6,27 @@ die() {
     exit 1
 }
 
+exported_pem=
+
+cleanup_exported() {
+    if [ -n "${exported_pem:-}" ]; then
+        rm -f "$exported_pem"
+        exported_pem=
+    fi
+}
+
+on_signal() {
+    sig=$1
+    cleanup_exported
+    trap - "$sig" EXIT
+    kill -s "$sig" "$$"
+}
+
+trap cleanup_exported EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
 resolve_script() {
     invoked=$1
     case $invoked in
@@ -138,6 +159,13 @@ identity_dir() {
     printf '%s\n' "${HOME}/.local/share/icp-cli/identity"
 }
 
+needs_identity() {
+    case ${1:-} in
+        attestation-key | public-key | prices | ledger-balance | deploy | prepare | run) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 collect_preopens() {
     prev=
     for arg in "$@"; do
@@ -184,37 +212,46 @@ default_identity_name() {
 maybe_export_identity() {
     name=$1
     case $name in
-        anonymous | '') return 1 ;;
-        */* | *\\*) return 1 ;;
+        anonymous | '') return 0 ;;
+        */* | *\\*) return 0 ;;
     esac
-    [ -e "$name" ] && return 1
+    [ -e "$name" ] && return 0
     dir=$(identity_dir)
     pem="$dir/keys/$name.pem"
     need_export=0
     if [ -f "$pem" ] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "$pem"; then
-        need_export=1
+        if [ -z "${password_file:-}" ]; then
+            need_export=1
+        fi
     elif [ ! -f "$pem" ]; then
-        if [ -f "$dir/identity_list.json" ] && grep -q "\"$name\"" "$dir/identity_list.json" && grep -A3 "\"$name\"" "$dir/identity_list.json" | grep -q '"format":[[:space:]]*"plaintext"'; then
-            return 1
+        if [ -f "$dir/identity_list.json" ]; then
+            if ! grep -q "\"$name\"" "$dir/identity_list.json"; then
+                return 0
+            fi
+            if grep -A3 "\"$name\"" "$dir/identity_list.json" | grep -q '"format":[[:space:]]*"plaintext"'; then
+                return 0
+            fi
         fi
         need_export=1
     fi
-    [ "$need_export" -eq 1 ] || return 1
-    command -v icp >/dev/null 2>&1 || return 1
-    tmp=$(mktemp "${TMPDIR:-/tmp}/teevm-identity.XXXXXX")
-    chmod 0600 "$tmp"
+    [ "$need_export" -eq 1 ] || return 0
+    command -v icp >/dev/null 2>&1 || return 0
+    old_umask=$(umask)
+    umask 077
+    exported_pem=$(mktemp "${TMPDIR:-/tmp}/teevm-identity.XXXXXX")
+    umask "$old_umask"
+    chmod 0600 "$exported_pem"
     if [ -n "${password_file:-}" ]; then
-        icp identity export "$name" --password-file "$password_file" >"$tmp" || {
-            rm -f "$tmp"
+        icp identity export "$name" --password-file "$password_file" >"$exported_pem" || {
+            cleanup_exported
             die "icp identity export failed"
         }
     else
-        icp identity export "$name" >"$tmp" || {
-            rm -f "$tmp"
+        icp identity export "$name" >"$exported_pem" || {
+            cleanup_exported
             die "icp identity export failed"
         }
     fi
-    exported_pem=$tmp
 }
 
 bindir=$(resolve_script "$0")
@@ -227,67 +264,91 @@ if [ -d "$iddir" ]; then
     add_preopen "$iddir"
 fi
 
-exported_pem=
 password_file=
 identity_name=
 saw_identity=0
+command=
+saw_command=0
 prev=
 for arg in "$@"; do
-    if [ "$prev" = "--identity-password-file" ]; then
-        password_file=$arg
-        prev=
+    if [ "$saw_command" -eq 1 ]; then
         continue
     fi
-    if [ "$prev" = "--identity" ]; then
-        identity_name=$arg
-        saw_identity=1
+    if [ -n "$prev" ]; then
+        case $prev in
+            --identity-password-file) password_file=$arg ;;
+            --identity)
+                identity_name=$arg
+                saw_identity=1
+                ;;
+        esac
         prev=
         continue
     fi
     case $arg in
-        --identity | --identity-password-file) prev=$arg ;;
-        *) prev= ;;
+        --) ;;
+        -h | --help)
+            command=help
+            saw_command=1
+            ;;
+        --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
+            prev=$arg
+            ;;
+        -*)
+            command=invalid
+            saw_command=1
+            ;;
+        *)
+            command=$arg
+            saw_command=1
+            ;;
     esac
 done
 
-if [ "$saw_identity" -eq 0 ]; then
-    identity_name=$(default_identity_name)
-fi
-
 rewritten=
-if [ -n "$identity_name" ]; then
-    maybe_export_identity "$identity_name" || true
-    if [ -n "$exported_pem" ]; then
-        consider_path "$exported_pem"
-        rewritten=$exported_pem
+if needs_identity "$command"; then
+    if [ "$saw_identity" -eq 0 ]; then
+        identity_name=$(default_identity_name)
+    fi
+    if [ -n "$identity_name" ]; then
+        maybe_export_identity "$identity_name"
+        if [ -n "$exported_pem" ]; then
+            consider_path "$exported_pem"
+            rewritten=$exported_pem
+        fi
     fi
 fi
 
 if [ -n "$rewritten" ]; then
     if [ "$saw_identity" -eq 1 ]; then
-        set -f
-        new_args=
+        n=$#
         prev=
-        for arg in "$@"; do
-            if [ "$prev" = "--identity" ]; then
-                new_args="$new_args
-$rewritten"
+        in_cmd=0
+        while [ "$n" -gt 0 ]; do
+            arg=$1
+            shift
+            if [ "$in_cmd" -eq 0 ] && [ "$prev" = "--identity" ]; then
+                set -- "$@" "$rewritten"
                 prev=
-                continue
+            else
+                set -- "$@" "$arg"
+                if [ "$in_cmd" -eq 0 ]; then
+                    if [ -n "$prev" ]; then
+                        prev=
+                    else
+                        case $arg in
+                            --) ;;
+                            --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
+                                prev=$arg
+                                ;;
+                            -*) ;;
+                            *) in_cmd=1 ;;
+                        esac
+                    fi
+                fi
             fi
-            new_args="$new_args
-$arg"
-            case $arg in
-                --identity) prev=$arg ;;
-                *) prev= ;;
-            esac
+            n=$((n - 1))
         done
-        oldifs=$IFS
-        IFS='
-'
-        set -- $new_args
-        IFS=$oldifs
-        set +f
     else
         set -- --identity "$rewritten" "$@"
     fi
@@ -316,12 +377,7 @@ if [ -n "${ICP_HOME:-}" ]; then
 else
     set -- run -S http=y --env HOME "$@"
 fi
-if [ -n "$exported_pem" ]; then
-    trap 'rm -f "$exported_pem"' EXIT
-fi
-wasmtime "$@"
-status=$?
-if [ -n "$exported_pem" ]; then
-    rm -f "$exported_pem"
-fi
+status=0
+wasmtime "$@" || status=$?
+cleanup_exported
 exit "$status"
