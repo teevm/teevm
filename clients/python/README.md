@@ -4,11 +4,11 @@
 
 ## What this package is
 
-Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key. `TeevmClient.custom` takes a URL, canister ids, and a `RootKey` for PocketIC or another network.
+Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key.
 
 A verified result rests on three keys.
 
-1. The IC root key. `TeevmClient.mainnet` pins `RootKey.mainnet()`. `TeevmClient.custom` takes the root key you pass.
+1. The IC root key. `TeevmClient.mainnet` pins `RootKey.mainnet()`.
 2. The IC subnet certificate. `attestation_key` checks that certificate under the root key.
 3. The teeVM attestation key. That key signs `public_keys` replies. `run` then checks stdout signatures under the attested scheme keys.
 
@@ -29,7 +29,7 @@ maturin develop
 
 ## Identities
 
-Paid calls need a non-anonymous principal. Load a `dfx` PEM, an Ed25519 seed, or a secp256k1 secret.
+Paid calls need a non-anonymous principal. Load a PKCS#8 PEM, an Ed25519 seed, or a secp256k1 secret.
 
 ```python
 from teevm import TeevmClient, identity_ed25519, identity_from_pem, identity_secp256k1
@@ -43,34 +43,27 @@ client = TeevmClient.mainnet(from_pem)
 
 ## Deploy
 
-Build a deploy with `immutable`, `updatable_first`, or `updatable_replace`, then call `TeevmClient.deploy`.
+`TeevmClient.deploy` takes uncompressed Wasm and deploys an immutable module.
 
 ```python
-from teevm import immutable
-
 wasm = open("guest.wasm", "rb").read()
-built = immutable(wasm)
-vk = client.deploy(built)
+vk = client.deploy(wasm)
 ```
 
-The caller needs a credit account on the ledger. `balance` returns that balance in microcents. `prices` returns the current rates.
+Pass `gzip=True` to gzip the wire payload. Use `deploy_built` with `updatable_first` or `updatable_replace` for an updatable module.
+
+The caller needs a credit account on the ledger. `ledger_balance` returns that balance in microcents. `prices` returns the current rates.
 
 ## Sealed run
 
-`prepare` returns the HPKE encryption key for a VK and nonce. `public_keys` (also named `public_key`) loads attested scheme keys. `run` draws OS randomness, loads those keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over the guest stdout.
+`run` draws OS randomness, loads attested keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over the guest stdout. Methods accept `Vk`, `Nonce`, and `SigningNonce`, or 32 bytes, or 64 hex characters.
 
-`expected_stdout` is optional and matches `RunRequest.committed`. Pass `None` unless you requested ECDSA secp256k1. When `expected_stdout` is `None`, `run` skips the committed equality check and still verifies signatures over the returned stdout. When `expected_stdout` is present, stdout must equal those bytes.
+The default scheme is Falcon-1024. The default signing nonce is 32 zero bytes. `nonce`, `signing_nonce`, `schemes`, and `expected_stdout` are optional keyword arguments.
+
+`expected_stdout` matches `RunRequest.committed`. Pass it when you requested ECDSA secp256k1. When `expected_stdout` is present, stdout must equal those bytes.
 
 ```python
-from teevm import Nonce, SignatureScheme, SigningNonce
-
-ran = client.run(
-    vk,
-    Nonce.parse(prepare_nonce),
-    SigningNonce.parse(signing_nonce),
-    private_input,
-    [SignatureScheme.ED25519],
-)
+ran = client.run(vk, private_input)
 ```
 
 Seal to the principal of this client's identity. That principal is the immediate caller of `run`.
@@ -105,20 +98,9 @@ assert verify_stdout(
 )
 ```
 
-## PocketIC
-
-Pass the live PocketIC URL, the installed canister ids, and the PocketIC root key.
-
-```python
-from teevm import RootKey, TeevmClient
-
-root = RootKey.from_der(pic_root_key)
-client = TeevmClient.custom(url, teevm, ledger, root, identity)
-```
-
 ## Tests
 
-Unit tests need only the installed package. The PocketIC test also needs the canister Wasm files, the example guest, and the fixture binary.
+Unit tests need only the installed package. The PocketIC test also needs the canister Wasm files, the example guest, and the fixture binary. `clients/python/scripts/test.sh` builds the native module with `test-overrides` so PocketIC tests can call `TeevmClient.custom`.
 
 ```bash
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown

@@ -20,20 +20,26 @@ A verified result rests on three keys. Skip any one of them and a replica can fo
 
 Confidentiality of the private input also needs a confidential ICP subnet. Controllers can read canister memory after an upgrade. The repository [`DESIGN.md`](../../../DESIGN.md#trust-model) states the full trust model.
 
-## Deploy an immutable module
+## Identifiers
 
-Build a [`BuiltDeploy`](src/deploy.rs) from the uncompressed Wasm. The VK is BLAKE3 of those bytes. `gzip` wraps the wire payload. The VK stays the hash of the uncompressed bytes.
+`Vk`, `Nonce`, and `SigningNonce` parse from 32 bytes or 64 hex characters.
 
 ```rust
-use teevm_core::{Client, immutable};
+use teevm_core::Vk;
 
-let wasm = std::fs::read("guest.wasm")?;
-let built = immutable(&wasm, false)?;
-let vk = client.deploy(&built).await?;
-assert_eq!(vk.as_bytes(), built.vk().as_bytes());
+let vk = Vk::parse_id("ab".repeat(32))?;
 ```
 
-`Client::deploy` reads `module_metadata`, checks the request against stored metadata, then calls `deploy`. It returns the VK only when the canister reply matches `BuiltDeploy::vk`.
+## Deploy an immutable module
+
+`Client::deploy` takes uncompressed Wasm. The VK is BLAKE3 of those bytes. `Client::deploy_gzip` gzips the wire payload. The VK stays the hash of the uncompressed bytes.
+
+```rust
+let wasm = std::fs::read("guest.wasm")?;
+let vk = client.deploy(&wasm).await?;
+```
+
+`Client::deploy` reads `module_metadata`, checks the request against stored metadata, then calls `deploy`. It returns the VK only when the canister reply matches the expected VK.
 
 ## Deploy or replace an updatable module
 
@@ -45,7 +51,7 @@ use teevm_core::{SignatureScheme, module_hash, signed_message, updatable_first, 
 let hash = module_hash(&wasm);
 let first_sig = developer_sign(&signed_message(1, &hash, None));
 let first = updatable_first(&wasm, 1, SignatureScheme::Ed25519, &public_key, &first_sig, false)?;
-client.deploy(&first).await?;
+client.deploy_built(&first).await?;
 
 let wasm2 = std::fs::read("guest-v2.wasm")?;
 let hash2 = module_hash(&wasm2);
@@ -59,35 +65,20 @@ let replace = updatable_replace(
     hash,
     false,
 )?;
-client.deploy(&replace).await?;
+client.deploy_built(&replace).await?;
 ```
 
 Version `0` is rejected. A version lower than the stored version is rejected. An equal version replaces the Wasm. Version `u32::MAX` freezes the module. An exact repeat of the stored signed deploy is accepted, including after a freeze.
 
 ## Run with a sealed input
 
-`Client::run` loads attested public keys, calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks each requested signature over stdout. When `expected_stdout` is `Some`, stdout must equal those bytes.
+`Client::run` draws a prepare nonce from `rng`, uses 32 zero bytes as the signing nonce, and requests Falcon-1024. It loads attested public keys, calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks each requested signature over stdout.
 
 ```rust
-use std::collections::BTreeSet;
-use teevm_core::{Nonce, RunInput, SignatureScheme, SigningNonce};
-
-let ran = client
-    .run(
-        &RunInput {
-            vk,
-            nonce: Nonce::new(prepare_nonce),
-            signing_nonce: SigningNonce::new(signing_nonce),
-            plaintext: private_input.into(),
-            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
-            expected_stdout: Some(expected),
-        },
-        &mut rng,
-    )
-    .await?;
+let ran = client.run(vk, &private_input, &mut rng).await?;
 ```
 
-Seal to the principal that will call `run`. A proxy canister is that caller for every user behind it. `expected_stdout` matches `RunRequest.committed`. Omit it with `None` unless the scheme set includes ECDSA. ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order. When `expected_stdout` is `Some`, it must be at most [`STDOUT_LIMIT`](src/client.rs) bytes.
+`Client::run_with` takes [`RunOptions`](src/client.rs) for `nonce`, `signing_nonce`, `schemes`, and `expected_stdout`. Seal to the principal that will call `run`. A proxy canister is that caller for every user behind it. `expected_stdout` matches `RunRequest.committed`. Omit it unless the scheme set includes ECDSA. ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order. When `expected_stdout` is `Some`, it must be at most [`STDOUT_LIMIT`](src/client.rs) bytes.
 
 You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself. The canister can return an encryption key before the module is deployed. `Client::prepare` then returns `ClientError::Prepare`. Match that error and read `PrepareError::encryption_key`.
 
