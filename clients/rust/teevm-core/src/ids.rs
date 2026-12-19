@@ -15,42 +15,57 @@ pub struct Nonce([u8; 32]);
 pub struct SigningNonce([u8; 32]);
 
 impl Vk {
+    /// Wraps 32 bytes as a VK. This constructor does not check the hash.
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
+    /// Parses a VK from a byte slice.
+    ///
+    /// Returns [`ArgumentError::Length`] when `bytes` is not 32 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, ArgumentError> {
         parse("vk", bytes).map(Self)
     }
 
+    /// VK bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
 impl Nonce {
+    /// Wraps 32 bytes as a prepare nonce.
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
+    /// Parses a prepare nonce from a byte slice.
+    ///
+    /// Returns [`ArgumentError::Length`] when `bytes` is not 32 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, ArgumentError> {
         parse("nonce", bytes).map(Self)
     }
 
+    /// Nonce bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
 impl SigningNonce {
+    /// Wraps 32 bytes as a signing nonce.
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
+    /// Parses a signing nonce from a byte slice.
+    ///
+    /// Returns [`ArgumentError::Length`] when `bytes` is not 32 bytes.
     pub fn parse(bytes: &[u8]) -> Result<Self, ArgumentError> {
         parse("signing_nonce", bytes).map(Self)
     }
 
+    /// Signing-nonce bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

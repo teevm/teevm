@@ -14,6 +14,7 @@ impl VerifiedAttestationKey {
         Self { public_key }
     }
 
+    /// Certified Falcon-1024 verifying key, 1793 bytes.
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
     }
@@ -31,10 +32,12 @@ impl VerifiedPublicKeys {
         Self { keys, attestation }
     }
 
+    /// Attested scheme public keys, ordered by [`SignatureScheme::id`].
     pub fn keys(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
         &self.keys
     }
 
+    /// Falcon-1024 attestation bytes from the `public_keys` reply.
     pub fn attestation(&self) -> &[u8] {
         &self.attestation
     }
@@ -64,14 +67,17 @@ impl VerifiedRun {
         }
     }
 
+    /// Guest stdout that matched `expected_stdout`.
     pub fn committed(&self) -> &[u8] {
         &self.committed
     }
 
+    /// Stdout signatures, ordered by [`SignatureScheme::id`].
     pub fn signatures(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
         &self.signatures
     }
 
+    /// Attested scheme public keys used to check [`Self::signatures`].
     pub fn public_keys(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
         &self.public_keys
     }

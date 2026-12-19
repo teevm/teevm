@@ -2,7 +2,9 @@ use std::future::Future;
 
 use candid::Principal;
 
+/// Unix clock used for IC certificate freshness.
 pub trait Clock: Send + Sync {
+    /// Current Unix time in nanoseconds.
     fn unix_time_ns(&self) -> u128;
 }
 
@@ -13,8 +15,13 @@ pub trait Clock: Send + Sync {
 /// unverified update reply can substitute its own key. The caller principal is the immediate
 /// caller of `run`, which HPKE `info` binds.
 pub trait Transport: Send + Sync {
+    /// Immediate caller principal. [`crate::seal`] binds this principal.
     fn caller(&self) -> Principal;
 
+    /// Query `canister.method` with Candid `args`.
+    ///
+    /// Returns the Candid reply bytes. The implementation must authenticate
+    /// the replica for this canister and method.
     fn query<'a>(
         &'a self,
         canister: Principal,
@@ -22,6 +29,10 @@ pub trait Transport: Send + Sync {
         args: &'a [u8],
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a;
 
+    /// Update `canister.method` with Candid `args`.
+    ///
+    /// Returns the Candid reply bytes. The implementation must authenticate
+    /// the replica for this canister and method.
     fn update<'a>(
         &'a self,
         canister: Principal,
@@ -30,12 +41,15 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a;
 }
 
+/// Transport failure. [`crate::ClientError::Transport`] stores [`Self::message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransportError {
+    /// Human-readable failure text from the transport.
     pub message: String,
 }
 
 impl TransportError {
+    /// Builds a transport error from `message`.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

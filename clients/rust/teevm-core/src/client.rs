@@ -20,6 +20,10 @@ use crate::types::{
 use crate::verified::{VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun};
 use zeroize::Zeroizing;
 
+/// teeVM client over a [`Transport`] and a [`Clock`].
+///
+/// Paid methods reject the anonymous principal. `attestation_key`,
+/// `public_keys`, and `run` verify their replies before they return.
 pub struct Client<T, C> {
     transport: T,
     clock: C,
@@ -29,14 +33,22 @@ pub struct Client<T, C> {
     certificate_max_age: u128,
 }
 
+/// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
 
+/// Inputs for one [`Client::run`] call.
 pub struct RunInput {
+    /// Module VK.
     pub vk: Vk,
+    /// Prepare nonce. Selects the HPKE input key.
     pub nonce: Nonce,
+    /// Public label mixed into signing-key derivation.
     pub signing_nonce: SigningNonce,
+    /// Private guest input. [`Client::run`] seals these bytes to the caller.
     pub plaintext: Zeroizing<Vec<u8>>,
+    /// Schemes that must sign stdout. The set must not be empty.
     pub schemes: BTreeSet<SignatureScheme>,
+    /// Expected guest stdout. ECDSA requires 32 bytes that are not the scalar 0.
     pub expected_stdout: Vec<u8>,
 }
 
@@ -45,6 +57,9 @@ where
     T: Transport,
     C: Clock,
 {
+    /// Builds a client for `teevm` and `ledger`.
+    ///
+    /// Certificate checks use `root_key` and [`CERTIFICATE_MAX_AGE`].
     pub fn new(transport: T, clock: C, teevm: Principal, ledger: Principal, root_key: RootKey) -> Self {
         Self {
             transport,
@@ -56,11 +71,13 @@ where
         }
     }
 
+    /// Replaces the certificate age limit. The unit is nanoseconds.
     pub fn with_certificate_max_age(mut self, max_age_ns: u128) -> Self {
         self.certificate_max_age = max_age_ns;
         self
     }
 
+    /// Returns a client with `clock` and the same transport, canisters, and root key.
     pub fn map_clock<C2: Clock>(self, clock: C2) -> Client<T, C2> {
         Client {
             transport: self.transport,
@@ -72,22 +89,33 @@ where
         }
     }
 
+    /// Query `canister.method` with Candid `args` and return the reply bytes.
+    ///
+    /// The reply is not decoded and not certified.
     pub async fn query_raw(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
         self.query_canister(canister, method, args).await
     }
 
+    /// Update `canister.method` with Candid `args` and return the reply bytes.
+    ///
+    /// The reply is not decoded and not certified.
     pub async fn update_raw(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
         self.transport.update(canister, method, args).await.map_err(transport)
     }
 
+    /// Principal that [`Transport::caller`] reports.
+    ///
+    /// [`seal`] binds this principal into HPKE `info`.
     pub fn caller(&self) -> Principal {
         self.transport.caller()
     }
 
+    /// teeVM canister id.
     pub fn teevm(&self) -> Principal {
         self.teevm
     }
 
+    /// Credit ledger canister id.
     pub fn ledger(&self) -> Principal {
         self.ledger
     }
@@ -118,6 +146,10 @@ where
         result.map_err(ClientError::Canister)
     }
 
+    /// Fetches the canister attestation key and checks its IC certificate.
+    ///
+    /// The certificate must verify under this client's root key. Freshness
+    /// uses [`Clock::unix_time_ns`] and the configured max age.
     pub async fn attestation_key(&self) -> Result<VerifiedAttestationKey, ClientError> {
         let bytes = self.query("attestation_key", &empty_args()?).await?;
         let result: AttestationKeyResult = decode(&bytes)?;
@@ -132,6 +164,13 @@ where
         )
     }
 
+    /// Fetches scheme public keys and checks the Falcon attestation.
+    ///
+    /// `schemes` must not be empty. The caller must not be anonymous. The
+    /// method first loads [`Self::attestation_key`], then calls `public_keys`.
+    /// The returned keys must match `schemes`, and the attestation must verify
+    /// under the certified attestation key for this VK, signing nonce, and
+    /// canister id.
     pub async fn public_keys(
         &self,
         vk: &Vk,
@@ -172,6 +211,12 @@ where
         Ok(VerifiedPublicKeys::new(keys, response.attestation.into_vec()))
     }
 
+    /// Returns the HPKE encryption key for `(vk, nonce)`.
+    ///
+    /// The caller must not be anonymous. A `prepare` error becomes
+    /// [`ClientError::Prepare`]. When the module is not deployed, the canister
+    /// can still include an encryption key on [`crate::PrepareError`]. Match
+    /// that error to read [`crate::PrepareError::encryption_key`].
     pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
         self.paid()?;
         let request = PrepareRequest {
@@ -186,6 +231,11 @@ where
         }
     }
 
+    /// Deploys `built` and returns the VK.
+    ///
+    /// The caller must not be anonymous. The method reads [`Self::module_metadata`],
+    /// runs [`check_against_stored`], then calls `deploy`. The reply VK must
+    /// equal [`BuiltDeploy::vk`].
     pub async fn deploy(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
         self.paid()?;
         let stored = match self.module_metadata(&built.vk()).await {
@@ -207,6 +257,10 @@ where
     /// Loads attested public keys, prepares, seals `plaintext` to the caller, runs, and verifies
     /// stdout offline. The key lookup happens before `prepare`, so a billing failure there cannot
     /// discard a guest run that already succeeded.
+    ///
+    /// `input.schemes` must not be empty. `expected_stdout` must be at most
+    /// [`STDOUT_LIMIT`] bytes. ECDSA also requires a 32-byte digest that is
+    /// not the secp256k1 scalar 0. `rng` must be a cryptographic RNG.
     pub async fn run<R: CryptoRng + Send>(&self, input: &RunInput, rng: &mut R) -> Result<VerifiedRun, ClientError> {
         self.paid()?;
         if input.schemes.is_empty() {
