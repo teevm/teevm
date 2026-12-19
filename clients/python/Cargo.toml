@@ -16,9 +16,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 candid = "0.10.41"
-ic-agent = { version = "0.50.0", default-features = false, features = ["pem"] }
+ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
 teevm-client = { path = "../rust/teevm-client" }
 teevm-core = { path = "../rust/teevm-core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+# pocket-ic 16.1.0 pins thiserror =2.0.18. ic-agent 0.51 needs thiserror 2.0.21.
+[patch.crates-io]
+pocket-ic = { path = "../../third_party/pocket-ic" }

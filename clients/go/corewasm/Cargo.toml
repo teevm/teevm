@@ -15,7 +15,7 @@ ciborium = "0.2.2"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 ic-cbor = "=4.0.2"
 ic-certification = { version = "=4.0.2", default-features = false }
-ic-transport-types = "0.50.0"
+ic-transport-types = "0.51.0"
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 rand_chacha = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
