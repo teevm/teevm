@@ -5,7 +5,7 @@ use pyo3::types::{PyBytes, PyDict};
 use teevm_core::{
     BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices, RootKey as CoreRootKey,
     SignatureScheme as CoreScheme, VerifiedAttestationKey as CoreVerifiedAttestationKey,
-    VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
+    VerifiedPublicKeys as CoreVerifiedPublicKeys,
 };
 
 use crate::error::from_argument;
@@ -339,34 +339,44 @@ impl VerifiedPublicKeys {
     }
 }
 
-/// Stdout that matched `expected_stdout`, with signatures that verified.
+/// Guest stdout whose signatures verified under the attested scheme keys.
 #[pyclass(name = "VerifiedRun", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct VerifiedRun {
-    inner: CoreVerifiedRun,
+    committed: Vec<u8>,
+    signatures: BTreeMap<CoreScheme, Vec<u8>>,
+    public_keys: BTreeMap<CoreScheme, Vec<u8>>,
 }
 
 #[pymethods]
 impl VerifiedRun {
-    /// Guest stdout that matched `expected_stdout`.
+    /// Guest stdout. Signatures cover these bytes.
     fn committed<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.committed())
+        PyBytes::new(py, &self.committed)
     }
 
     /// Stdout signatures.
     fn signatures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        scheme_map(py, self.inner.signatures())
+        scheme_map(py, &self.signatures)
     }
 
     /// Attested scheme public keys used to check the signatures.
     fn public_keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        scheme_map(py, self.inner.public_keys())
+        scheme_map(py, &self.public_keys)
     }
 }
 
 impl VerifiedRun {
-    pub fn from_core(inner: CoreVerifiedRun) -> Self {
-        Self { inner }
+    pub fn new(
+        committed: Vec<u8>,
+        signatures: BTreeMap<CoreScheme, Vec<u8>>,
+        public_keys: BTreeMap<CoreScheme, Vec<u8>>,
+    ) -> Self {
+        Self {
+            committed,
+            signatures,
+            public_keys,
+        }
     }
 }
 

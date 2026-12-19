@@ -57,7 +57,9 @@ The caller needs a credit account on the ledger. `balance` returns that balance 
 
 ## Sealed run
 
-`prepare` returns the HPKE encryption key for a VK and nonce. `public_keys` (also named `public_key`) loads attested scheme keys. `run` draws OS randomness, loads those keys, prepares, seals the plaintext to the caller, runs the guest, and checks stdout and each signature.
+`prepare` returns the HPKE encryption key for a VK and nonce. `public_keys` (also named `public_key`) loads attested scheme keys. `run` draws OS randomness, loads those keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over the guest stdout.
+
+`expected_stdout` is optional and matches `RunRequest.committed`. Pass `None` unless you requested ECDSA secp256k1. When `expected_stdout` is `None`, `run` skips the committed equality check and still verifies signatures over the returned stdout. When `expected_stdout` is present, stdout must equal those bytes.
 
 ```python
 from teevm import Nonce, SignatureScheme, SigningNonce
@@ -68,7 +70,6 @@ ran = client.run(
     SigningNonce.parse(signing_nonce),
     private_input,
     [SignatureScheme.ED25519],
-    expected_stdout,
 )
 ```
 

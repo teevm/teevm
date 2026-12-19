@@ -24,7 +24,7 @@ ROOT_KEY_LEN: int
 """Length in bytes of a DER-encoded IC BLS12-381 root public key."""
 
 STDOUT_LIMIT: int
-"""Maximum ``expected_stdout`` length accepted by ``TeevmClient.run``."""
+"""Maximum ``expected_stdout`` length accepted by ``TeevmClient.run`` when it is present."""
 
 class TeevmError(Exception):
     """Failure from a teeVM client call."""
@@ -231,10 +231,10 @@ class VerifiedPublicKeys:
         """Falcon-1024 attestation bytes from the ``public_keys`` reply."""
 
 class VerifiedRun:
-    """Stdout that matched ``expected_stdout``, with signatures that verified."""
+    """Guest stdout whose signatures verified under the attested scheme keys."""
 
     def committed(self) -> bytes:
-        """Guest stdout that matched ``expected_stdout``."""
+        """Guest stdout. Signatures cover these bytes."""
 
     def signatures(self) -> dict[SignatureScheme, bytes]:
         """Stdout signatures."""
@@ -336,9 +336,15 @@ class TeevmClient:
         signing_nonce: SigningNonce,
         plaintext: bytes,
         schemes: Iterable[SignatureScheme],
-        expected_stdout: bytes,
+        expected_stdout: Optional[bytes] = None,
     ) -> VerifiedRun:
-        """Seals ``plaintext``, runs the guest, and verifies stdout."""
+        """Seals ``plaintext``, runs the guest, and verifies stdout.
+
+        ``expected_stdout`` matches ``RunRequest.committed``. ``None`` is allowed
+        unless ``schemes`` includes ECDSA secp256k1. When it is ``None``, the
+        committed equality check is skipped and signatures are still verified
+        over ``response.committed``.
+        """
 
 def identity_from_pem(pem: bytes) -> Identity:
     """Ed25519 PKCS#8 PEM, the same encoding ``dfx`` writes."""

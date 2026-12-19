@@ -3657,8 +3657,11 @@ name = "teevm-python"
 version = "0.1.0"
 dependencies = [
  "candid",
+ "getrandom 0.3.4",
  "ic-agent",
  "pyo3",
+ "rand_core 0.10.1",
+ "serde_bytes",
  "teevm-client",
  "teevm-core",
  "tokio",

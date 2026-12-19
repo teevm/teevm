@@ -151,5 +151,33 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
         flipped[0] ^= 1
         assert not teevm.verify_stdout(scheme, public_key, ran.committed(), bytes(flipped))
 
+    open_nonce = teevm.Nonce.parse(bytes([0x0a]) * 32)
+    open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
+    opened = client.run(
+        vk,
+        open_nonce,
+        open_signing,
+        plaintext,
+        [teevm.SignatureScheme.ED25519],
+    )
+    assert opened.committed() == expected
+    assert teevm.verify_stdout(
+        teevm.SignatureScheme.ED25519,
+        opened.public_keys()[teevm.SignatureScheme.ED25519],
+        opened.committed(),
+        opened.signatures()[teevm.SignatureScheme.ED25519],
+    )
+    try:
+        client.run(
+            vk,
+            teevm.Nonce.parse(bytes([0x0b]) * 32),
+            open_signing,
+            plaintext,
+            [teevm.SignatureScheme.ECDSA_SECP256K1],
+        )
+        raise AssertionError("ECDSA run accepted a missing expected_stdout")
+    except teevm.ArgumentError:
+        pass
+
     balance = client.balance()
     assert 0 < balance < 1_000 * 100_000_000

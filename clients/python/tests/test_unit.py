@@ -89,6 +89,25 @@ def test_prepare_error_is_a_teevm_error() -> None:
         raise error
 
 
+def test_run_rejects_ecdsa_without_expected_stdout() -> None:
+    identity = teevm.identity_ed25519(bytes([4]) * 32)
+    client = teevm.TeevmClient.custom(
+        teevm.MAINNET_URL,
+        teevm.MAINNET_TEEVM,
+        teevm.MAINNET_LEDGER,
+        teevm.RootKey.mainnet(),
+        identity,
+    )
+    with pytest.raises(teevm.ArgumentError):
+        client.run(
+            teevm.Vk.parse(bytes(32)),
+            teevm.Nonce.parse(bytes(32)),
+            teevm.SigningNonce.parse(bytes(32)),
+            b"input",
+            [teevm.SignatureScheme.ECDSA_SECP256K1],
+        )
+
+
 def test_custom_client_rejects_bad_url_and_ids() -> None:
     identity = teevm.identity_ed25519(bytes([3]) * 32)
     root = teevm.RootKey.mainnet()
