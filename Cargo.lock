@@ -4433,6 +4433,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "teevm-core-wasm"
+version = "0.1.0"
+dependencies = [
+ "candid",
+ "ciborium",
+ "ed25519-dalek 3.0.0",
+ "ic-cbor",
+ "ic-certification 4.0.2",
+ "ic-dummy-getrandom-for-wasm",
+ "ic-transport-types 0.50.0",
+ "k256",
+ "rand_chacha 0.10.0",
+ "serde",
+ "serde_bytes",
+ "sha2 0.11.3",
+ "teevm-core",
+ "zeroize",
+]
+
+[[package]]
 name = "teevm-hedge"
 version = "0.1.0"
 dependencies = [
