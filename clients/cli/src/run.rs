@@ -3,8 +3,9 @@ use std::io::Read;
 
 use teevm_core::SignatureScheme;
 use teevm_wasi_p3::{Config, Identity, Session, parse_scheme, verify_attestation, verify_keys, verify_output};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::args::{Command, Flags, VerifyCommand, help, parse};
+use crate::args::{Command, Flags, VerifyCommand, help, hex_bytes, parse};
 
 pub async fn main() -> Result<(), String> {
     let args = wasip3::cli::environment::get_arguments();
@@ -77,7 +78,7 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             input,
             expected_stdout,
         } => {
-            let plaintext = read_input(input.as_deref())?;
+            let plaintext = Zeroizing::new(read_input(input.as_deref())?);
             let expected = expected_stdout.as_deref().map(hex_bytes).transpose()?;
             let output = session
                 .run(
@@ -189,17 +190,23 @@ fn parse_identity(text: &str) -> Result<Identity, String> {
 }
 
 fn seed_file(path: &str) -> Result<[u8; 32], String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("read identity {path}: {error}"))?;
-    let bytes = if bytes.len() == 32 {
-        bytes
+    let mut bytes = std::fs::read(path).map_err(|error| format!("read identity {path}: {error}"))?;
+    let mut secret = if bytes.len() == 32 {
+        std::mem::take(&mut bytes)
     } else {
         let text = std::str::from_utf8(bytes.trim_ascii())
             .map_err(|_| format!("identity file {path} is not 32 bytes or hex"))?;
         hex_bytes(text)?
     };
-    bytes
-        .try_into()
-        .map_err(|_| format!("identity file {path} must be 32 bytes"))
+    bytes.zeroize();
+    if secret.len() != 32 {
+        secret.zeroize();
+        return Err(format!("identity file {path} must be 32 bytes"));
+    }
+    let mut seed = [0; 32];
+    seed.copy_from_slice(&secret);
+    secret.zeroize();
+    Ok(seed)
 }
 
 fn schemes_of(text: &str) -> Result<Vec<SignatureScheme>, String> {
@@ -245,16 +252,6 @@ fn root_key_bytes(value: &str) -> Result<Vec<u8>, String> {
     } else {
         std::fs::read(value).map_err(|error| format!("read root key {value}: {error}"))
     }
-}
-
-fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
-    if !text.len().is_multiple_of(2) {
-        return Err("hex length must be even".to_string());
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).map_err(|_| "invalid hex".to_string()))
-        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {

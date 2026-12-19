@@ -164,35 +164,100 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
 
 fn parse_command(args: &[String]) -> Result<Command, String> {
     match args[0].as_str() {
-        "help" => Ok(Command::Help {
-            topic: args.get(1).cloned(),
-        }),
-        "attestation-key" => Ok(Command::AttestationKey),
-        "prices" => Ok(Command::Prices),
-        "public-key" => Ok(Command::PublicKey {
-            vk: required(args, "--vk")?,
-            signing_nonce: required(args, "--signing-nonce")?,
-            schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
-        }),
-        "deploy" => Ok(Command::Deploy {
-            wasm: required(args, "--wasm")?,
-            gzip: args.iter().any(|arg| arg == "--gzip"),
-        }),
-        "prepare" => Ok(Command::Prepare {
-            vk: required(args, "--vk")?,
-            nonce: required(args, "--nonce")?,
-        }),
-        "run" => Ok(Command::Run {
-            vk: required(args, "--vk")?,
-            nonce: required(args, "--nonce")?,
-            signing_nonce: required(args, "--signing-nonce")?,
-            schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
-            input: optional(args, "--input"),
-            expected_stdout: optional(args, "--expected-stdout"),
-        }),
+        "help" => {
+            if args.len() > 2 {
+                return Err(format!("unexpected argument {}", args[2]));
+            }
+            if let Some(topic) = args.get(1)
+                && topic.starts_with('-')
+            {
+                return Err(format!("unknown flag {topic}"));
+            }
+            Ok(Command::Help {
+                topic: args.get(1).cloned(),
+            })
+        }
+        "attestation-key" => {
+            expect_flags(&args[1..], &[], &[])?;
+            Ok(Command::AttestationKey)
+        }
+        "prices" => {
+            expect_flags(&args[1..], &[], &[])?;
+            Ok(Command::Prices)
+        }
+        "public-key" => {
+            expect_flags(&args[1..], &["--vk", "--signing-nonce", "--scheme"], &[])?;
+            Ok(Command::PublicKey {
+                vk: required(args, "--vk")?,
+                signing_nonce: required(args, "--signing-nonce")?,
+                schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+            })
+        }
+        "deploy" => {
+            expect_flags(&args[1..], &["--wasm"], &["--gzip"])?;
+            Ok(Command::Deploy {
+                wasm: required(args, "--wasm")?,
+                gzip: args.iter().any(|arg| arg == "--gzip"),
+            })
+        }
+        "prepare" => {
+            expect_flags(&args[1..], &["--vk", "--nonce"], &[])?;
+            Ok(Command::Prepare {
+                vk: required(args, "--vk")?,
+                nonce: required(args, "--nonce")?,
+            })
+        }
+        "run" => {
+            expect_flags(
+                &args[1..],
+                &[
+                    "--vk",
+                    "--nonce",
+                    "--signing-nonce",
+                    "--scheme",
+                    "--input",
+                    "--expected-stdout",
+                ],
+                &[],
+            )?;
+            Ok(Command::Run {
+                vk: required(args, "--vk")?,
+                nonce: required(args, "--nonce")?,
+                signing_nonce: required(args, "--signing-nonce")?,
+                schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+                input: optional(args, "--input"),
+                expected_stdout: optional(args, "--expected-stdout"),
+            })
+        }
         "verify" => parse_verify(&args[1..]),
         other => Err(format!("unknown command {other}")),
     }
+}
+
+fn expect_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if value_flags.contains(&arg.as_str()) {
+            let Some(value) = args.get(index + 1) else {
+                return Err(format!("{arg} needs a value"));
+            };
+            if value.starts_with('-') {
+                return Err(format!("{arg} needs a value"));
+            }
+            index += 2;
+            continue;
+        }
+        if bool_flags.contains(&arg.as_str()) {
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg}"));
+        }
+        return Err(format!("unexpected argument {arg}"));
+    }
+    Ok(())
 }
 
 fn parse_verify(args: &[String]) -> Result<Command, String> {
@@ -200,28 +265,58 @@ fn parse_verify(args: &[String]) -> Result<Command, String> {
         return Err("verify needs attestation-key, public-keys, or run".to_string());
     };
     match kind.as_str() {
-        "attestation-key" => Ok(Command::Verify(VerifyCommand::AttestationKey {
-            public_key: required(args, "--public-key")?,
-            certificate: required(args, "--certificate")?,
-            canister_id: required(args, "--canister-id")?,
-            root_key: required(args, "--root-key")?,
-            now_ns: required(args, "--now-ns")?
-                .parse()
-                .map_err(|_| "--now-ns must be an integer".to_string())?,
-        })),
-        "public-keys" => Ok(Command::Verify(VerifyCommand::PublicKeys {
-            attestation_key: required(args, "--attestation-key")?,
-            vk: required(args, "--vk")?,
-            signing_nonce: required(args, "--signing-nonce")?,
-            canister_id: required(args, "--canister-id")?,
-            keys: many(args, "--key"),
-            attestation: required(args, "--attestation")?,
-        })),
-        "run" => Ok(Command::Verify(VerifyCommand::Run {
-            committed: required(args, "--committed")?,
-            signatures: many(args, "--signature"),
-            public_keys: many(args, "--public-key"),
-        })),
+        "attestation-key" => {
+            expect_flags(
+                &args[1..],
+                &[
+                    "--public-key",
+                    "--certificate",
+                    "--canister-id",
+                    "--root-key",
+                    "--now-ns",
+                ],
+                &[],
+            )?;
+            Ok(Command::Verify(VerifyCommand::AttestationKey {
+                public_key: required(args, "--public-key")?,
+                certificate: required(args, "--certificate")?,
+                canister_id: required(args, "--canister-id")?,
+                root_key: required(args, "--root-key")?,
+                now_ns: required(args, "--now-ns")?
+                    .parse()
+                    .map_err(|_| "--now-ns must be an integer".to_string())?,
+            }))
+        }
+        "public-keys" => {
+            expect_flags(
+                &args[1..],
+                &[
+                    "--attestation-key",
+                    "--vk",
+                    "--signing-nonce",
+                    "--canister-id",
+                    "--key",
+                    "--attestation",
+                ],
+                &[],
+            )?;
+            Ok(Command::Verify(VerifyCommand::PublicKeys {
+                attestation_key: required(args, "--attestation-key")?,
+                vk: required(args, "--vk")?,
+                signing_nonce: required(args, "--signing-nonce")?,
+                canister_id: required(args, "--canister-id")?,
+                keys: many(args, "--key"),
+                attestation: required(args, "--attestation")?,
+            }))
+        }
+        "run" => {
+            expect_flags(&args[1..], &["--committed", "--signature", "--public-key"], &[])?;
+            Ok(Command::Verify(VerifyCommand::Run {
+                committed: required(args, "--committed")?,
+                signatures: many(args, "--signature"),
+                public_keys: many(args, "--public-key"),
+            }))
+        }
         other => Err(format!("unknown verify command {other}")),
     }
 }
@@ -247,6 +342,17 @@ fn many(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
         .filter(|pair| pair[0] == name)
         .map(|pair| pair[1].clone())
+        .collect()
+}
+
+#[cfg(any(test, all(target_os = "wasi", target_env = "p3")))]
+pub(crate) fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
+        return Err("invalid hex".to_string());
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).map_err(|_| "invalid hex".to_string()))
         .collect()
 }
 
@@ -341,3 +447,39 @@ teevm verify run --committed HEX --signature SCHEME:HEX --public-key SCHEME:HEX
 
 Offline checks. These commands do not open an IC session.
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn unknown_run_flag_is_rejected() {
+        let error = parse(&argv(&[
+            "teevm",
+            "run",
+            "--scheme",
+            "ed25519",
+            "--expected-stout",
+            "aa",
+        ]))
+        .unwrap_err();
+        assert!(error.contains("unknown flag --expected-stout"), "{error}");
+    }
+
+    #[test]
+    fn unexpected_prices_argument_is_rejected() {
+        let error = parse(&argv(&["teevm", "prices", "extra"])).unwrap_err();
+        assert!(error.contains("unexpected argument extra"), "{error}");
+    }
+
+    #[test]
+    fn non_ascii_hex_is_an_error() {
+        assert!(hex_bytes("aéa").is_err());
+        assert!(hex_bytes("zz").is_err());
+        assert_eq!(hex_bytes("0a").unwrap(), vec![0x0a]);
+    }
+}

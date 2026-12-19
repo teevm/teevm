@@ -4376,6 +4376,7 @@ dependencies = [
  "teevm-core",
  "teevm-wasi-p3",
  "wasip3",
+ "zeroize",
 ]
 
 [[package]]
@@ -4501,6 +4502,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "candid",
+ "ciborium",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "http",
@@ -4513,7 +4515,6 @@ dependencies = [
  "rand_core 0.10.1",
  "serde",
  "serde_bytes",
- "serde_cbor",
  "sha2 0.11.3",
  "teevm-core",
  "wasip3",

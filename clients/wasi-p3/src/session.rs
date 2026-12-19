@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use candid::{Principal, encode_args};
 use serde_bytes::ByteBuf;
 use teevm_core::{
-    Client, Nonce, Prices, RunRequest, RunResult, SignatureScheme, SigningNonce, Vk, immutable, verify_stdout,
+    CERTIFICATE_MAX_AGE, Client, Nonce, Prices, RootKey, RunRequest, RunResult, STDOUT_LIMIT, SignatureScheme,
+    SigningNonce, Vk, ecdsa_prehash_is_zero, immutable, verify_attestation_key, verify_stdout,
 };
 
+use crate::clock::unix_time_ns;
 use crate::error::Error;
 use crate::ic::IcHttp;
 use crate::identity::Identity;
@@ -64,6 +66,7 @@ pub struct RunOutput {
 pub struct Session {
     client: Client<WasiTransport, WasiClock>,
     canister: Principal,
+    root_key: RootKey,
     upload: Option<Upload>,
 }
 
@@ -89,6 +92,7 @@ impl Session {
         Ok(Self {
             client,
             canister,
+            root_key,
             upload: None,
         })
     }
@@ -98,9 +102,8 @@ impl Session {
         self.client.caller().to_text()
     }
 
-    /// Fetches and verifies the attestation key.
+    /// Fetches the attestation key and verifies that same reply's certificate.
     pub async fn attestation_key(&self) -> Result<AttestationKey, Error> {
-        let verified = self.client.attestation_key().await?;
         let bytes = self
             .client
             .query_raw(
@@ -112,9 +115,14 @@ impl Session {
         let (result,): (teevm_core::AttestationKeyResult,) =
             candid::decode_args(&bytes).map_err(|_| Error::new("candid decode failed"))?;
         let response = result.map_err(|error| Error::new(error.to_string()))?;
-        if response.public_key.as_slice() != verified.public_key() {
-            return Err(Error::new("attestation key did not match the verified key"));
-        }
+        let verified = verify_attestation_key(
+            response.public_key.as_slice(),
+            response.certificate.as_slice(),
+            &self.canister,
+            &self.root_key,
+            unix_time_ns(),
+            CERTIFICATE_MAX_AGE,
+        )?;
         Ok(AttestationKey {
             public_key: verified.public_key().to_vec(),
             certificate: response.certificate.into_vec(),
@@ -209,9 +217,7 @@ impl Session {
         let nonce = Nonce::parse(nonce)?;
         let signing_nonce = SigningNonce::parse(signing_nonce)?;
         let schemes = scheme_set(schemes)?;
-        if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) && expected_stdout.is_none() {
-            return Err(Error::new("ecdsa-secp256k1 requires expected stdout"));
-        }
+        check_run(&schemes, expected_stdout)?;
         let keys = self.client.public_keys(&vk, &signing_nonce, &schemes).await?;
         let encryption_key = self.client.prepare(&vk, &nonce).await?;
         let encrypted = teevm_core::seal(
@@ -267,6 +273,29 @@ impl Session {
             attestation: keys.attestation().to_vec(),
         })
     }
+}
+
+fn check_run(schemes: &BTreeSet<SignatureScheme>, expected_stdout: Option<&[u8]>) -> Result<(), Error> {
+    if let Some(expected) = expected_stdout
+        && expected.len() > STDOUT_LIMIT
+    {
+        return Err(Error::new(format!(
+            "expected stdout is {} bytes; the limit is {STDOUT_LIMIT}",
+            expected.len()
+        )));
+    }
+    if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
+        let Some(expected) = expected_stdout else {
+            return Err(Error::new("ecdsa-secp256k1 requires expected stdout"));
+        };
+        if expected.len() != 32 {
+            return Err(Error::new("ecdsa expected stdout must be 32 bytes"));
+        }
+        if ecdsa_prehash_is_zero(expected) {
+            return Err(Error::new("ecdsa expected stdout must not be zero"));
+        }
+    }
+    Ok(())
 }
 
 fn scheme_set(schemes: &[SignatureScheme]) -> Result<BTreeSet<SignatureScheme>, Error> {

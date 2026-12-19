@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use teevm_core::SignatureScheme;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::Identity;
 use crate::session::{Config, Session};
@@ -104,13 +105,14 @@ impl Guest for Component {
 
     async fn run(request: types::RunRequest) -> Result<types::RunOutput, String> {
         let schemes = request.schemes.iter().copied().map(convert_scheme).collect::<Vec<_>>();
+        let plaintext = Zeroizing::new(request.plaintext);
         let session = take_session()?;
         let result = session
             .run(
                 &request.vk,
                 &request.nonce,
                 &request.signing_nonce,
-                &request.plaintext,
+                &plaintext,
                 &schemes,
                 request.expected_stdout.as_deref(),
             )
@@ -174,9 +176,9 @@ fn put_session(session: Session) {
 fn convert_config(config: types::Config) -> Result<Config, String> {
     let identity = match config.identity {
         types::Identity::Anonymous => Identity::anonymous(),
-        types::Identity::Ed25519(seed) => Identity::ed25519(seed32(&seed, "ed25519")?),
-        types::Identity::Secp256k1(secret) => {
-            Identity::secp256k1(seed32(&secret, "secp256k1")?).map_err(|error| error.to_string())?
+        types::Identity::Ed25519(mut seed) => Identity::ed25519(seed32(&mut seed, "ed25519")?),
+        types::Identity::Secp256k1(mut secret) => {
+            Identity::secp256k1(seed32(&mut secret, "secp256k1")?).map_err(|error| error.to_string())?
         }
     };
     Ok(Config {
@@ -187,8 +189,13 @@ fn convert_config(config: types::Config) -> Result<Config, String> {
     })
 }
 
-fn seed32(bytes: &[u8], name: &str) -> Result<[u8; 32], String> {
-    bytes.try_into().map_err(|_| format!("{name} key must be 32 bytes"))
+fn seed32(bytes: &mut Vec<u8>, name: &str) -> Result<[u8; 32], String> {
+    let result = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("{name} key must be 32 bytes"));
+    bytes.zeroize();
+    result
 }
 
 fn convert_scheme(scheme: types::SignatureScheme) -> SignatureScheme {

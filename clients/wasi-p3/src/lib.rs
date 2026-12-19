@@ -5,6 +5,7 @@
 //! The session owns the IC HTTP transport. `teevm-core` owns sealing and offline verification.
 //! A network result is returned only after the matching offline check passes.
 
+mod cbor;
 mod error;
 mod identity;
 mod offline;

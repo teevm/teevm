@@ -3,8 +3,10 @@ use std::borrow::Cow;
 use candid::Principal;
 use ic_cbor::CertificateToCbor as _;
 use ic_certification::{Certificate, LookupResult};
-use ic_transport_types::{Envelope, EnvelopeContent, QueryResponse, ReadStateResponse, TransportCallResponse};
-use serde::Serialize;
+use ic_transport_types::{
+    Envelope, EnvelopeContent, ReadStateResponse, RejectResponse, ReplyResponse, TransportCallResponse,
+};
+use serde::Deserialize;
 use teevm_core::{CERTIFICATE_MAX_AGE, RootKey, verify_certificate};
 
 use crate::clock::unix_time_ns;
@@ -51,10 +53,10 @@ impl IcHttp {
         if response.status != 200 {
             return Err(Error::new(format!("query status {}", response.status)));
         }
-        let parsed: QueryResponse = decode(&response.body)?;
+        let parsed: QueryBody = decode(&response.body)?;
         match parsed {
-            QueryResponse::Replied { reply, .. } => Ok(reply.arg),
-            QueryResponse::Rejected { reject, .. } => Err(Error::new(reject.reject_message)),
+            QueryBody::Replied { reply } => Ok(reply.arg),
+            QueryBody::Rejected { reject } => Err(Error::new(reject.reject_message)),
         }
     }
 
@@ -174,15 +176,7 @@ impl IcHttp {
             sender_sig: signature,
             sender_delegation: None,
         };
-        let mut bytes = Vec::new();
-        let mut serializer = serde_cbor::Serializer::new(&mut bytes);
-        serializer
-            .self_describe()
-            .map_err(|error| Error::new(error.to_string()))?;
-        envelope
-            .serialize(&mut serializer)
-            .map_err(|error| Error::new(error.to_string()))?;
-        Ok(bytes)
+        crate::cbor::to_vec(&envelope)
     }
 
     async fn post_or_fallback(
@@ -207,7 +201,19 @@ enum RequestStatus {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    serde_cbor::from_slice(bytes).map_err(|error| Error::new(error.to_string()))
+    crate::cbor::from_slice(bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum QueryBody {
+    Replied {
+        reply: ReplyResponse,
+    },
+    Rejected {
+        #[serde(flatten)]
+        reject: RejectResponse,
+    },
 }
 
 fn expiry() -> Result<u64, Error> {
