@@ -127,3 +127,45 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y python3-dev
       - name: Run Python client tests
         run: bash clients/python/scripts/test.sh
+
+  go-client:
+    name: Go client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+      - name: Build canisters and guest
+        run: |
+          cargo build --release --locked -p teevm --target wasm32-unknown-unknown
+          cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
+          cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
+      - name: Clippy wasm guest
+        run: cargo clippy --locked -p teevm-core-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: Build Go wasm guest
+        run: bash scripts/build-go-wasm.sh
+      - name: gofmt
+        run: |
+          cd clients/go
+          test -z "$(gofmt -l .)"
+      - name: Unit tests
+        run: |
+          cd clients/go
+          CGO_ENABLED=0 go test ./...
+      - name: PocketIC e2e
+        run: |
+          cargo build --release --locked --manifest-path clients/go/e2e/Cargo.toml
+          cargo clippy --locked --manifest-path clients/go/e2e/Cargo.toml --all-targets -- -D warnings
+          export TEEVM_WASM="$PWD/target/wasm32-unknown-unknown/release/teevm.wasm"
+          export TEEVM_LEDGER_WASM="$PWD/target/wasm32-unknown-unknown/release/teevm_ledger.wasm"
+          export SHA256_PREIMAGE_WASM="$PWD/target/wasm32-wasip1/release/sha256-preimage.wasm"
+          export TEEVM_GO_E2E="$PWD/clients/go/e2e/target/release/teevm-go-e2e"
+          cd clients/go
+          CGO_ENABLED=0 go test -tags pocketic -timeout 15m -count=1
+
