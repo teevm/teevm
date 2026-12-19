@@ -110,3 +110,20 @@ jobs:
           node-version: "26"
       - name: Run scripts/test.sh
         run: bash scripts/test.sh
+
+  python-client:
+    name: Python client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python headers
+        run: sudo apt-get update && sudo apt-get install -y python3-dev
+      - name: Run Python client tests
+        run: bash clients/python/scripts/test.sh

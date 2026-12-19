@@ -1,0 +1,24 @@
+[workspace]
+members = [".", "pocket"]
+resolver = "3"
+
+[package]
+name = "teevm-python"
+version = "0.1.0"
+description = "Python client for teeVM, wrapping teevm-client and teevm-core"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+candid = "0.10.41"
+ic-agent = { version = "0.50.0", default-features = false, features = ["pem"] }
+pyo3 = { version = "0.30.1", features = ["extension-module"] }
+teevm-client = { path = "../rust/teevm-client" }
+teevm-core = { path = "../rust/teevm-core" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }

@@ -1,0 +1,415 @@
+"""Python client for teeVM."""
+
+from typing import Iterable, Mapping, Optional
+
+CERTIFICATE_MAX_AGE: int
+"""Five minutes, in nanoseconds. Default certificate age limit."""
+
+MAX_WASM_BYTES: int
+"""Maximum uncompressed Wasm length accepted by the deploy builders."""
+
+MAINNET_LEDGER: str
+"""Mainnet credit-ledger canister id."""
+
+MAINNET_ROOT_KEY: bytes
+"""DER-encoded BLS12-381 root public key of Internet Computer mainnet."""
+
+MAINNET_TEEVM: str
+"""Mainnet teeVM canister id."""
+
+MAINNET_URL: str
+"""Internet Computer mainnet HTTP endpoint used by ``TeevmClient.mainnet``."""
+
+ROOT_KEY_LEN: int
+"""Length in bytes of a DER-encoded IC BLS12-381 root public key."""
+
+STDOUT_LIMIT: int
+"""Maximum ``expected_stdout`` length accepted by ``TeevmClient.run``."""
+
+class TeevmError(Exception):
+    """Failure from a teeVM client call."""
+
+class ArgumentError(TeevmError):
+    """Rejected client argument."""
+
+class IdentityError(TeevmError):
+    """Failure to build an identity."""
+
+class TransportError(TeevmError):
+    """Transport or URL failure."""
+
+class DecodeError(TeevmError):
+    """Candid encode or decode failed."""
+
+class CanisterError(TeevmError):
+    """teeVM canister returned an error."""
+
+class PrepareError(TeevmError):
+    """``prepare`` returned an error.
+
+    ``encryption_key`` is set when the canister included a key.
+    """
+
+    encryption_key: Optional[bytes]
+    def __init__(self, message: str, encryption_key: Optional[bytes] = None) -> None:
+        """Creates a prepare error. ``encryption_key`` is optional."""
+
+class LedgerError(TeevmError):
+    """Ledger ``balance_of`` returned an error."""
+
+class SealError(TeevmError):
+    """HPKE seal failure."""
+
+class VerificationError(TeevmError):
+    """An offline check failed."""
+
+class BalanceRangeError(TeevmError):
+    """Ledger balance did not fit in a signed 64-bit integer."""
+
+class Identity:
+    """Caller identity used to sign IC HTTP requests."""
+
+    def principal(self) -> str:
+        """Principal of this identity, in text form."""
+
+class RootKey:
+    """DER-encoded BLS12-381 root public key of an Internet Computer network."""
+
+    @staticmethod
+    def mainnet() -> RootKey:
+        """Root key of Internet Computer mainnet."""
+
+    @staticmethod
+    def from_der(bytes: bytes) -> RootKey:
+        """Builds a root key from 133 DER bytes."""
+
+    def as_bytes(self) -> bytes:
+        """DER bytes of this root key."""
+
+class Vk:
+    """32-byte module identifier."""
+
+    @staticmethod
+    def parse(bytes: bytes) -> Vk:
+        """Parses a VK from 32 bytes."""
+
+    def as_bytes(self) -> bytes:
+        """VK bytes."""
+
+    def __bytes__(self) -> bytes:
+        """VK bytes."""
+
+class Nonce:
+    """32-byte prepare nonce. Selects the HPKE input key."""
+
+    @staticmethod
+    def parse(bytes: bytes) -> Nonce:
+        """Parses a prepare nonce from 32 bytes."""
+
+    def as_bytes(self) -> bytes:
+        """Nonce bytes."""
+
+    def __bytes__(self) -> bytes:
+        """Nonce bytes."""
+
+class SigningNonce:
+    """32-byte public label mixed into signing-key derivation."""
+
+    @staticmethod
+    def parse(bytes: bytes) -> SigningNonce:
+        """Parses a signing nonce from 32 bytes."""
+
+    def as_bytes(self) -> bytes:
+        """Signing-nonce bytes."""
+
+    def __bytes__(self) -> bytes:
+        """Signing-nonce bytes."""
+
+class SignatureScheme:
+    """Signature scheme requested from ``public_keys`` and ``run``."""
+
+    ECDSA_SECP256K1: SignatureScheme
+    """ECDSA secp256k1 over a 32-byte prehash."""
+
+    SCHNORR_SECP256K1: SignatureScheme
+    """BIP-340 Schnorr secp256k1."""
+
+    ED25519: SignatureScheme
+    """Pure Ed25519."""
+
+    FN_DSA_1024_V0_4_0: SignatureScheme
+    """fn-dsa 0.4.0, degree 1024."""
+
+    @property
+    def id(self) -> str:
+        """Official scheme string, for example ``ed25519``."""
+
+    @staticmethod
+    def all() -> list[SignatureScheme]:
+        """Every supported signature scheme."""
+
+class Prices:
+    """Paid-method prices in microcents."""
+
+    @property
+    def deploy_base(self) -> int:
+        """Fixed ``deploy`` charge."""
+
+    @property
+    def deploy_per_byte(self) -> int:
+        """Extra ``deploy`` charge per Wasm byte."""
+
+    @property
+    def prepare(self) -> int:
+        """Fixed ``prepare`` charge."""
+
+    @property
+    def public_key(self) -> int:
+        """Charge for one ``public_keys`` scheme."""
+
+    @property
+    def run_base(self) -> int:
+        """Fixed ``run`` charge."""
+
+    @property
+    def run_instruction_numerator(self) -> int:
+        """Numerator of the ``run`` instruction price."""
+
+    @property
+    def run_instruction_denominator(self) -> int:
+        """Denominator of the ``run`` instruction price."""
+
+class ModuleMetadata:
+    """Uncertified ``module_metadata`` result."""
+
+    @property
+    def kind(self) -> str:
+        """``immutable`` or ``updatable``."""
+
+    @property
+    def version(self) -> Optional[int]:
+        """Stored version. ``None`` for an immutable module."""
+
+    @property
+    def signature_scheme(self) -> Optional[SignatureScheme]:
+        """Developer scheme. ``None`` for an immutable module."""
+
+    @property
+    def public_key(self) -> Optional[bytes]:
+        """Developer verifying key. ``None`` for an immutable module."""
+
+    @property
+    def previous_hash(self) -> Optional[bytes]:
+        """BLAKE3 of the Wasm this signature replaced. ``None`` on the first stored deploy."""
+
+    @property
+    def signature(self) -> Optional[bytes]:
+        """Developer signature. ``None`` for an immutable module."""
+
+class BuiltDeploy:
+    """A deploy request whose VK, signature, and ``previous_hash`` shape have been checked."""
+
+    def vk(self) -> Vk:
+        """VK that this request must produce."""
+
+class VerifiedAttestationKey:
+    """Falcon-1024 attestation key after the IC certificate check."""
+
+    def public_key(self) -> bytes:
+        """Certified Falcon-1024 verifying key, 1793 bytes."""
+
+    def certificate(self) -> bytes:
+        """CBOR IC certificate from the same ``attestation_key`` reply."""
+
+class VerifiedPublicKeys:
+    """Scheme public keys after the Falcon attestation check."""
+
+    def keys(self) -> dict[SignatureScheme, bytes]:
+        """Attested scheme public keys."""
+
+    def attestation(self) -> bytes:
+        """Falcon-1024 attestation bytes from the ``public_keys`` reply."""
+
+class VerifiedRun:
+    """Stdout that matched ``expected_stdout``, with signatures that verified."""
+
+    def committed(self) -> bytes:
+        """Guest stdout that matched ``expected_stdout``."""
+
+    def signatures(self) -> dict[SignatureScheme, bytes]:
+        """Stdout signatures."""
+
+    def public_keys(self) -> dict[SignatureScheme, bytes]:
+        """Attested scheme public keys used to check the signatures."""
+
+class AttestationKeyResponse:
+    """Raw ``attestation_key`` reply. Prefer ``TeevmClient.attestation_key``."""
+
+    @property
+    def public_key(self) -> bytes:
+        """1793-byte Falcon-1024 verifying key."""
+
+    @property
+    def certificate(self) -> bytes:
+        """CBOR IC state-tree certificate."""
+
+class TeevmClient:
+    """Native teeVM client.
+
+    Methods block until the replica replies. Paid methods need a non-anonymous
+    identity with a ledger credit account.
+    """
+
+    @staticmethod
+    def mainnet(identity: Identity) -> TeevmClient:
+        """Mainnet canister ids, ``https://ic0.app``, and the mainnet IC root key."""
+
+    @staticmethod
+    def custom(
+        url: str,
+        teevm: str,
+        ledger: str,
+        root_key: RootKey,
+        identity: Identity,
+    ) -> TeevmClient:
+        """Client for ``url``, ``teevm``, ``ledger``, and ``root_key``."""
+
+    def caller(self) -> str:
+        """Principal of this client's identity."""
+
+    def teevm(self) -> str:
+        """teeVM canister id."""
+
+    def ledger(self) -> str:
+        """Credit ledger canister id."""
+
+    def root_key(self) -> RootKey:
+        """IC root key pinned by this client."""
+
+    def query(self, canister: str, method: str, args: bytes) -> bytes:
+        """Query ``canister.method`` with Candid ``args``. The reply is not certified."""
+
+    def update(self, canister: str, method: str, args: bytes) -> bytes:
+        """Update ``canister.method`` with Candid ``args``. The reply is not certified."""
+
+    def prices(self) -> Prices:
+        """Uncertified ``prices`` query."""
+
+    def balance(self) -> int:
+        """Caller's ledger balance in microcents."""
+
+    def module_metadata(self, vk: Vk) -> ModuleMetadata:
+        """Uncertified ``module_metadata`` query."""
+
+    def attestation_key(self) -> VerifiedAttestationKey:
+        """Fetches the canister attestation key and checks its IC certificate."""
+
+    def attestation_key_response(self) -> AttestationKeyResponse:
+        """Unverified ``attestation_key`` query. Prefer ``attestation_key``."""
+
+    def public_keys(
+        self,
+        vk: Vk,
+        signing_nonce: SigningNonce,
+        schemes: Iterable[SignatureScheme],
+    ) -> VerifiedPublicKeys:
+        """Fetches scheme public keys and checks the Falcon attestation."""
+
+    def public_key(
+        self,
+        vk: Vk,
+        signing_nonce: SigningNonce,
+        schemes: Iterable[SignatureScheme],
+    ) -> VerifiedPublicKeys:
+        """Fetches scheme public keys and checks the Falcon attestation."""
+
+    def prepare(self, vk: Vk, nonce: Nonce) -> bytes:
+        """Returns the HPKE encryption key for ``(vk, nonce)``."""
+
+    def deploy(self, built: BuiltDeploy) -> Vk:
+        """Deploys ``built`` and returns the VK."""
+
+    def run(
+        self,
+        vk: Vk,
+        nonce: Nonce,
+        signing_nonce: SigningNonce,
+        plaintext: bytes,
+        schemes: Iterable[SignatureScheme],
+        expected_stdout: bytes,
+    ) -> VerifiedRun:
+        """Seals ``plaintext``, runs the guest, and verifies stdout."""
+
+def identity_from_pem(pem: bytes) -> Identity:
+    """Ed25519 PKCS#8 PEM, the same encoding ``dfx`` writes."""
+
+def identity_ed25519(secret: bytes) -> Identity:
+    """Ed25519 seed, RFC 8032. The seed must be 32 bytes."""
+
+def identity_secp256k1(secret: bytes) -> Identity:
+    """secp256k1 identity from a 32-byte secret."""
+
+def immutable(wasm: bytes, gzip: bool = False) -> BuiltDeploy:
+    """Immutable deploy. ``gzip`` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes."""
+
+def updatable_first(
+    wasm: bytes,
+    version: int,
+    scheme: SignatureScheme,
+    public_key: bytes,
+    signature: bytes,
+    gzip: bool = False,
+) -> BuiltDeploy:
+    """First developer-signed deploy. ``previous_hash`` is absent. ``version`` is at least 1."""
+
+def updatable_replace(
+    wasm: bytes,
+    version: int,
+    scheme: SignatureScheme,
+    public_key: bytes,
+    signature: bytes,
+    previous_hash: bytes,
+    gzip: bool = False,
+) -> BuiltDeploy:
+    """Replacement. ``previous_hash`` is BLAKE3 of the Wasm stored at this VK."""
+
+def module_hash(wasm: bytes) -> bytes:
+    """BLAKE3 of the raw Wasm bytes. Immutable VKs use this digest."""
+
+def updatable_vk(scheme: SignatureScheme, public_key: bytes) -> bytes:
+    """``BLAKE3(scheme_id || public_key)``. Updatable VKs use this digest."""
+
+def signed_message(
+    version: int,
+    new_hash: bytes,
+    previous_hash: Optional[bytes] = None,
+) -> bytes:
+    """Message a developer signs for an updatable deploy."""
+
+def verify_attestation_key(
+    public_key: bytes,
+    certificate: bytes,
+    canister_id: str,
+    root_key: RootKey,
+    now_ns: int,
+    max_age_ns: int = CERTIFICATE_MAX_AGE,
+) -> VerifiedAttestationKey:
+    """Checks an ``attestation_key`` reply against the IC root key."""
+
+def verify_public_keys(
+    attestation_key: bytes,
+    vk: Vk,
+    signing_nonce: SigningNonce,
+    canister_id: str,
+    keys: Mapping[SignatureScheme, bytes],
+    attestation: bytes,
+) -> bool:
+    """Verifies a ``public_keys`` attestation under the canister attestation key."""
+
+def verify_stdout(
+    scheme: SignatureScheme,
+    public_key: bytes,
+    message: bytes,
+    signature: bytes,
+) -> bool:
+    """Verifies a stdout signature. The message is the raw stdout."""

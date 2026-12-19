@@ -1,0 +1,89 @@
+import pytest
+
+import teevm
+
+PEM = b"""-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIMjE/+EsQZBcWJL1P3h+q7VFdimC7UNK38OvJb4RgdLD
+-----END PRIVATE KEY-----
+"""
+
+
+def test_identities_are_distinct_and_pem_parses() -> None:
+    ed = teevm.identity_ed25519(bytes([1]) * 32)
+    ed_again = teevm.identity_ed25519(bytes([1]) * 32)
+    assert ed.principal() == ed_again.principal()
+    assert ed.principal() != teevm.identity_ed25519(bytes([2]) * 32).principal()
+
+    secp = teevm.identity_secp256k1(bytes([1]) * 32)
+    assert secp.principal() != ed.principal()
+    with pytest.raises(teevm.IdentityError):
+        teevm.identity_secp256k1(bytes(32))
+
+    from_pem = teevm.identity_from_pem(PEM)
+    assert from_pem.principal() != ed.principal()
+
+
+def test_identity_rejects_wrong_secret_length() -> None:
+    with pytest.raises(teevm.ArgumentError):
+        teevm.identity_ed25519(b"short")
+    with pytest.raises(teevm.ArgumentError):
+        teevm.identity_secp256k1(b"short")
+
+
+def test_ids_require_32_bytes() -> None:
+    raw = bytes(range(32))
+    assert teevm.Vk.parse(raw).as_bytes() == raw
+    assert teevm.Nonce.parse(raw).as_bytes() == raw
+    assert teevm.SigningNonce.parse(raw).as_bytes() == raw
+    with pytest.raises(teevm.ArgumentError):
+        teevm.Vk.parse(b"short")
+    with pytest.raises(teevm.ArgumentError):
+        teevm.Nonce.parse(b"short")
+    with pytest.raises(teevm.ArgumentError):
+        teevm.SigningNonce.parse(b"short")
+
+
+def test_root_key_length_and_mainnet() -> None:
+    mainnet = teevm.RootKey.mainnet()
+    assert mainnet.as_bytes() == teevm.MAINNET_ROOT_KEY
+    assert len(mainnet.as_bytes()) == teevm.ROOT_KEY_LEN
+    parsed = teevm.RootKey.from_der(teevm.MAINNET_ROOT_KEY)
+    assert parsed.as_bytes() == mainnet.as_bytes()
+    with pytest.raises(teevm.ArgumentError):
+        teevm.RootKey.from_der(b"short")
+
+
+def test_immutable_vk_matches_module_hash() -> None:
+    wasm = b"\x00asm\x01\x00\x00\x00"
+    built = teevm.immutable(wasm)
+    assert built.vk().as_bytes() == teevm.module_hash(wasm)
+    gzipped = teevm.immutable(wasm, True)
+    assert gzipped.vk().as_bytes() == built.vk().as_bytes()
+
+
+def test_signature_scheme_ids() -> None:
+    ids = [scheme.id for scheme in teevm.SignatureScheme.all()]
+    assert ids == [
+        "ecdsa-secp256k1",
+        "schnorr-secp256k1",
+        "ed25519",
+        "fn-dsa-1024-v0-4-0",
+    ]
+
+
+def test_verify_stdout_rejects_wrong_lengths() -> None:
+    assert not teevm.verify_stdout(
+        teevm.SignatureScheme.ED25519,
+        b"short",
+        b"stdout",
+        b"short",
+    )
+
+
+def test_custom_client_rejects_bad_url_and_ids() -> None:
+    identity = teevm.identity_ed25519(bytes([3]) * 32)
+    root = teevm.RootKey.mainnet()
+    with pytest.raises(teevm.TransportError):
+        teevm.TeevmClient.custom("not a url", teevm.MAINNET_TEEVM, teevm.MAINNET_LEDGER, root, identity)
+    with pytest.raises(teevm.ArgumentError):
+        teevm.TeevmClient.custom(teevm.MAINNET_URL, "not-a-principal", teevm.MAINNET_LEDGER, root, identity)
