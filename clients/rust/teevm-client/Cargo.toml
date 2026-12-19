@@ -16,6 +16,9 @@ thiserror = "2"
 url = "2"
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+[features]
+test-overrides = []
+
 [dev-dependencies]
 candid = "0.10.41"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }

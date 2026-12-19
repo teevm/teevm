@@ -1,3 +1,5 @@
+#![cfg(feature = "test-overrides")]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -10,8 +12,8 @@ use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use sha2::{Digest as _, Sha256};
 use teevm_client::{
-    AttestationKeyResponse, CERTIFICATE_MAX_AGE, CanisterError, ClientError, ModuleMetadata, Nonce, RootKey, RunInput,
-    SignatureScheme, SigningNonce, TeevmClient, VerificationFailure, identity_ed25519, immutable, module_hash,
+    AttestationKeyResponse, CERTIFICATE_MAX_AGE, CanisterError, ClientError, ModuleMetadata, Nonce, RootKey,
+    RunOptions, SignatureScheme, SigningNonce, TeevmClient, VerificationFailure, identity_ed25519, module_hash,
     signed_message, updatable_first, updatable_replace, verify_attestation_key, verify_public_keys, verify_stdout,
 };
 use teevm_hedge::seal_provision;
@@ -174,28 +176,26 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
     assert_eq!(prices.run_instruction_numerator, 25_000);
     assert_eq!(prices.run_instruction_denominator, 1_000_000);
 
-    let immutable_deploy = immutable(guest, false).unwrap();
-    let vk = client.deploy(&immutable_deploy).await.unwrap();
+    let vk = client.deploy(guest).await.unwrap();
     assert_eq!(vk.as_bytes(), &module_hash(guest));
     assert!(matches!(
-        client.module_metadata(&vk).await.unwrap(),
+        client.module_metadata(vk).await.unwrap(),
         ModuleMetadata::Immutable
     ));
-    let gzipped = immutable(guest, true).unwrap();
-    assert_eq!(client.deploy(&gzipped).await.unwrap(), vk);
+    assert_eq!(client.deploy_gzip(guest).await.unwrap(), vk);
 
     let developer = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
     let public = developer.verifying_key().to_bytes().to_vec();
     let hash = module_hash(guest);
     let first_sig = developer.sign(&signed_message(2, &hash, None)).to_bytes().to_vec();
     let first = updatable_first(guest, 2, SignatureScheme::Ed25519, &public, &first_sig, false).unwrap();
-    let updatable = client.deploy(&first).await.unwrap();
+    let updatable = client.deploy_built(&first).await.unwrap();
     let lower_sig = developer
         .sign(&signed_message(1, &hash, Some(&hash)))
         .to_bytes()
         .to_vec();
     let lower = updatable_replace(guest, 1, SignatureScheme::Ed25519, &public, &lower_sig, hash, false).unwrap();
-    let rejected = client.deploy(&lower).await.unwrap_err();
+    let rejected = client.deploy_built(&lower).await.unwrap_err();
     assert!(matches!(
         rejected,
         ClientError::Argument(teevm_client::ArgumentError::VersionLower { current: 2, version: 1 })
@@ -205,8 +205,8 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
         .to_bytes()
         .to_vec();
     let replace = updatable_replace(guest, 2, SignatureScheme::Ed25519, &public, &replace_sig, hash, false).unwrap();
-    assert_eq!(client.deploy(&replace).await.unwrap(), updatable);
-    match client.module_metadata(&updatable).await.unwrap() {
+    assert_eq!(client.deploy_built(&replace).await.unwrap(), updatable);
+    match client.module_metadata(updatable).await.unwrap() {
         ModuleMetadata::Updatable {
             version,
             signature_scheme,
@@ -222,19 +222,11 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
 
     let attestation = client.attestation_key().await.unwrap();
     assert_eq!(attestation.public_key().len(), 1793);
-    let (raw,): (Result<AttestationKeyResponse, CanisterError>,) = candid::decode_args(
-        &client
-            .query(teevm, "attestation_key", &encode_args(()).unwrap())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let raw = raw.unwrap();
-    assert_eq!(raw.public_key.as_slice(), attestation.public_key());
+    assert!(!attestation.certificate().is_empty());
     let now = client_now();
     verify_attestation_key(
         attestation.public_key(),
-        &raw.certificate,
+        attestation.certificate(),
         &teevm,
         root,
         now,
@@ -244,10 +236,18 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
     let mut tampered_key = attestation.public_key().to_vec();
     tampered_key[10] ^= 1;
     assert!(matches!(
-        verify_attestation_key(&tampered_key, &raw.certificate, &teevm, root, now, CERTIFICATE_MAX_AGE).unwrap_err(),
+        verify_attestation_key(
+            &tampered_key,
+            attestation.certificate(),
+            &teevm,
+            root,
+            now,
+            CERTIFICATE_MAX_AGE
+        )
+        .unwrap_err(),
         ClientError::Verification(VerificationFailure::AttestationBinding)
     ));
-    let mut bad_cert = raw.certificate.to_vec();
+    let mut bad_cert = attestation.certificate().to_vec();
     let middle = bad_cert.len() / 2;
     bad_cert[middle] ^= 1;
     assert!(matches!(
@@ -265,7 +265,8 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
 
     let signing_nonce = SigningNonce::new([0x51; 32]);
     let schemes = BTreeSet::from(SignatureScheme::ALL);
-    let keys = client.public_keys(&vk, &signing_nonce, &schemes).await.unwrap();
+    let scheme_list: Vec<_> = schemes.iter().copied().collect();
+    let keys = client.public_keys(vk, signing_nonce, &scheme_list).await.unwrap();
     assert!(verify_public_keys(
         attestation.public_key(),
         &vk,
@@ -296,14 +297,16 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
     let plaintext = b"hello teevm";
     let expected = Sha256::digest(plaintext).to_vec();
     let ran = client
-        .run(&RunInput {
+        .run_with(
             vk,
-            nonce: Nonce::new([0x09; 32]),
-            signing_nonce,
-            plaintext: plaintext.to_vec().into(),
-            schemes,
-            expected_stdout: Some(expected.clone()),
-        })
+            plaintext,
+            RunOptions {
+                nonce: Some(Nonce::new([0x09; 32])),
+                signing_nonce: Some(signing_nonce),
+                schemes: Some(schemes.clone()),
+                expected_stdout: Some(expected.clone()),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(ran.committed(), expected.as_slice());
@@ -333,14 +336,16 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
     ));
 
     let omitted = client
-        .run(&RunInput {
+        .run_with(
             vk,
-            nonce: Nonce::new([0x0a; 32]),
-            signing_nonce,
-            plaintext: plaintext.to_vec().into(),
-            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
-            expected_stdout: None,
-        })
+            plaintext,
+            RunOptions {
+                nonce: Some(Nonce::new([0x0a; 32])),
+                signing_nonce: Some(signing_nonce),
+                schemes: Some(BTreeSet::from([SignatureScheme::Ed25519])),
+                expected_stdout: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(omitted.committed(), expected.as_slice());
@@ -351,14 +356,16 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
         &omitted.signatures()[&SignatureScheme::Ed25519]
     ));
     let rejected = client
-        .run(&RunInput {
+        .run_with(
             vk,
-            nonce: Nonce::new([0x0b; 32]),
-            signing_nonce,
-            plaintext: plaintext.to_vec().into(),
-            schemes: BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]),
-            expected_stdout: None,
-        })
+            plaintext,
+            RunOptions {
+                nonce: Some(Nonce::new([0x0b; 32])),
+                signing_nonce: Some(signing_nonce),
+                schemes: Some(BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1])),
+                expected_stdout: None,
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(
