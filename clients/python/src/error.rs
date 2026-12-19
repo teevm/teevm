@@ -1,9 +1,22 @@
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
 use teevm_core::ClientError;
 
-create_exception!(teevm, TeevmError, PyException, "Failure from a teeVM client call.");
+/// Failure from a teeVM client call.
+#[pyclass(extends = PyException, subclass, name = "TeevmError", module = "teevm")]
+pub struct TeevmError;
+
+#[pymethods]
+impl TeevmError {
+    #[new]
+    #[pyo3(signature = (*_args, **_kwargs))]
+    fn new(_args: &Bound<'_, PyTuple>, _kwargs: Option<&Bound<'_, PyDict>>) -> Self {
+        Self
+    }
+}
+
 create_exception!(teevm, ArgumentError, TeevmError, "Rejected client argument.");
 create_exception!(teevm, IdentityError, TeevmError, "Failure to build an identity.");
 create_exception!(teevm, TransportError, TeevmError, "Transport or URL failure.");
@@ -20,7 +33,7 @@ create_exception!(
 );
 
 /// `prepare` failed. `encryption_key` is set when the canister returned a key.
-#[pyclass(extends = PyException, name = "PrepareError", module = "teevm")]
+#[pyclass(extends = TeevmError, name = "PrepareError", module = "teevm")]
 pub struct PrepareError {
     message: String,
     #[pyo3(get)]
@@ -31,11 +44,11 @@ pub struct PrepareError {
 impl PrepareError {
     #[new]
     #[pyo3(signature = (message, encryption_key=None))]
-    fn new(message: String, encryption_key: Option<Vec<u8>>) -> Self {
-        Self {
+    fn new(message: String, encryption_key: Option<Vec<u8>>) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(TeevmError).add_subclass(Self {
             message,
             encryption_key,
-        }
+        })
     }
 
     fn __str__(&self) -> String {
@@ -56,6 +69,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SealError", py.get_type::<SealError>())?;
     module.add("VerificationError", py.get_type::<VerificationError>())?;
     module.add("BalanceRangeError", py.get_type::<BalanceRangeError>())?;
+    py.get_type::<TeevmError>()
+        .setattr("__doc__", "Failure from a teeVM client call.")?;
     py.get_type::<PrepareError>().setattr(
         "__doc__",
         "`prepare` failed. `encryption_key` is set when the canister returned a key.",
@@ -80,13 +95,11 @@ pub fn from_client(py: Python<'_>, error: ClientError) -> PyErr {
 fn prepare_error(py: Python<'_>, error: teevm_core::PrepareError) -> PyErr {
     let message = error.error.to_string();
     let encryption_key = error.encryption_key.map(|bytes| bytes.into_vec());
-    match Bound::new(
-        py,
-        PrepareError {
-            message: message.clone(),
-            encryption_key,
-        },
-    ) {
+    let init = PyClassInitializer::from(TeevmError).add_subclass(PrepareError {
+        message: message.clone(),
+        encryption_key,
+    });
+    match Bound::new(py, init) {
         Ok(instance) => {
             let _ = instance.setattr("args", (message,));
             PyErr::from_value(instance.into_any())

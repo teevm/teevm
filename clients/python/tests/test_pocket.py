@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import select
 import subprocess
 import time
 from pathlib import Path
@@ -25,17 +26,7 @@ def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
         text=True,
     )
     try:
-        assert proc.stdout is not None
-        info = None
-        while True:
-            line = proc.stdout.readline()
-            if not line:
-                stderr = proc.stderr.read() if proc.stderr is not None else ""
-                raise AssertionError(f"pocket fixture produced no JSON: {stderr}")
-            if line.startswith("{"):
-                info = json.loads(line)
-                break
-        assert info is not None
+        info = _read_fixture(proc)
         identity = teevm.identity_ed25519(bytes.fromhex(info["identity_seed"]))
         root = teevm.RootKey.from_der(bytes.fromhex(info["root_key"]))
         client = teevm.TeevmClient.custom(
@@ -55,6 +46,25 @@ def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+def _read_fixture(proc: subprocess.Popen[str]) -> dict[str, str]:
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        ready, _, _ = select.select([proc.stdout], [], [], max(remaining, 0))
+        if not ready:
+            break
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            raise AssertionError(f"pocket fixture produced no JSON: {stderr}")
+        if line.startswith("{"):
+            return json.loads(line)
+    proc.kill()
+    stderr = proc.stderr.read() if proc.stderr is not None else ""
+    raise AssertionError(f"pocket fixture startup timed out: {stderr}")
 
 
 def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teevm.RootKey) -> None:

@@ -80,6 +80,15 @@ def test_verify_stdout_rejects_wrong_lengths() -> None:
     )
 
 
+def test_prepare_error_is_a_teevm_error() -> None:
+    assert issubclass(teevm.PrepareError, teevm.TeevmError)
+    error = teevm.PrepareError("module not found", b"key")
+    assert isinstance(error, teevm.TeevmError)
+    assert error.encryption_key == b"key"
+    with pytest.raises(teevm.TeevmError):
+        raise error
+
+
 def test_custom_client_rejects_bad_url_and_ids() -> None:
     identity = teevm.identity_ed25519(bytes([3]) * 32)
     root = teevm.RootKey.mainnet()

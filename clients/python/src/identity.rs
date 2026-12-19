@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 use teevm_client::{
     identity_ed25519 as native_ed25519, identity_from_pem as native_from_pem, identity_secp256k1 as native_secp256k1,
 };
+use zeroize::Zeroizing;
 
 use crate::error::{from_argument, identity_error};
 
@@ -44,15 +45,15 @@ pub fn identity_from_pem(pem: &[u8]) -> PyResult<Identity> {
 #[pyfunction]
 #[pyo3(name = "identity_ed25519")]
 pub fn identity_ed25519(secret: &[u8]) -> PyResult<Identity> {
-    let bytes: [u8; 32] = secret.try_into().map_err(|_| {
+    let bytes = Zeroizing::new(<[u8; 32]>::try_from(secret).map_err(|_| {
         from_argument(teevm_core::ArgumentError::Length {
             field: "ed25519 secret",
             expected: 32,
             got: secret.len(),
         })
-    })?;
+    })?);
     Ok(Identity {
-        inner: native_ed25519(bytes),
+        inner: native_ed25519(*bytes),
     })
 }
 
@@ -60,13 +61,13 @@ pub fn identity_ed25519(secret: &[u8]) -> PyResult<Identity> {
 #[pyfunction]
 #[pyo3(name = "identity_secp256k1")]
 pub fn identity_secp256k1(secret: &[u8]) -> PyResult<Identity> {
-    let bytes: [u8; 32] = secret.try_into().map_err(|_| {
+    let bytes = Zeroizing::new(<[u8; 32]>::try_from(secret).map_err(|_| {
         from_argument(teevm_core::ArgumentError::Length {
             field: "secp256k1 secret",
             expected: 32,
             got: secret.len(),
         })
-    })?;
-    let inner = native_secp256k1(bytes).map_err(|error| identity_error(error.to_string()))?;
+    })?);
+    let inner = native_secp256k1(*bytes).map_err(|error| identity_error(error.to_string()))?;
     Ok(Identity { inner })
 }
