@@ -259,7 +259,7 @@ fn input(ready: &Ready) -> RunInput {
         signing_nonce: ready.signing_nonce,
         plaintext: ready.plaintext.clone().into(),
         schemes,
-        expected_stdout: ready.expected.clone(),
+        expected_stdout: Some(ready.expected.clone()),
     }
 }
 
@@ -308,7 +308,7 @@ fn a_bad_certificate_does_not_start_the_paid_run() {
         signing_nonce: SigningNonce::new([4; 32]),
         plaintext: b"secret".to_vec().into(),
         schemes,
-        expected_stdout: b"digested".to_vec(),
+        expected_stdout: Some(b"digested".to_vec()),
     };
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
     let error = pollster::block_on(client.run(&request, &mut rng)).unwrap_err();
@@ -345,7 +345,7 @@ fn an_oversized_expected_stdout_is_rejected_before_prepare() {
         signing_nonce: SigningNonce::new([0; 32]),
         plaintext: b"secret".to_vec().into(),
         schemes,
-        expected_stdout: vec![0; STDOUT_LIMIT + 1],
+        expected_stdout: Some(vec![0; STDOUT_LIMIT + 1]),
     };
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
     let error = pollster::block_on(client.run(&request, &mut rng)).unwrap_err();
@@ -369,6 +369,10 @@ fn run_seals_to_the_caller_and_rejects_a_bad_reply() {
     let calls = log.lock().unwrap();
     let run_args = calls.iter().find(|(method, _)| method == "run").unwrap();
     let (request,): (RunRequest,) = candid::decode_args(&run_args.1).unwrap();
+    assert_eq!(
+        request.committed.as_ref().map(|bytes| bytes.as_slice()),
+        Some(ready.expected.as_slice())
+    );
     let bound = info(ready.vk.as_bytes(), ready.nonce.as_bytes(), ready.caller.as_slice());
     let (enc, ciphertext) = request.encrypted_input.split_at(1665);
     let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(enc).unwrap();
@@ -418,6 +422,64 @@ fn run_seals_to_the_caller_and_rejects_a_bad_reply() {
             scheme: SignatureScheme::Schnorr_Secp256k1
         })
     ));
+}
+
+#[test]
+fn omitted_expected_stdout_skips_the_match_and_still_checks_signatures() {
+    let ready = Ready::new();
+    let (client, log) = open_client(&ready, run_reply(ready.expected.clone(), ed_sig(&ready.signature)));
+    let mut request = input(&ready);
+    request.expected_stdout = None;
+    let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
+    let verified = pollster::block_on(client.run(&request, &mut rng)).unwrap();
+    assert_eq!(verified.committed(), ready.expected.as_slice());
+    assert_eq!(verified.attestation().len(), 1280);
+    let calls = log.lock().unwrap();
+    let run_args = calls.iter().find(|(method, _)| method == "run").unwrap();
+    let (decoded,): (RunRequest,) = candid::decode_args(&run_args.1).unwrap();
+    assert_eq!(decoded.committed, None);
+    drop(calls);
+
+    let mut flipped = ready.signature.clone();
+    flipped[0] ^= 1;
+    let (client, _) = open_client(&ready, run_reply(ready.expected.clone(), ed_sig(&flipped)));
+    let error = pollster::block_on(client.run(&request, &mut rng)).unwrap_err();
+    assert!(matches!(
+        error,
+        ClientError::Verification(VerificationFailure::Signature {
+            scheme: SignatureScheme::Ed25519
+        })
+    ));
+}
+
+#[test]
+fn ecdsa_rejects_omitted_expected_stdout_before_prepare() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(
+        Mock {
+            caller: Principal::self_authenticating([7u8; 32]),
+            log: Arc::clone(&log),
+            replies: BTreeMap::new(),
+        },
+        FixedClock,
+        Principal::from_slice(&[1]),
+        Principal::from_slice(&[2]),
+        RootKey::mainnet(),
+    );
+    let mut schemes = BTreeSet::new();
+    schemes.insert(SignatureScheme::Ecdsa_Secp256k1);
+    let request = RunInput {
+        vk: Vk::new([0; 32]),
+        nonce: Nonce::new([0; 32]),
+        signing_nonce: SigningNonce::new([0; 32]),
+        plaintext: b"secret".to_vec().into(),
+        schemes,
+        expected_stdout: None,
+    };
+    let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
+    let error = pollster::block_on(client.run(&request, &mut rng)).unwrap_err();
+    assert_eq!(error, ClientError::Argument(ArgumentError::EcdsaRequired));
+    assert!(log.lock().unwrap().is_empty());
 }
 
 #[test]

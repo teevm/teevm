@@ -53,7 +53,7 @@ The caller needs a credit account on the ledger. `ledger_balance` returns that b
 
 ## Sealed run
 
-`TeevmClient::run` draws OS randomness, loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks stdout and each signature.
+`TeevmClient::run` draws OS randomness, loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature. When `expected_stdout` is `Some`, stdout must equal those bytes.
 
 ```rust
 use std::collections::BTreeSet;
@@ -66,7 +66,7 @@ let ran = client
         signing_nonce: SigningNonce::new(signing_nonce),
         plaintext: private_input.into(),
         schemes: BTreeSet::from([SignatureScheme::Ed25519]),
-        expected_stdout: expected,
+        expected_stdout: Some(expected),
     })
     .await?;
 ```

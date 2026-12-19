@@ -437,7 +437,7 @@ teevm run --vk HEX --nonce HEX --signing-nonce HEX [--scheme all] [--input PATH]
 
 Reads private input from stdin, or from PATH when `--input` is set. The component seals
 that input, runs the guest, and prints stdout only after every requested signature verifies.
-`--expected-stdout` is required when the scheme list includes ecdsa-secp256k1.
+`--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
 ";
 
 const HELP_VERIFY: &str = "\

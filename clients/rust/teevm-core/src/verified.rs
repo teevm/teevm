@@ -43,15 +43,16 @@ impl VerifiedPublicKeys {
     }
 }
 
-/// Stdout that matched the caller's digest, with signatures that verified under attested keys.
+/// Stdout whose requested signatures verified under attested keys.
 ///
 /// The signed bytes are `committed` alone. `signing_nonce` selects the keys and is not part of
-/// the message.
+/// the message. When the caller supplied `expected_stdout`, `committed` equals those bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedRun {
     committed: Vec<u8>,
     signatures: BTreeMap<SignatureScheme, Vec<u8>>,
     public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
+    attestation: Vec<u8>,
 }
 
 impl VerifiedRun {
@@ -59,15 +60,17 @@ impl VerifiedRun {
         committed: Vec<u8>,
         signatures: BTreeMap<SignatureScheme, Vec<u8>>,
         public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
+        attestation: Vec<u8>,
     ) -> Self {
         Self {
             committed,
             signatures,
             public_keys,
+            attestation,
         }
     }
 
-    /// Guest stdout that matched `expected_stdout`.
+    /// Guest stdout. Equals `expected_stdout` when that field was `Some`.
     pub fn committed(&self) -> &[u8] {
         &self.committed
     }
@@ -80,5 +83,10 @@ impl VerifiedRun {
     /// Attested scheme public keys used to check [`Self::signatures`].
     pub fn public_keys(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
         &self.public_keys
+    }
+
+    /// Falcon-1024 attestation of [`Self::public_keys`] from the `public_keys` reply.
+    pub fn attestation(&self) -> &[u8] {
+        &self.attestation
     }
 }

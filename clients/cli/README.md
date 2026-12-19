@@ -47,14 +47,14 @@ wasmtime run -S http=y --dir . teevm_cli.wasm -- \
 
 wasmtime run -S http=y --dir . teevm_cli.wasm -- \
   --url http://127.0.0.1:8000 --canister-id <id> --identity ed25519:identity.bin --root-key <hex> \
-  run --vk <hex> --nonce <hex> --signing-nonce <hex> --input input.bin --expected-stdout <hex>
+  run --vk <hex> --nonce <hex> --signing-nonce <hex> --scheme ed25519 --input input.bin
 
 wasmtime run teevm_cli.wasm -- \
   verify attestation-key --public-key <hex> --certificate <hex> \
   --canister-id <id> --root-key <hex> --now-ns <n>
 ```
 
-`run` reads stdin when `--input` is omitted. It seals that input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification.
+`run` reads stdin when `--input` is omitted. It seals that input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
 
 `public-key --vk --signing-nonce` fetches and verifies scheme keys. `verify public-keys` and `verify run` repeat those checks offline.
 

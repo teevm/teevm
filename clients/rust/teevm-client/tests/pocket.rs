@@ -302,7 +302,7 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
             signing_nonce,
             plaintext: plaintext.to_vec().into(),
             schemes,
-            expected_stdout: expected.clone(),
+            expected_stdout: Some(expected.clone()),
         })
         .await
         .unwrap();
@@ -331,6 +331,40 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
         &flipped_digest,
         &ran.signatures()[&SignatureScheme::Ecdsa_Secp256k1]
     ));
+
+    let omitted = client
+        .run(&RunInput {
+            vk,
+            nonce: Nonce::new([0x0a; 32]),
+            signing_nonce,
+            plaintext: plaintext.to_vec().into(),
+            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
+            expected_stdout: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(omitted.committed(), expected.as_slice());
+    assert!(verify_stdout(
+        SignatureScheme::Ed25519,
+        &omitted.public_keys()[&SignatureScheme::Ed25519],
+        omitted.committed(),
+        &omitted.signatures()[&SignatureScheme::Ed25519]
+    ));
+    let rejected = client
+        .run(&RunInput {
+            vk,
+            nonce: Nonce::new([0x0b; 32]),
+            signing_nonce,
+            plaintext: plaintext.to_vec().into(),
+            schemes: BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]),
+            expected_stdout: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        ClientError::Argument(teevm_client::ArgumentError::EcdsaRequired)
+    );
 
     let balance = client.ledger_balance().await.unwrap();
     assert!(balance > 0 && balance < i64::try_from(1_000 * DOLLAR).unwrap());
