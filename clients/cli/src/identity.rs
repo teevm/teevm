@@ -145,7 +145,6 @@ fn ed25519_seed(der: &[u8]) -> Result<[u8; 32], String> {
 }
 
 fn secp256k1_secret(der: &[u8]) -> Result<[u8; 32], String> {
-    // PKCS#8 wraps a SEC1 ECPrivateKey whose privateKey OCTET STRING is 32 bytes.
     for window in der.windows(34) {
         if window[0] == 0x04 && window[1] == 0x20 {
             let mut secret = [0u8; 32];

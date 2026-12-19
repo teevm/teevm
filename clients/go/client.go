@@ -95,7 +95,6 @@ func (c *Client) Close(ctx context.Context) error {
 	return c.wasm.close(ctx)
 }
 
-// withClock returns a client that reads certificate time from now.
 func (c *Client) withClock(now func() time.Time) *Client {
 	c.now = now
 	c.http.now = now
@@ -407,7 +406,6 @@ func (c *Client) DeployGzip(ctx context.Context, wasm []byte) (VK, error) {
 	return c.DeployBuilt(ctx, built)
 }
 
-// DeployBuilt deploys built and returns the VK.
 func (c *Client) DeployBuilt(ctx context.Context, built BuiltDeploy) (VK, error) {
 	if err := c.paid(); err != nil {
 		return VK{}, err

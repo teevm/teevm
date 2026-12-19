@@ -452,8 +452,8 @@ A network result is printed only after the matching offline check passes.
 const HELP_ATTESTATION: &str = "\
 teevm attestation-key
 
-Fetches `attestation_key`, checks the IC certificate against `--root-key`, and prints the
-verified public key and certificate as hex.
+Fetches `attestation_key`, checks the IC certificate against the pinned mainnet root key,
+and prints the verified public key and certificate as hex.
 ";
 
 const HELP_PUBLIC_KEY: &str = "\

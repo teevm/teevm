@@ -171,12 +171,20 @@ collect_preopens() {
     done
 }
 
+default_identity_name() {
+    dir=$(identity_dir)
+    file="$dir/identity_defaults.json"
+    if [ -f "$file" ]; then
+        sed -n 's/.*"default"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -n 1
+        return
+    fi
+    printf 'anonymous\n'
+}
+
 maybe_export_identity() {
-    # Encrypted or keyring identities have no usable plaintext PEM. Export one
-    # through icp into a 0600 temp file. Never print the PEM.
     name=$1
     case $name in
-        anonymous | '' ) return 1 ;;
+        anonymous | '') return 1 ;;
         */* | *\\*) return 1 ;;
     esac
     [ -e "$name" ] && return 1
@@ -186,6 +194,9 @@ maybe_export_identity() {
     if [ -f "$pem" ] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "$pem"; then
         need_export=1
     elif [ ! -f "$pem" ]; then
+        if [ -f "$dir/identity_list.json" ] && grep -q "\"$name\"" "$dir/identity_list.json" && grep -A3 "\"$name\"" "$dir/identity_list.json" | grep -q '"format":[[:space:]]*"plaintext"'; then
+            return 1
+        fi
         need_export=1
     fi
     [ "$need_export" -eq 1 ] || return 1
@@ -193,12 +204,17 @@ maybe_export_identity() {
     tmp=$(mktemp "${TMPDIR:-/tmp}/teevm-identity.XXXXXX")
     chmod 0600 "$tmp"
     if [ -n "${password_file:-}" ]; then
-        icp identity export "$name" --password-file "$password_file" >"$tmp" || die "icp identity export failed"
+        icp identity export "$name" --password-file "$password_file" >"$tmp" || {
+            rm -f "$tmp"
+            die "icp identity export failed"
+        }
     else
-        icp identity export "$name" >"$tmp" || die "icp identity export failed"
+        icp identity export "$name" >"$tmp" || {
+            rm -f "$tmp"
+            die "icp identity export failed"
+        }
     fi
     exported_pem=$tmp
-    printf '%s\n' "$tmp"
 }
 
 bindir=$(resolve_script "$0")
@@ -213,6 +229,8 @@ fi
 
 exported_pem=
 password_file=
+identity_name=
+saw_identity=0
 prev=
 for arg in "$@"; do
     if [ "$prev" = "--identity-password-file" ]; then
@@ -221,9 +239,8 @@ for arg in "$@"; do
         continue
     fi
     if [ "$prev" = "--identity" ]; then
-        if exported=$(maybe_export_identity "$arg"); then
-            consider_path "$exported"
-        fi
+        identity_name=$arg
+        saw_identity=1
         prev=
         continue
     fi
@@ -232,6 +249,49 @@ for arg in "$@"; do
         *) prev= ;;
     esac
 done
+
+if [ "$saw_identity" -eq 0 ]; then
+    identity_name=$(default_identity_name)
+fi
+
+rewritten=
+if [ -n "$identity_name" ]; then
+    maybe_export_identity "$identity_name" || true
+    if [ -n "$exported_pem" ]; then
+        consider_path "$exported_pem"
+        rewritten=$exported_pem
+    fi
+fi
+
+if [ -n "$rewritten" ]; then
+    if [ "$saw_identity" -eq 1 ]; then
+        set -f
+        new_args=
+        prev=
+        for arg in "$@"; do
+            if [ "$prev" = "--identity" ]; then
+                new_args="$new_args
+$rewritten"
+                prev=
+                continue
+            fi
+            new_args="$new_args
+$arg"
+            case $arg in
+                --identity) prev=$arg ;;
+                *) prev= ;;
+            esac
+        done
+        oldifs=$IFS
+        IFS='
+'
+        set -- $new_args
+        IFS=$oldifs
+        set +f
+    else
+        set -- --identity "$rewritten" "$@"
+    fi
+fi
 
 collect_preopens "$@"
 
@@ -251,8 +311,17 @@ for dir in $reversed; do
 done
 IFS=$oldifs
 set +f
-set -- run -S http=y --env HOME --env ICP_HOME "$@"
+if [ -n "${ICP_HOME:-}" ]; then
+    set -- run -S http=y --env HOME --env ICP_HOME "$@"
+else
+    set -- run -S http=y --env HOME "$@"
+fi
 if [ -n "$exported_pem" ]; then
     trap 'rm -f "$exported_pem"' EXIT
 fi
-exec wasmtime "$@"
+wasmtime "$@"
+status=$?
+if [ -n "$exported_pem" ]; then
+    rm -f "$exported_pem"
+fi
+exit "$status"

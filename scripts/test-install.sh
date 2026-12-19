@@ -116,12 +116,37 @@ fi
 teevm --help >/dev/null
 tvm --help >/dev/null
 
-# The wrapper must preopen the icp identity directory.
 iddir="${HOME}/.local/share/icp-cli/identity"
 mkdir -p "$iddir"
 wrapper_src="$prefix/bin/teevm"
 if ! grep -q 'icp-cli/identity' "$wrapper_src"; then
     echo "wrapper does not mention the icp identity directory" >&2
+    exit 1
+fi
+
+icp_home=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-home.XXXXXX")
+mkdir -p "$icp_home/identity/keys"
+printf '%s\n' '{"v":1,"default":"alice"}' > "$icp_home/identity/identity_defaults.json"
+printf '%s\n' '{"v":1,"identities":{"alice":{"kind":"pem","format":"plaintext","algorithm":"secp256k1","principal":"aaaaa-aa"},"anonymous":{"kind":"anonymous"}}}' > "$icp_home/identity/identity_list.json"
+set +e
+missing_out=$(ICP_HOME="$icp_home" "$prefix/bin/teevm" --identity missing prices 2>&1)
+missing_status=$?
+default_out=$(ICP_HOME="$icp_home" "$prefix/bin/teevm" prices 2>&1)
+default_status=$?
+set -e
+rm -rf "$icp_home"
+if [[ "$missing_status" -eq 0 || "$missing_out" != *"missing"* ]]; then
+    echo "expected missing identity to fail before the network:" >&2
+    echo "$missing_out" >&2
+    exit 1
+fi
+if [[ "$default_status" -eq 0 || "$default_out" != *"alice"* ]]; then
+    echo "expected the default icp identity name to be loaded:" >&2
+    echo "$default_out" >&2
+    exit 1
+fi
+if [[ "$missing_out" == *"ic0.app"* || "$default_out" == *"ic0.app"* ]]; then
+    echo "identity test reached mainnet" >&2
     exit 1
 fi
 
