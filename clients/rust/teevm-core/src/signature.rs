@@ -12,14 +12,18 @@ use k256::{
 use crate::ids::{SigningNonce, Vk};
 use crate::types::SignatureScheme;
 
+/// HPKE `info` prefix for a sealed private input.
 pub const PRIVATE_INPUT_INFO: &[u8] = b"teevm/v0/private-input";
+/// Falcon domain context for a `public_keys` attestation.
 pub const PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
+/// Domain prefix hashed with the attestation public key into `certified_data`.
 pub const CERTIFIED_ATTESTATION_KEY_DOMAIN: &[u8] = b"teevm/v0/certified-attestation-key";
 
 const FALCON_PUBLIC_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 const FALCON_SIGNATURE_LEN: usize = signature_size(FN_DSA_LOGN_1024);
 const PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(PUBLIC_KEYS_CONTEXT);
 
+/// Public-key length in bytes for `scheme`.
 pub const fn public_key_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => 33,
@@ -28,6 +32,7 @@ pub const fn public_key_len(scheme: SignatureScheme) -> usize {
     }
 }
 
+/// Signature length in bytes for `scheme`.
 pub const fn signature_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => 64,
@@ -41,6 +46,8 @@ pub fn module_hash(wasm: &[u8]) -> [u8; 32] {
 }
 
 /// `BLAKE3(scheme_id || public_key)`.
+///
+/// Updatable VKs use this digest. `scheme_id` is [`SignatureScheme::id`].
 pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
     let id = scheme.id().as_bytes();
     let mut input = Vec::with_capacity(id.len() + public_key.len());
@@ -51,6 +58,8 @@ pub fn updatable_vk(scheme: SignatureScheme, public_key: &[u8]) -> [u8; 32] {
 
 /// `BLAKE3(u32be(version) || new_hash)` when `previous_hash` is absent.
 /// `BLAKE3(u32be(version) || new_hash || previous_hash)` when it is present.
+///
+/// `new_hash` is [`module_hash`] of the Wasm being deployed.
 pub fn signed_message(version: u32, new_hash: &[u8; 32], previous_hash: Option<&[u8; 32]>) -> [u8; 32] {
     let mut preimage = Vec::with_capacity(4 + 32 + 32);
     preimage.extend_from_slice(&version.to_be_bytes());
@@ -61,6 +70,11 @@ pub fn signed_message(version: u32, new_hash: &[u8; 32], previous_hash: Option<&
     *blake3::hash(&preimage).as_bytes()
 }
 
+/// Whether `bytes` is a public key that decodes for `scheme`.
+///
+/// The length must equal [`public_key_len`]. ECDSA expects a compressed SEC1
+/// key. Schnorr expects a 32-byte x-only key. Ed25519 expects a 32-byte key.
+/// `fn-dsa-1024-v0-4-0` expects a Falcon-1024 verifying key.
 pub fn public_key_decodes(scheme: SignatureScheme, bytes: &[u8]) -> bool {
     if bytes.len() != public_key_len(scheme) {
         return false;
@@ -124,6 +138,9 @@ pub fn verify_stdout(scheme: SignatureScheme, public_key: &[u8], message: &[u8],
 }
 
 /// Verifies a deploy or update signature over [`signed_message`].
+///
+/// `message` is the 32-byte digest from [`signed_message`]. The check is the
+/// same as [`verify_stdout`] for that scheme.
 pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8; 32], signature: &[u8]) -> bool {
     verify_stdout(scheme, public_key, message, signature)
 }
@@ -150,6 +167,8 @@ fn verify_fn_dsa(public_key: &[u8], domain: &DomainContext<'_>, message: &[u8], 
 /// `vk || signing_nonce || u8(canister_id.len()) || canister_id || u8(key_count)` then, in
 /// ascending UTF-8 order of `scheme_id`, `u8(scheme_id.len()) || scheme_id || u16be(key_len) || key`.
 /// `canister_id` is the canister principal's bytes, not the caller's.
+///
+/// Returns `None` when a length does not fit in the encoded width.
 pub fn public_keys_message<K: AsRef<[u8]>>(
     vk: &Vk,
     signing_nonce: &SigningNonce,
