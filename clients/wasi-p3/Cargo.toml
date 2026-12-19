@@ -1,0 +1,41 @@
+[package]
+name = "teevm-wasi-p3"
+version = "0.1.0"
+description = "WASI 0.3 teeVM client component with jco bindings for browser and Node"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["component"]
+component = []
+
+[dependencies]
+candid = "0.10.41"
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11.3"
+teevm-core = { path = "../rust/teevm-core" }
+zeroize = { version = "1.9.2", features = ["alloc"] }
+
+[target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
+bytes = "1"
+getrandom = "0.4"
+http = "1"
+http-body-util = "0.1"
+ic-cbor = "=4.0.2"
+ic-certification = { version = "=4.0.2", default-features = false }
+ic-transport-types = "0.50.0"
+rand_core = { version = "0.10.1", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+serde_cbor = "0.11.2"
+wasip3 = { version = "0.12.0", features = ["http-compat"] }
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "async"] }
+
+[dev-dependencies]
+candid = "0.10.41"
+ic-agent = { version = "0.50.0", default-features = false }
+k256 = { version = "0.14.0", default-features = false }

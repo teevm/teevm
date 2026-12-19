@@ -55,6 +55,32 @@ pub fn attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Checks an IC certificate for `canister_id` under `root_key`.
+///
+/// The BLS signature, the time window, and any subnet delegation must all pass.
+/// A delegation is accepted only when its canister-range list is present, non-empty,
+/// and contains `canister_id`. A pruned, absent, or empty list is rejected.
+pub fn verify_certificate(
+    certificate: &[u8],
+    canister_id: &Principal,
+    root_key: &RootKey,
+    now_ns: u128,
+    max_age_ns: u128,
+) -> Result<(), ClientError> {
+    let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
+    parsed
+        .verify(canister_id.as_slice(), root_key.as_bytes(), &now_ns, &max_age_ns)
+        .map_err(|_| VerificationFailure::Certificate)?;
+    if let Some(delegation) = parsed.delegation.as_ref() {
+        delegation_covers(delegation, canister_id)?;
+    }
+    Ok(())
+}
+
+/// Verifies the canister attestation key and the IC certificate that binds it.
+///
+/// Returns the key only when [`verify_certificate`] accepts `certificate` and
+/// `/canister/<canister_id>/certified_data` equals [`attestation_key_hash`] of `public_key`.
 pub fn verify_attestation_key(
     public_key: &[u8],
     certificate: &[u8],
@@ -66,13 +92,8 @@ pub fn verify_attestation_key(
     if public_key.len() != FALCON_PUBLIC_KEY_LEN {
         return Err(VerificationFailure::AttestationBinding.into());
     }
+    verify_certificate(certificate, canister_id, root_key, now_ns, max_age_ns)?;
     let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
-    parsed
-        .verify(canister_id.as_slice(), root_key.as_bytes(), &now_ns, &max_age_ns)
-        .map_err(|_| VerificationFailure::Certificate)?;
-    if let Some(delegation) = parsed.delegation.as_ref() {
-        delegation_covers(delegation, canister_id)?;
-    }
     let path: [&[u8]; 3] = [b"canister", canister_id.as_slice(), b"certified_data"];
     let LookupResult::Found(certified) = parsed.tree.lookup_path(&path) else {
         return Err(VerificationFailure::Certificate.into());
@@ -86,9 +107,9 @@ pub fn verify_attestation_key(
     Ok(VerifiedAttestationKey::new(public_key.to_vec()))
 }
 
-/// A delegation is accepted only when `/canister_ranges/<subnet_id>` or the legacy
-/// `/subnet/<subnet_id>/canister_ranges` is a non-empty list of ranges that contain `canister_id`.
-/// A pruned, absent, or empty list is rejected.
+/// Accepts a delegation only when `/canister_ranges/<subnet_id>` or the legacy
+/// `/subnet/<subnet_id>/canister_ranges` is a non-empty list that contains `canister_id`.
+/// A pruned, absent, or empty list is rejected. An unknown new path still consults the legacy path.
 fn delegation_covers(delegation: &Delegation, canister_id: &Principal) -> Result<(), ClientError> {
     let cert =
         Certificate::from_cbor(delegation.certificate.as_slice()).map_err(|_| VerificationFailure::Certificate)?;
@@ -97,8 +118,9 @@ fn delegation_covers(delegation: &Delegation, canister_id: &Principal) -> Result
         .lookup_subtree(&[b"canister_ranges".as_slice(), delegation.subnet_id.as_slice()])
     {
         SubtreeLookupResult::Found(subtree) => ranges_under(&subtree)?,
-        SubtreeLookupResult::Absent => legacy_ranges(&cert, delegation.subnet_id.as_slice())?,
-        SubtreeLookupResult::Unknown => return Err(VerificationFailure::Certificate.into()),
+        SubtreeLookupResult::Absent | SubtreeLookupResult::Unknown => {
+            legacy_ranges(&cert, delegation.subnet_id.as_slice())?
+        }
     };
     if ranges.is_empty()
         || !ranges

@@ -1,0 +1,17 @@
+{
+  "name": "teevm-wasi-p3",
+  "private": true,
+  "type": "module",
+  "description": "WASI 0.3 teeVM client bindings for browser and Node",
+  "engines": {
+    "node": ">=26"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "1.44.0",
+    "@bytecodealliance/preview3-shim": "0.15.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3"
+  }
+}

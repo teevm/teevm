@@ -1,0 +1,342 @@
+/// Parsed CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    /// Shared flags.
+    pub flags: Flags,
+    /// Subcommand.
+    pub command: Command,
+}
+
+/// Flags shared by every network command.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Flags {
+    /// IC HTTP URL.
+    pub url: Option<String>,
+    /// teeVM canister id.
+    pub canister_id: Option<String>,
+    /// Identity text.
+    pub identity: Option<String>,
+    /// Root key hex or path.
+    pub root_key: Option<String>,
+}
+
+/// CLI subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Print help.
+    Help {
+        /// Optional subcommand whose help was requested.
+        topic: Option<String>,
+    },
+    /// Fetch the attestation key.
+    AttestationKey,
+    /// Fetch scheme public keys.
+    PublicKey {
+        /// VK hex.
+        vk: String,
+        /// Signing nonce hex.
+        signing_nonce: String,
+        /// Scheme ids, or `all`.
+        schemes: String,
+    },
+    /// Read prices.
+    Prices,
+    /// Deploy an immutable module.
+    Deploy {
+        /// Wasm path.
+        wasm: String,
+        /// Gzip the module before deploy.
+        gzip: bool,
+    },
+    /// Prepare a run.
+    Prepare {
+        /// VK hex.
+        vk: String,
+        /// Prepare nonce hex.
+        nonce: String,
+    },
+    /// Seal input, run, and verify.
+    Run {
+        /// VK hex.
+        vk: String,
+        /// Prepare nonce hex.
+        nonce: String,
+        /// Signing nonce hex.
+        signing_nonce: String,
+        /// Scheme ids, or `all`.
+        schemes: String,
+        /// Input file. `None` reads stdin.
+        input: Option<String>,
+        /// Expected stdout hex.
+        expected_stdout: Option<String>,
+    },
+    /// Offline verification.
+    Verify(VerifyCommand),
+}
+
+/// Offline verify subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyCommand {
+    /// Check an attestation key certificate.
+    AttestationKey {
+        /// Public key hex.
+        public_key: String,
+        /// Certificate hex.
+        certificate: String,
+        /// Canister id.
+        canister_id: String,
+        /// Root key hex or path.
+        root_key: String,
+        /// Unix time in nanoseconds.
+        now_ns: u64,
+    },
+    /// Check a public-keys attestation.
+    PublicKeys {
+        /// Attestation key hex.
+        attestation_key: String,
+        /// VK hex.
+        vk: String,
+        /// Signing nonce hex.
+        signing_nonce: String,
+        /// Canister id.
+        canister_id: String,
+        /// `scheme:hex` pairs.
+        keys: Vec<String>,
+        /// Attestation hex.
+        attestation: String,
+    },
+    /// Check stdout signatures.
+    Run {
+        /// Committed stdout hex.
+        committed: String,
+        /// `scheme:hex` signatures.
+        signatures: Vec<String>,
+        /// `scheme:hex` public keys.
+        public_keys: Vec<String>,
+    },
+}
+
+/// Parses argv. `args[0]` is the program name.
+pub fn parse(args: &[String]) -> Result<Invocation, String> {
+    let mut flags = Flags::default();
+    let mut rest = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--" {
+            index += 1;
+            continue;
+        }
+        let arg = &args[index];
+        if arg == "--help" || arg == "-h" {
+            let topic = args.get(index + 1).filter(|value| !value.starts_with('-')).cloned();
+            return Ok(Invocation {
+                flags,
+                command: Command::Help { topic },
+            });
+        }
+        if let Some(value) = flag_value(args, &mut index, "--url")? {
+            flags.url = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--canister-id")? {
+            flags.canister_id = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--identity")? {
+            flags.identity = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--root-key")? {
+            flags.root_key = Some(value);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg}"));
+        } else {
+            rest.push(arg.clone());
+            index += 1;
+            rest.extend(args[index..].iter().cloned());
+            break;
+        }
+        index += 1;
+    }
+    if rest.is_empty() {
+        return Ok(Invocation {
+            flags,
+            command: Command::Help { topic: None },
+        });
+    }
+    let command = parse_command(&rest)?;
+    Ok(Invocation { flags, command })
+}
+
+fn parse_command(args: &[String]) -> Result<Command, String> {
+    match args[0].as_str() {
+        "help" => Ok(Command::Help {
+            topic: args.get(1).cloned(),
+        }),
+        "attestation-key" => Ok(Command::AttestationKey),
+        "prices" => Ok(Command::Prices),
+        "public-key" => Ok(Command::PublicKey {
+            vk: required(args, "--vk")?,
+            signing_nonce: required(args, "--signing-nonce")?,
+            schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+        }),
+        "deploy" => Ok(Command::Deploy {
+            wasm: required(args, "--wasm")?,
+            gzip: args.iter().any(|arg| arg == "--gzip"),
+        }),
+        "prepare" => Ok(Command::Prepare {
+            vk: required(args, "--vk")?,
+            nonce: required(args, "--nonce")?,
+        }),
+        "run" => Ok(Command::Run {
+            vk: required(args, "--vk")?,
+            nonce: required(args, "--nonce")?,
+            signing_nonce: required(args, "--signing-nonce")?,
+            schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+            input: optional(args, "--input"),
+            expected_stdout: optional(args, "--expected-stdout"),
+        }),
+        "verify" => parse_verify(&args[1..]),
+        other => Err(format!("unknown command {other}")),
+    }
+}
+
+fn parse_verify(args: &[String]) -> Result<Command, String> {
+    let Some(kind) = args.first() else {
+        return Err("verify needs attestation-key, public-keys, or run".to_string());
+    };
+    match kind.as_str() {
+        "attestation-key" => Ok(Command::Verify(VerifyCommand::AttestationKey {
+            public_key: required(args, "--public-key")?,
+            certificate: required(args, "--certificate")?,
+            canister_id: required(args, "--canister-id")?,
+            root_key: required(args, "--root-key")?,
+            now_ns: required(args, "--now-ns")?
+                .parse()
+                .map_err(|_| "--now-ns must be an integer".to_string())?,
+        })),
+        "public-keys" => Ok(Command::Verify(VerifyCommand::PublicKeys {
+            attestation_key: required(args, "--attestation-key")?,
+            vk: required(args, "--vk")?,
+            signing_nonce: required(args, "--signing-nonce")?,
+            canister_id: required(args, "--canister-id")?,
+            keys: many(args, "--key"),
+            attestation: required(args, "--attestation")?,
+        })),
+        "run" => Ok(Command::Verify(VerifyCommand::Run {
+            committed: required(args, "--committed")?,
+            signatures: many(args, "--signature"),
+            public_keys: many(args, "--public-key"),
+        })),
+        other => Err(format!("unknown verify command {other}")),
+    }
+}
+
+fn flag_value(args: &[String], index: &mut usize, name: &str) -> Result<Option<String>, String> {
+    if args[*index] != name {
+        return Ok(None);
+    }
+    let value = args.get(*index + 1).ok_or_else(|| format!("{name} needs a value"))?;
+    *index += 1;
+    Ok(Some(value.clone()))
+}
+
+fn required(args: &[String], name: &str) -> Result<String, String> {
+    optional(args, name).ok_or_else(|| format!("{name} is required"))
+}
+
+fn optional(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].clone())
+}
+
+fn many(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+/// Help text for the program or one subcommand.
+pub fn help(topic: Option<&str>) -> &'static str {
+    match topic {
+        None | Some("help") => HELP,
+        Some("attestation-key") => HELP_ATTESTATION,
+        Some("public-key") => HELP_PUBLIC_KEY,
+        Some("prices") => HELP_PRICES,
+        Some("deploy") => HELP_DEPLOY,
+        Some("prepare") => HELP_PREPARE,
+        Some("run") => HELP_RUN,
+        Some("verify") => HELP_VERIFY,
+        Some(_) => HELP,
+    }
+}
+
+const HELP: &str = "\
+teevm — call a teeVM canister from a WASI 0.3 component
+
+Usage:
+  teevm [--url URL] [--canister-id ID] [--identity ID] [--root-key KEY] <command>
+
+Flags:
+  --url URL            IC HTTP boundary. Required for network commands.
+  --canister-id ID     teeVM canister principal. Required for network commands.
+  --identity ID        anonymous, ed25519:<64 hex>, or secp256k1:<64 hex>.
+  --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
+                       Required for PocketIC. Omit on mainnet to use the pinned root key.
+  --help               Show this help. `teevm --help run` shows one command.
+
+Commands:
+  attestation-key      Fetch and verify the canister attestation key.
+  public-key           Fetch and verify scheme public keys.
+  prices               Read the prices query.
+  deploy               Deploy an immutable Wasm module.
+  prepare              Draw the HPKE input key for a prepare nonce.
+  run                  Seal stdin or a file, run the guest, and verify signatures.
+  verify               Check an attestation or signatures offline.
+
+A network result is printed only after the matching offline check passes.
+";
+
+const HELP_ATTESTATION: &str = "\
+teevm attestation-key
+
+Fetches `attestation_key`, checks the IC certificate against `--root-key`, and prints the
+verified public key and certificate as hex.
+";
+
+const HELP_PUBLIC_KEY: &str = "\
+teevm public-key --vk HEX --signing-nonce HEX [--scheme all|SCHEME]
+
+Fetches scheme public keys and checks the Falcon attestation under the verified
+attestation key. `--scheme` may be repeated by passing a comma-separated list.
+`all` requests every scheme.
+";
+
+const HELP_PRICES: &str = "\
+teevm prices
+
+Prints the uncertified prices query as microcent fields.
+";
+
+const HELP_DEPLOY: &str = "\
+teevm deploy --wasm PATH [--gzip]
+
+Reads a WASI preview 1 module, deploys it as an immutable program, and prints the VK.
+Wasmtime must preopen the directory that contains PATH.
+";
+
+const HELP_PREPARE: &str = "\
+teevm prepare --vk HEX --nonce HEX
+
+Calls `prepare` and prints the 1665-byte HPKE public key as hex.
+";
+
+const HELP_RUN: &str = "\
+teevm run --vk HEX --nonce HEX --signing-nonce HEX [--scheme all] [--input PATH] [--expected-stdout HEX]
+
+Reads private input from stdin, or from PATH when `--input` is set. The component seals
+that input, runs the guest, and prints stdout only after every requested signature verifies.
+`--expected-stdout` is required when the scheme list includes ecdsa-secp256k1.
+";
+
+const HELP_VERIFY: &str = "\
+teevm verify attestation-key --public-key HEX --certificate HEX --canister-id ID --root-key KEY --now-ns N
+teevm verify public-keys --attestation-key HEX --vk HEX --signing-nonce HEX --canister-id ID --attestation HEX --key SCHEME:HEX
+teevm verify run --committed HEX --signature SCHEME:HEX --public-key SCHEME:HEX
+
+Offline checks. These commands do not open an IC session.
+";

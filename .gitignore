@@ -1,4 +1,6 @@
 /target
+clients/wasi-p3/node_modules
+clients/wasi-p3/dist
 src/signer/target
 # Local icp-cli cache. Mainnet canister IDs in .icp/data/ are tracked.
 .icp/cache/
