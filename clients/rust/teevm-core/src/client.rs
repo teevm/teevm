@@ -1,0 +1,349 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use candid::{CandidType, Principal, encode_args};
+use hpke::rand_core::CryptoRng;
+use serde::Deserialize;
+use serde_bytes::ByteBuf;
+
+use crate::certificate::{CERTIFICATE_MAX_AGE, RootKey, verify_attestation_key};
+use crate::deploy::{BuiltDeploy, check_against_stored};
+use crate::error::{ArgumentError, ClientError, VerificationFailure};
+use crate::ids::{Nonce, SigningNonce, Vk};
+use crate::seal::seal;
+use crate::signature::verify_public_keys;
+use crate::signature::{ecdsa_prehash_is_zero, verify_stdout};
+use crate::transport::{Clock, Transport, TransportError};
+use crate::types::{
+    AttestationKeyResult, BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult,
+    Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, SignatureScheme,
+};
+use crate::verified::{VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun};
+use zeroize::Zeroizing;
+
+pub struct Client<T, C> {
+    transport: T,
+    clock: C,
+    teevm: Principal,
+    ledger: Principal,
+    root_key: RootKey,
+    certificate_max_age: u128,
+}
+
+pub const STDOUT_LIMIT: usize = 1024 * 1024;
+
+pub struct RunInput {
+    pub vk: Vk,
+    pub nonce: Nonce,
+    pub signing_nonce: SigningNonce,
+    pub plaintext: Zeroizing<Vec<u8>>,
+    pub schemes: BTreeSet<SignatureScheme>,
+    pub expected_stdout: Vec<u8>,
+}
+
+impl<T, C> Client<T, C>
+where
+    T: Transport,
+    C: Clock,
+{
+    pub fn new(transport: T, clock: C, teevm: Principal, ledger: Principal, root_key: RootKey) -> Self {
+        Self {
+            transport,
+            clock,
+            teevm,
+            ledger,
+            root_key,
+            certificate_max_age: CERTIFICATE_MAX_AGE,
+        }
+    }
+
+    pub fn with_certificate_max_age(mut self, max_age_ns: u128) -> Self {
+        self.certificate_max_age = max_age_ns;
+        self
+    }
+
+    pub fn map_clock<C2: Clock>(self, clock: C2) -> Client<T, C2> {
+        Client {
+            transport: self.transport,
+            clock,
+            teevm: self.teevm,
+            ledger: self.ledger,
+            root_key: self.root_key,
+            certificate_max_age: self.certificate_max_age,
+        }
+    }
+
+    pub async fn query_raw(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.query_canister(canister, method, args).await
+    }
+
+    pub async fn update_raw(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.transport.update(canister, method, args).await.map_err(transport)
+    }
+
+    pub fn caller(&self) -> Principal {
+        self.transport.caller()
+    }
+
+    pub fn teevm(&self) -> Principal {
+        self.teevm
+    }
+
+    pub fn ledger(&self) -> Principal {
+        self.ledger
+    }
+
+    /// Uncertified query.
+    pub async fn prices(&self) -> Result<Prices, ClientError> {
+        let bytes = self.query("prices", &empty_args()?).await?;
+        decode(&bytes)
+    }
+
+    /// The caller's ledger balance in microcents.
+    pub async fn ledger_balance(&self) -> Result<i64, ClientError> {
+        let bytes = self
+            .query_canister(self.ledger, "balance_of", &encode(&self.caller())?)
+            .await?;
+        let result: BalanceResult = decode(&bytes)?;
+        let balance = result?;
+        i64::try_from(&balance.0).map_err(|_| ClientError::BalanceRange)
+    }
+
+    /// Uncertified query.
+    pub async fn module_metadata(&self, vk: &Vk) -> Result<ModuleMetadata, ClientError> {
+        let request = crate::types::ModuleMetadataRequest {
+            vk: bytes32(vk.as_bytes()),
+        };
+        let bytes = self.query("module_metadata", &encode(&request)?).await?;
+        let result: ModuleMetadataResult = decode(&bytes)?;
+        result.map_err(ClientError::Canister)
+    }
+
+    pub async fn attestation_key(&self) -> Result<VerifiedAttestationKey, ClientError> {
+        let bytes = self.query("attestation_key", &empty_args()?).await?;
+        let result: AttestationKeyResult = decode(&bytes)?;
+        let response = result?;
+        verify_attestation_key(
+            &response.public_key,
+            &response.certificate,
+            &self.teevm,
+            &self.root_key,
+            self.clock.unix_time_ns(),
+            self.certificate_max_age,
+        )
+    }
+
+    pub async fn public_keys(
+        &self,
+        vk: &Vk,
+        signing_nonce: &SigningNonce,
+        schemes: &BTreeSet<SignatureScheme>,
+    ) -> Result<VerifiedPublicKeys, ClientError> {
+        self.paid()?;
+        if schemes.is_empty() {
+            return Err(ArgumentError::EmptySchemes.into());
+        }
+        let attestation = self.attestation_key().await?;
+        let request = PublicKeyRequest {
+            vk: bytes32(vk.as_bytes()),
+            signing_nonce: bytes32(signing_nonce.as_bytes()),
+            schemes: schemes.clone(),
+        };
+        let bytes = self.update("public_keys", &encode(&request)?).await?;
+        let result: PublicKeyResult = decode(&bytes)?;
+        let response = result?;
+        let keys = response
+            .keys
+            .iter()
+            .map(|(scheme, key)| (*scheme, key.to_vec()))
+            .collect::<BTreeMap<_, _>>();
+        let got: BTreeSet<_> = keys.keys().copied().collect();
+        if &got != schemes
+            || !verify_public_keys(
+                attestation.public_key(),
+                vk,
+                signing_nonce,
+                self.teevm.as_slice(),
+                &keys,
+                &response.attestation,
+            )
+        {
+            return Err(VerificationFailure::Attestation.into());
+        }
+        Ok(VerifiedPublicKeys::new(keys, response.attestation.into_vec()))
+    }
+
+    pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
+        self.paid()?;
+        let request = PrepareRequest {
+            vk: bytes32(vk.as_bytes()),
+            nonce: bytes32(nonce.as_bytes()),
+        };
+        let bytes = self.update("prepare", &encode(&request)?).await?;
+        let result: PrepareResult = decode(&bytes)?;
+        match result {
+            Ok(response) => Ok(response.encryption_key.into_vec()),
+            Err(error) => Err(ClientError::Prepare(error)),
+        }
+    }
+
+    pub async fn deploy(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
+        self.paid()?;
+        let stored = match self.module_metadata(&built.vk()).await {
+            Ok(metadata) => Some(metadata),
+            Err(ClientError::Canister(Error::ModuleNotFound)) => None,
+            Err(error) => return Err(error),
+        };
+        check_against_stored(stored.as_ref(), built)?;
+        let bytes = self.update("deploy", &encode(built.request())?).await?;
+        let result: crate::types::DeployResult = decode(&bytes)?;
+        let response = result?;
+        let vk = Vk::parse(&response.vk)?;
+        if vk != built.vk() {
+            return Err(VerificationFailure::DeployVk.into());
+        }
+        Ok(vk)
+    }
+
+    /// Loads attested public keys, prepares, seals `plaintext` to the caller, runs, and verifies
+    /// stdout offline. The key lookup happens before `prepare`, so a billing failure there cannot
+    /// discard a guest run that already succeeded.
+    pub async fn run<R: CryptoRng + Send>(&self, input: &RunInput, rng: &mut R) -> Result<VerifiedRun, ClientError> {
+        self.paid()?;
+        if input.schemes.is_empty() {
+            return Err(ArgumentError::EmptySchemes.into());
+        }
+        if input.expected_stdout.len() > STDOUT_LIMIT {
+            return Err(ArgumentError::StdoutTooLarge {
+                got: input.expected_stdout.len(),
+                limit: STDOUT_LIMIT,
+            }
+            .into());
+        }
+        if input.schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
+            if input.expected_stdout.len() != 32 {
+                return Err(ArgumentError::EcdsaLength {
+                    got: input.expected_stdout.len(),
+                }
+                .into());
+            }
+            if ecdsa_prehash_is_zero(&input.expected_stdout) {
+                return Err(ArgumentError::EcdsaZero.into());
+            }
+        }
+        let keys = self
+            .public_keys(&input.vk, &input.signing_nonce, &input.schemes)
+            .await?;
+        let encryption_key = self.prepare(&input.vk, &input.nonce).await?;
+        let encrypted = seal(
+            &encryption_key,
+            &input.vk,
+            &input.nonce,
+            &self.caller(),
+            &input.plaintext,
+            rng,
+        )?;
+        let request = RunRequest {
+            vk: bytes32(input.vk.as_bytes()),
+            nonce: bytes32(input.nonce.as_bytes()),
+            encrypted_input: ByteBuf::from(encrypted),
+            schemes: input.schemes.clone(),
+            signing_nonce: bytes32(input.signing_nonce.as_bytes()),
+            committed: Some(ByteBuf::from(input.expected_stdout.clone())),
+        };
+        let bytes = self.update("run", &encode(&request)?).await?;
+        let result: RunResult = decode(&bytes)?;
+        let response = result?;
+        if response.committed.as_slice() != input.expected_stdout.as_slice() {
+            return Err(VerificationFailure::Stdout.into());
+        }
+        let mut signatures = BTreeMap::new();
+        for scheme in &input.schemes {
+            let Some(signature) = response.signatures.get(scheme) else {
+                return Err(VerificationFailure::Signature { scheme: *scheme }.into());
+            };
+            let Some(public_key) = keys.keys().get(scheme) else {
+                return Err(VerificationFailure::Signature { scheme: *scheme }.into());
+            };
+            if !verify_stdout(*scheme, public_key, response.committed.as_slice(), signature) {
+                return Err(VerificationFailure::Signature { scheme: *scheme }.into());
+            }
+            signatures.insert(*scheme, signature.to_vec());
+        }
+        if let Some(scheme) = response
+            .signatures
+            .keys()
+            .find(|scheme| !input.schemes.contains(scheme))
+        {
+            return Err(VerificationFailure::Signature { scheme: *scheme }.into());
+        }
+        Ok(VerifiedRun::new(
+            response.committed.into_vec(),
+            signatures,
+            keys.keys().clone(),
+        ))
+    }
+
+    fn paid(&self) -> Result<(), ClientError> {
+        if self.caller() == Principal::anonymous() {
+            Err(ArgumentError::Anonymous.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn query(&self, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.query_canister(self.teevm, method, args).await
+    }
+
+    async fn query_canister(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.transport.query(canister, method, args).await.map_err(transport)
+    }
+
+    async fn update(&self, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.transport.update(self.teevm, method, args).await.map_err(transport)
+    }
+}
+
+fn transport(error: TransportError) -> ClientError {
+    ClientError::Transport(error.message)
+}
+
+fn encode<T: CandidType>(value: &T) -> Result<Vec<u8>, ClientError> {
+    encode_args((value,)).map_err(|_| ClientError::Decode)
+}
+
+fn empty_args() -> Result<Vec<u8>, ClientError> {
+    encode_args(()).map_err(|_| ClientError::Decode)
+}
+
+fn decode<T>(bytes: &[u8]) -> Result<T, ClientError>
+where
+    T: CandidType + for<'a> Deserialize<'a>,
+{
+    let (value,): (T,) = candid::decode_args(bytes).map_err(|_| ClientError::Decode)?;
+    Ok(value)
+}
+
+fn bytes32(bytes: &[u8]) -> ByteBuf {
+    ByteBuf::from(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroize as _;
+
+    #[test]
+    fn run_input_wipes_plaintext() {
+        let mut input = RunInput {
+            vk: Vk::new([0; 32]),
+            nonce: Nonce::new([0; 32]),
+            signing_nonce: SigningNonce::new([0; 32]),
+            plaintext: Zeroizing::new(b"secret-bytes".to_vec()),
+            schemes: BTreeSet::new(),
+            expected_stdout: Vec::new(),
+        };
+        input.plaintext.zeroize();
+        assert!(input.plaintext.is_empty());
+    }
+}

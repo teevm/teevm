@@ -1,0 +1,78 @@
+use std::collections::BTreeMap;
+
+use crate::types::SignatureScheme;
+
+/// Falcon-1024 attestation verifying key whose IC certificate bound `certified_data` to
+/// [`crate::attestation_key_hash`] of this key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedAttestationKey {
+    public_key: Vec<u8>,
+}
+
+impl VerifiedAttestationKey {
+    pub(crate) fn new(public_key: Vec<u8>) -> Self {
+        Self { public_key }
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+}
+
+/// Scheme public keys whose Falcon attestation verified under the canister attestation key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPublicKeys {
+    keys: BTreeMap<SignatureScheme, Vec<u8>>,
+    attestation: Vec<u8>,
+}
+
+impl VerifiedPublicKeys {
+    pub(crate) fn new(keys: BTreeMap<SignatureScheme, Vec<u8>>, attestation: Vec<u8>) -> Self {
+        Self { keys, attestation }
+    }
+
+    pub fn keys(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
+        &self.keys
+    }
+
+    pub fn attestation(&self) -> &[u8] {
+        &self.attestation
+    }
+}
+
+/// Stdout that matched the caller's digest, with signatures that verified under attested keys.
+///
+/// The signed bytes are `committed` alone. `signing_nonce` selects the keys and is not part of
+/// the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRun {
+    committed: Vec<u8>,
+    signatures: BTreeMap<SignatureScheme, Vec<u8>>,
+    public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
+}
+
+impl VerifiedRun {
+    pub(crate) fn new(
+        committed: Vec<u8>,
+        signatures: BTreeMap<SignatureScheme, Vec<u8>>,
+        public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
+    ) -> Self {
+        Self {
+            committed,
+            signatures,
+            public_keys,
+        }
+    }
+
+    pub fn committed(&self) -> &[u8] {
+        &self.committed
+    }
+
+    pub fn signatures(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
+        &self.signatures
+    }
+
+    pub fn public_keys(&self) -> &BTreeMap<SignatureScheme, Vec<u8>> {
+        &self.public_keys
+    }
+}

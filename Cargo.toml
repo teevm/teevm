@@ -9,6 +9,8 @@ members = [
     "guests/sha256-preimage",
     "falcon-fingerprint",
     "hedge-provision",
+    "clients/rust/teevm-core",
+    "clients/rust/teevm-client",
 ]
 resolver = "3"
 
