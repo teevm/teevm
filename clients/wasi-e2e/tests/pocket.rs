@@ -157,6 +157,9 @@ fn run_cli(fixture: &Fixture) {
     let wasmtime = required_path("TEEVM_WASMTIME");
     let wasm = required_path("TEEVM_CLI_WASM");
     let guest_dir = fixture.guest.parent().unwrap();
+    let identity = guest_dir.join("identity.bin");
+    std::fs::write(&identity, [0x51u8; 32]).unwrap();
+    let identity_arg = format!("ed25519:{}", identity.display());
     let output = Command::new(&wasmtime)
         .args([
             "run",
@@ -171,7 +174,7 @@ fn run_cli(fixture: &Fixture) {
             "--canister-id",
             &fixture.canister,
             "--identity",
-            &format!("ed25519:{}", "51".repeat(32)),
+            &identity_arg,
             "--root-key",
             &fixture.root_hex,
             "prices",
@@ -200,7 +203,7 @@ fn run_cli(fixture: &Fixture) {
             "--canister-id",
             &fixture.canister,
             "--identity",
-            &format!("ed25519:{}", "51".repeat(32)),
+            &identity_arg,
             "--root-key",
             &fixture.root_hex,
             "deploy",
@@ -224,6 +227,8 @@ fn run_cli(fixture: &Fixture) {
             "run",
             "-S",
             "http=y",
+            "--dir",
+            guest_dir.to_str().unwrap(),
             wasm.to_str().unwrap(),
             "--",
             "--url",
@@ -231,7 +236,7 @@ fn run_cli(fixture: &Fixture) {
             "--canister-id",
             &fixture.canister,
             "--identity",
-            &format!("ed25519:{}", "51".repeat(32)),
+            &identity_arg,
             "--root-key",
             &fixture.root_hex,
             "prepare",
@@ -266,7 +271,7 @@ fn run_cli(fixture: &Fixture) {
             "--canister-id",
             &fixture.canister,
             "--identity",
-            &format!("ed25519:{}", "51".repeat(32)),
+            &identity_arg,
             "--root-key",
             &fixture.root_hex,
             "run",

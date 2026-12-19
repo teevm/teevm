@@ -274,7 +274,8 @@ Usage:
 Flags:
   --url URL            IC HTTP boundary. Required for network commands.
   --canister-id ID     teeVM canister principal. Required for network commands.
-  --identity ID        anonymous, ed25519:<64 hex>, or secp256k1:<64 hex>.
+  --identity ID        anonymous, ed25519:<path>, or secp256k1:<path>.
+                       The file is 32 raw bytes, or 64 hex characters.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
                        Required for PocketIC. Omit on mainnet to use the pinned root key.
   --help               Show this help. `teevm --help run` shows one command.

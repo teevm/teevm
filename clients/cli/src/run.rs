@@ -179,13 +179,27 @@ fn parse_identity(text: &str) -> Result<Identity, String> {
     if text == "anonymous" {
         return Ok(Identity::anonymous());
     }
-    if let Some(hex) = text.strip_prefix("ed25519:") {
-        return Ok(Identity::ed25519(seed(hex)?));
+    if let Some(path) = text.strip_prefix("ed25519:") {
+        return Ok(Identity::ed25519(seed_file(path)?));
     }
-    if let Some(hex) = text.strip_prefix("secp256k1:") {
-        return Identity::secp256k1(seed(hex)?).map_err(|error| error.to_string());
+    if let Some(path) = text.strip_prefix("secp256k1:") {
+        return Identity::secp256k1(seed_file(path)?).map_err(|error| error.to_string());
     }
-    Err("identity must be anonymous, ed25519:<hex>, or secp256k1:<hex>".to_string())
+    Err("identity must be anonymous, ed25519:<path>, or secp256k1:<path>".to_string())
+}
+
+fn seed_file(path: &str) -> Result<[u8; 32], String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read identity {path}: {error}"))?;
+    let bytes = if bytes.len() == 32 {
+        bytes
+    } else {
+        let text = std::str::from_utf8(bytes.trim_ascii())
+            .map_err(|_| format!("identity file {path} is not 32 bytes or hex"))?;
+        hex_bytes(text)?
+    };
+    bytes
+        .try_into()
+        .map_err(|_| format!("identity file {path} must be 32 bytes"))
 }
 
 fn schemes_of(text: &str) -> Result<Vec<SignatureScheme>, String> {
@@ -231,12 +245,6 @@ fn root_key_bytes(value: &str) -> Result<Vec<u8>, String> {
     } else {
         std::fs::read(value).map_err(|error| format!("read root key {value}: {error}"))
     }
-}
-
-fn seed(hex: &str) -> Result<[u8; 32], String> {
-    hex_bytes(hex)?
-        .try_into()
-        .map_err(|_| "key must be 32 bytes".to_string())
 }
 
 fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
