@@ -7,6 +7,9 @@
 
 mod args;
 
+#[cfg(all(target_os = "wasi", target_env = "p3"))]
+mod identity;
+
 pub use args::{Command, Flags, Invocation, VerifyCommand, help, parse};
 
 /// Crate version.

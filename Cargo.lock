@@ -4272,6 +4272,8 @@ dependencies = [
 name = "teevm-cli"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "teevm-core",
  "teevm-wasi-p3",
  "wasip3",

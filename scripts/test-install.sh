@@ -106,10 +106,24 @@ fi
 
 export PATH="$prefix/bin:$PATH"
 
-"$prefix/bin/teevm" --help >/dev/null
+help_out=$("$prefix/bin/teevm" --help)
+printf '%s\n' "$help_out" | grep -q -- '--identity' || { echo "help missing --identity" >&2; exit 1; }
+if printf '%s\n' "$help_out" | grep -q -- '--url'; then
+    echo "production help still requires --url" >&2
+    exit 1
+fi
 "$prefix/bin/tvm" --help >/dev/null
 teevm --help >/dev/null
 tvm --help >/dev/null
+
+# The wrapper must preopen the icp identity directory.
+iddir="${HOME}/.local/share/icp-cli/identity"
+mkdir -p "$iddir"
+wrapper_src="$prefix/bin/teevm"
+if ! grep -q 'icp-cli/identity' "$wrapper_src"; then
+    echo "wrapper does not mention the icp identity directory" >&2
+    exit 1
+fi
 
 mkdir -p "$other/dir with spaces" "$work/sub"
 printf 'short-root' > "$other/root.bin"

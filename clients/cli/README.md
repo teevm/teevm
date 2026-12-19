@@ -29,46 +29,44 @@ teevm --help
 tvm --help
 ```
 
-The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, or identity path, and for a relative path that walks above the current directory.
+The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It also preopens the icp identity directory. `ICP_HOME` selects `$ICP_HOME/identity`. Otherwise the wrapper uses `~/.local/share/icp-cli/identity` on Linux, or `~/Library/Application Support/org.dfinity.icp-cli/identity` when that directory exists. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, or `--identity` path, and for a relative path that walks above the current directory.
 
 ## Run
 
-To invoke the component with Wasmtime directly, enable HTTP and preopen a directory when a command reads a file.
+To invoke the component with Wasmtime directly, enable HTTP, pass `HOME` and `ICP_HOME`, and preopen the identity directory.
 
 ```bash
-wasmtime run -S http=y --dir . target/wasm32-wasip3/release/teevm_cli.wasm -- --help
+wasmtime run -S http=y --env HOME --env ICP_HOME --dir . --dir "$HOME/.local/share/icp-cli/identity" \
+  target/wasm32-wasip3/release/teevm_cli.wasm -- --help
 ```
 
-Network commands need `--url`, `--canister-id`, `--identity`, and, for PocketIC, `--root-key`.
+Network commands talk to mainnet. `--identity` is an icp identity name, a PEM path, or an identity directory. Omit it to use the active icp identity. The default identity on a fresh icp install is anonymous. Paid commands need a non-anonymous identity.
 
-`--identity` is `anonymous`, `ed25519:<path>`, or `secp256k1:<path>`. The file holds 32 raw bytes, or 64 hex characters. The installed wrapper preopens that file's directory. The secret stays out of the process arguments.
-
-`--root-key` is the 133-byte DER root key as hex, or a path to those bytes. Omit it on mainnet to use the pinned root key.
+`--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519. `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
 
 ## Commands
 
 ```bash
-teevm --url http://127.0.0.1:8000 --canister-id <id> --identity anonymous --root-key <hex> \
-  attestation-key
+teevm --identity alice attestation-key
 
-teevm --url http://127.0.0.1:8000 --canister-id <id> --identity ed25519:identity.bin --root-key <hex> \
-  prices
+teevm --identity alice prices
 
-teevm --url http://127.0.0.1:8000 --canister-id <id> --identity ed25519:identity.bin --root-key <hex> \
-  deploy --wasm guest.wasm
+teevm --identity alice ledger-balance
 
-teevm --url http://127.0.0.1:8000 --canister-id <id> --identity ed25519:identity.bin --root-key <hex> \
-  prepare --vk <hex> --nonce <hex>
+teevm --identity alice deploy --wasm guest.wasm
 
-teevm --url http://127.0.0.1:8000 --canister-id <id> --identity ed25519:identity.bin --root-key <hex> \
-  run --vk <hex> --nonce <hex> --signing-nonce <hex> --scheme ed25519 --input input.bin
+teevm --identity alice prepare --vk <hex> --nonce <hex>
+
+teevm --identity alice run --vk <hex> --input input.bin
 
 teevm verify attestation-key --public-key <hex> --certificate <hex> \
   --canister-id <id> --root-key <hex> --now-ns <n>
 ```
 
-`run` reads stdin when `--input` is omitted. It seals that input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
+`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
 
-`public-key --vk --signing-nonce` fetches and verifies scheme keys. `verify public-keys` and `verify run` repeat those checks offline.
+`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys. `verify public-keys` and `verify run` repeat those checks offline. Offline `verify attestation-key` still takes `--canister-id` and `--root-key` because those are check inputs.
 
 `teevm --help <command>` prints the flags for one command.
+
+PocketIC tests build a second CLI with `--features test-overrides`. That build keeps `--url`, `--canister-id`, `--ledger-id`, and `--root-key`.

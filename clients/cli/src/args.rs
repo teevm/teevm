@@ -10,13 +10,17 @@ pub struct Invocation {
 /// Flags shared by every network command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Flags {
-    /// IC HTTP URL.
+    /// IC HTTP URL. Test builds only.
     pub url: Option<String>,
-    /// teeVM canister id.
+    /// teeVM canister id. Test builds only.
     pub canister_id: Option<String>,
-    /// Identity text.
+    /// Ledger canister id. Test builds only.
+    pub ledger_id: Option<String>,
+    /// Identity name or path.
     pub identity: Option<String>,
-    /// Root key hex or path.
+    /// Password file for an encrypted identity PEM.
+    pub identity_password_file: Option<String>,
+    /// Root key hex or path. Test builds only.
     pub root_key: Option<String>,
 }
 
@@ -34,13 +38,15 @@ pub enum Command {
     PublicKey {
         /// VK hex.
         vk: String,
-        /// Signing nonce hex.
-        signing_nonce: String,
-        /// Scheme ids, or `all`.
+        /// Signing nonce hex. Empty selects 32 zero bytes.
+        signing_nonce: Option<String>,
+        /// Scheme ids, `falcon`, or `all`.
         schemes: String,
     },
     /// Read prices.
     Prices,
+    /// Read the caller's ledger balance.
+    LedgerBalance,
     /// Deploy an immutable module.
     Deploy {
         /// Wasm path.
@@ -59,11 +65,11 @@ pub enum Command {
     Run {
         /// VK hex.
         vk: String,
-        /// Prepare nonce hex.
-        nonce: String,
-        /// Signing nonce hex.
-        signing_nonce: String,
-        /// Scheme ids, or `all`.
+        /// Prepare nonce hex. Absent draws a fresh nonce.
+        nonce: Option<String>,
+        /// Signing nonce hex. Absent is 32 zero bytes.
+        signing_nonce: Option<String>,
+        /// Scheme ids, `falcon`, or `all`.
         schemes: String,
         /// Input file. `None` reads stdin.
         input: Option<String>,
@@ -134,14 +140,26 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
                 command: Command::Help { topic },
             });
         }
-        if let Some(value) = flag_value(args, &mut index, "--url")? {
+        if cfg!(feature = "test-overrides")
+            && let Some(value) = flag_value(args, &mut index, "--url")?
+        {
             flags.url = Some(value);
-        } else if let Some(value) = flag_value(args, &mut index, "--canister-id")? {
+        } else if cfg!(feature = "test-overrides")
+            && let Some(value) = flag_value(args, &mut index, "--canister-id")?
+        {
             flags.canister_id = Some(value);
+        } else if cfg!(feature = "test-overrides")
+            && let Some(value) = flag_value(args, &mut index, "--ledger-id")?
+        {
+            flags.ledger_id = Some(value);
+        } else if cfg!(feature = "test-overrides")
+            && let Some(value) = flag_value(args, &mut index, "--root-key")?
+        {
+            flags.root_key = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--identity")? {
             flags.identity = Some(value);
-        } else if let Some(value) = flag_value(args, &mut index, "--root-key")? {
-            flags.root_key = Some(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--identity-password-file")? {
+            flags.identity_password_file = Some(value);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg}"));
         } else {
@@ -185,12 +203,16 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             expect_flags(&args[1..], &[], &[])?;
             Ok(Command::Prices)
         }
+        "ledger-balance" => {
+            expect_flags(&args[1..], &[], &[])?;
+            Ok(Command::LedgerBalance)
+        }
         "public-key" => {
             expect_flags(&args[1..], &["--vk", "--signing-nonce", "--scheme"], &[])?;
             Ok(Command::PublicKey {
                 vk: required(args, "--vk")?,
-                signing_nonce: required(args, "--signing-nonce")?,
-                schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+                signing_nonce: optional(args, "--signing-nonce"),
+                schemes: optional(args, "--scheme").unwrap_or_else(|| "falcon".to_string()),
             })
         }
         "deploy" => {
@@ -222,9 +244,9 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             )?;
             Ok(Command::Run {
                 vk: required(args, "--vk")?,
-                nonce: required(args, "--nonce")?,
-                signing_nonce: required(args, "--signing-nonce")?,
-                schemes: optional(args, "--scheme").unwrap_or_else(|| "all".to_string()),
+                nonce: optional(args, "--nonce"),
+                signing_nonce: optional(args, "--signing-nonce"),
+                schemes: optional(args, "--scheme").unwrap_or_else(|| "falcon".to_string()),
                 input: optional(args, "--input"),
                 expected_stdout: optional(args, "--expected-stdout"),
             })
@@ -363,6 +385,7 @@ pub fn help(topic: Option<&str>) -> &'static str {
         Some("attestation-key") => HELP_ATTESTATION,
         Some("public-key") => HELP_PUBLIC_KEY,
         Some("prices") => HELP_PRICES,
+        Some("ledger-balance") => HELP_LEDGER,
         Some("deploy") => HELP_DEPLOY,
         Some("prepare") => HELP_PREPARE,
         Some("run") => HELP_RUN,
@@ -371,25 +394,53 @@ pub fn help(topic: Option<&str>) -> &'static str {
     }
 }
 
+#[cfg(not(feature = "test-overrides"))]
 const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--url URL] [--canister-id ID] [--identity ID] [--root-key KEY] <command>
+  teevm [--identity NAME-OR-PATH] <command>
+
+Flags:
+  --identity ID                 icp identity name, PEM path, or identity directory.
+                                Default is the active icp identity.
+  --identity-password-file PATH Password file for an encrypted identity PEM.
+  --help                        Show this help. `teevm --help run` shows one command.
+
+Commands:
+  attestation-key      Fetch and verify the canister attestation key.
+  public-key           Fetch and verify scheme public keys.
+  prices               Read the prices query.
+  ledger-balance       Read the caller's ledger balance.
+  deploy               Deploy an immutable Wasm module.
+  prepare              Draw the HPKE input key for a prepare nonce.
+  run                  Seal stdin or a file, run the guest, and verify signatures.
+  verify               Check an attestation or signatures offline.
+
+A network result is printed only after the matching offline check passes.
+";
+
+#[cfg(feature = "test-overrides")]
+const HELP: &str = "\
+teevm — call a teeVM canister from a WASI 0.3 component
+
+Usage:
+  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] <command>
 
 Flags:
   --url URL            IC HTTP boundary. Required for network commands.
   --canister-id ID     teeVM canister principal. Required for network commands.
-  --identity ID        anonymous, ed25519:<path>, or secp256k1:<path>.
-                       The file is 32 raw bytes, or 64 hex characters.
+  --ledger-id ID       Credit ledger canister principal. Required for network commands.
+  --identity ID        icp identity name, PEM path, identity directory, or anonymous.
+  --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
-                       Required for PocketIC. Omit on mainnet to use the pinned root key.
   --help               Show this help. `teevm --help run` shows one command.
 
 Commands:
   attestation-key      Fetch and verify the canister attestation key.
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
+  ledger-balance       Read the caller's ledger balance.
   deploy               Deploy an immutable Wasm module.
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
@@ -406,17 +457,24 @@ verified public key and certificate as hex.
 ";
 
 const HELP_PUBLIC_KEY: &str = "\
-teevm public-key --vk HEX --signing-nonce HEX [--scheme all|SCHEME]
+teevm public-key --vk HEX [--signing-nonce HEX] [--scheme falcon|all|SCHEME]
 
 Fetches scheme public keys and checks the Falcon attestation under the verified
-attestation key. `--scheme` may be repeated by passing a comma-separated list.
-`all` requests every scheme.
+attestation key. `--scheme` may be a comma-separated list. `falcon` is
+`fn-dsa-1024-v0-4-0`. `all` requests every scheme. The default scheme is falcon.
+An omitted `--signing-nonce` is 32 zero bytes.
 ";
 
 const HELP_PRICES: &str = "\
 teevm prices
 
 Prints the uncertified prices query as microcent fields.
+";
+
+const HELP_LEDGER: &str = "\
+teevm ledger-balance
+
+Prints the caller's ledger balance in microcents.
 ";
 
 const HELP_DEPLOY: &str = "\
@@ -433,11 +491,13 @@ Calls `prepare` and prints the 1665-byte HPKE public key as hex.
 ";
 
 const HELP_RUN: &str = "\
-teevm run --vk HEX --nonce HEX --signing-nonce HEX [--scheme all] [--input PATH] [--expected-stdout HEX]
+teevm run --vk HEX [--nonce HEX] [--signing-nonce HEX] [--scheme falcon] [--input PATH] [--expected-stdout HEX]
 
 Reads private input from stdin, or from PATH when `--input` is set. The component seals
 that input, runs the guest, and prints stdout only after every requested signature verifies.
-`--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
+An omitted `--nonce` draws a fresh prepare nonce. An omitted `--signing-nonce` is 32 zero bytes.
+The default scheme is falcon. `--expected-stdout` is optional. ECDSA requires it.
+When the flag is set, stdout must equal those bytes.
 ";
 
 const HELP_VERIFY: &str = "\
@@ -454,6 +514,24 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn run_defaults_scheme_to_falcon_and_omits_nonce() {
+        let invocation = parse(&argv(&["teevm", "run", "--vk", "aa"])).unwrap();
+        match invocation.command {
+            Command::Run {
+                nonce,
+                signing_nonce,
+                schemes,
+                ..
+            } => {
+                assert_eq!(nonce, None);
+                assert_eq!(signing_nonce, None);
+                assert_eq!(schemes, "falcon");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

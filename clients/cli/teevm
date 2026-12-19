@@ -125,12 +125,25 @@ consider_path() {
     esac
 }
 
+identity_dir() {
+    if [ -n "${ICP_HOME:-}" ]; then
+        printf '%s\n' "$ICP_HOME/identity"
+        return
+    fi
+    mac="${HOME}/Library/Application Support/org.dfinity.icp-cli/identity"
+    if [ -d "$mac" ]; then
+        printf '%s\n' "$mac"
+        return
+    fi
+    printf '%s\n' "${HOME}/.local/share/icp-cli/identity"
+}
+
 collect_preopens() {
     prev=
     for arg in "$@"; do
         if [ -n "$prev" ]; then
             case $prev in
-                --wasm | --input) consider_path "$arg" ;;
+                --wasm | --input | --identity-password-file) consider_path "$arg" ;;
                 --root-key)
                     if ! is_hex266 "$arg"; then
                         consider_path "$arg"
@@ -139,8 +152,12 @@ collect_preopens() {
                 --identity)
                     case $arg in
                         anonymous) ;;
-                        ed25519:*) consider_path "${arg#ed25519:}" ;;
-                        secp256k1:*) consider_path "${arg#secp256k1:}" ;;
+                        */* | *\\*) consider_path "$arg" ;;
+                        *)
+                            if [ -e "$arg" ]; then
+                                consider_path "$arg"
+                            fi
+                            ;;
                     esac
                     ;;
             esac
@@ -149,15 +166,72 @@ collect_preopens() {
         fi
         case $arg in
             --) ;;
-            --wasm | --input | --root-key | --identity) prev=$arg ;;
+            --wasm | --input | --root-key | --identity | --identity-password-file) prev=$arg ;;
         esac
     done
+}
+
+maybe_export_identity() {
+    # Encrypted or keyring identities have no usable plaintext PEM. Export one
+    # through icp into a 0600 temp file. Never print the PEM.
+    name=$1
+    case $name in
+        anonymous | '' ) return 1 ;;
+        */* | *\\*) return 1 ;;
+    esac
+    [ -e "$name" ] && return 1
+    dir=$(identity_dir)
+    pem="$dir/keys/$name.pem"
+    need_export=0
+    if [ -f "$pem" ] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "$pem"; then
+        need_export=1
+    elif [ ! -f "$pem" ]; then
+        need_export=1
+    fi
+    [ "$need_export" -eq 1 ] || return 1
+    command -v icp >/dev/null 2>&1 || return 1
+    tmp=$(mktemp "${TMPDIR:-/tmp}/teevm-identity.XXXXXX")
+    chmod 0600 "$tmp"
+    if [ -n "${password_file:-}" ]; then
+        icp identity export "$name" --password-file "$password_file" >"$tmp" || die "icp identity export failed"
+    else
+        icp identity export "$name" >"$tmp" || die "icp identity export failed"
+    fi
+    exported_pem=$tmp
+    printf '%s\n' "$tmp"
 }
 
 bindir=$(resolve_script "$0")
 wasm=$bindir/../share/teevm/teevm_cli.wasm
 [ -f "$wasm" ] || die "cannot find $wasm"
 command -v wasmtime >/dev/null 2>&1 || die "wasmtime is required on PATH"
+
+iddir=$(identity_dir)
+if [ -d "$iddir" ]; then
+    add_preopen "$iddir"
+fi
+
+exported_pem=
+password_file=
+prev=
+for arg in "$@"; do
+    if [ "$prev" = "--identity-password-file" ]; then
+        password_file=$arg
+        prev=
+        continue
+    fi
+    if [ "$prev" = "--identity" ]; then
+        if exported=$(maybe_export_identity "$arg"); then
+            consider_path "$exported"
+        fi
+        prev=
+        continue
+    fi
+    case $arg in
+        --identity | --identity-password-file) prev=$arg ;;
+        *) prev= ;;
+    esac
+done
 
 collect_preopens "$@"
 
@@ -177,5 +251,8 @@ for dir in $reversed; do
 done
 IFS=$oldifs
 set +f
-set -- run -S http=y "$@"
+set -- run -S http=y --env HOME --env ICP_HOME "$@"
+if [ -n "$exported_pem" ]; then
+    trap 'rm -f "$exported_pem"' EXIT
+fi
 exec wasmtime "$@"
