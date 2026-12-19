@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["component"]
 component = []
+test-overrides = []
 
 [dependencies]
 candid = "0.10.41"

@@ -1,33 +1,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use candid::{Principal, encode_args};
-use teevm_core::{
-    CERTIFICATE_MAX_AGE, Client, Nonce, Prices, RootKey, RunInput, SignatureScheme, SigningNonce, Vk, immutable,
-    verify_attestation_key,
-};
-use zeroize::Zeroizing;
+use candid::Principal;
+use teevm_core::{Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
 
-use crate::clock::unix_time_ns;
 use crate::error::Error;
 use crate::ic::IcHttp;
 use crate::identity::Identity;
+#[cfg(feature = "test-overrides")]
 use crate::offline::root_key;
 use crate::rng::OsRng;
 use crate::transport::{WasiClock, WasiTransport};
 
-/// Maximum bytes accepted in one `deploy_chunk` call.
-pub const DEPLOY_CHUNK: usize = 64 * 1024;
+/// Mainnet HTTP endpoint.
+pub const MAINNET_URL: &str = "https://ic0.app";
+/// Mainnet teeVM canister id.
+pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+/// Mainnet credit-ledger canister id.
+pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 
-/// Session configuration.
+/// Session configuration for PocketIC. Production sessions use [`Session::mainnet`].
+#[cfg(feature = "test-overrides")]
 #[derive(Clone)]
 pub struct Config {
     /// IC HTTP URL.
     pub url: String,
     /// teeVM canister id.
     pub canister_id: String,
+    /// Credit ledger canister id.
+    pub ledger_id: String,
     /// Caller identity.
     pub identity: Identity,
-    /// DER root key. Empty selects the mainnet root key.
+    /// DER root key.
     pub root_key: Vec<u8>,
 }
 
@@ -64,37 +67,46 @@ pub struct RunOutput {
 
 /// One open client session.
 pub struct Session {
-    client: Client<WasiTransport, WasiClock>,
-    canister: Principal,
-    root_key: RootKey,
-    upload: Option<Upload>,
-}
-
-struct Upload {
-    expected: usize,
-    gzip: bool,
-    bytes: Vec<u8>,
+    client: teevm_core::Client<WasiTransport, WasiClock>,
 }
 
 impl Session {
-    /// Opens a session.
+    /// Opens a mainnet session.
+    pub fn mainnet(identity: Identity) -> Result<Self, Error> {
+        Self::connect(
+            MAINNET_URL.to_string(),
+            MAINNET_TEEVM,
+            MAINNET_LEDGER,
+            identity,
+            RootKey::mainnet(),
+        )
+    }
+
+    /// Opens a session for PocketIC or another network.
+    #[cfg(feature = "test-overrides")]
     pub fn open(config: Config) -> Result<Self, Error> {
-        let canister = Principal::from_text(&config.canister_id).map_err(|error| Error::new(error.to_string()))?;
         let root_key = root_key(&config.root_key)?;
-        let http = IcHttp::new(config.url, config.identity, root_key.clone());
-        let client = Client::new(
-            WasiTransport::new(http),
-            WasiClock,
-            canister,
-            Principal::management_canister(),
-            root_key.clone(),
-        );
-        Ok(Self {
-            client,
-            canister,
+        Self::connect(
+            config.url,
+            &config.canister_id,
+            &config.ledger_id,
+            config.identity,
             root_key,
-            upload: None,
-        })
+        )
+    }
+
+    fn connect(
+        url: String,
+        canister_id: &str,
+        ledger_id: &str,
+        identity: Identity,
+        root_key: RootKey,
+    ) -> Result<Self, Error> {
+        let canister = Principal::from_text(canister_id).map_err(|error| Error::new(error.to_string()))?;
+        let ledger = Principal::from_text(ledger_id).map_err(|error| Error::new(error.to_string()))?;
+        let http = IcHttp::new(url, identity, root_key.clone());
+        let client = teevm_core::Client::new(WasiTransport::new(http), WasiClock, canister, ledger, root_key);
+        Ok(Self { client })
     }
 
     /// Caller principal text.
@@ -104,28 +116,10 @@ impl Session {
 
     /// Fetches the attestation key and verifies that same reply's certificate.
     pub async fn attestation_key(&self) -> Result<AttestationKey, Error> {
-        let bytes = self
-            .client
-            .query_raw(
-                self.canister,
-                "attestation_key",
-                &encode_args(()).map_err(|_| Error::new("candid encode failed"))?,
-            )
-            .await?;
-        let (result,): (teevm_core::AttestationKeyResult,) =
-            candid::decode_args(&bytes).map_err(|_| Error::new("candid decode failed"))?;
-        let response = result.map_err(|error| Error::new(error.to_string()))?;
-        let verified = verify_attestation_key(
-            response.public_key.as_slice(),
-            response.certificate.as_slice(),
-            &self.canister,
-            &self.root_key,
-            unix_time_ns(),
-            CERTIFICATE_MAX_AGE,
-        )?;
+        let verified = self.client.attestation_key().await?;
         Ok(AttestationKey {
             public_key: verified.public_key().to_vec(),
-            certificate: response.certificate.into_vec(),
+            certificate: verified.certificate().to_vec(),
         })
     }
 
@@ -137,9 +131,13 @@ impl Session {
         schemes: &[SignatureScheme],
     ) -> Result<PublicKeys, Error> {
         let vk = Vk::parse(vk)?;
-        let signing_nonce = SigningNonce::parse(signing_nonce)?;
+        let signing_nonce = if signing_nonce.is_empty() {
+            SigningNonce::zeros()
+        } else {
+            SigningNonce::parse(signing_nonce)?
+        };
         let schemes = scheme_set(schemes)?;
-        let verified = self.client.public_keys(&vk, &signing_nonce, &schemes).await?;
+        let verified = self.client.public_keys(vk, signing_nonce, &schemes).await?;
         Ok(PublicKeys {
             keys: verified.keys().clone(),
             attestation: verified.attestation().to_vec(),
@@ -151,82 +149,29 @@ impl Session {
         Ok(self.client.prices().await?)
     }
 
+    /// Caller's ledger balance in microcents.
+    pub async fn ledger_balance(&self) -> Result<i64, Error> {
+        Ok(self.client.ledger_balance().await?)
+    }
+
     /// Prepares a run and returns the HPKE public key.
     pub async fn prepare(&self, vk: &[u8], nonce: &[u8]) -> Result<Vec<u8>, Error> {
-        Ok(self.client.prepare(&Vk::parse(vk)?, &Nonce::parse(nonce)?).await?)
+        Ok(self.client.prepare(Vk::parse(vk)?, Nonce::parse(nonce)?).await?)
     }
 
-    /// Starts an immutable deploy upload.
-    pub fn deploy_begin(&mut self, wasm_len: u32, gzip: bool) -> Result<(), Error> {
-        let expected = usize::try_from(wasm_len).map_err(|_| Error::new("wasm length overflow"))?;
-        if expected == 0 || expected > teevm_core::MAX_WASM_BYTES {
-            return Err(Error::new("wasm length is out of range"));
-        }
-        self.upload = Some(Upload {
-            expected,
-            gzip,
-            bytes: Vec::with_capacity(expected),
-        });
-        Ok(())
-    }
-
-    /// Appends one deploy chunk.
-    pub fn deploy_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
-        let upload = self
-            .upload
-            .as_mut()
-            .ok_or_else(|| Error::new("deploy upload is not open"))?;
-        if chunk.len() > DEPLOY_CHUNK {
-            return Err(Error::new("deploy chunk is too large"));
-        }
-        if upload.bytes.len().saturating_add(chunk.len()) > upload.expected {
-            return Err(Error::new("deploy chunk exceeds the declared length"));
-        }
-        upload.bytes.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    /// Finishes the upload and deploys the module.
-    pub async fn deploy_finish(&mut self) -> Result<Vec<u8>, Error> {
-        let upload = self
-            .upload
-            .take()
-            .ok_or_else(|| Error::new("deploy upload is not open"))?;
-        if upload.bytes.len() != upload.expected {
-            return Err(Error::new(format!(
-                "deploy upload is incomplete: got {}, expected {}",
-                upload.bytes.len(),
-                upload.expected
-            )));
-        }
-        let built = immutable(&upload.bytes, upload.gzip)?;
-        Ok(self.client.deploy(&built).await?.as_bytes().to_vec())
+    /// Deploys an immutable module and returns the VK.
+    pub async fn deploy(&self, wasm: &[u8], gzip: bool) -> Result<Vec<u8>, Error> {
+        let vk = if gzip {
+            self.client.deploy_gzip(wasm).await?
+        } else {
+            self.client.deploy(wasm).await?
+        };
+        Ok(vk.as_bytes().to_vec())
     }
 
     /// Seals input, runs the guest, and verifies stdout signatures.
-    pub async fn run(
-        &self,
-        vk: &[u8],
-        nonce: &[u8],
-        signing_nonce: &[u8],
-        plaintext: &[u8],
-        schemes: &[SignatureScheme],
-        expected_stdout: Option<&[u8]>,
-    ) -> Result<RunOutput, Error> {
-        let verified = self
-            .client
-            .run(
-                &RunInput {
-                    vk: Vk::parse(vk)?,
-                    nonce: Nonce::parse(nonce)?,
-                    signing_nonce: SigningNonce::parse(signing_nonce)?,
-                    plaintext: Zeroizing::new(plaintext.to_vec()),
-                    schemes: scheme_set(schemes)?,
-                    expected_stdout: expected_stdout.map(|bytes| bytes.to_vec()),
-                },
-                &mut OsRng,
-            )
-            .await?;
+    pub async fn run(&self, vk: &[u8], plaintext: &[u8], options: RunOptions) -> Result<RunOutput, Error> {
+        let verified = self.client.run_with(vk, plaintext, options, &mut OsRng).await?;
         Ok(RunOutput {
             committed: verified.committed().to_vec(),
             signatures: verified.signatures().clone(),
@@ -238,7 +183,7 @@ impl Session {
 
 fn scheme_set(schemes: &[SignatureScheme]) -> Result<BTreeSet<SignatureScheme>, Error> {
     if schemes.is_empty() {
-        return Err(Error::new("schemes must not be empty"));
+        return Ok(SignatureScheme::default_set());
     }
     Ok(schemes.iter().copied().collect())
 }

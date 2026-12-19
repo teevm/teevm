@@ -29,37 +29,29 @@ Node 26 or later is required because the bindings use WebAssembly JSPI.
 ```js
 import { api } from "./dist/teevm.js";
 
-const caller = api.open({
-  url: "http://127.0.0.1:8000",
-  canisterId: "aaaaa-aa",
-  identity: { tag: "ed25519", val: seed },
-  rootKey: rootKey,
-});
+const caller = api.open({ tag: "ed25519", val: seed });
 
 const prices = await api.prices();
 const attestation = await api.attestationKey();
 api.verifyAttestationKey({
   publicKey: attestation.publicKey,
   certificate: attestation.certificate,
-  canisterId: "aaaaa-aa",
-  rootKey,
+  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
+  rootKey: new Uint8Array(),
   nowNs: BigInt(Date.now()) * 1000000n,
 });
 ```
 
-`identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
-
-Deploy sends the Wasm in chunks:
+`open` talks to mainnet. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
 
 ```js
-await api.deployBegin(wasm.length, false);
-for (let offset = 0; offset < wasm.length; offset += 65536) {
-  await api.deployChunk(wasm.subarray(offset, offset + 65536));
-}
-const vk = await api.deployFinish();
+const vk = await api.deploy(wasm, false);
+const ran = await api.run(vk, plaintext);
 ```
 
-`run` seals the private input with the X-Wing HPKE suite from `prepare`, then checks the IC certificate path used by the update and the four stdout signature schemes, including `fn-dsa-1024-v0-4-0`. `expectedStdout` is optional. ECDSA requires it. When it is set, stdout must equal those bytes.
+`run` seals the private input with the X-Wing HPKE suite from `prepare`, then checks the IC certificate path used by the update and the requested stdout signatures. The default scheme is Falcon-1024. `expectedStdout` is optional. ECDSA requires it. When it is set, stdout must equal those bytes.
+
+`ledgerBalance` returns the caller's ledger balance in microcents.
 
 Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, and `verifyRun`.
 
@@ -77,4 +69,6 @@ The same `api` functions are available after the bundle loads. Node 26 JSPI is t
 
 ## Rust
 
-The crate also exports `Session`, `Identity`, and the offline verify functions for other WASI 0.3 components. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
+The crate also exports `Session`, `Identity`, and the offline verify functions for other WASI 0.3 components. `Session::mainnet` opens a mainnet session. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
+
+PocketIC tests build a second component with `--features test-overrides`. That build restores `open(config)` with URL, canister id, ledger id, and root key.

@@ -39,18 +39,6 @@ export type Identity =
       val: Uint8Array;
     };
 
-/** Connection settings for one teeVM canister. */
-export interface Config {
-  /** IC HTTP boundary URL. */
-  url: string;
-  /** teeVM canister principal. */
-  canisterId: string;
-  /** Request-signing identity. */
-  identity: Identity;
-  /** 133-byte DER root key. Empty selects the mainnet root key. */
-  rootKey: Uint8Array;
-}
-
 /** Paid-method prices in microcents. */
 export interface PricesResult {
   /** Fixed deploy charge. */
@@ -85,18 +73,14 @@ export interface PublicKeysResult {
   attestation: Uint8Array;
 }
 
-/** Arguments for a sealed run. */
-export interface RunRequest {
-  /** 32-byte VK. */
-  vk: Uint8Array;
-  /** 32-byte prepare nonce. */
-  nonce: Uint8Array;
-  /** 32-byte signing nonce. */
-  signingNonce: Uint8Array;
-  /** Private guest input. */
-  plaintext: Uint8Array;
-  /** Non-empty scheme list. */
-  schemes: SignatureScheme[];
+/** Optional fields for a sealed run. */
+export interface RunOptions {
+  /** 32-byte prepare nonce. Absent draws a fresh nonce. */
+  nonce?: Uint8Array;
+  /** 32-byte signing nonce. Absent is 32 zero bytes. */
+  signingNonce?: Uint8Array;
+  /** Scheme list. Absent selects Falcon-1024. */
+  schemes?: SignatureScheme[];
   /** Expected stdout. Required when `schemes` includes ECDSA. When set, stdout must equal these bytes. */
   expectedStdout?: Uint8Array;
 }
@@ -154,10 +138,10 @@ export interface VerifyRunRequest {
 }
 
 /**
- * Opens a session. Returns the caller principal.
- * @throws Error when the config is invalid.
+ * Opens a mainnet session. Returns the caller principal.
+ * @throws Error when the identity is invalid.
  */
-export function open(config: Config): string;
+export function open(identity: Identity): string;
 
 /**
  * Fetches the attestation key and checks its IC certificate.
@@ -167,6 +151,7 @@ export function attestationKey(): Promise<AttestationKeyResult>;
 
 /**
  * Fetches scheme public keys and checks the Falcon attestation.
+ * Empty `schemes` selects Falcon-1024. Empty `signingNonce` is 32 zero bytes.
  * @throws Error when the attestation fails.
  */
 export function publicKeys(
@@ -182,35 +167,32 @@ export function publicKeys(
 export function prices(): Promise<PricesResult>;
 
 /**
+ * Returns the caller's ledger balance in microcents.
+ * @throws Error when the query fails.
+ */
+export function ledgerBalance(): Promise<bigint>;
+
+/**
  * Calls `prepare` and returns the HPKE public key.
  * @throws Error when the update fails.
  */
 export function prepare(vk: Uint8Array, nonce: Uint8Array): Promise<Uint8Array>;
 
 /**
- * Starts an immutable deploy upload.
- * @param wasmLen Uncompressed Wasm length.
- * @param gzip Whether `deployFinish` gzips the module.
+ * Deploys an immutable module and returns the VK.
+ * @param gzip Whether to gzip the module on the wire.
  */
-export function deployBegin(wasmLen: number, gzip: boolean): Promise<void>;
-
-/**
- * Appends the next Wasm chunk.
- * @throws Error when no upload is open or the chunk is too large.
- */
-export function deployChunk(chunk: Uint8Array): Promise<void>;
-
-/**
- * Finishes the upload and returns the deployed VK.
- * @throws Error when the upload is incomplete or the deploy fails.
- */
-export function deployFinish(): Promise<Uint8Array>;
+export function deploy(wasm: Uint8Array, gzip: boolean): Promise<Uint8Array>;
 
 /**
  * Seals `plaintext`, runs the guest, and verifies stdout signatures.
  * @throws Error when sealing, the call, or verification fails.
  */
-export function run(request: RunRequest): Promise<RunOutput>;
+export function run(
+  vk: Uint8Array,
+  plaintext: Uint8Array,
+  options?: RunOptions,
+): Promise<RunOutput>;
 
 /**
  * Offline attestation-key check.

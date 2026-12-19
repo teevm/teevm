@@ -18,6 +18,7 @@ const schemes = ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024
 const caller = api.open({
   url: process.env.TEEVM_URL,
   canisterId: process.env.TEEVM_CANISTER,
+  ledgerId: process.env.TEEVM_LEDGER,
   identity: { tag: "ed25519", val: bytes("51".repeat(32)) },
   rootKey: bytes(process.env.TEEVM_ROOT_KEY),
 });
@@ -31,11 +32,7 @@ if (prices.deployBase !== 70000000n) {
 }
 
 const guest = readFileSync(process.env.TEEVM_GUEST);
-await api.deployBegin(guest.length, false);
-for (let offset = 0; offset < guest.length; offset += 65536) {
-  await api.deployChunk(guest.subarray(offset, offset + 65536));
-}
-const vk = await api.deployFinish();
+const vk = await api.deploy(guest, false);
 
 const attestation = await api.attestationKey();
 const verified = await api.verifyAttestationKey({
@@ -68,11 +65,9 @@ if (encryptionKey.length !== 1665) {
 
 const plaintext = Buffer.from("hello teevm");
 const expected = createHash("sha256").update(plaintext).digest();
-const ran = await api.run({
-  vk,
+const ran = await api.run(vk, plaintext, {
   nonce,
   signingNonce,
-  plaintext,
   schemes,
   expectedStdout: expected,
 });

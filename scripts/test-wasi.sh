@@ -56,6 +56,8 @@ fi
 rustup target add wasm32-wasip3
 cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3
 cargo build --release --locked -p teevm-cli --target wasm32-wasip3
+cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3 --features test-overrides --target-dir target/wasi-test
+cargo build --release --locked -p teevm-cli --target wasm32-wasip3 --features test-overrides --target-dir target/wasi-test
 
 "$node_bin" "$(dirname "$node_bin")/npm" install --prefix clients/wasi-p3 --no-fund --no-audit
 jco="clients/wasi-p3/node_modules/.bin/jco"
@@ -70,11 +72,15 @@ TEEVM_JCO_DIR="$PWD/$jco_dir" "$node_bin" clients/wasi-p3/tests/browser-check.mj
     npx tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext js/client.d.ts
 )
 
+jco_test_dir="clients/wasi-p3/dist-test"
+rm -rf "$jco_test_dir"
+"$jco" transpile target/wasi-test/wasm32-wasip3/release/teevm_wasi_p3.wasm -o "$jco_test_dir" --name teevm
+
 export TEEVM_WASI_E2E=1
 export TEEVM_NODE="$node_bin"
 export TEEVM_WASMTIME="$wasmtime_bin"
-export TEEVM_CLI_WASM="$PWD/target/wasm32-wasip3/release/teevm_cli.wasm"
-export TEEVM_JCO_DIR="$PWD/$jco_dir"
+export TEEVM_CLI_WASM="$PWD/target/wasi-test/wasm32-wasip3/release/teevm_cli.wasm"
+export TEEVM_JCO_DIR="$PWD/$jco_test_dir"
 case "$wasmtime_bin" in
     */*) export PATH="$(cd "$(dirname "$wasmtime_bin")" && pwd):$PATH" ;;
 esac

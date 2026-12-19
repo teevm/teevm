@@ -21,22 +21,13 @@ const declarations = new URL("../js/client.d.ts", import.meta.url).pathname;
 writeFileSync(
   check,
   `import { api } from ${JSON.stringify(`${dir}/teevm.js`)};\n` +
-    `import type { Config, RunRequest } from ${JSON.stringify(declarations)};\n` +
-    `const config: Config = {\n` +
-    `  url: "http://127.0.0.1:8000",\n` +
-    `  canisterId: "aaaaa-aa",\n` +
-    `  identity: { tag: "anonymous" },\n` +
-    `  rootKey: new Uint8Array(),\n` +
+    `import type { Identity, RunOptions } from ${JSON.stringify(declarations)};\n` +
+    `const identity: Identity = { tag: "anonymous" };\n` +
+    `api.open(identity);\n` +
+    `const options: RunOptions = {\n` +
+    `  schemes: ["fn-dsa-1024-v0-4-0"],\n` +
     `};\n` +
-    `api.open(config);\n` +
-    `const request: RunRequest = {\n` +
-    `  vk: new Uint8Array(32),\n` +
-    `  nonce: new Uint8Array(32),\n` +
-    `  signingNonce: new Uint8Array(32),\n` +
-    `  plaintext: new Uint8Array(),\n` +
-    `  schemes: ["ed25519"],\n` +
-    `};\n` +
-    `void api.run(request);\n`,
+    `void api.run(new Uint8Array(32), new Uint8Array(), options);\n`,
 );
 
 const tsc = new URL("../node_modules/.bin/tsc", import.meta.url).pathname;

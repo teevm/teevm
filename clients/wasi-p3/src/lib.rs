@@ -31,7 +31,10 @@ pub use identity::{Identity, IdentityError};
 pub use offline::{now_ns, parse_scheme, verify_attestation, verify_keys, verify_output};
 
 #[cfg(all(target_os = "wasi", target_env = "p3"))]
-pub use session::{AttestationKey, Config, DEPLOY_CHUNK, PublicKeys, RunOutput, Session};
+pub use session::{AttestationKey, PublicKeys, RunOutput, Session};
+
+#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+pub use session::Config;
 
 #[cfg(all(target_os = "wasi", target_env = "p3"))]
 impl From<Error> for String {
@@ -39,8 +42,6 @@ impl From<Error> for String {
         error.to_string()
     }
 }
-#[cfg(all(target_os = "wasi", target_env = "p3"))]
-pub use transport::{WasiClock, WasiTransport};
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -75,10 +75,7 @@ pub fn verify_output(
 
 /// Parses a scheme id.
 pub fn parse_scheme(id: &str) -> Result<SignatureScheme, Error> {
-    SignatureScheme::ALL
-        .into_iter()
-        .find(|scheme| scheme.id() == id)
-        .ok_or_else(|| Error::new(format!("unknown scheme {id}")))
+    SignatureScheme::parse(id).ok_or_else(|| Error::new(format!("unknown scheme {id}")))
 }
 
 /// Current Unix time in nanoseconds, truncated to `u64`.
