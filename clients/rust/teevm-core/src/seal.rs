@@ -8,6 +8,7 @@ use crate::error::SealError;
 use crate::ids::{Nonce, Vk};
 use crate::signature::PRIVATE_INPUT_INFO;
 
+/// Length in bytes of the MLKEM1024-P384 HPKE public key from `prepare`.
 pub const ENCRYPTION_KEY_LEN: usize = 1665;
 
 type Kem = MlKem1024P384;
@@ -16,6 +17,13 @@ type Kem = MlKem1024P384;
 ///
 /// `caller` must be the principal that calls `run`. A proxy canister is that caller for every
 /// user behind it.
+///
+/// `encryption_key` must be 1665 bytes. HPKE `info` is
+/// [`PRIVATE_INPUT_INFO`] `|| vk || nonce || u32be(caller.len()) || caller`.
+/// The result is the encapsulated key followed by the ciphertext.
+///
+/// Returns [`SealError::EncryptionKey`] when the key length or decode fails.
+/// Returns [`SealError::Failed`] when HPKE seal fails.
 pub fn seal<R: CryptoRng>(
     encryption_key: &[u8],
     vk: &Vk,

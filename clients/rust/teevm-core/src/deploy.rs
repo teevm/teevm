@@ -9,6 +9,7 @@ use crate::ids::Vk;
 use crate::signature::{module_hash, public_key_decodes, signed_message, updatable_vk, verify_deploy};
 use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
 
+/// Maximum uncompressed Wasm length accepted by the deploy builders, in bytes.
 pub const MAX_WASM_BYTES: usize = 10 * 1024 * 1024;
 
 /// A deploy request whose VK, signature, and `previous_hash` shape have been checked.
@@ -19,16 +20,21 @@ pub struct BuiltDeploy {
 }
 
 impl BuiltDeploy {
+    /// VK that this request must produce.
     pub fn vk(&self) -> Vk {
         self.vk
     }
 
+    /// Candid `deploy` argument.
     pub fn request(&self) -> &DeployRequest {
         &self.request
     }
 }
 
 /// Immutable deploy. `gzip` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes.
+///
+/// Returns [`ArgumentError::WasmTooLarge`] when `wasm` exceeds [`MAX_WASM_BYTES`].
+/// Returns [`ArgumentError::Gzip`] when gzip encoding fails.
 pub fn immutable(wasm: &[u8], gzip: bool) -> Result<BuiltDeploy, ArgumentError> {
     check_len(wasm)?;
     let vk = Vk::new(module_hash(wasm));
@@ -43,6 +49,10 @@ pub fn immutable(wasm: &[u8], gzip: bool) -> Result<BuiltDeploy, ArgumentError> 
 }
 
 /// First developer-signed deploy. `previous_hash` is absent. `version` is at least 1.
+///
+/// The builder checks that `public_key` decodes and that `signature` verifies
+/// over [`signed_message`]. It does not read stored metadata. Call
+/// [`check_against_stored`] or [`crate::Client::deploy`] for that check.
 pub fn updatable_first(
     wasm: &[u8],
     version: u32,
@@ -56,6 +66,10 @@ pub fn updatable_first(
 
 /// Replacement. `previous_hash` is BLAKE3 of the Wasm stored at this VK.
 /// `version` may equal the stored version. The stored-version check is separate.
+///
+/// The builder checks the signature over [`signed_message`] with `previous_hash`
+/// present. Call [`check_against_stored`] or [`crate::Client::deploy`] to
+/// compare `version` with stored metadata.
 pub fn updatable_replace(
     wasm: &[u8],
     version: u32,

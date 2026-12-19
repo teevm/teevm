@@ -10,8 +10,12 @@ use crate::signature::CERTIFIED_ATTESTATION_KEY_DOMAIN;
 use crate::verified::VerifiedAttestationKey;
 
 /// Five minutes, matching the usual IC ingress window.
+///
+/// [`crate::Client`] uses this value as the default certificate age limit.
+/// The unit is nanoseconds.
 pub const CERTIFICATE_MAX_AGE: u128 = 5 * 60 * 1_000_000_000;
 
+/// Length in bytes of a DER-encoded IC BLS12-381 root public key.
 pub const ROOT_KEY_LEN: usize = 133;
 
 /// DER-encoded BLS12-381 root public key of the Internet Computer mainnet.
@@ -19,18 +23,27 @@ pub const MAINNET_ROOT_KEY: [u8; ROOT_KEY_LEN] = *b"\x30\x81\x82\x30\x1d\x06\x0d
 
 const FALCON_PUBLIC_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 
+/// DER-encoded BLS12-381 root public key of an Internet Computer network.
+///
+/// Certificate checks trust this key. Pass [`RootKey::mainnet`] on mainnet.
+/// Pass the local network root key on PocketIC or another replica.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RootKey {
     bytes: Vec<u8>,
 }
 
 impl RootKey {
+    /// Root key of Internet Computer mainnet.
     pub fn mainnet() -> Self {
         Self {
             bytes: MAINNET_ROOT_KEY.to_vec(),
         }
     }
 
+    /// Builds a root key from DER bytes.
+    ///
+    /// Returns [`ArgumentError::RootKeyLength`] when `bytes` is not
+    /// [`ROOT_KEY_LEN`] bytes. This constructor does not parse the DER.
     pub fn from_der(bytes: impl Into<Vec<u8>>) -> Result<Self, ArgumentError> {
         let bytes = bytes.into();
         if bytes.len() != ROOT_KEY_LEN {
@@ -42,12 +55,16 @@ impl RootKey {
         Ok(Self { bytes })
     }
 
+    /// DER bytes of this root key.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 }
 
 /// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
+///
+/// The canister writes this digest to `certified_data`. A verified certificate
+/// must carry the same digest at `/canister/<canister_id>/certified_data`.
 pub fn attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
@@ -60,6 +77,7 @@ pub fn attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
 /// The BLS signature, the time window, and any subnet delegation must all pass.
 /// A delegation is accepted only when its canister-range list is present, non-empty,
 /// and contains `canister_id`. A pruned, absent, or empty list is rejected.
+/// An unknown new range path still requires the legacy range list.
 pub fn verify_certificate(
     certificate: &[u8],
     canister_id: &Principal,
@@ -77,10 +95,18 @@ pub fn verify_certificate(
     Ok(())
 }
 
-/// Verifies the canister attestation key and the IC certificate that binds it.
+/// Checks an `attestation_key` reply against the IC root key.
 ///
-/// Returns the key only when [`verify_certificate`] accepts `certificate` and
-/// `/canister/<canister_id>/certified_data` equals [`attestation_key_hash`] of `public_key`.
+/// `public_key` must be a 1793-byte Falcon-1024 verifying key. `certificate`
+/// is the CBOR IC state-tree certificate from the same reply. `now_ns` is
+/// Unix time in nanoseconds. `max_age_ns` is the allowed certificate age.
+///
+/// [`verify_certificate`] must accept `certificate`. `/canister/<canister_id>/certified_data`
+/// must equal [`attestation_key_hash`] of `public_key`.
+///
+/// Returns [`VerificationFailure::Certificate`] when the certificate fails.
+/// Returns [`VerificationFailure::AttestationBinding`] when the key length,
+/// the certified hash, or the Falcon decode fails.
 pub fn verify_attestation_key(
     public_key: &[u8],
     certificate: &[u8],

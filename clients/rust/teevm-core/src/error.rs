@@ -1,95 +1,172 @@
 use crate::types::SignatureScheme;
 
+/// Rejected client argument.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ArgumentError {
+    /// A byte field had the wrong length.
     #[error("{field} must be {expected} bytes, got {got}")]
     Length {
+        /// Field name used in the error text.
         field: &'static str,
+        /// Required length in bytes.
         expected: usize,
+        /// Length that was supplied.
         got: usize,
     },
+    /// Uncompressed Wasm exceeded [`crate::MAX_WASM_BYTES`].
     #[error("decompressed Wasm exceeds {limit} bytes")]
-    WasmTooLarge { limit: usize },
+    WasmTooLarge {
+        /// Limit in bytes.
+        limit: usize,
+    },
+    /// Signed deploy version was below 1.
     #[error("version must be at least 1, got {version}")]
-    VersionTooLow { version: u32 },
+    VersionTooLow {
+        /// Version that was supplied.
+        version: u32,
+    },
+    /// A first deploy included `previous_hash`.
     #[error("previous wasm hash is not allowed on the first deploy")]
     PreviousHashOnFirstDeploy,
+    /// A replacement omitted `previous_hash`.
     #[error("previous wasm hash is required to replace a deployed module")]
     PreviousHashRequired,
+    /// The stored module is frozen at version `u32::MAX`.
     #[error("updatable module is frozen")]
     Frozen,
+    /// Signed deploy version was lower than the stored version.
     #[error("version must not be lower than {current}, got {version}")]
-    VersionLower { current: u32, version: u32 },
+    VersionLower {
+        /// Version stored at this VK.
+        current: u32,
+        /// Version that was supplied.
+        version: u32,
+    },
+    /// Replacement scheme did not match the stored scheme.
     #[error("signature scheme does not match the stored scheme")]
     SchemeMismatch,
+    /// Replacement public key did not match the stored key.
     #[error("public key does not match the stored key")]
     PublicKeyMismatch,
+    /// An immutable deploy targeted a stored updatable module.
     #[error("signed is required for an updatable module")]
     SignedRequired,
+    /// A signed deploy targeted a stored immutable module.
     #[error("signed is not allowed for an immutable module")]
     SignedForbidden,
+    /// Developer signature did not verify over [`crate::signed_message`].
     #[error("signature did not verify")]
     DeploySignature,
+    /// Developer public key did not decode for `scheme`.
     #[error("{scheme} public key does not decode")]
-    PublicKey { scheme: SignatureScheme },
+    PublicKey {
+        /// Scheme whose key failed to decode.
+        scheme: SignatureScheme,
+    },
+    /// `public_keys` or `run` was called with an empty scheme set.
     #[error("schemes must not be empty")]
     EmptySchemes,
+    /// ECDSA `expected_stdout` was not 32 bytes.
     #[error("ecdsa-secp256k1 requires a 32-byte digest, got {got}")]
-    EcdsaLength { got: usize },
+    EcdsaLength {
+        /// Length that was supplied.
+        got: usize,
+    },
+    /// ECDSA `expected_stdout` was the secp256k1 scalar 0.
     #[error("ecdsa-secp256k1 rejects a zero digest")]
     EcdsaZero,
+    /// `expected_stdout` exceeded [`crate::STDOUT_LIMIT`].
     #[error("expected stdout must be at most {limit} bytes, got {got}")]
-    StdoutTooLarge { got: usize, limit: usize },
+    StdoutTooLarge {
+        /// Length that was supplied.
+        got: usize,
+        /// Limit in bytes.
+        limit: usize,
+    },
+    /// A paid method was called as the anonymous principal.
     #[error("anonymous principal cannot call a paid method")]
     Anonymous,
+    /// Gzip encoding of the Wasm failed.
     #[error("gzip encode failed")]
     Gzip,
+    /// [`crate::RootKey::from_der`] received the wrong length.
     #[error("IC root key must be {expected} bytes, got {got}")]
-    RootKeyLength { expected: usize, got: usize },
+    RootKeyLength {
+        /// Required length in bytes.
+        expected: usize,
+        /// Length that was supplied.
+        got: usize,
+    },
 }
 
+/// Offline check that failed after a reply arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum VerificationFailure {
+    /// IC certificate did not verify, or a delegation range check failed.
     #[error("IC certificate did not verify")]
     Certificate,
+    /// Certified data did not bind the attestation public key.
     #[error("certified data does not bind the attestation key")]
     AttestationBinding,
+    /// `public_keys` attestation did not verify, or the key set did not match.
     #[error("public_keys attestation did not verify")]
     Attestation,
+    /// A stdout signature was missing, extra, or did not verify.
     #[error("{scheme} signature did not verify")]
-    Signature { scheme: SignatureScheme },
+    Signature {
+        /// Scheme whose signature failed.
+        scheme: SignatureScheme,
+    },
+    /// `run` stdout did not equal `expected_stdout`.
     #[error("stdout did not match the expected bytes")]
     Stdout,
+    /// `deploy` returned a VK that did not match [`crate::BuiltDeploy::vk`].
     #[error("deployed vk did not match the request")]
     DeployVk,
 }
 
+/// HPKE seal failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {
+    /// `encryption_key` was not a 1665-byte MLKEM1024-P384 public key.
     #[error("encryption key is not an MLKEM1024-P384 public key")]
     EncryptionKey,
+    /// HPKE seal failed after the key decoded.
     #[error("HPKE seal failed")]
     Failed,
 }
 
+/// Failure from a client call.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
+    /// Local argument check failed.
     #[error(transparent)]
     Argument(#[from] ArgumentError),
+    /// Transport or URL failure. The string is the transport message.
     #[error("transport: {0}")]
     Transport(String),
+    /// Candid encode or decode failed.
     #[error("candid decode failed")]
     Decode,
+    /// teeVM canister returned an error.
     #[error("teevm: {0}")]
     Canister(#[from] crate::types::Error),
+    /// `prepare` returned an error.
+    ///
+    /// When the canister includes an encryption key, it is in
+    /// [`crate::PrepareError::encryption_key`].
     #[error("prepare: {0:?}")]
     Prepare(crate::types::PrepareError),
+    /// Ledger `balance_of` returned an error.
     #[error("ledger: {0}")]
     Ledger(#[from] crate::types::LedgerError),
+    /// [`crate::seal`] failed.
     #[error(transparent)]
     Seal(#[from] SealError),
+    /// An offline check failed.
     #[error(transparent)]
     Verification(#[from] VerificationFailure),
+    /// Ledger balance did not fit in `i64`.
     #[error("balance does not fit in i64")]
     BalanceRange,
 }

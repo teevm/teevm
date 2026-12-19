@@ -1,4 +1,34 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+//! Transport-agnostic teeVM client.
+//!
+//! This crate encodes Candid requests, seals a private input, and checks IC
+//! certificates, Falcon attestations, and stdout signatures offline. It does
+//! not speak HTTP. [`Client`] is generic over [`Transport`] and [`Clock`].
+//!
+//! Use this crate when you already have a canister transport, or when you only
+//! need the offline checks. Use `teevm-client` when you want `ic-agent` on a
+//! native host. See `README.md` in this crate for deploy, sealed-run, and
+//! verification examples.
+//!
+//! # Trust
+//!
+//! A verified result rests on three keys.
+//!
+//! 1. The IC root key in [`RootKey`]. Mainnet uses [`MAINNET_ROOT_KEY`].
+//! 2. The IC subnet certificate. [`verify_attestation_key`] checks the
+//!    certificate under that root key and binds `certified_data` to
+//!    [`attestation_key_hash`] of the Falcon-1024 key.
+//! 3. The teeVM attestation key. That key signs `public_keys` replies.
+//!    Stdout signatures then verify under the attested scheme keys.
+//!
+//! [`Client::prices`] and [`Client::module_metadata`] are uncertified queries.
+//! Confidentiality of the private input also needs a confidential ICP subnet.
+//!
+//! # Crate layout
+//!
+//! Public items are re-exported at the crate root. The modules that define
+//! them are private.
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use ic_dummy_getrandom_for_wasm as _;
