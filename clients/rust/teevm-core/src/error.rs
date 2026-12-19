@@ -151,7 +151,10 @@ pub enum ClientError {
     /// teeVM canister returned an error.
     #[error("teevm: {0}")]
     Canister(#[from] crate::types::Error),
-    /// `prepare` returned an error. The encryption key is not returned.
+    /// `prepare` returned an error.
+    ///
+    /// When the canister includes an encryption key, it is in
+    /// [`crate::PrepareError::encryption_key`].
     #[error("prepare: {0:?}")]
     Prepare(crate::types::PrepareError),
     /// Ledger `balance_of` returned an error.

@@ -41,7 +41,10 @@ impl fmt::Display for SignatureScheme {
 }
 
 impl SignatureScheme {
-    /// Every scheme, in [`SignatureScheme::id`] order.
+    /// Every supported signature scheme.
+    ///
+    /// This array follows the enum declaration order. Maps, sets, and
+    /// `public_keys` attestations sort by [`SignatureScheme::id`].
     pub const ALL: [SignatureScheme; 4] = [
         SignatureScheme::Ecdsa_Secp256k1,
         SignatureScheme::Schnorr_Secp256k1,

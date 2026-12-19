@@ -241,8 +241,9 @@ impl<C: Clock> TeevmClient<C> {
 
     /// Returns the HPKE encryption key for `(vk, nonce)`.
     ///
-    /// A `prepare` error becomes [`ClientError::Prepare`]. When the module is
-    /// not deployed, this method does not return the early encryption key.
+    /// A `prepare` error becomes [`ClientError::Prepare`]. When the canister
+    /// includes an encryption key on that error, match `ClientError::Prepare`
+    /// and read the `encryption_key` field.
     pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
         self.inner.prepare(vk, nonce).await
     }

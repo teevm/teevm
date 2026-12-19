@@ -215,8 +215,8 @@ where
     ///
     /// The caller must not be anonymous. A `prepare` error becomes
     /// [`ClientError::Prepare`]. When the module is not deployed, the canister
-    /// can still return an encryption key in that error. This method does not
-    /// return that key.
+    /// can still include an encryption key on [`crate::PrepareError`]. Match
+    /// that error to read [`crate::PrepareError::encryption_key`].
     pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
         self.paid()?;
         let request = PrepareRequest {

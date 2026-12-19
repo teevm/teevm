@@ -89,7 +89,7 @@ let ran = client
 
 Seal to the principal that will call `run`. A proxy canister is that caller for every user behind it. ECDSA requires a 32-byte `expected_stdout` that is not the secp256k1 scalar 0. `expected_stdout` must be at most [`STDOUT_LIMIT`](src/client.rs) bytes.
 
-You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself. `prepare` can return an encryption key before the module is deployed. `Client::prepare` maps a `prepare` error to `ClientError::Prepare` and does not return that early key.
+You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself. The canister can return an encryption key before the module is deployed. `Client::prepare` then returns `ClientError::Prepare`. Match that error and read `PrepareError::encryption_key`.
 
 ## Verify offline
 
