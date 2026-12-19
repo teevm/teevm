@@ -20,6 +20,7 @@ k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 rand_chacha = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
+serde_cbor = "0.11.2"
 sha2 = "0.11.3"
 teevm-core = { path = "../../rust/teevm-core" }
 zeroize = { version = "1.9.2", features = ["alloc"] }

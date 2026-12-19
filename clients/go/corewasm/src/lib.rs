@@ -5,7 +5,7 @@
 //! `u8` present flag. The Go host uses the same encoding.
 //!
 //! `call` returns `(out_ptr << 32) | out_len`. On error it returns 0 and stores a
-//! structured last-error blob: `u16` code, message blob, optional encryption key,
+//! structured last-error blob: `u32` code, message blob, optional encryption key,
 //! canister or ledger variant blob.
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -80,6 +80,8 @@ const OP_MAINNET_ROOT_KEY: i32 = 42;
 const OP_CERTIFICATE_MAX_AGE: i32 = 43;
 const OP_ECDSA_PREHASH_IS_ZERO: i32 = 44;
 const OP_ENCODE_PRICES: i32 = 45;
+const OP_ENCODE_READ_PATHS: i32 = 46;
+const OP_VERIFY_QUERY: i32 = 47;
 
 const ERR_GENERIC: u16 = 1;
 const ERR_ARGUMENT: u16 = 2;
@@ -157,7 +159,7 @@ pub extern "C" fn call(op: i32, in_ptr: i32, in_len: i32) -> i64 {
             guest.last_error.clear();
             let len = output.len();
             let ptr = alloc_bytes(&output);
-            ((ptr as i64) << 32) | (len as i64)
+            (((ptr as u32) as i64) << 32) | ((len as u32) as i64)
         }
         Err(error) => {
             guest.last_error = error.encode();
@@ -223,7 +225,9 @@ fn dispatch(guest: &mut Guest, op: i32, input: &[u8]) -> Result<Vec<u8>, Fail> {
         OP_ENCODE_QUERY => encode_query(guest, &mut reader)?,
         OP_ENCODE_CALL => encode_call(guest, &mut reader)?,
         OP_ENCODE_READ_STATE => encode_read_state(guest, &mut reader)?,
+        OP_ENCODE_READ_PATHS => encode_read_paths(guest, &mut reader)?,
         OP_DECODE_QUERY => decode_query(&mut reader)?,
+        OP_VERIFY_QUERY => verify_query(guest, &mut reader)?,
         OP_DECODE_CALL => decode_call(&mut reader)?,
         OP_DECODE_READ_STATE => {
             let body = reader.blob().map_err(generic)?;
@@ -357,6 +361,23 @@ fn encode_read_state(guest: &Guest, reader: &mut Reader<'_>) -> Result<Vec<u8>, 
     pack_envelope(envelope, read_id)
 }
 
+fn encode_read_paths(guest: &Guest, reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
+    let path_count = reader.u32().map_err(generic)?;
+    let mut paths = Vec::new();
+    for _ in 0..path_count {
+        let label_count = reader.u32().map_err(generic)?;
+        let mut path = Vec::new();
+        for _ in 0..label_count {
+            path.push(reader.blob().map_err(generic)?.to_vec());
+        }
+        paths.push(path);
+    }
+    let expiry = reader.u64().map_err(generic)?;
+    reader.finish().map_err(generic)?;
+    let (envelope, read_id) = ic::encode_read_paths(&guest.identity, paths, expiry).map_err(generic)?;
+    pack_envelope(envelope, read_id)
+}
+
 fn pack_envelope(envelope: Vec<u8>, request_id: [u8; 32]) -> Result<Vec<u8>, Fail> {
     let mut out = Writer::new();
     out.blob(&envelope);
@@ -368,6 +389,24 @@ fn decode_query(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
     let body = reader.blob().map_err(generic)?;
     reader.finish().map_err(generic)?;
     match ic::decode_query(body).map_err(generic)? {
+        Ok(reply) => Ok(reply),
+        Err(message) => Err(Fail::new(ERR_GENERIC, message)),
+    }
+}
+
+fn verify_query(guest: &Guest, reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
+    let body = reader.blob().map_err(generic)?;
+    let request_id = reader.blob().map_err(generic)?;
+    let certificate = reader.blob().map_err(generic)?;
+    let canister = principal_bytes(reader.blob().map_err(generic)?)?;
+    let root_bytes = reader.blob().map_err(generic)?;
+    let now_ns = reader.u128().map_err(generic)?;
+    let max_age_ns = reader.u128().map_err(generic)?;
+    reader.finish().map_err(generic)?;
+    let root_key = root_from_input(guest, root_bytes)?;
+    match ic::verify_query(body, request_id, certificate, canister, &root_key, now_ns, max_age_ns)
+        .map_err(|message| Fail::new(ERR_VERIFICATION, message))?
+    {
         Ok(reply) => Ok(reply),
         Err(message) => Err(Fail::new(ERR_GENERIC, message)),
     }

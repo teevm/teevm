@@ -15,6 +15,7 @@ const (
 	ingressWindow = 4 * time.Minute
 	pollAttempts  = 60
 	pollSleep     = 500 * time.Millisecond
+	maxHTTPBody   = 16 << 20
 )
 
 type icHTTP struct {
@@ -41,7 +42,7 @@ func (h *icHTTP) query(ctx context.Context, canister Principal, method string, a
 	if err != nil {
 		return nil, err
 	}
-	envelope, _, err := unpackEnvelope(packed)
+	envelope, requestID, err := unpackEnvelope(packed)
 	if err != nil {
 		return nil, err
 	}
@@ -52,9 +53,50 @@ func (h *icHTTP) query(ctx context.Context, canister Principal, method string, a
 	if status != 200 {
 		return nil, transportError(fmt.Sprintf("query status %d", status))
 	}
+	cert, err := h.subnetCertificate(ctx, canister)
+	if err != nil {
+		return nil, err
+	}
+	now := uint64(h.now().UnixNano())
 	var dw writer
 	dw.blob(body)
-	return h.wasm.call(opDecodeQuery, dw.buf)
+	dw.blob(requestID)
+	dw.blob(cert)
+	dw.blob(canister.bytes)
+	dw.blob(h.rootKey)
+	dw.u128(u128le(now))
+	dw.u128(u128le(h.maxAgeNs))
+	return h.wasm.call(opVerifyQuery, dw.buf)
+}
+
+func (h *icHTTP) subnetCertificate(ctx context.Context, canister Principal) ([]byte, error) {
+	expiry, _, err := h.expiryNonce()
+	if err != nil {
+		return nil, err
+	}
+	var w writer
+	w.u32(1)
+	w.u32(1)
+	w.blob([]byte("subnet"))
+	w.u64(expiry)
+	packed, err := h.wasm.call(opEncodeReadPaths, w.buf)
+	if err != nil {
+		return nil, err
+	}
+	envelope, _, err := unpackEnvelope(packed)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := h.postOrFallback(ctx, canister, "read_state", envelope)
+	if err != nil {
+		return nil, err
+	}
+	if status != 200 {
+		return nil, transportError(fmt.Sprintf("read_state status %d", status))
+	}
+	var dw writer
+	dw.blob(body)
+	return h.wasm.call(opDecodeReadState, dw.buf)
 }
 
 func (h *icHTTP) update(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
@@ -238,9 +280,12 @@ func (h *icHTTP) post(ctx context.Context, url string, body []byte) (int, []byte
 		return 0, nil, transportError(err.Error())
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBody+1))
 	if err != nil {
 		return 0, nil, transportError(err.Error())
+	}
+	if len(data) > maxHTTPBody {
+		return 0, nil, transportError("HTTP body exceeds 16 MiB")
 	}
 	return resp.StatusCode, data, nil
 }

@@ -60,6 +60,8 @@ const (
 	opCertificateMaxAge    int32 = 43
 	opEcdsaPrehashIsZero   int32 = 44
 	opEncodePrices         int32 = 45
+	opEncodeReadPaths      int32 = 46
+	opVerifyQuery          int32 = 47
 )
 
 type wasmModule struct {
@@ -145,7 +147,11 @@ func (m *wasmModule) invoke(op int32, input []byte) ([]byte, error) {
 	}
 	packed := results[0]
 	if packed == 0 {
-		return nil, m.lastError(ctx)
+		err := m.lastError(ctx)
+		if err == nil {
+			return []byte{}, nil
+		}
+		return nil, err
 	}
 	outPtr := uint32(packed >> 32)
 	outLen := uint32(packed)
@@ -167,6 +173,9 @@ func (m *wasmModule) lastError(ctx context.Context) error {
 	lenRes, err := m.errLen.Call(ctx)
 	if err != nil {
 		return err
+	}
+	if lenRes[0] == 0 {
+		return nil
 	}
 	raw, ok := m.module.Memory().Read(uint32(ptrRes[0]), uint32(lenRes[0]))
 	if !ok {

@@ -40,6 +40,7 @@ type Error struct {
 	EncryptionKey []byte
 }
 
+// Error returns the failure text.
 func (e *Error) Error() string {
 	if e.Message == "" {
 		return fmt.Sprintf("teevm: kind %d", e.Kind)

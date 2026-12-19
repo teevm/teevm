@@ -55,7 +55,7 @@ Seal to `Client.Caller`. That principal is the immediate caller of `run`.
 
 ## Offline verification
 
-`AttestationKey`, `PublicKeys`, and `Run` already verify their replies. Repeat the checks later with `VerifyAttestationKey`, `VerifyPublicKeys`, and `VerifyStdout`.
+Query replies are accepted only after the node signatures verify under subnet keys from a certified `read_state` tree. Update replies are accepted only after the IC certificate verifies, including the fail-closed delegation range check. `AttestationKey`, `PublicKeys`, and `Run` already verify their replies. Repeat the checks later with `VerifyAttestationKey`, `VerifyPublicKeys`, and `VerifyStdout`.
 
 ## PocketIC
 

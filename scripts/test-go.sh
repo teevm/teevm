@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Builds canisters, the example guest, and the Go wasm guest, then runs Go tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

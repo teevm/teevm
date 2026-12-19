@@ -80,7 +80,7 @@ func New(ctx context.Context, url string, teevm, ledger Principal, rootKey RootK
 	}
 	client.http = icHTTP{
 		url:      trimURL(url),
-		client:   &http.Client{Timeout: 60 * time.Second},
+		client:   &http.Client{Timeout: 5 * time.Minute},
 		wasm:     wasm,
 		now:      client.now,
 		maxAgeNs: uint64(maxAge.Nanoseconds()),
@@ -112,7 +112,7 @@ func (c *Client) WithCertificateMaxAge(maxAge time.Duration) *Client {
 // Caller returns the principal of this client's identity.
 func (c *Client) Caller() Principal { return c.caller }
 
-// Query sends an uncertified query and returns the Candid reply bytes.
+// Query sends a query, checks the replica node signatures, and returns the Candid reply bytes.
 func (c *Client) Query(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
 	return c.http.query(ctx, canister, method, args)
 }
@@ -122,7 +122,7 @@ func (c *Client) Update(ctx context.Context, canister Principal, method string, 
 	return c.http.update(ctx, canister, method, args)
 }
 
-// Prices reads the uncertified prices query.
+// Prices reads the prices query. The replica signatures are checked. The canister data is uncertified.
 func (c *Client) Prices(ctx context.Context) (Prices, error) {
 	args, err := c.wasm.call(opCandidEmpty, nil)
 	if err != nil {
@@ -181,7 +181,7 @@ func (c *Client) LedgerBalance(ctx context.Context) (int64, error) {
 	return r.i64()
 }
 
-// ModuleMetadata reads the uncertified module_metadata query.
+// ModuleMetadata reads the module_metadata query. The replica signatures are checked. The canister data is uncertified.
 func (c *Client) ModuleMetadata(ctx context.Context, vk VK) (ModuleMetadata, error) {
 	var w writer
 	w.blob(vk[:])

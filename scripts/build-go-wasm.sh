@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Builds teevm-core-wasm and copies it to the path //go:embed reads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
