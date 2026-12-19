@@ -7,16 +7,25 @@ use crate::types::SignatureScheme;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAttestationKey {
     public_key: Vec<u8>,
+    certificate: Vec<u8>,
 }
 
 impl VerifiedAttestationKey {
-    pub(crate) fn new(public_key: Vec<u8>) -> Self {
-        Self { public_key }
+    pub(crate) fn new(public_key: Vec<u8>, certificate: Vec<u8>) -> Self {
+        Self {
+            public_key,
+            certificate,
+        }
     }
 
     /// Certified Falcon-1024 verifying key, 1793 bytes.
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
+    }
+
+    /// CBOR IC certificate from the same `attestation_key` reply.
+    pub fn certificate(&self) -> &[u8] {
+        &self.certificate
     }
 }
 
