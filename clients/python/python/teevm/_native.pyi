@@ -242,6 +242,9 @@ class VerifiedRun:
     def public_keys(self) -> dict[SignatureScheme, bytes]:
         """Attested scheme public keys used to check the signatures."""
 
+    def attestation(self) -> bytes:
+        """Falcon-1024 attestation of the scheme public keys."""
+
 class AttestationKeyResponse:
     """Raw ``attestation_key`` reply. Prefer ``TeevmClient.attestation_key``."""
 

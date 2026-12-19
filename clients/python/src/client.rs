@@ -1,19 +1,11 @@
-use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use candid::{Principal, decode_args, encode_args};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use rand_core::{TryCryptoRng, TryRng};
-use serde_bytes::ByteBuf;
 use teevm_client::{MAINNET_LEDGER, MAINNET_TEEVM, MAINNET_URL, TeevmClient as NativeClient};
-use teevm_core::{
-    ArgumentError, AttestationKeyResult, CERTIFICATE_MAX_AGE, ClientError, RunRequest, RunResult, STDOUT_LIMIT,
-    SignatureScheme as CoreScheme, VerificationFailure, ecdsa_prehash_is_zero, seal, verify_attestation_key,
-    verify_stdout,
-};
+use teevm_core::{AttestationKeyResult, CERTIFICATE_MAX_AGE, ClientError, RunInput, verify_attestation_key};
 use zeroize::Zeroizing;
 
 use crate::error::from_client;
@@ -207,157 +199,20 @@ impl TeevmClient {
         schemes: Vec<SignatureScheme>,
         expected_stdout: Option<&[u8]>,
     ) -> PyResult<VerifiedRun> {
+        let input = RunInput {
+            vk: vk.inner(),
+            nonce: nonce.inner(),
+            signing_nonce: signing_nonce.inner(),
+            plaintext: Zeroizing::new(plaintext.to_vec()),
+            schemes: scheme_set(schemes),
+            expected_stdout: expected_stdout.map(|bytes| bytes.to_vec()),
+        };
         Python::attach(|py| {
-            self.run_inner(
-                py,
-                RunCall {
-                    vk,
-                    nonce,
-                    signing_nonce,
-                    plaintext,
-                    schemes,
-                    expected_stdout,
-                },
-            )
+            let ran = self.block_on(py, self.inner.run(&input))?;
+            Ok(VerifiedRun::from_core(ran))
         })
     }
 }
-
-struct RunCall<'a> {
-    vk: &'a Vk,
-    nonce: &'a Nonce,
-    signing_nonce: &'a SigningNonce,
-    plaintext: &'a [u8],
-    schemes: Vec<SignatureScheme>,
-    expected_stdout: Option<&'a [u8]>,
-}
-
-impl TeevmClient {
-    fn run_inner(&self, py: Python<'_>, call: RunCall<'_>) -> PyResult<VerifiedRun> {
-        let vk = call.vk;
-        let nonce = call.nonce;
-        let signing_nonce = call.signing_nonce;
-        let plaintext = call.plaintext;
-        let expected_stdout = call.expected_stdout;
-        let schemes = scheme_set(call.schemes);
-        if schemes.is_empty() {
-            return Err(from_client(py, ArgumentError::EmptySchemes.into()));
-        }
-        if let Some(expected) = expected_stdout
-            && expected.len() > STDOUT_LIMIT
-        {
-            return Err(from_client(
-                py,
-                ArgumentError::StdoutTooLarge {
-                    got: expected.len(),
-                    limit: STDOUT_LIMIT,
-                }
-                .into(),
-            ));
-        }
-        if schemes.contains(&CoreScheme::Ecdsa_Secp256k1) {
-            let Some(expected) = expected_stdout else {
-                return Err(from_client(py, ArgumentError::EcdsaLength { got: 0 }.into()));
-            };
-            if expected.len() != 32 {
-                return Err(from_client(
-                    py,
-                    ArgumentError::EcdsaLength { got: expected.len() }.into(),
-                ));
-            }
-            if ecdsa_prehash_is_zero(expected) {
-                return Err(from_client(py, ArgumentError::EcdsaZero.into()));
-            }
-        }
-        let keys = self.block_on(
-            py,
-            self.inner.public_keys(&vk.inner(), &signing_nonce.inner(), &schemes),
-        )?;
-        let encryption_key = self.block_on(py, self.inner.prepare(&vk.inner(), &nonce.inner()))?;
-        let plaintext = Zeroizing::new(plaintext.to_vec());
-        let encrypted = seal(
-            &encryption_key,
-            &vk.inner(),
-            &nonce.inner(),
-            &self.inner.caller(),
-            &plaintext,
-            &mut OsRng,
-        )
-        .map_err(|error| from_client(py, error.into()))?;
-        let request = RunRequest {
-            vk: ByteBuf::from(vk.inner().as_bytes().to_vec()),
-            nonce: ByteBuf::from(nonce.inner().as_bytes().to_vec()),
-            encrypted_input: ByteBuf::from(encrypted),
-            schemes: schemes.clone(),
-            signing_nonce: ByteBuf::from(signing_nonce.inner().as_bytes().to_vec()),
-            committed: expected_stdout.map(|bytes| ByteBuf::from(bytes.to_vec())),
-        };
-        let args = encode_args((request,)).map_err(|_| crate::error::DecodeError::new_err("candid decode failed"))?;
-        let reply = self.block_on(py, self.inner.update(self.teevm, "run", &args))?;
-        let (result,): (RunResult,) =
-            decode_args(&reply).map_err(|_| crate::error::DecodeError::new_err("candid decode failed"))?;
-        let response = result.map_err(|error| from_client(py, ClientError::Canister(error)))?;
-        if let Some(expected) = expected_stdout
-            && response.committed.as_slice() != expected
-        {
-            return Err(from_client(py, VerificationFailure::Stdout.into()));
-        }
-        let mut signatures = BTreeMap::new();
-        for scheme in &schemes {
-            let Some(signature) = response.signatures.get(scheme) else {
-                return Err(from_client(
-                    py,
-                    VerificationFailure::Signature { scheme: *scheme }.into(),
-                ));
-            };
-            let Some(public_key) = keys.keys().get(scheme) else {
-                return Err(from_client(
-                    py,
-                    VerificationFailure::Signature { scheme: *scheme }.into(),
-                ));
-            };
-            if !verify_stdout(*scheme, public_key, response.committed.as_slice(), signature) {
-                return Err(from_client(
-                    py,
-                    VerificationFailure::Signature { scheme: *scheme }.into(),
-                ));
-            }
-            signatures.insert(*scheme, signature.to_vec());
-        }
-        if let Some(scheme) = response.signatures.keys().find(|scheme| !schemes.contains(scheme)) {
-            return Err(from_client(
-                py,
-                VerificationFailure::Signature { scheme: *scheme }.into(),
-            ));
-        }
-        Ok(VerifiedRun::new(
-            response.committed.into_vec(),
-            signatures,
-            keys.keys().clone(),
-        ))
-    }
-}
-
-struct OsRng;
-
-impl TryRng for OsRng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        rand_core::utils::next_word_via_fill(self)
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        rand_core::utils::next_word_via_fill(self)
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::fill(dst).expect("operating system randomness");
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for OsRng {}
 
 impl TeevmClient {
     fn from_native(

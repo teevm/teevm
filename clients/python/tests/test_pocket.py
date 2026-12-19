@@ -167,6 +167,14 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
         opened.committed(),
         opened.signatures()[teevm.SignatureScheme.ED25519],
     )
+    assert teevm.verify_public_keys(
+        attestation.public_key(),
+        vk,
+        open_signing,
+        teevm_id,
+        opened.public_keys(),
+        opened.attestation(),
+    )
     try:
         client.run(
             vk,

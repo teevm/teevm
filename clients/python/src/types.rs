@@ -5,7 +5,7 @@ use pyo3::types::{PyBytes, PyDict};
 use teevm_core::{
     BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices, RootKey as CoreRootKey,
     SignatureScheme as CoreScheme, VerifiedAttestationKey as CoreVerifiedAttestationKey,
-    VerifiedPublicKeys as CoreVerifiedPublicKeys,
+    VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
 };
 
 use crate::error::from_argument;
@@ -343,40 +343,35 @@ impl VerifiedPublicKeys {
 #[pyclass(name = "VerifiedRun", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct VerifiedRun {
-    committed: Vec<u8>,
-    signatures: BTreeMap<CoreScheme, Vec<u8>>,
-    public_keys: BTreeMap<CoreScheme, Vec<u8>>,
+    inner: CoreVerifiedRun,
 }
 
 #[pymethods]
 impl VerifiedRun {
     /// Guest stdout. Signatures cover these bytes.
     fn committed<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.committed)
+        PyBytes::new(py, self.inner.committed())
     }
 
     /// Stdout signatures.
     fn signatures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        scheme_map(py, &self.signatures)
+        scheme_map(py, self.inner.signatures())
     }
 
     /// Attested scheme public keys used to check the signatures.
     fn public_keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        scheme_map(py, &self.public_keys)
+        scheme_map(py, self.inner.public_keys())
+    }
+
+    /// Falcon-1024 attestation of the scheme public keys.
+    fn attestation<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.inner.attestation())
     }
 }
 
 impl VerifiedRun {
-    pub fn new(
-        committed: Vec<u8>,
-        signatures: BTreeMap<CoreScheme, Vec<u8>>,
-        public_keys: BTreeMap<CoreScheme, Vec<u8>>,
-    ) -> Self {
-        Self {
-            committed,
-            signatures,
-            public_keys,
-        }
+    pub fn from_core(inner: CoreVerifiedRun) -> Self {
+        Self { inner }
     }
 }
 
