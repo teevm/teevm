@@ -103,10 +103,21 @@ func (c *Client) WithClock(now func() time.Time) *Client {
 }
 
 // WithCertificateMaxAge replaces the certificate age limit.
-func (c *Client) WithCertificateMaxAge(maxAge time.Duration) *Client {
+func (c *Client) WithCertificateMaxAge(maxAge time.Duration) (*Client, error) {
+	ns, err := maxAgeNanos(maxAge)
+	if err != nil {
+		return nil, err
+	}
 	c.maxAge = maxAge
-	c.http.maxAgeNs = uint64(maxAge.Nanoseconds())
-	return c
+	c.http.maxAgeNs = ns
+	return c, nil
+}
+
+func maxAgeNanos(maxAge time.Duration) (uint64, error) {
+	if maxAge < 0 {
+		return 0, argumentError("certificate max age must not be negative")
+	}
+	return uint64(maxAge.Nanoseconds()), nil
 }
 
 // Caller returns the principal of this client's identity.

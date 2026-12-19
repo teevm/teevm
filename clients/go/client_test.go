@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"testing"
+	"time"
 )
 
 func TestWasmLoads(t *testing.T) {
@@ -155,6 +156,70 @@ func TestAnonymousPaidCallFailsWithoutHTTP(t *testing.T) {
 	}
 	if e, ok := err.(*Error); !ok || e.Kind != KindAnonymous {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestSecp256k1RejectsInvalidSecret(t *testing.T) {
+	_, err := Secp256k1([32]byte{})
+	if err == nil {
+		t.Fatal("expected invalid secp256k1 secret")
+	}
+	e, ok := err.(*Error)
+	if !ok || e.Kind != KindIdentity {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestNegativeCertificateMaxAgeRejected(t *testing.T) {
+	ctx := context.Background()
+	teevmID, err := ParsePrincipal(MainnetTeevm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerID, err := ParsePrincipal(MainnetLedger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Anonymous())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(ctx) })
+	if _, err := client.WithCertificateMaxAge(-time.Second); err == nil {
+		t.Fatal("expected negative max age error")
+	}
+	_, err = VerifyAttestationKey(nil, nil, teevmID, MainnetRootKey(), time.Now(), -time.Second)
+	if err == nil {
+		t.Fatal("expected negative max age error")
+	}
+}
+
+func TestVerifyQueryRejectsBadInputs(t *testing.T) {
+	mod, err := sharedModule()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w writer
+	w.blob([]byte{1, 2, 3})
+	w.blob([]byte{1})
+	w.blob([]byte{1})
+	w.blob([]byte{4})
+	w.blob(MainnetRootKey().Bytes())
+	w.u128(u128le(1))
+	w.u128(u128le(1))
+	if _, err := mod.call(opVerifyQuery, w.buf); err == nil {
+		t.Fatal("expected short request id to fail")
+	}
+	var badCert writer
+	badCert.blob([]byte{1, 2, 3})
+	badCert.blob(make([]byte, 32))
+	badCert.blob([]byte{1})
+	badCert.blob([]byte{4})
+	badCert.blob(MainnetRootKey().Bytes())
+	badCert.u128(u128le(1))
+	badCert.u128(u128le(1))
+	if _, err := mod.call(opVerifyQuery, badCert.buf); err == nil {
+		t.Fatal("expected bad certificate to fail")
 	}
 }
 

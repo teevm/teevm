@@ -218,6 +218,10 @@ func CheckAgainstStored(stored *ModuleMetadata, built BuiltDeploy) error {
 
 // VerifyAttestationKey checks an attestation_key reply against rootKey.
 func VerifyAttestationKey(publicKey, certificate []byte, canister Principal, rootKey RootKey, now time.Time, maxAge time.Duration) (VerifiedAttestationKey, error) {
+	maxAgeNs, err := maxAgeNanos(maxAge)
+	if err != nil {
+		return VerifiedAttestationKey{}, err
+	}
 	mod, err := sharedModule()
 	if err != nil {
 		return VerifiedAttestationKey{}, err
@@ -228,7 +232,7 @@ func VerifyAttestationKey(publicKey, certificate []byte, canister Principal, roo
 	w.blob(canister.bytes)
 	w.blob(rootKey.bytes)
 	w.u128(u128le(uint64(now.UnixNano())))
-	w.u128(u128le(uint64(maxAge.Nanoseconds())))
+	w.u128(u128le(maxAgeNs))
 	verified, err := mod.call(opVerifyAttestationKey, w.buf)
 	if err != nil {
 		return VerifiedAttestationKey{}, err

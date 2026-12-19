@@ -82,6 +82,7 @@ const OP_ECDSA_PREHASH_IS_ZERO: i32 = 44;
 const OP_ENCODE_PRICES: i32 = 45;
 const OP_ENCODE_READ_PATHS: i32 = 46;
 const OP_VERIFY_QUERY: i32 = 47;
+const OP_CHECK_SECP256K1: i32 = 48;
 
 const ERR_GENERIC: u16 = 1;
 const ERR_ARGUMENT: u16 = 2;
@@ -228,6 +229,12 @@ fn dispatch(guest: &mut Guest, op: i32, input: &[u8]) -> Result<Vec<u8>, Fail> {
         OP_ENCODE_READ_PATHS => encode_read_paths(guest, &mut reader)?,
         OP_DECODE_QUERY => decode_query(&mut reader)?,
         OP_VERIFY_QUERY => verify_query(guest, &mut reader)?,
+        OP_CHECK_SECP256K1 => {
+            let secret = reader.bytes32().map_err(generic)?;
+            reader.finish().map_err(generic)?;
+            Identity::secp256k1(secret).map_err(identity)?;
+            Vec::new()
+        }
         OP_DECODE_CALL => decode_call(&mut reader)?,
         OP_DECODE_READ_STATE => {
             let body = reader.blob().map_err(generic)?;

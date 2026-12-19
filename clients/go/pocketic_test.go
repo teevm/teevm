@@ -219,4 +219,84 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if endBalance >= startBalance {
 		t.Fatalf("ledger balance did not decrease: start %d end %d", startBalance, endBalance)
 	}
+
+	body, requestID, cert := liveQuery(t, ctx, client, teevmID)
+	if _, err := verifyQuery(client, body, requestID, cert, teevmID, time.Now(), client.maxAge); err != nil {
+		t.Fatalf("live query did not verify: %v", err)
+	}
+	tamperedBody := append([]byte(nil), body...)
+	tamperedBody[len(tamperedBody)/2] ^= 1
+	if _, err := verifyQuery(client, tamperedBody, requestID, cert, teevmID, time.Now(), client.maxAge); err == nil {
+		t.Fatal("tampered query reply verified")
+	}
+	wrongID := append([]byte(nil), requestID...)
+	wrongID[0] ^= 1
+	if _, err := verifyQuery(client, body, wrongID, cert, teevmID, time.Now(), client.maxAge); err == nil {
+		t.Fatal("query reply verified under the wrong request id")
+	}
+	unsigned := []byte{
+		0xa2,
+		0x65, 's', 't', 'a', 't', 'u', 's',
+		0x67, 'r', 'e', 'p', 'l', 'i', 'e', 'd',
+		0x65, 'r', 'e', 'p', 'l', 'y',
+		0xa1,
+		0x63, 'a', 'r', 'g',
+		0x40,
+	}
+	if _, err := verifyQuery(client, unsigned, requestID, cert, teevmID, time.Now(), client.maxAge); err == nil {
+		t.Fatal("unsigned query reply verified")
+	}
+	if _, err := verifyQuery(client, body, requestID, cert, teevmID, time.Now().Add(time.Hour), client.maxAge); err == nil {
+		t.Fatal("stale query signature verified")
+	}
+}
+
+func liveQuery(t *testing.T, ctx context.Context, client *Client, canister Principal) ([]byte, []byte, []byte) {
+	t.Helper()
+	args, err := client.wasm.call(opCandidEmpty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry, nonce, err := client.http.expiryNonce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w writer
+	w.blob(canister.bytes)
+	w.str("prices")
+	w.blob(args)
+	w.u64(expiry)
+	w.blob(nonce)
+	packed, err := client.wasm.call(opEncodeQuery, w.buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, requestID, err := unpackEnvelope(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body, err := client.http.postOrFallback(ctx, canister, "query", envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != 200 {
+		t.Fatalf("query status %d", status)
+	}
+	cert, err := client.http.subnetCertificate(ctx, canister)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body, requestID, cert
+}
+
+func verifyQuery(client *Client, body, requestID, cert []byte, canister Principal, now time.Time, maxAge time.Duration) ([]byte, error) {
+	var w writer
+	w.blob(body)
+	w.blob(requestID)
+	w.blob(cert)
+	w.blob(canister.bytes)
+	w.blob(client.rootKey.Bytes())
+	w.u128(u128le(uint64(now.UnixNano())))
+	w.u128(u128le(uint64(maxAge.Nanoseconds())))
+	return client.wasm.call(opVerifyQuery, w.buf)
 }

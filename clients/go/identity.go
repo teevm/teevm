@@ -23,7 +23,9 @@ func Secp256k1(secret [32]byte) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	if err := setIdentity(mod, id); err != nil {
+	var w writer
+	w.blob(secret[:])
+	if _, err := mod.call(opCheckSecp256k1, w.buf); err != nil {
 		return Identity{}, err
 	}
 	return id, nil
