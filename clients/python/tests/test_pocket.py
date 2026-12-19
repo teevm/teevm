@@ -1,0 +1,191 @@
+import hashlib
+import json
+import os
+import select
+import subprocess
+import time
+from pathlib import Path
+
+import teevm
+
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = Path(
+    os.environ.get(
+        "TEEVM_PYTHON_POCKET",
+        ROOT / "target" / "debug" / "teevm-python-pocket",
+    )
+)
+
+
+def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
+    proc = subprocess.Popen(
+        [str(HARNESS)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        info = _read_fixture(proc)
+        identity = teevm.identity_ed25519(bytes.fromhex(info["identity_seed"]))
+        root = teevm.RootKey.from_der(bytes.fromhex(info["root_key"]))
+        client = teevm.TeevmClient.custom(
+            info["url"],
+            info["teevm"],
+            info["ledger"],
+            root,
+            identity,
+        )
+        guest = Path(info["guest"]).read_bytes()
+        _exercise(client, guest, info["teevm"], root)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _read_fixture(proc: subprocess.Popen[str]) -> dict[str, str]:
+    assert proc.stdout is not None
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        ready, _, _ = select.select([proc.stdout], [], [], max(remaining, 0))
+        if not ready:
+            break
+        line = proc.stdout.readline()
+        if not line:
+            stderr = proc.stderr.read() if proc.stderr is not None else ""
+            raise AssertionError(f"pocket fixture produced no JSON: {stderr}")
+        if line.startswith("{"):
+            return json.loads(line)
+    proc.kill()
+    stderr = proc.stderr.read() if proc.stderr is not None else ""
+    raise AssertionError(f"pocket fixture startup timed out: {stderr}")
+
+
+def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teevm.RootKey) -> None:
+    assert client.balance() == 1_000 * 100_000_000
+    prices = client.prices()
+    assert prices.deploy_base == 70 * 100_000_000 // 100
+    assert prices.prepare == 100_000_000 // 100
+    assert prices.public_key == 100_000_000 // 100
+
+    built = teevm.immutable(guest)
+    vk = client.deploy(built)
+    assert vk.as_bytes() == teevm.module_hash(guest)
+    metadata = client.module_metadata(vk)
+    assert metadata.kind == "immutable"
+
+    attestation = client.attestation_key()
+    assert len(attestation.public_key()) == 1793
+    now_ns = time.time_ns()
+    verified = teevm.verify_attestation_key(
+        attestation.public_key(),
+        attestation.certificate(),
+        teevm_id,
+        root,
+        now_ns,
+    )
+    assert verified.public_key() == attestation.public_key()
+
+    tampered_key = bytearray(attestation.public_key())
+    tampered_key[10] ^= 1
+    try:
+        teevm.verify_attestation_key(
+            bytes(tampered_key),
+            attestation.certificate(),
+            teevm_id,
+            root,
+            now_ns,
+        )
+        raise AssertionError("tampered attestation key verified")
+    except teevm.VerificationError:
+        pass
+
+    signing_nonce = teevm.SigningNonce.parse(bytes([0x51]) * 32)
+    schemes = teevm.SignatureScheme.all()
+    keys = client.public_key(vk, signing_nonce, schemes)
+    assert teevm.verify_public_keys(
+        attestation.public_key(),
+        vk,
+        signing_nonce,
+        teevm_id,
+        keys.keys(),
+        keys.attestation(),
+    )
+    bad_attestation = bytearray(keys.attestation())
+    bad_attestation[6] ^= 1
+    assert not teevm.verify_public_keys(
+        attestation.public_key(),
+        vk,
+        signing_nonce,
+        teevm_id,
+        keys.keys(),
+        bytes(bad_attestation),
+    )
+
+    nonce = teevm.Nonce.parse(bytes([0x09]) * 32)
+    encryption_key = client.prepare(vk, nonce)
+    assert len(encryption_key) == 1665
+
+    plaintext = b"hello teevm"
+    expected = hashlib.sha256(plaintext).digest()
+    ran = client.run(
+        vk,
+        nonce,
+        signing_nonce,
+        plaintext,
+        schemes,
+        expected,
+    )
+    assert ran.committed() == expected
+    for scheme in schemes:
+        signature = ran.signatures()[scheme]
+        public_key = ran.public_keys()[scheme]
+        assert teevm.verify_stdout(scheme, public_key, ran.committed(), signature)
+        flipped = bytearray(signature)
+        flipped[0] ^= 1
+        assert not teevm.verify_stdout(scheme, public_key, ran.committed(), bytes(flipped))
+
+    open_nonce = teevm.Nonce.parse(bytes([0x0a]) * 32)
+    open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
+    opened = client.run(
+        vk,
+        open_nonce,
+        open_signing,
+        plaintext,
+        [teevm.SignatureScheme.ED25519],
+    )
+    assert opened.committed() == expected
+    assert teevm.verify_stdout(
+        teevm.SignatureScheme.ED25519,
+        opened.public_keys()[teevm.SignatureScheme.ED25519],
+        opened.committed(),
+        opened.signatures()[teevm.SignatureScheme.ED25519],
+    )
+    assert teevm.verify_public_keys(
+        attestation.public_key(),
+        vk,
+        open_signing,
+        teevm_id,
+        opened.public_keys(),
+        opened.attestation(),
+    )
+    try:
+        client.run(
+            vk,
+            teevm.Nonce.parse(bytes([0x0b]) * 32),
+            open_signing,
+            plaintext,
+            [teevm.SignatureScheme.ECDSA_SECP256K1],
+        )
+        raise AssertionError("ECDSA run accepted a missing expected_stdout")
+    except teevm.ArgumentError:
+        pass
+
+    balance = client.balance()
+    assert 0 < balance < 1_000 * 100_000_000
