@@ -75,4 +75,8 @@ export TEEVM_NODE="$node_bin"
 export TEEVM_WASMTIME="$wasmtime_bin"
 export TEEVM_CLI_WASM="$PWD/target/wasm32-wasip3/release/teevm_cli.wasm"
 export TEEVM_JCO_DIR="$PWD/$jco_dir"
+case "$wasmtime_bin" in
+    */*) export PATH="$(cd "$(dirname "$wasmtime_bin")" && pwd):$PATH" ;;
+esac
+bash scripts/test-install.sh
 cargo test --locked -p teevm-wasi-e2e --test pocket -- --nocapture
