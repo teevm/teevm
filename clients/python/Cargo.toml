@@ -23,6 +23,9 @@ teevm-core = { path = "../rust/teevm-core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
+[features]
+test-overrides = ["teevm-client/test-overrides"]
+
 # pocket-ic 16.1.0 pins thiserror =2.0.18. ic-agent 0.51 needs thiserror 2.0.21.
 [patch.crates-io]
 pocket-ic = { path = "../../third_party/pocket-ic" }

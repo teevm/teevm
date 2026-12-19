@@ -10,19 +10,19 @@ use candid::Principal;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, MAX_WASM_BYTES, ROOT_KEY_LEN, STDOUT_LIMIT, module_hash as core_module_hash,
-    signed_message as core_signed_message, updatable_vk as core_updatable_vk,
+    module_hash as core_module_hash, signed_message as core_signed_message, updatable_vk as core_updatable_vk,
     verify_attestation_key as core_verify_attestation, verify_public_keys as core_verify_public_keys,
-    verify_stdout as core_verify_stdout,
+    verify_stdout as core_verify_stdout, CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, MAX_WASM_BYTES, ROOT_KEY_LEN,
+    STDOUT_LIMIT,
 };
 
-use crate::client::{MAINNET_LEDGER_VALUE, MAINNET_TEEVM_VALUE, MAINNET_URL_VALUE, TeevmClient};
+use crate::client::{TeevmClient, MAINNET_LEDGER_VALUE, MAINNET_TEEVM_VALUE, MAINNET_URL_VALUE};
 use crate::error::from_client;
-use crate::identity::{Identity, identity_ed25519, identity_from_pem, identity_secp256k1};
-use crate::ids::{Nonce, SigningNonce, Vk};
+use crate::identity::{identity_ed25519, identity_from_pem, identity_secp256k1, Identity};
+use crate::ids::{coerce_signing_nonce, coerce_vk, Nonce, SigningNonce, Vk};
 use crate::types::{
-    AttestationKeyResponse, BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey,
-    VerifiedPublicKeys, VerifiedRun,
+    BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey, VerifiedPublicKeys,
+    VerifiedRun,
 };
 
 /// Immutable deploy. `gzip` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes.
@@ -148,8 +148,8 @@ fn verify_attestation_key(
 #[pyfunction]
 fn verify_public_keys(
     attestation_key: &[u8],
-    vk: &Vk,
-    signing_nonce: &SigningNonce,
+    vk: &Bound<'_, pyo3::types::PyAny>,
+    signing_nonce: &Bound<'_, pyo3::types::PyAny>,
     canister_id: &str,
     keys: BTreeMap<SignatureScheme, Vec<u8>>,
     attestation: &[u8],
@@ -162,8 +162,8 @@ fn verify_public_keys(
         .collect::<BTreeMap<_, _>>();
     Ok(core_verify_public_keys(
         attestation_key,
-        &vk.inner(),
-        &signing_nonce.inner(),
+        &coerce_vk(vk)?,
+        &coerce_signing_nonce(signing_nonce)?,
         canister.as_slice(),
         &keys,
         attestation,
@@ -197,7 +197,6 @@ mod _native {
         module.add_class::<VerifiedAttestationKey>()?;
         module.add_class::<VerifiedPublicKeys>()?;
         module.add_class::<VerifiedRun>()?;
-        module.add_class::<AttestationKeyResponse>()?;
         module.add_function(wrap_pyfunction!(identity_from_pem, module)?)?;
         module.add_function(wrap_pyfunction!(identity_ed25519, module)?)?;
         module.add_function(wrap_pyfunction!(identity_secp256k1, module)?)?;

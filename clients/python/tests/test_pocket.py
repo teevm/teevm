@@ -68,14 +68,13 @@ def _read_fixture(proc: subprocess.Popen[str]) -> dict[str, str]:
 
 
 def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teevm.RootKey) -> None:
-    assert client.balance() == 1_000 * 100_000_000
+    assert client.ledger_balance() == 1_000 * 100_000_000
     prices = client.prices()
     assert prices.deploy_base == 70 * 100_000_000 // 100
     assert prices.prepare == 100_000_000 // 100
     assert prices.public_key == 100_000_000 // 100
 
-    built = teevm.immutable(guest)
-    vk = client.deploy(built)
+    vk = client.deploy(guest)
     assert vk.as_bytes() == teevm.module_hash(guest)
     metadata = client.module_metadata(vk)
     assert metadata.kind == "immutable"
@@ -108,7 +107,7 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
 
     signing_nonce = teevm.SigningNonce.parse(bytes([0x51]) * 32)
     schemes = teevm.SignatureScheme.all()
-    keys = client.public_key(vk, signing_nonce, schemes)
+    keys = client.public_keys(vk, signing_nonce, schemes)
     assert teevm.verify_public_keys(
         attestation.public_key(),
         vk,
@@ -136,11 +135,11 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     expected = hashlib.sha256(plaintext).digest()
     ran = client.run(
         vk,
-        nonce,
-        signing_nonce,
         plaintext,
-        schemes,
-        expected,
+        nonce=nonce,
+        signing_nonce=signing_nonce,
+        schemes=schemes,
+        expected_stdout=expected,
     )
     assert ran.committed() == expected
     for scheme in schemes:
@@ -155,10 +154,10 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
     opened = client.run(
         vk,
-        open_nonce,
-        open_signing,
         plaintext,
-        [teevm.SignatureScheme.ED25519],
+        nonce=open_nonce,
+        signing_nonce=open_signing,
+        schemes=[teevm.SignatureScheme.ED25519],
     )
     assert opened.committed() == expected
     assert teevm.verify_stdout(
@@ -178,14 +177,14 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     try:
         client.run(
             vk,
-            teevm.Nonce.parse(bytes([0x0b]) * 32),
-            open_signing,
             plaintext,
-            [teevm.SignatureScheme.ECDSA_SECP256K1],
+            nonce=teevm.Nonce.parse(bytes([0x0b]) * 32),
+            signing_nonce=open_signing,
+            schemes=[teevm.SignatureScheme.ECDSA_SECP256K1],
         )
         raise AssertionError("ECDSA run accepted a missing expected_stdout")
     except teevm.ArgumentError:
         pass
 
-    balance = client.balance()
+    balance = client.ledger_balance()
     assert 0 < balance < 1_000 * 100_000_000

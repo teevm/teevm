@@ -245,17 +245,6 @@ class VerifiedRun:
     def attestation(self) -> bytes:
         """Falcon-1024 attestation of the scheme public keys."""
 
-class AttestationKeyResponse:
-    """Raw ``attestation_key`` reply. Prefer ``TeevmClient.attestation_key``."""
-
-    @property
-    def public_key(self) -> bytes:
-        """1793-byte Falcon-1024 verifying key."""
-
-    @property
-    def certificate(self) -> bytes:
-        """CBOR IC state-tree certificate."""
-
 class TeevmClient:
     """Native teeVM client.
 
@@ -266,16 +255,6 @@ class TeevmClient:
     @staticmethod
     def mainnet(identity: Identity) -> TeevmClient:
         """Mainnet canister ids, ``https://ic0.app``, and the mainnet IC root key."""
-
-    @staticmethod
-    def custom(
-        url: str,
-        teevm: str,
-        ledger: str,
-        root_key: RootKey,
-        identity: Identity,
-    ) -> TeevmClient:
-        """Client for ``url``, ``teevm``, ``ledger``, and ``root_key``."""
 
     def caller(self) -> str:
         """Principal of this client's identity."""
@@ -289,68 +268,57 @@ class TeevmClient:
     def root_key(self) -> RootKey:
         """IC root key pinned by this client."""
 
-    def query(self, canister: str, method: str, args: bytes) -> bytes:
-        """Query ``canister.method`` with Candid ``args``. The reply is not certified."""
-
-    def update(self, canister: str, method: str, args: bytes) -> bytes:
-        """Update ``canister.method`` with Candid ``args``. The reply is not certified."""
-
     def prices(self) -> Prices:
         """Uncertified ``prices`` query."""
 
-    def balance(self) -> int:
+    def ledger_balance(self) -> int:
         """Caller's ledger balance in microcents."""
 
-    def module_metadata(self, vk: Vk) -> ModuleMetadata:
+    def module_metadata(self, vk: Vk | bytes | str) -> ModuleMetadata:
         """Uncertified ``module_metadata`` query."""
 
     def attestation_key(self) -> VerifiedAttestationKey:
         """Fetches the canister attestation key and checks its IC certificate."""
 
-    def attestation_key_response(self) -> AttestationKeyResponse:
-        """Unverified ``attestation_key`` query. Prefer ``attestation_key``."""
-
     def public_keys(
         self,
-        vk: Vk,
-        signing_nonce: SigningNonce,
-        schemes: Iterable[SignatureScheme],
+        vk: Vk | bytes | str,
+        signing_nonce: SigningNonce | bytes | str | None = None,
+        schemes: Iterable[SignatureScheme] | None = None,
     ) -> VerifiedPublicKeys:
-        """Fetches scheme public keys and checks the Falcon attestation."""
+        """Fetches scheme public keys and checks the Falcon attestation.
 
-    def public_key(
-        self,
-        vk: Vk,
-        signing_nonce: SigningNonce,
-        schemes: Iterable[SignatureScheme],
-    ) -> VerifiedPublicKeys:
-        """Fetches scheme public keys and checks the Falcon attestation."""
+        ``signing_nonce`` defaults to 32 zero bytes. ``schemes`` defaults to Falcon-1024.
+        """
 
-    def prepare(self, vk: Vk, nonce: Nonce) -> bytes:
+    def prepare(self, vk: Vk | bytes | str, nonce: Nonce | bytes | str) -> bytes:
         """Returns the HPKE encryption key for ``(vk, nonce)``."""
 
-    def deploy(self, built: BuiltDeploy) -> Vk:
+    def deploy(self, wasm: bytes, gzip: bool = False) -> Vk:
+        """Deploys ``wasm`` as an immutable module and returns the VK."""
+
+    def deploy_built(self, built: BuiltDeploy) -> Vk:
         """Deploys ``built`` and returns the VK."""
 
     def run(
         self,
-        vk: Vk,
-        nonce: Nonce,
-        signing_nonce: SigningNonce,
+        vk: Vk | bytes | str,
         plaintext: bytes,
-        schemes: Iterable[SignatureScheme],
+        *,
+        nonce: Nonce | bytes | str | None = None,
+        signing_nonce: SigningNonce | bytes | str | None = None,
+        schemes: Iterable[SignatureScheme] | None = None,
         expected_stdout: Optional[bytes] = None,
     ) -> VerifiedRun:
         """Seals ``plaintext``, runs the guest, and verifies stdout.
 
-        ``expected_stdout`` matches ``RunRequest.committed``. ``None`` is allowed
-        unless ``schemes`` includes ECDSA secp256k1. When it is ``None``, the
-        committed equality check is skipped and signatures are still verified
-        over ``response.committed``.
+        ``nonce`` defaults to a fresh prepare nonce. ``signing_nonce`` defaults
+        to 32 zero bytes. ``schemes`` defaults to Falcon-1024. ECDSA requires
+        ``expected_stdout``.
         """
 
 def identity_from_pem(pem: bytes) -> Identity:
-    """Ed25519 PKCS#8 PEM, the same encoding ``dfx`` writes."""
+    """PKCS#8 PEM for Ed25519 or secp256k1. ``icp identity new`` writes secp256k1."""
 
 def identity_ed25519(secret: bytes) -> Identity:
     """Ed25519 seed, RFC 8032. The seed must be 32 bytes."""
@@ -407,8 +375,8 @@ def verify_attestation_key(
 
 def verify_public_keys(
     attestation_key: bytes,
-    vk: Vk,
-    signing_nonce: SigningNonce,
+    vk: Vk | bytes | str,
+    signing_nonce: SigningNonce | bytes | str,
     canister_id: str,
     keys: Mapping[SignatureScheme, bytes],
     attestation: bytes,
