@@ -16,7 +16,7 @@ CGO_ENABLED=0 go test ./...
 
 ## Use
 
-`NewMainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key. `New` takes a URL, canister ids, and a `RootKey` for PocketIC or another network.
+`NewMainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key.
 
 Paid calls need a non-anonymous identity. Load an Ed25519 seed or a secp256k1 secret.
 
@@ -25,31 +25,26 @@ identity := teevm.Ed25519(seed)
 client, err := teevm.NewMainnet(ctx, identity)
 ```
 
-`Ed25519` and `Secp256k1` keep the secret until `New` copies it into the wasm guest.
+`Ed25519` and `Secp256k1` keep the secret until `NewMainnet` copies it into the wasm guest.
 
 ## Deploy
 
-Build a deploy with `Immutable`, `UpdatableFirst`, or `UpdatableReplace`, then call `Client.Deploy`.
+`Client.Deploy` takes uncompressed Wasm and deploys an immutable module.
 
 ```go
-built, err := teevm.Immutable(wasm, false)
-vk, err := client.Deploy(ctx, built)
+vk, err := client.Deploy(ctx, wasm)
 ```
+
+Use `DeployGzip` to gzip the wire payload. Use `DeployBuilt` with `UpdatableFirst` or `UpdatableReplace` for an updatable module.
 
 ## Sealed run
 
-`Client.Run` loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over `committed`.
+`Client.Run` loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature over `committed`. The default scheme is Falcon-1024. The default signing nonce is 32 zero bytes. `Run` draws a fresh prepare nonce.
 
-`ExpectedStdout` is optional and matches `RunRequest.committed`. Leave it nil unless you need the canister to require those exact stdout bytes. ECDSA secp256k1 requires a 32-byte non-zero `ExpectedStdout`. When `ExpectedStdout` is set, `Run` also checks that `committed` equals those bytes.
+`RunWith` takes `RunOptions`. `ExpectedStdout` is optional and matches `RunRequest.committed`. ECDSA secp256k1 requires a 32-byte non-zero `ExpectedStdout`. When `ExpectedStdout` is set, `Run` also checks that `committed` equals those bytes.
 
 ```go
-ran, err := client.Run(ctx, teevm.RunInput{
-    VK: vk,
-    Nonce: nonce,
-    SigningNonce: signingNonce,
-    Plaintext: privateInput,
-    Schemes: []teevm.SignatureScheme{teevm.SchemeEd25519},
-})
+ran, err := client.Run(ctx, vk, privateInput)
 ```
 
 Seal to `Client.Caller`. That principal is the immediate caller of `run`.
@@ -67,5 +62,7 @@ Build the canisters, the example guest, and the wasm helper, then:
 ```bash
 CGO_ENABLED=0 go test -tags pocketic -timeout 15m
 ```
+
+The `pocketic` tag compiles `New` for PocketIC. Production `go test ./...` does not export `New`.
 
 `scripts/test-go.sh` builds those artifacts and runs the unit tests and the PocketIC test.

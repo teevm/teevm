@@ -6,7 +6,7 @@ use crate::ic::IcHttp;
 
 /// WASI clock used by certificate checks.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct WasiClock;
+pub(crate) struct WasiClock;
 
 impl Clock for WasiClock {
     fn unix_time_ns(&self) -> u128 {
@@ -15,13 +15,13 @@ impl Clock for WasiClock {
 }
 
 /// [`Transport`] over IC HTTP v2 and v3.
-pub struct WasiTransport {
+pub(crate) struct WasiTransport {
     http: IcHttp,
 }
 
 impl WasiTransport {
     /// Wraps an IC HTTP client.
-    pub fn new(http: IcHttp) -> Self {
+    pub(crate) fn new(http: IcHttp) -> Self {
         Self { http }
     }
 }

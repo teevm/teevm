@@ -13,6 +13,12 @@ pub enum ArgumentError {
         /// Length that was supplied.
         got: usize,
     },
+    /// A hex identifier was not 64 hex characters.
+    #[error("{field} must be 32 bytes or 64 hex characters")]
+    Hex {
+        /// Field name used in the error text.
+        field: &'static str,
+    },
     /// Uncompressed Wasm exceeded [`crate::MAX_WASM_BYTES`].
     #[error("decompressed Wasm exceeds {limit} bytes")]
     WasmTooLarge {

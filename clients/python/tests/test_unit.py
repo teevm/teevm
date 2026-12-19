@@ -89,29 +89,65 @@ def test_prepare_error_is_a_teevm_error() -> None:
         raise error
 
 
+def test_ids_accept_hex() -> None:
+    raw = bytes(range(32))
+    hex_id = raw.hex()
+    prefixed = "0x" + hex_id
+
+    assert teevm.Vk.parse(hex_id).as_bytes() == raw
+    assert teevm.Vk.parse(prefixed).as_bytes() == raw
+    assert bytes(teevm.Vk.parse(hex_id)) == raw
+    assert teevm.Nonce.parse(hex_id).as_bytes() == raw
+    assert teevm.Nonce.parse(prefixed).as_bytes() == raw
+    assert teevm.SigningNonce.parse(hex_id).as_bytes() == raw
+    assert teevm.SigningNonce.parse(prefixed).as_bytes() == raw
+
+    assert not teevm.verify_public_keys(
+        bytes(1793),
+        hex_id,
+        prefixed,
+        teevm.MAINNET_TEEVM,
+        {teevm.SignatureScheme.ED25519: bytes(32)},
+        bytes(1280),
+    )
+
+    identity = teevm.identity_ed25519(bytes([4]) * 32)
+    client = teevm.TeevmClient.mainnet(identity)
+    with pytest.raises(teevm.ArgumentError, match="ecdsa-secp256k1"):
+        client.run(
+            hex_id,
+            b"input",
+            nonce=prefixed,
+            signing_nonce=hex_id,
+            schemes=[teevm.SignatureScheme.ECDSA_SECP256K1],
+        )
+
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run("zz", b"input")
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run(hex_id, b"input", nonce="zz")
+    with pytest.raises(teevm.ArgumentError, match="hex"):
+        client.run(hex_id, b"input", signing_nonce="zz")
+
+
 def test_run_rejects_ecdsa_without_expected_stdout() -> None:
     identity = teevm.identity_ed25519(bytes([4]) * 32)
-    client = teevm.TeevmClient.custom(
-        teevm.MAINNET_URL,
-        teevm.MAINNET_TEEVM,
-        teevm.MAINNET_LEDGER,
-        teevm.RootKey.mainnet(),
-        identity,
-    )
+    client = teevm.TeevmClient.mainnet(identity)
     with pytest.raises(teevm.ArgumentError):
         client.run(
-            teevm.Vk.parse(bytes(32)),
-            teevm.Nonce.parse(bytes(32)),
-            teevm.SigningNonce.parse(bytes(32)),
+            bytes(32),
             b"input",
-            [teevm.SignatureScheme.ECDSA_SECP256K1],
+            schemes=[teevm.SignatureScheme.ECDSA_SECP256K1],
         )
 
 
 def test_custom_client_rejects_bad_url_and_ids() -> None:
     identity = teevm.identity_ed25519(bytes([3]) * 32)
     root = teevm.RootKey.mainnet()
+    custom = getattr(teevm.TeevmClient, "custom", None)
+    if custom is None:
+        pytest.skip("custom is a test-overrides constructor")
     with pytest.raises(teevm.TransportError):
-        teevm.TeevmClient.custom("not a url", teevm.MAINNET_TEEVM, teevm.MAINNET_LEDGER, root, identity)
+        custom("not a url", teevm.MAINNET_TEEVM, teevm.MAINNET_LEDGER, root, identity)
     with pytest.raises(teevm.ArgumentError):
-        teevm.TeevmClient.custom(teevm.MAINNET_URL, "not-a-principal", teevm.MAINNET_LEDGER, root, identity)
+        custom(teevm.MAINNET_URL, "not-a-principal", teevm.MAINNET_LEDGER, root, identity)

@@ -124,6 +124,7 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     let fixture = Fixture {
         url: url.to_string(),
         canister: teevm.to_text(),
+        ledger: ledger.to_text(),
         root_hex: hex(&root),
         guest,
     };
@@ -134,6 +135,7 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
 struct Fixture {
     url: String,
     canister: String,
+    ledger: String,
     root_hex: String,
     guest: PathBuf,
 }
@@ -145,6 +147,7 @@ fn run_node(fixture: &Fixture) {
         .arg(script)
         .env("TEEVM_URL", &fixture.url)
         .env("TEEVM_CANISTER", &fixture.canister)
+        .env("TEEVM_LEDGER", &fixture.ledger)
         .env("TEEVM_ROOT_KEY", &fixture.root_hex)
         .env("TEEVM_GUEST", &fixture.guest)
         .env("TEEVM_JCO_DIR", required_path("TEEVM_JCO_DIR"))
@@ -157,9 +160,9 @@ fn run_cli(fixture: &Fixture) {
     let wasmtime = required_path("TEEVM_WASMTIME");
     let wasm = required_path("TEEVM_CLI_WASM");
     let guest_dir = fixture.guest.parent().unwrap();
-    let identity = guest_dir.join("identity.bin");
-    std::fs::write(&identity, [0x51u8; 32]).unwrap();
-    let identity_arg = format!("ed25519:{}", identity.display());
+    let identity = guest_dir.join("identity.pem");
+    std::fs::write(&identity, ed25519_pem([0x51u8; 32])).unwrap();
+    let identity_arg = identity.display().to_string();
     let output = Command::new(&wasmtime)
         .args([
             "run",
@@ -173,6 +176,8 @@ fn run_cli(fixture: &Fixture) {
             &fixture.url,
             "--canister-id",
             &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
             "--identity",
             &identity_arg,
             "--root-key",
@@ -202,6 +207,8 @@ fn run_cli(fixture: &Fixture) {
             &fixture.url,
             "--canister-id",
             &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
             "--identity",
             &identity_arg,
             "--root-key",
@@ -235,6 +242,8 @@ fn run_cli(fixture: &Fixture) {
             &fixture.url,
             "--canister-id",
             &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
             "--identity",
             &identity_arg,
             "--root-key",
@@ -270,6 +279,8 @@ fn run_cli(fixture: &Fixture) {
             &fixture.url,
             "--canister-id",
             &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
             "--identity",
             &identity_arg,
             "--root-key",
@@ -310,6 +321,8 @@ fn run_cli(fixture: &Fixture) {
             &fixture.url,
             "--canister-id",
             &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
             "--identity",
             "anonymous",
             "--root-key",
@@ -358,6 +371,38 @@ fn run_cli(fixture: &Fixture) {
         "cli verify: {}",
         String::from_utf8_lossy(&verified.stderr)
     );
+}
+
+fn ed25519_pem(seed: [u8; 32]) -> String {
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    der.extend_from_slice(&seed);
+    let body = base64(&der);
+    format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n")
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn field(output: &str, name: &str) -> String {

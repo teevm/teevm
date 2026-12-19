@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use teevm_core::SignatureScheme;
-use teevm_wasi_p3::{Config, Identity, Session, parse_scheme, verify_attestation, verify_keys, verify_output};
-use zeroize::{Zeroize, Zeroizing};
+use teevm_core::{RunOptions, SignatureScheme};
+use teevm_wasi_p3::{Session, parse_scheme, verify_attestation, verify_keys, verify_output};
+use zeroize::Zeroizing;
 
 use crate::args::{Command, Flags, VerifyCommand, help, hex_bytes, parse};
+use crate::identity::load;
 
 pub async fn main() -> Result<(), String> {
     let args = wasip3::cli::environment::get_arguments();
@@ -21,7 +22,7 @@ pub async fn main() -> Result<(), String> {
 }
 
 async fn network(flags: Flags, command: Command) -> Result<(), String> {
-    let mut session = Session::open(config(&flags)?)?;
+    let session = open_session(&flags)?;
     match command {
         Command::AttestationKey => {
             let key = session.attestation_key().await.map_err(|error| error.to_string())?;
@@ -33,8 +34,12 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             signing_nonce,
             schemes,
         } => {
+            let nonce = match signing_nonce {
+                Some(text) => hex_bytes(&text)?,
+                None => vec![0; 32],
+            };
             let keys = session
-                .public_keys(&hex_bytes(&vk)?, &hex_bytes(&signing_nonce)?, &schemes_of(&schemes)?)
+                .public_keys(&hex_bytes(&vk)?, &nonce, &schemes_of(&schemes)?)
                 .await
                 .map_err(|error| error.to_string())?;
             for (scheme, key) in keys.keys {
@@ -52,15 +57,13 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             println!("run-instruction-numerator {}", prices.run_instruction_numerator);
             println!("run-instruction-denominator {}", prices.run_instruction_denominator);
         }
+        Command::LedgerBalance => {
+            let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;
+            println!("ledger-balance {balance}");
+        }
         Command::Deploy { wasm, gzip } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;
-            session
-                .deploy_begin(u32::try_from(bytes.len()).map_err(|_| "wasm is too large")?, gzip)
-                .map_err(|error| error.to_string())?;
-            for chunk in bytes.chunks(teevm_wasi_p3::DEPLOY_CHUNK) {
-                session.deploy_chunk(chunk).map_err(|error| error.to_string())?;
-            }
-            let vk = session.deploy_finish().await.map_err(|error| error.to_string())?;
+            let vk = session.deploy(&bytes, gzip).await.map_err(|error| error.to_string())?;
             println!("vk {}", hex(&vk));
         }
         Command::Prepare { vk, nonce } => {
@@ -80,15 +83,20 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         } => {
             let plaintext = Zeroizing::new(read_input(input.as_deref())?);
             let expected = expected_stdout.as_deref().map(hex_bytes).transpose()?;
+            let options = RunOptions {
+                nonce: nonce
+                    .as_deref()
+                    .map(|text| teevm_core::Nonce::parse(&hex_bytes(text)?).map_err(|error| error.to_string()))
+                    .transpose()?,
+                signing_nonce: signing_nonce
+                    .as_deref()
+                    .map(|text| teevm_core::SigningNonce::parse(&hex_bytes(text)?).map_err(|error| error.to_string()))
+                    .transpose()?,
+                schemes: Some(schemes_of(&schemes)?.into_iter().collect()),
+                expected_stdout: expected,
+            };
             let output = session
-                .run(
-                    &hex_bytes(&vk)?,
-                    &hex_bytes(&nonce)?,
-                    &hex_bytes(&signing_nonce)?,
-                    &plaintext,
-                    &schemes_of(&schemes)?,
-                    expected.as_deref(),
-                )
+                .run(&hex_bytes(&vk)?, &plaintext, options)
                 .await
                 .map_err(|error| error.to_string())?;
             println!("committed {}", hex(&output.committed));
@@ -103,6 +111,33 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         Command::Help { .. } | Command::Verify(_) => unreachable!(),
     }
     Ok(())
+}
+
+fn open_session(flags: &Flags) -> Result<Session, String> {
+    let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    #[cfg(feature = "test-overrides")]
+    {
+        let url = flags.url.clone().ok_or("--url is required")?;
+        let canister_id = flags.canister_id.clone().ok_or("--canister-id is required")?;
+        let ledger_id = flags.ledger_id.clone().ok_or("--ledger-id is required")?;
+        let root_key = match flags.root_key.as_deref() {
+            Some(value) => root_key_bytes(value)?,
+            None => Vec::new(),
+        };
+        Session::open(teevm_wasi_p3::Config {
+            url,
+            canister_id,
+            ledger_id,
+            identity,
+            root_key,
+        })
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "test-overrides"))]
+    {
+        let _ = flags;
+        Session::mainnet(identity).map_err(|error| error.to_string())
+    }
 }
 
 fn verify(command: VerifyCommand) -> Result<(), String> {
@@ -158,55 +193,6 @@ fn verify(command: VerifyCommand) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn config(flags: &Flags) -> Result<Config, String> {
-    let url = flags.url.clone().ok_or("--url is required")?;
-    let canister_id = flags.canister_id.clone().ok_or("--canister-id is required")?;
-    let identity = parse_identity(flags.identity.as_deref().ok_or("--identity is required")?)?;
-    let root_key = match flags.root_key.as_deref() {
-        Some(value) => root_key_bytes(value)?,
-        None => Vec::new(),
-    };
-    Ok(Config {
-        url,
-        canister_id,
-        identity,
-        root_key,
-    })
-}
-
-fn parse_identity(text: &str) -> Result<Identity, String> {
-    if text == "anonymous" {
-        return Ok(Identity::anonymous());
-    }
-    if let Some(path) = text.strip_prefix("ed25519:") {
-        return Ok(Identity::ed25519(seed_file(path)?));
-    }
-    if let Some(path) = text.strip_prefix("secp256k1:") {
-        return Identity::secp256k1(seed_file(path)?).map_err(|error| error.to_string());
-    }
-    Err("identity must be anonymous, ed25519:<path>, or secp256k1:<path>".to_string())
-}
-
-fn seed_file(path: &str) -> Result<[u8; 32], String> {
-    let mut bytes = std::fs::read(path).map_err(|error| format!("read identity {path}: {error}"))?;
-    let mut secret = if bytes.len() == 32 {
-        std::mem::take(&mut bytes)
-    } else {
-        let text = std::str::from_utf8(bytes.trim_ascii())
-            .map_err(|_| format!("identity file {path} is not 32 bytes or hex"))?;
-        hex_bytes(text)?
-    };
-    bytes.zeroize();
-    if secret.len() != 32 {
-        secret.zeroize();
-        return Err(format!("identity file {path} must be 32 bytes"));
-    }
-    let mut seed = [0; 32];
-    seed.copy_from_slice(&secret);
-    secret.zeroize();
-    Ok(seed)
 }
 
 fn schemes_of(text: &str) -> Result<Vec<SignatureScheme>, String> {

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 candid = "0.10.41"
-ic-agent = { version = "0.50.0", default-features = false, features = ["pem"] }
+ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
 pocket-ic = "16.1.0"
 rand_chacha = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }

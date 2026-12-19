@@ -48,10 +48,10 @@ pub use certificate::{
     CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, ROOT_KEY_LEN, RootKey, attestation_key_hash, verify_attestation_key,
     verify_certificate,
 };
-pub use client::{Client, RunInput, STDOUT_LIMIT};
+pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
 pub use deploy::{BuiltDeploy, MAX_WASM_BYTES, check_against_stored, immutable, updatable_first, updatable_replace};
 pub use error::{ArgumentError, ClientError, SealError, VerificationFailure};
-pub use ids::{Nonce, SigningNonce, Vk};
+pub use ids::{IdBytes, Nonce, SigningNonce, Vk};
 pub use seal::seal;
 pub use signature::{
     CERTIFIED_ATTESTATION_KEY_DOMAIN, PRIVATE_INPUT_INFO, PUBLIC_KEYS_CONTEXT, ecdsa_prehash_is_zero, module_hash,

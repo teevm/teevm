@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::{CandidType, Principal, encode_args};
-use hpke::rand_core::CryptoRng;
+use hpke::rand_core::{CryptoRng, Rng};
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
 
 use crate::certificate::{CERTIFICATE_MAX_AGE, RootKey, verify_attestation_key};
 use crate::deploy::{BuiltDeploy, check_against_stored};
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
-use crate::ids::{Nonce, SigningNonce, Vk};
+use crate::ids::{IdBytes, Nonce, SigningNonce, Vk};
 use crate::seal::seal;
 use crate::signature::verify_public_keys;
 use crate::signature::{ecdsa_prehash_is_zero, verify_stdout};
@@ -36,18 +36,18 @@ pub struct Client<T, C> {
 /// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
 
-/// Inputs for one [`Client::run`] call.
-pub struct RunInput {
-    /// Module VK.
-    pub vk: Vk,
-    /// Prepare nonce. Selects the HPKE input key.
-    pub nonce: Nonce,
+/// Optional fields for [`Client::run_with`].
+///
+/// Missing `nonce` draws 32 bytes from the caller RNG. Missing `signing_nonce`
+/// is 32 zero bytes. Missing `schemes` is Falcon-1024.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    /// Prepare nonce. `None` draws a fresh nonce.
+    pub nonce: Option<Nonce>,
     /// Public label mixed into signing-key derivation.
-    pub signing_nonce: SigningNonce,
-    /// Private guest input. [`Client::run`] seals these bytes to the caller.
-    pub plaintext: Zeroizing<Vec<u8>>,
-    /// Schemes that must sign stdout. The set must not be empty.
-    pub schemes: BTreeSet<SignatureScheme>,
+    pub signing_nonce: Option<SigningNonce>,
+    /// Schemes that must sign stdout. `None` selects Falcon-1024.
+    pub schemes: Option<BTreeSet<SignatureScheme>>,
     /// Expected guest stdout. `None` omits `RunRequest.committed`.
     ///
     /// ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order.
@@ -141,7 +141,8 @@ where
     }
 
     /// Uncertified query.
-    pub async fn module_metadata(&self, vk: &Vk) -> Result<ModuleMetadata, ClientError> {
+    pub async fn module_metadata(&self, vk: impl IdBytes) -> Result<ModuleMetadata, ClientError> {
+        let vk = Vk::parse_id(vk)?;
         let request = crate::types::ModuleMetadataRequest {
             vk: bytes32(vk.as_bytes()),
         };
@@ -177,14 +178,16 @@ where
     /// canister id.
     pub async fn public_keys(
         &self,
-        vk: &Vk,
-        signing_nonce: &SigningNonce,
+        vk: impl IdBytes,
+        signing_nonce: impl IdBytes,
         schemes: &BTreeSet<SignatureScheme>,
     ) -> Result<VerifiedPublicKeys, ClientError> {
         self.paid()?;
         if schemes.is_empty() {
             return Err(ArgumentError::EmptySchemes.into());
         }
+        let vk = Vk::parse_id(vk)?;
+        let signing_nonce = SigningNonce::parse_id(signing_nonce)?;
         let attestation = self.attestation_key().await?;
         let request = PublicKeyRequest {
             vk: bytes32(vk.as_bytes()),
@@ -203,8 +206,8 @@ where
         if &got != schemes
             || !verify_public_keys(
                 attestation.public_key(),
-                vk,
-                signing_nonce,
+                &vk,
+                &signing_nonce,
                 self.teevm.as_slice(),
                 &keys,
                 &response.attestation,
@@ -221,8 +224,10 @@ where
     /// [`ClientError::Prepare`]. When the module is not deployed, the canister
     /// can still include an encryption key on [`crate::PrepareError`]. Match
     /// that error to read [`crate::PrepareError::encryption_key`].
-    pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
+    pub async fn prepare(&self, vk: impl IdBytes, nonce: impl IdBytes) -> Result<Vec<u8>, ClientError> {
         self.paid()?;
+        let vk = Vk::parse_id(vk)?;
+        let nonce = Nonce::parse_id(nonce)?;
         let request = PrepareRequest {
             vk: bytes32(vk.as_bytes()),
             nonce: bytes32(nonce.as_bytes()),
@@ -235,14 +240,28 @@ where
         }
     }
 
+    /// Deploys `wasm` as an immutable module and returns the VK.
+    ///
+    /// The wire payload is uncompressed. Use [`Self::deploy_gzip`] to gzip it.
+    pub async fn deploy(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        let built = crate::deploy::immutable(wasm, false)?;
+        self.deploy_built(&built).await
+    }
+
+    /// Deploys gzipped `wasm` as an immutable module and returns the VK.
+    pub async fn deploy_gzip(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        let built = crate::deploy::immutable(wasm, true)?;
+        self.deploy_built(&built).await
+    }
+
     /// Deploys `built` and returns the VK.
     ///
     /// The caller must not be anonymous. The method reads [`Self::module_metadata`],
     /// runs [`check_against_stored`], then calls `deploy`. The reply VK must
     /// equal [`BuiltDeploy::vk`].
-    pub async fn deploy(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
+    pub async fn deploy_built(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
         self.paid()?;
-        let stored = match self.module_metadata(&built.vk()).await {
+        let stored = match self.module_metadata(built.vk()).await {
             Ok(metadata) => Some(metadata),
             Err(ClientError::Canister(Error::ModuleNotFound)) => None,
             Err(error) => return Err(error),
@@ -259,52 +278,74 @@ where
     }
 
     /// Loads attested public keys, prepares, seals `plaintext` to the caller, runs, and verifies
-    /// stdout offline. The key lookup happens before `prepare`, so a billing failure there cannot
+    /// stdout offline. The prepare nonce is drawn from `rng`. The signing nonce is 32 zero bytes.
+    /// The scheme set is Falcon-1024.
+    pub async fn run<R: CryptoRng + Rng + Send>(
+        &self,
+        vk: impl IdBytes,
+        plaintext: &[u8],
+        rng: &mut R,
+    ) -> Result<VerifiedRun, ClientError> {
+        self.run_with(vk, plaintext, RunOptions::default(), rng).await
+    }
+
+    /// Same as [`Self::run`], with optional nonce, signing nonce, schemes, and expected stdout.
+    ///
+    /// The key lookup happens before `prepare`, so a billing failure there cannot
     /// discard a guest run that already succeeded.
     ///
-    /// `input.schemes` must not be empty. When `expected_stdout` is `Some`, it
+    /// `schemes` must not be empty when set. When `expected_stdout` is `Some`, it
     /// must be at most [`STDOUT_LIMIT`] bytes. ECDSA requires `Some` of a
     /// 32-byte digest that is not zero modulo the secp256k1 order. `rng` must
     /// be a cryptographic RNG.
     ///
     /// When `expected_stdout` is `None`, this method still verifies every
     /// requested signature over `response.committed`.
-    pub async fn run<R: CryptoRng + Send>(&self, input: &RunInput, rng: &mut R) -> Result<VerifiedRun, ClientError> {
+    pub async fn run_with<R: CryptoRng + Rng + Send>(
+        &self,
+        vk: impl IdBytes,
+        plaintext: &[u8],
+        options: RunOptions,
+        rng: &mut R,
+    ) -> Result<VerifiedRun, ClientError> {
         self.paid()?;
-        if input.schemes.is_empty() {
+        let vk = Vk::parse_id(vk)?;
+        let schemes = options.schemes.unwrap_or_else(SignatureScheme::default_set);
+        if schemes.is_empty() {
             return Err(ArgumentError::EmptySchemes.into());
         }
-        check_expected_stdout(&input.schemes, input.expected_stdout.as_deref())?;
-        let keys = self
-            .public_keys(&input.vk, &input.signing_nonce, &input.schemes)
-            .await?;
-        let encryption_key = self.prepare(&input.vk, &input.nonce).await?;
-        let encrypted = seal(
-            &encryption_key,
-            &input.vk,
-            &input.nonce,
-            &self.caller(),
-            &input.plaintext,
-            rng,
-        )?;
+        check_expected_stdout(&schemes, options.expected_stdout.as_deref())?;
+        let signing_nonce = options.signing_nonce.unwrap_or_else(SigningNonce::zeros);
+        let nonce = match options.nonce {
+            Some(nonce) => nonce,
+            None => {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                Nonce::new(bytes)
+            }
+        };
+        let plaintext = Zeroizing::new(plaintext.to_vec());
+        let keys = self.public_keys(vk, signing_nonce, &schemes).await?;
+        let encryption_key = self.prepare(vk, nonce).await?;
+        let encrypted = seal(&encryption_key, &vk, &nonce, &self.caller(), &plaintext, rng)?;
         let request = RunRequest {
-            vk: bytes32(input.vk.as_bytes()),
-            nonce: bytes32(input.nonce.as_bytes()),
+            vk: bytes32(vk.as_bytes()),
+            nonce: bytes32(nonce.as_bytes()),
             encrypted_input: ByteBuf::from(encrypted),
-            schemes: input.schemes.clone(),
-            signing_nonce: bytes32(input.signing_nonce.as_bytes()),
-            committed: input.expected_stdout.as_deref().map(|b| ByteBuf::from(b.to_vec())),
+            schemes: schemes.clone(),
+            signing_nonce: bytes32(signing_nonce.as_bytes()),
+            committed: options.expected_stdout.as_deref().map(|b| ByteBuf::from(b.to_vec())),
         };
         let bytes = self.update("run", &encode(&request)?).await?;
         let result: RunResult = decode(&bytes)?;
         let response = result?;
-        if let Some(expected) = input.expected_stdout.as_deref()
+        if let Some(expected) = options.expected_stdout.as_deref()
             && response.committed.as_slice() != expected
         {
             return Err(VerificationFailure::Stdout.into());
         }
         let mut signatures = BTreeMap::new();
-        for scheme in &input.schemes {
+        for scheme in &schemes {
             let Some(signature) = response.signatures.get(scheme) else {
                 return Err(VerificationFailure::Signature { scheme: *scheme }.into());
             };
@@ -316,11 +357,7 @@ where
             }
             signatures.insert(*scheme, signature.to_vec());
         }
-        if let Some(scheme) = response
-            .signatures
-            .keys()
-            .find(|scheme| !input.schemes.contains(scheme))
-        {
+        if let Some(scheme) = response.signatures.keys().find(|scheme| !schemes.contains(scheme)) {
             return Err(VerificationFailure::Signature { scheme: *scheme }.into());
         }
         Ok(VerifiedRun::new(
@@ -376,7 +413,10 @@ fn bytes32(bytes: &[u8]) -> ByteBuf {
     ByteBuf::from(bytes.to_vec())
 }
 
-fn check_expected_stdout(
+/// Checks `expected_stdout` against `schemes`.
+///
+/// ECDSA requires `Some` of 32 bytes that are not zero modulo the secp256k1 order.
+pub fn check_expected_stdout(
     schemes: &BTreeSet<SignatureScheme>,
     expected_stdout: Option<&[u8]>,
 ) -> Result<(), ArgumentError> {
@@ -398,25 +438,5 @@ fn check_expected_stdout(
         Some(_) => Ok(()),
         None if needs_ecdsa => Err(ArgumentError::EcdsaRequired),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zeroize::Zeroize as _;
-
-    #[test]
-    fn run_input_wipes_plaintext() {
-        let mut input = RunInput {
-            vk: Vk::new([0; 32]),
-            nonce: Nonce::new([0; 32]),
-            signing_nonce: SigningNonce::new([0; 32]),
-            plaintext: Zeroizing::new(b"secret-bytes".to_vec()),
-            schemes: BTreeSet::new(),
-            expected_stdout: None,
-        };
-        input.plaintext.zeroize();
-        assert!(input.plaintext.is_empty());
     }
 }

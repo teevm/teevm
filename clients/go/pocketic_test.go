@@ -105,11 +105,7 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	built, err := Immutable(guest, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vk, err := client.Deploy(ctx, built)
+	vk, err := client.Deploy(ctx, guest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,31 +121,10 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := client.wasm.call(opCandidEmpty, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawReply, err := client.Query(ctx, teevmID, "attestation_key", args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dw writer
-	dw.blob(rawReply)
-	decoded, err := client.wasm.call(opDecodeAttestationKey, dw.buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decodedReader := reader{buf: decoded}
-	rawKey, err := decodedReader.blob()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawCert, err := decodedReader.blob()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(rawKey, attestation.PublicKey()) {
-		t.Fatal("attestation key mismatch")
+	rawKey := attestation.PublicKey()
+	rawCert := attestation.Certificate()
+	if len(rawCert) == 0 {
+		t.Fatal("attestation certificate missing")
 	}
 
 	tamperedKey := append([]byte(nil), rawKey...)
@@ -186,11 +161,9 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	for i := range nonce {
 		nonce[i] = 0x09
 	}
-	ran, err := client.Run(ctx, RunInput{
-		VK:             vk,
-		Nonce:          nonce,
-		SigningNonce:   signingNonce,
-		Plaintext:      plaintext,
+	ran, err := client.RunWith(ctx, vk, plaintext, RunOptions{
+		Nonce:          &nonce,
+		SigningNonce:   &signingNonce,
 		Schemes:        AllSchemes,
 		ExpectedStdout: sum[:],
 	})
@@ -216,11 +189,9 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	for i := range openNonce {
 		openNonce[i] = 0x0a
 	}
-	openRun, err := client.Run(ctx, RunInput{
-		VK:           vk,
-		Nonce:        openNonce,
-		SigningNonce: signingNonce,
-		Plaintext:    plaintext,
+	openRun, err := client.RunWith(ctx, vk, plaintext, RunOptions{
+		Nonce:        &openNonce,
+		SigningNonce: &signingNonce,
 		Schemes:      []SignatureScheme{SchemeEd25519},
 	})
 	if err != nil {

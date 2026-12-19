@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -74,10 +74,6 @@ fn rust_name(scheme: CoreScheme) -> &'static str {
         CoreScheme::Ed25519 => "ED25519",
         CoreScheme::Fn_Dsa_1024_V0_4_0 => "FN_DSA_1024_V0_4_0",
     }
-}
-
-pub fn scheme_set(schemes: Vec<SignatureScheme>) -> BTreeSet<CoreScheme> {
-    schemes.into_iter().map(|scheme| scheme.inner).collect()
 }
 
 fn scheme_map<'py>(py: Python<'py>, map: &BTreeMap<CoreScheme, Vec<u8>>) -> PyResult<Bound<'py, PyDict>> {
@@ -311,6 +307,11 @@ impl VerifiedAttestationKey {
     pub fn new(inner: CoreVerifiedAttestationKey, certificate: Vec<u8>) -> Self {
         Self { inner, certificate }
     }
+
+    pub fn from_core(inner: CoreVerifiedAttestationKey) -> Self {
+        let certificate = inner.certificate().to_vec();
+        Self { inner, certificate }
+    }
 }
 
 /// Scheme public keys after the Falcon attestation check.
@@ -372,45 +373,5 @@ impl VerifiedRun {
 impl VerifiedRun {
     pub fn from_core(inner: CoreVerifiedRun) -> Self {
         Self { inner }
-    }
-}
-
-/// Raw `attestation_key` reply. Prefer `TeevmClient.attestation_key`.
-#[pyclass(name = "AttestationKeyResponse", module = "teevm", frozen)]
-#[derive(Clone)]
-pub struct AttestationKeyResponse {
-    public_key: Vec<u8>,
-    certificate: Vec<u8>,
-}
-
-#[pymethods]
-impl AttestationKeyResponse {
-    /// 1793-byte Falcon-1024 verifying key.
-    #[getter]
-    fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.public_key)
-    }
-
-    /// CBOR IC state-tree certificate.
-    #[getter]
-    fn certificate<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.certificate)
-    }
-}
-
-impl AttestationKeyResponse {
-    pub fn new(public_key: Vec<u8>, certificate: Vec<u8>) -> Self {
-        Self {
-            public_key,
-            certificate,
-        }
-    }
-
-    pub fn public_key_bytes(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    pub fn certificate_bytes(&self) -> &[u8] {
-        &self.certificate
     }
 }

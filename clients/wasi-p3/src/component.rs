@@ -1,12 +1,21 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use teevm_core::SignatureScheme;
+use teevm_core::{Nonce, RunOptions, SignatureScheme, SigningNonce};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::Identity;
-use crate::session::{Config, Session};
+#[cfg(feature = "test-overrides")]
+use crate::session::Config;
+use crate::session::Session;
 
+#[cfg(feature = "test-overrides")]
+wit_bindgen::generate!({
+    path: "wit-test",
+    world: "client",
+});
+
+#[cfg(not(feature = "test-overrides"))]
 wit_bindgen::generate!({
     path: "wit",
     world: "client",
@@ -19,9 +28,19 @@ export!(Component);
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+/// Component guest implementation.
 pub struct Component;
 
 impl Guest for Component {
+    #[cfg(not(feature = "test-overrides"))]
+    fn open(identity: types::Identity) -> Result<String, String> {
+        let session = Session::mainnet(convert_identity(identity)?).map_err(|error| error.to_string())?;
+        let caller = session.caller();
+        *SESSION.lock().expect("session lock") = Some(session);
+        Ok(caller)
+    }
+
+    #[cfg(feature = "test-overrides")]
     fn open(config: types::Config) -> Result<String, String> {
         let session = Session::open(convert_config(config)?).map_err(|error| error.to_string())?;
         let caller = session.caller();
@@ -75,6 +94,13 @@ impl Guest for Component {
         })
     }
 
+    async fn ledger_balance() -> Result<i64, String> {
+        let session = take_session()?;
+        let result = session.ledger_balance().await.map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
     async fn prepare(vk: Vec<u8>, nonce: Vec<u8>) -> Result<Vec<u8>, String> {
         let session = take_session()?;
         let result = session.prepare(&vk, &nonce).await.map_err(|error| error.to_string());
@@ -82,40 +108,23 @@ impl Guest for Component {
         result
     }
 
-    async fn deploy_begin(wasm_len: u32, gzip: bool) -> Result<(), String> {
-        let mut session = take_session()?;
-        let result = session.deploy_begin(wasm_len, gzip).map_err(|error| error.to_string());
+    async fn deploy(wasm: Vec<u8>, gzip: bool) -> Result<Vec<u8>, String> {
+        let session = take_session()?;
+        let result = session.deploy(&wasm, gzip).await.map_err(|error| error.to_string());
         put_session(session);
         result
     }
 
-    async fn deploy_chunk(chunk: Vec<u8>) -> Result<(), String> {
-        let mut session = take_session()?;
-        let result = session.deploy_chunk(&chunk).map_err(|error| error.to_string());
-        put_session(session);
-        result
-    }
-
-    async fn deploy_finish() -> Result<Vec<u8>, String> {
-        let mut session = take_session()?;
-        let result = session.deploy_finish().await.map_err(|error| error.to_string());
-        put_session(session);
-        result
-    }
-
-    async fn run(request: types::RunRequest) -> Result<types::RunOutput, String> {
-        let schemes = request.schemes.iter().copied().map(convert_scheme).collect::<Vec<_>>();
-        let plaintext = Zeroizing::new(request.plaintext);
+    async fn run(
+        vk: Vec<u8>,
+        plaintext: Vec<u8>,
+        options: Option<types::RunOptions>,
+    ) -> Result<types::RunOutput, String> {
+        let plaintext = Zeroizing::new(plaintext);
+        let options = convert_run_options(options)?;
         let session = take_session()?;
         let result = session
-            .run(
-                &request.vk,
-                &request.nonce,
-                &request.signing_nonce,
-                &plaintext,
-                &schemes,
-                request.expected_stdout.as_deref(),
-            )
+            .run(&vk, &plaintext, options)
             .await
             .map_err(|error| error.to_string());
         put_session(session);
@@ -173,19 +182,50 @@ fn put_session(session: Session) {
     *SESSION.lock().expect("session lock") = Some(session);
 }
 
-fn convert_config(config: types::Config) -> Result<Config, String> {
-    let identity = match config.identity {
-        types::Identity::Anonymous => Identity::anonymous(),
-        types::Identity::Ed25519(mut seed) => Identity::ed25519(seed32(&mut seed, "ed25519")?),
+fn convert_identity(identity: types::Identity) -> Result<Identity, String> {
+    match identity {
+        types::Identity::Anonymous => Ok(Identity::anonymous()),
+        types::Identity::Ed25519(mut seed) => Ok(Identity::ed25519(seed32(&mut seed, "ed25519")?)),
         types::Identity::Secp256k1(mut secret) => {
-            Identity::secp256k1(seed32(&mut secret, "secp256k1")?).map_err(|error| error.to_string())?
+            Identity::secp256k1(seed32(&mut secret, "secp256k1")?).map_err(|error| error.to_string())
         }
-    };
+    }
+}
+
+#[cfg(feature = "test-overrides")]
+fn convert_config(config: types::Config) -> Result<Config, String> {
     Ok(Config {
         url: config.url,
         canister_id: config.canister_id,
-        identity,
+        ledger_id: config.ledger_id,
+        identity: convert_identity(config.identity)?,
         root_key: config.root_key,
+    })
+}
+
+fn convert_run_options(options: Option<types::RunOptions>) -> Result<RunOptions, String> {
+    let Some(options) = options else {
+        return Ok(RunOptions::default());
+    };
+    let nonce = match options.nonce {
+        Some(bytes) => Some(Nonce::parse(&bytes).map_err(|error| error.to_string())?),
+        None => None,
+    };
+    let signing_nonce = match options.signing_nonce {
+        Some(bytes) if bytes.is_empty() => None,
+        Some(bytes) => Some(SigningNonce::parse(&bytes).map_err(|error| error.to_string())?),
+        None => None,
+    };
+    let schemes = match options.schemes {
+        Some(list) if list.is_empty() => None,
+        Some(list) => Some(list.into_iter().map(convert_scheme).collect()),
+        None => None,
+    };
+    Ok(RunOptions {
+        nonce,
+        signing_nonce,
+        schemes,
+        expected_stdout: options.expected_stdout,
     })
 }
 

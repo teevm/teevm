@@ -14,7 +14,6 @@
 //! A verified result rests on three keys.
 //!
 //! 1. The IC root key. [`TeevmClient::mainnet`] pins [`RootKey::mainnet`].
-//!    [`TeevmClient::custom`] takes the root key you pass.
 //! 2. The IC subnet certificate. [`TeevmClient::attestation_key`] checks that
 //!    certificate under the root key.
 //! 3. The teeVM attestation key. That key signs `public_keys` replies.
@@ -25,6 +24,7 @@
 //! queries. Confidentiality of the private input also needs a confidential ICP
 //! subnet.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,10 +40,10 @@ use zeroize::Zeroize;
 
 pub use teevm_core::{
     ArgumentError, AttestationKeyResponse, AttestationKeyResult, BuiltDeploy, CERTIFICATE_MAX_AGE, ClientError,
-    Error as CanisterError, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, Prices, RootKey, RunInput, STDOUT_LIMIT,
-    SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun, Vk,
-    attestation_key_hash, immutable, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk,
-    verify_attestation_key, verify_public_keys, verify_stdout,
+    Error as CanisterError, IdBytes, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, Prices, RootKey, RunOptions,
+    STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys,
+    VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, module_hash, signed_message,
+    updatable_first, updatable_replace, updatable_vk, verify_attestation_key, verify_public_keys, verify_stdout,
 };
 
 /// Internet Computer mainnet HTTP endpoint used by [`TeevmClient::mainnet`].
@@ -56,8 +56,8 @@ pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 /// Failure to build an [`Identity`].
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
-    /// PEM bytes were not an Ed25519 PKCS#8 private key.
-    #[error("PEM is not an Ed25519 private key")]
+    /// PEM bytes were not an Ed25519 or secp256k1 private key.
+    #[error("PEM is not an Ed25519 or secp256k1 private key")]
     Pem(String),
     /// secp256k1 secret was not a valid private key.
     #[error("secp256k1 private key is invalid")]
@@ -65,10 +65,8 @@ pub enum IdentityError {
 }
 
 /// Clock that reads [`SystemTime`].
-///
-/// [`TeevmClient`] uses this clock unless [`TeevmClient::with_clock`] replaces it.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemClock;
+struct SystemClock;
 
 impl Clock for SystemClock {
     fn unix_time_ns(&self) -> u128 {
@@ -79,9 +77,12 @@ impl Clock for SystemClock {
     }
 }
 
-/// Ed25519 PKCS#8 PEM, the same encoding `dfx` writes.
+/// PKCS#8 PEM for Ed25519 or secp256k1. `icp identity new` writes secp256k1.
 pub fn identity_from_pem(pem: &[u8]) -> Result<Arc<dyn Identity>, IdentityError> {
-    BasicIdentity::from_pem(pem)
+    if let Ok(identity) = BasicIdentity::from_pem(pem) {
+        return Ok(Arc::new(identity));
+    }
+    Secp256k1Identity::from_pem(pem)
         .map(|identity| Arc::new(identity) as Arc<dyn Identity>)
         .map_err(|error| IdentityError::Pem(error.to_string()))
 }
@@ -137,16 +138,15 @@ impl Transport for AgentTransport {
 
 /// Native teeVM client.
 ///
-/// The default clock is [`SystemClock`]. Paid methods need a non-anonymous
-/// identity with a ledger credit account.
-pub struct TeevmClient<C: Clock = SystemClock> {
-    inner: Client<AgentTransport, C>,
+/// Paid methods need a non-anonymous identity with a ledger credit account.
+pub struct TeevmClient {
+    inner: Client<AgentTransport, SystemClock>,
 }
 
-impl TeevmClient<SystemClock> {
+impl TeevmClient {
     /// Mainnet canister ids, `https://ic0.app`, and the mainnet IC root key.
     pub fn mainnet(identity: Arc<dyn Identity>) -> Result<Self, ClientError> {
-        Self::custom(
+        Self::connect(
             MAINNET_URL,
             principal(MAINNET_TEEVM),
             principal(MAINNET_LEDGER),
@@ -157,9 +157,20 @@ impl TeevmClient<SystemClock> {
 
     /// Client for `url`, `teevm`, `ledger`, and `root_key`.
     ///
-    /// Use this constructor for PocketIC or another network. `url` must parse
-    /// as a URL. The agent pins `root_key` for replica responses.
+    /// Available only with the `test-overrides` feature. Production builds
+    /// talk to mainnet.
+    #[cfg(feature = "test-overrides")]
     pub fn custom(
+        url: &str,
+        teevm: Principal,
+        ledger: Principal,
+        root_key: RootKey,
+        identity: Arc<dyn Identity>,
+    ) -> Result<Self, ClientError> {
+        Self::connect(url, teevm, ledger, root_key, identity)
+    }
+
+    fn connect(
         url: &str,
         teevm: Principal,
         ledger: Principal,
@@ -178,14 +189,11 @@ impl TeevmClient<SystemClock> {
             inner: Client::new(AgentTransport { agent, caller }, SystemClock, teevm, ledger, root_key),
         })
     }
-}
 
-impl<C: Clock> TeevmClient<C> {
-    /// Returns a client with `clock` and the same agent, canisters, and root key.
-    pub fn with_clock<C2: Clock>(self, clock: C2) -> TeevmClient<C2> {
-        TeevmClient {
-            inner: self.inner.map_clock(clock),
-        }
+    /// Replaces the certificate age limit. The unit is nanoseconds.
+    pub fn with_certificate_max_age(mut self, max_age_ns: u128) -> Self {
+        self.inner = self.inner.with_certificate_max_age(max_age_ns);
+        self
     }
 
     /// Principal of this client's identity.
@@ -193,20 +201,6 @@ impl<C: Clock> TeevmClient<C> {
     /// `run` seals the private input to this principal.
     pub fn caller(&self) -> Principal {
         self.inner.caller()
-    }
-
-    /// Query `canister.method` with Candid `args` and return the reply bytes.
-    ///
-    /// The reply is not decoded and not certified.
-    pub async fn query(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.inner.query_raw(canister, method, args).await
-    }
-
-    /// Update `canister.method` with Candid `args` and return the reply bytes.
-    ///
-    /// The reply is not decoded and not certified.
-    pub async fn update(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.inner.update_raw(canister, method, args).await
     }
 
     /// Uncertified `prices` query.
@@ -220,7 +214,7 @@ impl<C: Clock> TeevmClient<C> {
     }
 
     /// Uncertified `module_metadata` query.
-    pub async fn module_metadata(&self, vk: &Vk) -> Result<ModuleMetadata, ClientError> {
+    pub async fn module_metadata(&self, vk: impl teevm_core::IdBytes) -> Result<ModuleMetadata, ClientError> {
         self.inner.module_metadata(vk).await
     }
 
@@ -230,13 +224,16 @@ impl<C: Clock> TeevmClient<C> {
     }
 
     /// Fetches scheme public keys and checks the Falcon attestation.
+    ///
+    /// An empty `schemes` slice selects Falcon-1024.
     pub async fn public_keys(
         &self,
-        vk: &Vk,
-        signing_nonce: &SigningNonce,
-        schemes: &std::collections::BTreeSet<SignatureScheme>,
+        vk: impl teevm_core::IdBytes,
+        signing_nonce: impl teevm_core::IdBytes,
+        schemes: &[SignatureScheme],
     ) -> Result<VerifiedPublicKeys, ClientError> {
-        self.inner.public_keys(vk, signing_nonce, schemes).await
+        let set = scheme_set(schemes);
+        self.inner.public_keys(vk, signing_nonce, &set).await
     }
 
     /// Returns the HPKE encryption key for `(vk, nonce)`.
@@ -244,24 +241,56 @@ impl<C: Clock> TeevmClient<C> {
     /// A `prepare` error becomes [`ClientError::Prepare`]. When the canister
     /// includes an encryption key on that error, match `ClientError::Prepare`
     /// and read the `encryption_key` field.
-    pub async fn prepare(&self, vk: &Vk, nonce: &Nonce) -> Result<Vec<u8>, ClientError> {
+    pub async fn prepare(
+        &self,
+        vk: impl teevm_core::IdBytes,
+        nonce: impl teevm_core::IdBytes,
+    ) -> Result<Vec<u8>, ClientError> {
         self.inner.prepare(vk, nonce).await
     }
 
+    /// Deploys uncompressed `wasm` as an immutable module and returns the VK.
+    pub async fn deploy(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        self.inner.deploy(wasm).await
+    }
+
+    /// Deploys gzipped `wasm` as an immutable module and returns the VK.
+    pub async fn deploy_gzip(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        self.inner.deploy_gzip(wasm).await
+    }
+
     /// Deploys `built` and returns the VK.
-    pub async fn deploy(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
-        self.inner.deploy(built).await
+    pub async fn deploy_built(&self, built: &BuiltDeploy) -> Result<Vk, ClientError> {
+        self.inner.deploy_built(built).await
     }
 
     /// Loads attested public keys, prepares, seals `plaintext` to the caller, runs, and verifies stdout.
     ///
-    /// Randomness comes from the operating system. `teevm_core::Client::run`
-    /// documents the argument checks.
-    pub async fn run(&self, input: &RunInput) -> Result<VerifiedRun, ClientError> {
+    /// Draws a prepare nonce, uses 32 zero bytes as the signing nonce, and
+    /// requests Falcon-1024. Randomness comes from the operating system.
+    pub async fn run(&self, vk: impl teevm_core::IdBytes, plaintext: &[u8]) -> Result<VerifiedRun, ClientError> {
+        self.run_with(vk, plaintext, RunOptions::default()).await
+    }
+
+    /// Same as [`Self::run`], with optional nonce, signing nonce, schemes, and expected stdout.
+    pub async fn run_with(
+        &self,
+        vk: impl teevm_core::IdBytes,
+        plaintext: &[u8],
+        options: RunOptions,
+    ) -> Result<VerifiedRun, ClientError> {
         let mut probe = [0u8; 1];
         getrandom::fill(&mut probe).map_err(|error| ClientError::Transport(error.to_string()))?;
         probe.zeroize();
-        self.inner.run(input, &mut OsRng).await
+        self.inner.run_with(vk, plaintext, options, &mut OsRng).await
+    }
+}
+
+fn scheme_set(schemes: &[SignatureScheme]) -> BTreeSet<SignatureScheme> {
+    if schemes.is_empty() {
+        SignatureScheme::default_set()
+    } else {
+        schemes.iter().copied().collect()
     }
 }
 

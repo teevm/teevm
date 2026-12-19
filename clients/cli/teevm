@@ -6,6 +6,27 @@ die() {
     exit 1
 }
 
+exported_pem=
+
+cleanup_exported() {
+    if [ -n "${exported_pem:-}" ]; then
+        rm -f "$exported_pem"
+        exported_pem=
+    fi
+}
+
+on_signal() {
+    sig=$1
+    cleanup_exported
+    trap - "$sig" EXIT
+    kill -s "$sig" "$$"
+}
+
+trap cleanup_exported EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
 resolve_script() {
     invoked=$1
     case $invoked in
@@ -125,12 +146,32 @@ consider_path() {
     esac
 }
 
+identity_dir() {
+    if [ -n "${ICP_HOME:-}" ]; then
+        printf '%s\n' "$ICP_HOME/identity"
+        return
+    fi
+    mac="${HOME}/Library/Application Support/org.dfinity.icp-cli/identity"
+    if [ -d "$mac" ]; then
+        printf '%s\n' "$mac"
+        return
+    fi
+    printf '%s\n' "${HOME}/.local/share/icp-cli/identity"
+}
+
+needs_identity() {
+    case ${1:-} in
+        attestation-key | public-key | prices | ledger-balance | deploy | prepare | run) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 collect_preopens() {
     prev=
     for arg in "$@"; do
         if [ -n "$prev" ]; then
             case $prev in
-                --wasm | --input) consider_path "$arg" ;;
+                --wasm | --input | --identity-password-file) consider_path "$arg" ;;
                 --root-key)
                     if ! is_hex266 "$arg"; then
                         consider_path "$arg"
@@ -139,8 +180,12 @@ collect_preopens() {
                 --identity)
                     case $arg in
                         anonymous) ;;
-                        ed25519:*) consider_path "${arg#ed25519:}" ;;
-                        secp256k1:*) consider_path "${arg#secp256k1:}" ;;
+                        */* | *\\*) consider_path "$arg" ;;
+                        *)
+                            if [ -e "$arg" ]; then
+                                consider_path "$arg"
+                            fi
+                            ;;
                     esac
                     ;;
             esac
@@ -149,15 +194,165 @@ collect_preopens() {
         fi
         case $arg in
             --) ;;
-            --wasm | --input | --root-key | --identity) prev=$arg ;;
+            --wasm | --input | --root-key | --identity | --identity-password-file) prev=$arg ;;
         esac
     done
+}
+
+default_identity_name() {
+    dir=$(identity_dir)
+    file="$dir/identity_defaults.json"
+    if [ -f "$file" ]; then
+        sed -n 's/.*"default"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | head -n 1
+        return
+    fi
+    printf 'anonymous\n'
+}
+
+maybe_export_identity() {
+    name=$1
+    case $name in
+        anonymous | '') return 0 ;;
+        */* | *\\*) return 0 ;;
+    esac
+    [ -e "$name" ] && return 0
+    dir=$(identity_dir)
+    pem="$dir/keys/$name.pem"
+    need_export=0
+    if [ -f "$pem" ] && grep -q "BEGIN ENCRYPTED PRIVATE KEY" "$pem"; then
+        if [ -z "${password_file:-}" ]; then
+            need_export=1
+        fi
+    elif [ ! -f "$pem" ]; then
+        if [ -f "$dir/identity_list.json" ]; then
+            if ! grep -q "\"$name\"" "$dir/identity_list.json"; then
+                return 0
+            fi
+            if grep -A3 "\"$name\"" "$dir/identity_list.json" | grep -q '"format":[[:space:]]*"plaintext"'; then
+                return 0
+            fi
+        fi
+        need_export=1
+    fi
+    [ "$need_export" -eq 1 ] || return 0
+    command -v icp >/dev/null 2>&1 || return 0
+    old_umask=$(umask)
+    umask 077
+    exported_pem=$(mktemp "${TMPDIR:-/tmp}/teevm-identity.XXXXXX")
+    umask "$old_umask"
+    chmod 0600 "$exported_pem"
+    if [ -n "${password_file:-}" ]; then
+        icp identity export "$name" --password-file "$password_file" >"$exported_pem" || {
+            cleanup_exported
+            die "icp identity export failed"
+        }
+    else
+        icp identity export "$name" >"$exported_pem" || {
+            cleanup_exported
+            die "icp identity export failed"
+        }
+    fi
 }
 
 bindir=$(resolve_script "$0")
 wasm=$bindir/../share/teevm/teevm_cli.wasm
 [ -f "$wasm" ] || die "cannot find $wasm"
 command -v wasmtime >/dev/null 2>&1 || die "wasmtime is required on PATH"
+
+iddir=$(identity_dir)
+if [ -d "$iddir" ]; then
+    add_preopen "$iddir"
+fi
+
+password_file=
+identity_name=
+saw_identity=0
+command=
+saw_command=0
+prev=
+for arg in "$@"; do
+    if [ "$saw_command" -eq 1 ]; then
+        continue
+    fi
+    if [ -n "$prev" ]; then
+        case $prev in
+            --identity-password-file) password_file=$arg ;;
+            --identity)
+                identity_name=$arg
+                saw_identity=1
+                ;;
+        esac
+        prev=
+        continue
+    fi
+    case $arg in
+        --) ;;
+        -h | --help)
+            command=help
+            saw_command=1
+            ;;
+        --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
+            prev=$arg
+            ;;
+        -*)
+            command=invalid
+            saw_command=1
+            ;;
+        *)
+            command=$arg
+            saw_command=1
+            ;;
+    esac
+done
+
+rewritten=
+if needs_identity "$command"; then
+    if [ "$saw_identity" -eq 0 ]; then
+        identity_name=$(default_identity_name)
+    fi
+    if [ -n "$identity_name" ]; then
+        maybe_export_identity "$identity_name"
+        if [ -n "$exported_pem" ]; then
+            consider_path "$exported_pem"
+            rewritten=$exported_pem
+        fi
+    fi
+fi
+
+if [ -n "$rewritten" ]; then
+    if [ "$saw_identity" -eq 1 ]; then
+        n=$#
+        prev=
+        in_cmd=0
+        while [ "$n" -gt 0 ]; do
+            arg=$1
+            shift
+            if [ "$in_cmd" -eq 0 ] && [ "$prev" = "--identity" ]; then
+                set -- "$@" "$rewritten"
+                prev=
+            else
+                set -- "$@" "$arg"
+                if [ "$in_cmd" -eq 0 ]; then
+                    if [ -n "$prev" ]; then
+                        prev=
+                    else
+                        case $arg in
+                            --) ;;
+                            --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
+                                prev=$arg
+                                ;;
+                            -*) ;;
+                            *) in_cmd=1 ;;
+                        esac
+                    fi
+                fi
+            fi
+            n=$((n - 1))
+        done
+    else
+        set -- --identity "$rewritten" "$@"
+    fi
+fi
 
 collect_preopens "$@"
 
@@ -177,5 +372,12 @@ for dir in $reversed; do
 done
 IFS=$oldifs
 set +f
-set -- run -S http=y "$@"
-exec wasmtime "$@"
+if [ -n "${ICP_HOME:-}" ]; then
+    set -- run -S http=y --env HOME --env ICP_HOME "$@"
+else
+    set -- run -S http=y --env HOME "$@"
+fi
+status=0
+wasmtime "$@" || status=$?
+cleanup_exported
+exit "$status"

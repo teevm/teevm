@@ -106,10 +106,98 @@ fi
 
 export PATH="$prefix/bin:$PATH"
 
-"$prefix/bin/teevm" --help >/dev/null
+help_out=$("$prefix/bin/teevm" --help)
+printf '%s\n' "$help_out" | grep -q -- '--identity' || { echo "help missing --identity" >&2; exit 1; }
+if printf '%s\n' "$help_out" | grep -q -- '--url'; then
+    echo "production help still requires --url" >&2
+    exit 1
+fi
 "$prefix/bin/tvm" --help >/dev/null
 teevm --help >/dev/null
 tvm --help >/dev/null
+
+iddir="${HOME}/.local/share/icp-cli/identity"
+mkdir -p "$iddir"
+wrapper_src="$prefix/bin/teevm"
+if ! grep -q 'icp-cli/identity' "$wrapper_src"; then
+    echo "wrapper does not mention the icp identity directory" >&2
+    exit 1
+fi
+
+icp_home=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-home.XXXXXX")
+mkdir -p "$icp_home/identity/keys"
+printf '%s\n' '{"v":1,"default":"alice"}' > "$icp_home/identity/identity_defaults.json"
+printf '%s\n' '{"v":1,"identities":{"alice":{"kind":"pem","format":"plaintext","algorithm":"secp256k1","principal":"aaaaa-aa"},"anonymous":{"kind":"anonymous"}}}' > "$icp_home/identity/identity_list.json"
+set +e
+missing_out=$(ICP_HOME="$icp_home" "$prefix/bin/teevm" --identity missing prices 2>&1)
+missing_status=$?
+default_out=$(ICP_HOME="$icp_home" "$prefix/bin/teevm" prices 2>&1)
+default_status=$?
+set -e
+rm -rf "$icp_home"
+if [[ "$missing_status" -eq 0 || "$missing_out" != *"missing"* ]]; then
+    echo "expected missing identity to fail before the network:" >&2
+    echo "$missing_out" >&2
+    exit 1
+fi
+if [[ "$default_status" -eq 0 || "$default_out" != *"alice"* ]]; then
+    echo "expected the default icp identity name to be loaded:" >&2
+    echo "$default_out" >&2
+    exit 1
+fi
+if [[ "$missing_out" == *"ic0.app"* || "$default_out" == *"ic0.app"* ]]; then
+    echo "identity test reached mainnet" >&2
+    exit 1
+fi
+
+icp_offline=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-offline.XXXXXX")
+icp_bin=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-bin.XXXXXX")
+export_tmp=$(mktemp -d "${TMPDIR:-/tmp}/teevm-export-tmp.XXXXXX")
+mkdir -p "$icp_offline/identity/keys"
+printf '%s\n' '{"v":1,"default":"keyring-id"}' > "$icp_offline/identity/identity_defaults.json"
+printf '%s\n' '{"v":1,"identities":{"keyring-id":{"kind":"keyring","algorithm":"secp256k1","principal":"aaaaa-aa"}}}' > "$icp_offline/identity/identity_list.json"
+cat > "$icp_bin/icp" <<'EOF'
+#!/bin/sh
+echo "icp export should not have been called" >&2
+exit 42
+EOF
+chmod +x "$icp_bin/icp"
+
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" --help >/dev/null
+set +e
+offline_verify=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" verify run --committed 00 --signature ed25519:00 --public-key ed25519:00 2>&1)
+set -e
+if [[ "$offline_verify" == *"icp export should not have been called"* ]]; then
+    echo "offline verify triggered icp identity export:" >&2
+    echo "$offline_verify" >&2
+    exit 1
+fi
+
+cat > "$icp_bin/icp" <<'EOF'
+#!/bin/sh
+cat <<'PEM'
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIMjE/+EsQZBcWJL1P3h+q7VFdimC7UNK38OvJb4RgdLD
+-----END PRIVATE KEY-----
+PEM
+EOF
+chmod +x "$icp_bin/icp"
+set +e
+empty_arg_out=$(TMPDIR="$export_tmp" PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" \
+    "$prefix/bin/teevm" --identity keyring-id run --vk zz --expected-stdout "" </dev/null 2>&1)
+empty_arg_status=$?
+set -e
+if [[ "$empty_arg_status" -eq 0 || "$empty_arg_out" != *"invalid hex"* || "$empty_arg_out" == *"ic0.app"* ]]; then
+    echo "expected empty --expected-stdout to survive identity rewrite and fail on --vk zz:" >&2
+    echo "$empty_arg_out" >&2
+    exit 1
+fi
+if [[ -n "$(ls -A "$export_tmp")" ]]; then
+    echo "exported identity temp file was left behind:" >&2
+    ls -la "$export_tmp" >&2
+    exit 1
+fi
+rm -rf "$icp_offline" "$icp_bin" "$export_tmp"
 
 mkdir -p "$other/dir with spaces" "$work/sub"
 printf 'short-root' > "$other/root.bin"

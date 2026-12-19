@@ -3,6 +3,7 @@ clients/go/internal/
 clients/go/e2e/target/
 clients/wasi-p3/node_modules
 clients/wasi-p3/dist
+clients/wasi-p3/dist-test
 clients/python/target
 clients/python/.venv
 clients/python/dist

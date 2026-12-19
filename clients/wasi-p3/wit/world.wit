@@ -26,18 +26,6 @@ interface types {
         secp256k1(list<u8>),
     }
 
-    /// Connection settings for one teeVM canister.
-    record config {
-        /// IC HTTP boundary URL, for example `http://127.0.0.1:8000`.
-        url: string,
-        /// teeVM canister principal in text form.
-        canister-id: string,
-        /// Identity that signs query, call, and read-state requests.
-        identity: identity,
-        /// 133-byte DER IC root key. PocketIC prints this key. Mainnet uses the pinned root key when this list is empty.
-        root-key: list<u8>,
-    }
-
     /// Paid-method prices in microcents.
     record prices-result {
         /// Fixed deploy charge.
@@ -80,18 +68,14 @@ interface types {
         attestation: list<u8>,
     }
 
-    /// Arguments for a sealed run.
-    record run-request {
-        /// 32-byte module VK.
-        vk: list<u8>,
-        /// 32-byte prepare nonce.
-        nonce: list<u8>,
-        /// 32-byte signing nonce.
-        signing-nonce: list<u8>,
-        /// Private guest input. The component seals it with X-Wing HPKE.
-        plaintext: list<u8>,
-        /// Non-empty scheme list.
-        schemes: list<signature-scheme>,
+    /// Optional fields for a sealed run.
+    record run-options {
+        /// 32-byte prepare nonce. Absent draws a fresh nonce.
+        nonce: option<list<u8>>,
+        /// 32-byte signing nonce. Absent is 32 zero bytes.
+        signing-nonce: option<list<u8>>,
+        /// Scheme list. Absent selects Falcon-1024.
+        schemes: option<list<signature-scheme>>,
         /// Expected stdout. Required when `schemes` includes ECDSA. When present, stdout must equal these bytes.
         expected-stdout: option<list<u8>>,
     }
@@ -152,36 +136,34 @@ interface types {
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
-        attestation-key-result, config, prices-result, public-keys-result, run-output, run-request, signature-scheme,
+        attestation-key-result, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
         verify-attestation-request, verify-public-keys-request, verify-run-request,
     };
 
-    /// Opens a session. Returns the caller principal in text form.
-    open: func(config: config) -> result<string, string>;
+    /// Opens a mainnet session. Returns the caller principal in text form.
+    open: func(identity: identity) -> result<string, string>;
 
     /// Certified attestation key. The IC certificate is checked before return.
     attestation-key: async func() -> result<attestation-key-result, string>;
 
     /// Scheme public keys. The Falcon attestation is checked before return.
+    /// Empty `schemes` selects Falcon-1024. Empty `signing-nonce` is 32 zero bytes.
     public-keys: async func(vk: list<u8>, signing-nonce: list<u8>, schemes: list<signature-scheme>) -> result<public-keys-result, string>;
 
     /// Uncertified prices query.
     prices: async func() -> result<prices-result, string>;
 
+    /// Caller's ledger balance in microcents.
+    ledger-balance: async func() -> result<s64, string>;
+
     /// Prepare nonce. Returns the 1665-byte HPKE public key.
     prepare: async func(vk: list<u8>, nonce: list<u8>) -> result<list<u8>, string>;
 
-    /// Starts an immutable deploy upload. `wasm-len` is the uncompressed Wasm length.
-    deploy-begin: async func(wasm-len: u32, gzip: bool) -> result<_, string>;
-
-    /// Appends the next Wasm chunk. Chunks must arrive in order and must not exceed the length given to `deploy-begin`.
-    deploy-chunk: async func(chunk: list<u8>) -> result<_, string>;
-
-    /// Finishes the upload, deploys the module, and returns the 32-byte VK.
-    deploy-finish: async func() -> result<list<u8>, string>;
+    /// Deploys an immutable module and returns the 32-byte VK.
+    deploy: async func(wasm: list<u8>, gzip: bool) -> result<list<u8>, string>;
 
     /// Loads attested keys, prepares, seals `plaintext`, runs, and verifies stdout signatures.
-    run: async func(request: run-request) -> result<run-output, string>;
+    run: async func(vk: list<u8>, plaintext: list<u8>, options: option<run-options>) -> result<run-output, string>;
 
     /// Offline attestation-key check. Does not open a session.
     verify-attestation-key: func(request: verify-attestation-request) -> result<list<u8>, string>;

@@ -17,7 +17,7 @@ source clients/python/.venv/bin/activate
 pip install -q 'maturin==1.16.0' pytest
 (
     cd clients/python
-    maturin develop --locked
+    maturin develop --locked --features test-overrides
 )
 export TEEVM_PYTHON_POCKET="$root/clients/python/target/debug/teevm-python-pocket"
 pytest "$root/clients/python/tests"

@@ -130,7 +130,7 @@ pub fn verify_attestation_key(
     if VerifyingKey1024::decode(public_key).is_none() {
         return Err(VerificationFailure::AttestationBinding.into());
     }
-    Ok(VerifiedAttestationKey::new(public_key.to_vec()))
+    Ok(VerifiedAttestationKey::new(public_key.to_vec(), certificate.to_vec()))
 }
 
 /// Accepts a delegation only when `/canister_ranges/<subnet_id>` or the legacy

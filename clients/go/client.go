@@ -32,11 +32,10 @@ func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return New(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
+	return connect(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
 }
 
-// New builds a client for url, teevm, ledger, and rootKey.
-func New(ctx context.Context, url string, teevm, ledger Principal, rootKey RootKey, identity Identity) (*Client, error) {
+func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey RootKey, identity Identity) (*Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -96,8 +95,7 @@ func (c *Client) Close(ctx context.Context) error {
 	return c.wasm.close(ctx)
 }
 
-// WithClock returns a client that reads certificate time from now.
-func (c *Client) WithClock(now func() time.Time) *Client {
+func (c *Client) withClock(now func() time.Time) *Client {
 	c.now = now
 	c.http.now = now
 	return c
@@ -124,13 +122,11 @@ func maxAgeNanos(maxAge time.Duration) (uint64, error) {
 // Caller returns the principal of this client's identity.
 func (c *Client) Caller() Principal { return c.caller }
 
-// Query sends a query, checks the replica node signatures, and returns the Candid reply bytes.
-func (c *Client) Query(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
+func (c *Client) query(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
 	return c.http.query(ctx, canister, method, args)
 }
 
-// Update sends an update call, waits for the certified reply, and returns the Candid reply bytes.
-func (c *Client) Update(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
+func (c *Client) update(ctx context.Context, canister Principal, method string, args []byte) ([]byte, error) {
 	return c.http.update(ctx, canister, method, args)
 }
 
@@ -140,7 +136,7 @@ func (c *Client) Prices(ctx context.Context) (Prices, error) {
 	if err != nil {
 		return Prices{}, err
 	}
-	reply, err := c.http.query(ctx, c.teevm, "prices", args)
+	reply, err := c.query(ctx, c.teevm, "prices", args)
 	if err != nil {
 		return Prices{}, err
 	}
@@ -179,7 +175,7 @@ func (c *Client) LedgerBalance(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	reply, err := c.http.query(ctx, c.ledger, "balance_of", args)
+	reply, err := c.query(ctx, c.ledger, "balance_of", args)
 	if err != nil {
 		return 0, err
 	}
@@ -201,7 +197,7 @@ func (c *Client) ModuleMetadata(ctx context.Context, vk VK) (ModuleMetadata, err
 	if err != nil {
 		return ModuleMetadata{}, err
 	}
-	reply, err := c.http.query(ctx, c.teevm, "module_metadata", args)
+	reply, err := c.query(ctx, c.teevm, "module_metadata", args)
 	if err != nil {
 		return ModuleMetadata{}, err
 	}
@@ -262,7 +258,7 @@ func (c *Client) AttestationKey(ctx context.Context) (VerifiedAttestationKey, er
 	if err != nil {
 		return VerifiedAttestationKey{}, err
 	}
-	reply, err := c.http.query(ctx, c.teevm, "attestation_key", args)
+	reply, err := c.query(ctx, c.teevm, "attestation_key", args)
 	if err != nil {
 		return VerifiedAttestationKey{}, err
 	}
@@ -281,7 +277,12 @@ func (c *Client) AttestationKey(ctx context.Context) (VerifiedAttestationKey, er
 	if err != nil {
 		return VerifiedAttestationKey{}, decodeError(err.Error())
 	}
-	return VerifyAttestationKey(publicKey, certificate, c.teevm, c.rootKey, c.now(), c.maxAge)
+	verified, err := VerifyAttestationKey(publicKey, certificate, c.teevm, c.rootKey, c.now(), c.maxAge)
+	if err != nil {
+		return VerifiedAttestationKey{}, err
+	}
+	verified.certificate = append([]byte(nil), certificate...)
+	return verified, nil
 }
 
 // PublicKeys fetches scheme public keys and checks the Falcon attestation.
@@ -290,7 +291,7 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 		return VerifiedPublicKeys{}, err
 	}
 	if len(schemes) == 0 {
-		return VerifiedPublicKeys{}, argumentError("schemes must not be empty")
+		schemes = append([]SignatureScheme(nil), DefaultSchemes...)
 	}
 	attestation, err := c.AttestationKey(ctx)
 	if err != nil {
@@ -307,7 +308,7 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 	if err != nil {
 		return VerifiedPublicKeys{}, err
 	}
-	reply, err := c.http.update(ctx, c.teevm, "public_keys", args)
+	reply, err := c.update(ctx, c.teevm, "public_keys", args)
 	if err != nil {
 		return VerifiedPublicKeys{}, err
 	}
@@ -378,7 +379,7 @@ func (c *Client) Prepare(ctx context.Context, vk VK, nonce Nonce) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	reply, err := c.http.update(ctx, c.teevm, "prepare", args)
+	reply, err := c.update(ctx, c.teevm, "prepare", args)
 	if err != nil {
 		return nil, err
 	}
@@ -387,8 +388,25 @@ func (c *Client) Prepare(ctx context.Context, vk VK, nonce Nonce) ([]byte, error
 	return c.wasm.call(opDecodePrepare, dw.buf)
 }
 
-// Deploy deploys built and returns the VK.
-func (c *Client) Deploy(ctx context.Context, built BuiltDeploy) (VK, error) {
+// Deploy deploys uncompressed wasm as an immutable module and returns the VK.
+func (c *Client) Deploy(ctx context.Context, wasm []byte) (VK, error) {
+	built, err := Immutable(wasm, false)
+	if err != nil {
+		return VK{}, err
+	}
+	return c.DeployBuilt(ctx, built)
+}
+
+// DeployGzip deploys gzipped wasm as an immutable module and returns the VK.
+func (c *Client) DeployGzip(ctx context.Context, wasm []byte) (VK, error) {
+	built, err := Immutable(wasm, true)
+	if err != nil {
+		return VK{}, err
+	}
+	return c.DeployBuilt(ctx, built)
+}
+
+func (c *Client) DeployBuilt(ctx context.Context, built BuiltDeploy) (VK, error) {
 	if err := c.paid(); err != nil {
 		return VK{}, err
 	}
@@ -404,7 +422,7 @@ func (c *Client) Deploy(ctx context.Context, built BuiltDeploy) (VK, error) {
 	if err := CheckAgainstStored(storedPtr, built); err != nil {
 		return VK{}, err
 	}
-	reply, err := c.http.update(ctx, c.teevm, "deploy", built.request)
+	reply, err := c.update(ctx, c.teevm, "deploy", built.request)
 	if err != nil {
 		return VK{}, err
 	}
@@ -425,28 +443,35 @@ func (c *Client) Deploy(ctx context.Context, built BuiltDeploy) (VK, error) {
 }
 
 // Run loads attested keys, prepares, seals plaintext to the caller, runs, and verifies stdout.
+// It draws a prepare nonce, uses 32 zero bytes as the signing nonce, and requests Falcon-1024.
+func (c *Client) Run(ctx context.Context, vk VK, plaintext []byte) (VerifiedRun, error) {
+	return c.RunWith(ctx, vk, plaintext, RunOptions{})
+}
+
+// RunWith is Run with optional nonce, signing nonce, schemes, and expected stdout.
 // ExpectedStdout is optional and matches RunRequest.committed. Nil is allowed unless Schemes
 // includes ECDSA secp256k1. When ExpectedStdout is set, committed must equal those bytes.
 // Signatures are always checked over the response committed bytes.
-func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
+func (c *Client) RunWith(ctx context.Context, vk VK, plaintext []byte, options RunOptions) (VerifiedRun, error) {
 	if err := c.paid(); err != nil {
 		return VerifiedRun{}, err
 	}
-	if len(input.Schemes) == 0 {
-		return VerifiedRun{}, argumentError("schemes must not be empty")
+	schemes := options.Schemes
+	if len(schemes) == 0 {
+		schemes = append([]SignatureScheme(nil), DefaultSchemes...)
 	}
-	if input.ExpectedStdout != nil && len(input.ExpectedStdout) > StdoutLimit {
-		return VerifiedRun{}, argumentError(fmt.Sprintf("expected stdout must be at most %d bytes, got %d", StdoutLimit, len(input.ExpectedStdout)))
+	if options.ExpectedStdout != nil && len(options.ExpectedStdout) > StdoutLimit {
+		return VerifiedRun{}, argumentError(fmt.Sprintf("expected stdout must be at most %d bytes, got %d", StdoutLimit, len(options.ExpectedStdout)))
 	}
-	if containsScheme(input.Schemes, SchemeEcdsaSecp256k1) {
-		if input.ExpectedStdout == nil {
+	if containsScheme(schemes, SchemeEcdsaSecp256k1) {
+		if options.ExpectedStdout == nil {
 			return VerifiedRun{}, argumentError("ecdsa-secp256k1 requires expected stdout")
 		}
-		if len(input.ExpectedStdout) != 32 {
-			return VerifiedRun{}, argumentError(fmt.Sprintf("ecdsa-secp256k1 requires a 32-byte digest, got %d", len(input.ExpectedStdout)))
+		if len(options.ExpectedStdout) != 32 {
+			return VerifiedRun{}, argumentError(fmt.Sprintf("ecdsa-secp256k1 requires a 32-byte digest, got %d", len(options.ExpectedStdout)))
 		}
 		var zw writer
-		zw.blob(input.ExpectedStdout)
+		zw.blob(options.ExpectedStdout)
 		flag, err := c.wasm.call(opEcdsaPrehashIsZero, zw.buf)
 		if err != nil {
 			return VerifiedRun{}, err
@@ -455,11 +480,21 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 			return VerifiedRun{}, argumentError("ecdsa-secp256k1 rejects a zero digest")
 		}
 	}
-	keys, err := c.PublicKeys(ctx, input.VK, input.SigningNonce, input.Schemes)
+	var nonce Nonce
+	if options.Nonce != nil {
+		nonce = *options.Nonce
+	} else if _, err := rand.Read(nonce[:]); err != nil {
+		return VerifiedRun{}, transportError(err.Error())
+	}
+	var signingNonce SigningNonce
+	if options.SigningNonce != nil {
+		signingNonce = *options.SigningNonce
+	}
+	keys, err := c.PublicKeys(ctx, vk, signingNonce, schemes)
 	if err != nil {
 		return VerifiedRun{}, err
 	}
-	encryptionKey, err := c.Prepare(ctx, input.VK, input.Nonce)
+	encryptionKey, err := c.Prepare(ctx, vk, nonce)
 	if err != nil {
 		return VerifiedRun{}, err
 	}
@@ -467,25 +502,25 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 	if _, err := rand.Read(seed); err != nil {
 		return VerifiedRun{}, transportError(err.Error())
 	}
-	encrypted, err := Seal(encryptionKey, input.VK, input.Nonce, c.caller, input.Plaintext, seed)
+	encrypted, err := Seal(encryptionKey, vk, nonce, c.caller, plaintext, seed)
 	if err != nil {
 		return VerifiedRun{}, err
 	}
 	var w writer
-	w.blob(input.VK[:])
-	w.blob(input.Nonce[:])
+	w.blob(vk[:])
+	w.blob(nonce[:])
 	w.blob(encrypted)
-	w.u32(uint32(len(input.Schemes)))
-	for _, scheme := range input.Schemes {
+	w.u32(uint32(len(schemes)))
+	for _, scheme := range schemes {
 		w.str(string(scheme))
 	}
-	w.blob(input.SigningNonce[:])
-	w.optionalBlob(input.ExpectedStdout, input.ExpectedStdout != nil)
+	w.blob(signingNonce[:])
+	w.optionalBlob(options.ExpectedStdout, options.ExpectedStdout != nil)
 	args, err := c.wasm.call(opEncodeRun, w.buf)
 	if err != nil {
 		return VerifiedRun{}, err
 	}
-	reply, err := c.http.update(ctx, c.teevm, "run", args)
+	reply, err := c.update(ctx, c.teevm, "run", args)
 	if err != nil {
 		return VerifiedRun{}, err
 	}
@@ -499,10 +534,10 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 	if err != nil {
 		return VerifiedRun{}, err
 	}
-	if input.ExpectedStdout != nil && !bytes.Equal(committed, input.ExpectedStdout) {
+	if options.ExpectedStdout != nil && !bytes.Equal(committed, options.ExpectedStdout) {
 		return VerifiedRun{}, &Error{Kind: KindVerification, Message: "stdout did not match the expected bytes"}
 	}
-	for _, scheme := range input.Schemes {
+	for _, scheme := range schemes {
 		signature, ok := signatures[scheme]
 		if !ok {
 			return VerifiedRun{}, &Error{Kind: KindVerification, Message: fmt.Sprintf("%s signature did not verify", scheme)}
@@ -513,7 +548,7 @@ func (c *Client) Run(ctx context.Context, input RunInput) (VerifiedRun, error) {
 		}
 	}
 	for scheme := range signatures {
-		if !containsScheme(input.Schemes, scheme) {
+		if !containsScheme(schemes, scheme) {
 			return VerifiedRun{}, &Error{Kind: KindVerification, Message: fmt.Sprintf("%s signature did not verify", scheme)}
 		}
 	}

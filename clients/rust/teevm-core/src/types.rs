@@ -63,6 +63,22 @@ impl SignatureScheme {
             SignatureScheme::Fn_Dsa_1024_V0_4_0 => "fn-dsa-1024-v0-4-0",
         }
     }
+
+    /// Parses a scheme id. `falcon` is an alias for `fn-dsa-1024-v0-4-0`.
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "ecdsa-secp256k1" => Some(Self::Ecdsa_Secp256k1),
+            "schnorr-secp256k1" => Some(Self::Schnorr_Secp256k1),
+            "ed25519" => Some(Self::Ed25519),
+            "fn-dsa-1024-v0-4-0" | "falcon" => Some(Self::Fn_Dsa_1024_V0_4_0),
+            _ => None,
+        }
+    }
+
+    /// Default scheme set for `run` and `public_keys`: Falcon-1024.
+    pub fn default_set() -> std::collections::BTreeSet<Self> {
+        std::collections::BTreeSet::from([Self::Fn_Dsa_1024_V0_4_0])
+    }
 }
 
 /// Developer signature for an updatable module under one immutable `(signature_scheme, public_key)`.
