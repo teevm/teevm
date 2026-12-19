@@ -237,7 +237,7 @@ func VerifyAttestationKey(publicKey, certificate []byte, canister Principal, roo
 	if err != nil {
 		return VerifiedAttestationKey{}, err
 	}
-	return VerifiedAttestationKey{publicKey: verified}, nil
+	return VerifiedAttestationKey{publicKey: verified, certificate: append([]byte(nil), certificate...)}, nil
 }
 
 // VerifyPublicKeys reports whether attestation verifies for keys under attestationKey.

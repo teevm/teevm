@@ -141,12 +141,12 @@ func TestRunExpectedStdoutRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := New(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Ed25519([32]byte{1}))
+	client, err := connect(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Ed25519([32]byte{1}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close(ctx) })
-	_, err = client.Run(ctx, RunInput{
+	_, err = client.RunWith(ctx, VK{}, nil, RunOptions{
 		Schemes: []SignatureScheme{SchemeEcdsaSecp256k1},
 	})
 	if err == nil {
@@ -155,7 +155,7 @@ func TestRunExpectedStdoutRules(t *testing.T) {
 	if e, ok := err.(*Error); !ok || e.Kind != KindArgument {
 		t.Fatalf("got %v", err)
 	}
-	_, err = client.Run(ctx, RunInput{
+	_, err = client.RunWith(ctx, VK{}, nil, RunOptions{
 		Schemes: []SignatureScheme{SchemeEd25519},
 	})
 	if err == nil {
@@ -176,16 +176,12 @@ func TestAnonymousPaidCallFailsWithoutHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := New(ctx, "http://127.0.0.1:1", teevm, ledger, MainnetRootKey(), Anonymous())
+	client, err := connect(ctx, "http://127.0.0.1:1", teevm, ledger, MainnetRootKey(), Anonymous())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close(ctx) })
-	built, err := Immutable([]byte("wasm"), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = client.Deploy(ctx, built)
+	_, err = client.Deploy(ctx, []byte("wasm"))
 	if err == nil {
 		t.Fatal("expected anonymous error")
 	}
@@ -215,7 +211,7 @@ func TestNegativeCertificateMaxAgeRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := New(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Anonymous())
+	client, err := connect(ctx, "http://127.0.0.1:1", teevmID, ledgerID, MainnetRootKey(), Anonymous())
 	if err != nil {
 		t.Fatal(err)
 	}

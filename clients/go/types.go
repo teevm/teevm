@@ -171,27 +171,37 @@ type BuiltDeploy struct {
 // VK returns the VK this request must produce.
 func (b BuiltDeploy) VK() VK { return b.vk }
 
-// RunInput is the input for one Run call.
-type RunInput struct {
-	VK           VK
-	Nonce        Nonce
-	SigningNonce SigningNonce
-	Plaintext    []byte
-	Schemes      []SignatureScheme
-	// ExpectedStdout is RunRequest.committed. Nil omits the field. ECDSA secp256k1 requires a
-	// 32-byte non-zero digest. When set, committed must equal these bytes.
+// RunOptions are optional fields for RunWith.
+//
+// A nil Nonce draws a fresh prepare nonce. A nil SigningNonce is 32 zero bytes.
+// Empty Schemes selects Falcon-1024. ExpectedStdout is RunRequest.committed.
+type RunOptions struct {
+	Nonce          *Nonce
+	SigningNonce   *SigningNonce
+	Schemes        []SignatureScheme
 	ExpectedStdout []byte
 }
 
+// DefaultSchemes is the default run and public-keys scheme set: Falcon-1024.
+var DefaultSchemes = []SignatureScheme{SchemeFnDsa1024V040}
+
 // VerifiedAttestationKey is a Falcon-1024 key whose IC certificate bound certified_data.
 type VerifiedAttestationKey struct {
-	publicKey []byte
+	publicKey   []byte
+	certificate []byte
 }
 
 // PublicKey returns the certified Falcon-1024 verifying key.
 func (v VerifiedAttestationKey) PublicKey() []byte {
 	out := make([]byte, len(v.publicKey))
 	copy(out, v.publicKey)
+	return out
+}
+
+// Certificate returns the CBOR IC certificate from the same attestation_key reply.
+func (v VerifiedAttestationKey) Certificate() []byte {
+	out := make([]byte, len(v.certificate))
+	copy(out, v.certificate)
 	return out
 }
 
