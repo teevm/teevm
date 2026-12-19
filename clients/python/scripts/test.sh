@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Builds the Python client and the PocketIC fixture, then runs the unit and PocketIC tests.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"

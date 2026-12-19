@@ -20,25 +20,21 @@ pub struct SignatureScheme {
 
 #[pymethods]
 impl SignatureScheme {
-    /// ECDSA secp256k1 over a 32-byte prehash.
     #[classattr]
     const ECDSA_SECP256K1: Self = Self {
         inner: CoreScheme::Ecdsa_Secp256k1,
     };
 
-    /// BIP-340 Schnorr secp256k1.
     #[classattr]
     const SCHNORR_SECP256K1: Self = Self {
         inner: CoreScheme::Schnorr_Secp256k1,
     };
 
-    /// Pure Ed25519.
     #[classattr]
     const ED25519: Self = Self {
         inner: CoreScheme::Ed25519,
     };
 
-    /// fn-dsa 0.4.0, degree 1024.
     #[classattr]
     const FN_DSA_1024_V0_4_0: Self = Self {
         inner: CoreScheme::Fn_Dsa_1024_V0_4_0,
@@ -56,7 +52,6 @@ impl SignatureScheme {
         CoreScheme::ALL.into_iter().map(|inner| Self { inner }).collect()
     }
 
-    /// Name of this scheme.
     fn __repr__(&self) -> String {
         format!("SignatureScheme.{}", rust_name(self.inner))
     }
@@ -375,7 +370,7 @@ impl VerifiedRun {
     }
 }
 
-/// Raw `attestation_key` reply. Prefer [`crate`] `TeevmClient.attestation_key`.
+/// Raw `attestation_key` reply. Prefer `TeevmClient.attestation_key`.
 #[pyclass(name = "AttestationKeyResponse", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct AttestationKeyResponse {

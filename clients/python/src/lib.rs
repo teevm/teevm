@@ -1,5 +1,3 @@
-//! Python bindings for the native teeVM client.
-
 mod client;
 mod error;
 mod identity;
@@ -178,7 +176,7 @@ fn verify_stdout(scheme: &SignatureScheme, public_key: &[u8], message: &[u8], si
     core_verify_stdout(scheme.inner(), public_key, message, signature)
 }
 
-/// Python module implemented with PyO3.
+/// Native teeVM client module.
 #[pymodule]
 mod _native {
     use super::*;

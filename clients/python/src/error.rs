@@ -29,7 +29,6 @@ pub struct PrepareError {
 
 #[pymethods]
 impl PrepareError {
-    /// Creates a prepare error. `encryption_key` is optional.
     #[new]
     #[pyo3(signature = (message, encryption_key=None))]
     fn new(message: String, encryption_key: Option<Vec<u8>>) -> Self {
@@ -39,7 +38,6 @@ impl PrepareError {
         }
     }
 
-    /// Canister error text.
     fn __str__(&self) -> String {
         self.message.clone()
     }

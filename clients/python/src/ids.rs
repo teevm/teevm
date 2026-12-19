@@ -31,7 +31,6 @@ impl Vk {
         self.as_bytes(py)
     }
 
-    /// Hex representation of this VK.
     fn __repr__(&self) -> String {
         format!("Vk({})", hex(self.inner.as_bytes()))
     }
@@ -74,7 +73,6 @@ impl Nonce {
         self.as_bytes(py)
     }
 
-    /// Hex representation of this nonce.
     fn __repr__(&self) -> String {
         format!("Nonce({})", hex(self.inner.as_bytes()))
     }
@@ -113,7 +111,6 @@ impl SigningNonce {
         self.as_bytes(py)
     }
 
-    /// Hex representation of this signing nonce.
     fn __repr__(&self) -> String {
         format!("SigningNonce({})", hex(self.inner.as_bytes()))
     }

@@ -262,9 +262,6 @@ fn unix_time_ns() -> u128 {
         .unwrap_or(0)
 }
 
-/// Internet Computer mainnet HTTP endpoint used by `TeevmClient.mainnet`.
 pub const MAINNET_URL_VALUE: &str = MAINNET_URL;
-/// Mainnet teeVM canister id.
 pub const MAINNET_TEEVM_VALUE: &str = MAINNET_TEEVM;
-/// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER_VALUE: &str = MAINNET_LEDGER;
