@@ -117,6 +117,32 @@ icp canister call ledger grant "(record { account = principal \"$(icp identity p
 After a fresh `icp deploy`, provision the operator hedge secret `S` before calling paid methods
 (see [Provisioning S](IMPLEMENTATION.md#provisioning-s)).
 
+## CLI
+
+To install the CLI, install [just](https://github.com/casey/just) and Wasmtime 46 or later. From the repository root:
+
+```bash
+just install
+```
+
+`just install` writes `teevm` and `tvm` to `$HOME/.local/bin`. Put that directory on `PATH`. Wasmtime must be on `PATH`.
+
+```bash
+teevm --help
+tvm --help
+```
+
+`just build` and `just test` also need Go, Python 3 with `venv`, and Node with WebAssembly JSPI.
+
+```bash
+just build
+just test
+```
+
+`just build` compiles the workspace, canisters, guests, and clients. `just test` runs `scripts/test.sh`, the Python client tests, and the Go client tests.
+
+[`clients/cli/README.md`](clients/cli/README.md) documents the flags and commands.
+
 ## Learn more
 
 - [DESIGN.md](DESIGN.md) covers the building blocks, key hierarchy, call flows, guest rules, and

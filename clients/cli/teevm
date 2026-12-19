@@ -1,0 +1,181 @@
+#!/bin/sh
+set -eu
+
+die() {
+    printf 'teevm: %s\n' "$*" >&2
+    exit 1
+}
+
+resolve_script() {
+    invoked=$1
+    case $invoked in
+        */*) script=$invoked ;;
+        *)
+            script=
+            oldifs=$IFS
+            IFS=:
+            for dir in $PATH; do
+                [ -n "$dir" ] || dir=.
+                if [ -f "$dir/$invoked" ]; then
+                    script=$dir/$invoked
+                    break
+                fi
+            done
+            IFS=$oldifs
+            [ -n "$script" ] || die "cannot resolve $invoked"
+            ;;
+    esac
+    while [ -L "$script" ]; do
+        target=$(readlink "$script") || die "cannot read symlink $script"
+        case $target in
+            /*) script=$target ;;
+            *) script=$(dirname "$script")/$target ;;
+        esac
+    done
+    bindir=$(dirname "$script")
+    bindir=$(CDPATH= cd "$bindir" && pwd) || die "cannot resolve $bindir"
+    printf '%s\n' "$bindir"
+}
+
+is_hex266() {
+    value=$1
+    [ "${#value}" -eq 266 ] || return 1
+    case $value in
+        *[!0-9A-Fa-f]*) return 1 ;;
+    esac
+    return 0
+}
+
+parent_of() {
+    path=$1
+    while [ "$path" != / ] && [ "${path%/}" != "$path" ]; do
+        path=${path%/}
+    done
+    case $path in
+        /*)
+            parent=${path%/*}
+            [ -n "$parent" ] || parent=/
+            ;;
+        */*) parent=${path%/*} ;;
+        *) parent=. ;;
+    esac
+    printf '%s\n' "$parent"
+}
+
+relative_escapes() {
+    rest=$1
+    depth=0
+    while [ -n "$rest" ]; do
+        case $rest in
+            */*)
+                comp=${rest%%/*}
+                rest=${rest#*/}
+                ;;
+            *)
+                comp=$rest
+                rest=
+                ;;
+        esac
+        case $comp in
+            '' | .) ;;
+            ..)
+                if [ "$depth" -eq 0 ]; then
+                    return 0
+                fi
+                depth=$((depth - 1))
+                ;;
+            *) depth=$((depth + 1)) ;;
+        esac
+    done
+    return 1
+}
+
+preopens=.
+
+add_preopen() {
+    dir=$1
+    oldifs=$IFS
+    IFS='
+'
+    set -f
+    for existing in $preopens; do
+        if [ "$existing" = "$dir" ]; then
+            set +f
+            IFS=$oldifs
+            return
+        fi
+    done
+    set +f
+    IFS=$oldifs
+    preopens="$preopens
+$dir"
+}
+
+consider_path() {
+    path=$1
+    [ -n "$path" ] || return 0
+    parent=$(parent_of "$path")
+    case $path in
+        /*) add_preopen "$parent" ;;
+        *)
+            if relative_escapes "$parent"; then
+                add_preopen "$parent"
+            fi
+            ;;
+    esac
+}
+
+collect_preopens() {
+    prev=
+    for arg in "$@"; do
+        if [ -n "$prev" ]; then
+            case $prev in
+                --wasm | --input) consider_path "$arg" ;;
+                --root-key)
+                    if ! is_hex266 "$arg"; then
+                        consider_path "$arg"
+                    fi
+                    ;;
+                --identity)
+                    case $arg in
+                        anonymous) ;;
+                        ed25519:*) consider_path "${arg#ed25519:}" ;;
+                        secp256k1:*) consider_path "${arg#secp256k1:}" ;;
+                    esac
+                    ;;
+            esac
+            prev=
+            continue
+        fi
+        case $arg in
+            --) ;;
+            --wasm | --input | --root-key | --identity) prev=$arg ;;
+        esac
+    done
+}
+
+bindir=$(resolve_script "$0")
+wasm=$bindir/../share/teevm/teevm_cli.wasm
+[ -f "$wasm" ] || die "cannot find $wasm"
+command -v wasmtime >/dev/null 2>&1 || die "wasmtime is required on PATH"
+
+collect_preopens "$@"
+
+set -f
+set -- "$wasm" -- "$@"
+oldifs=$IFS
+IFS='
+'
+reversed=
+for dir in $preopens; do
+    reversed="$dir
+$reversed"
+done
+for dir in $reversed; do
+    [ -n "$dir" ] || continue
+    set -- --dir "$dir" "$@"
+done
+IFS=$oldifs
+set +f
+set -- run -S http=y "$@"
+exec wasmtime "$@"

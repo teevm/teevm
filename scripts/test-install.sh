@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+just_version=1.43.0
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)
+        just_target=x86_64-unknown-linux-musl
+        just_sha256=a1bc93654f31669fd964ea3011a5e5e9676b9b6f8adcd762606e5140632ea72d
+        ;;
+    Linux-aarch64 | Linux-arm64)
+        just_target=aarch64-unknown-linux-musl
+        just_sha256=4fcd8310081c32742eb984b1fdd0eee2e5d4d0f1be9629318012d42606ec9b3e
+        ;;
+    Darwin-x86_64)
+        just_target=x86_64-apple-darwin
+        just_sha256=687f66a6bd4d7d946ef5ff1e3efebb3d39dadad151a8c6b1de884cc93adc06a5
+        ;;
+    Darwin-arm64)
+        just_target=aarch64-apple-darwin
+        just_sha256=bb0d35f6ca04709b798a19217693c16f4086170c580cc3b5c2531ad2794d2e32
+        ;;
+    *) just_target="" ;;
+esac
+
+if ! command -v just >/dev/null 2>&1; then
+    [[ -n "$just_target" ]] || { echo "no pinned just for this platform; install just" >&2; exit 1; }
+    tools="target/tools/just-$just_version-$just_target"
+    if [[ ! -x "$tools/just" ]]; then
+        archive=$(mktemp "${TMPDIR:-/tmp}/teevm-just.XXXXXX")
+        curl -fsSL "https://github.com/casey/just/releases/download/${just_version}/just-${just_version}-${just_target}.tar.gz" -o "$archive"
+        if command -v sha256sum >/dev/null; then
+            echo "$just_sha256  $archive" | sha256sum -c --quiet -
+        else
+            echo "$just_sha256  $archive" | shasum -a 256 -c --quiet -
+        fi
+        mkdir -p "$tools"
+        tar -xzf "$archive" -C "$tools" just
+        rm -f "$archive"
+    fi
+    export PATH="$PWD/$tools:$PATH"
+fi
+
+wasmtime_shim=
+prefix=
+prefix_env=
+work=
+other=
+cleanup() {
+    rm -rf ${prefix:+"$prefix"} ${prefix_env:+"$prefix_env"} ${work:+"$work"} ${other:+"$other"} ${wasmtime_shim:+"$wasmtime_shim"}
+}
+trap cleanup EXIT
+
+if [[ -n "${TEEVM_WASMTIME:-}" ]]; then
+    wasmtime_src=$TEEVM_WASMTIME
+    case "$wasmtime_src" in
+        */*) ;;
+        *) wasmtime_src=$(command -v "$wasmtime_src") || { echo "TEEVM_WASMTIME is not executable: $TEEVM_WASMTIME" >&2; exit 1; } ;;
+    esac
+    [[ -x "$wasmtime_src" ]] || { echo "TEEVM_WASMTIME is not executable: $TEEVM_WASMTIME" >&2; exit 1; }
+    wasmtime_src=$(cd "$(dirname "$wasmtime_src")" && pwd)/$(basename "$wasmtime_src")
+    wasmtime_shim=$(mktemp -d "${TMPDIR:-/tmp}/teevm-wasmtime-shim.XXXXXX")
+    ln -sf "$wasmtime_src" "$wasmtime_shim/wasmtime"
+    export PATH="$wasmtime_shim:$PATH"
+fi
+command -v wasmtime >/dev/null 2>&1 || { echo "wasmtime is required on PATH" >&2; exit 1; }
+command -v just >/dev/null 2>&1 || { echo "just is required on PATH" >&2; exit 1; }
+
+home_teevm="${HOME}/.local/bin/teevm"
+home_tvm="${HOME}/.local/bin/tvm"
+home_wasm="${HOME}/.local/share/teevm/teevm_cli.wasm"
+home_teevm_existed=0
+home_tvm_existed=0
+home_wasm_existed=0
+[[ -e "$home_teevm" || -L "$home_teevm" ]] && home_teevm_existed=1
+[[ -e "$home_tvm" || -L "$home_tvm" ]] && home_tvm_existed=1
+[[ -e "$home_wasm" ]] && home_wasm_existed=1
+
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install.XXXXXX")
+prefix_env=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-env.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-cwd.XXXXXX")
+other=$(mktemp -d "${TMPDIR:-/tmp}/teevm-install-other.XXXXXX")
+
+just install "$prefix"
+PREFIX="$prefix_env" just install
+
+[[ -L "$prefix/bin/tvm" ]] || { echo "tvm is not a symlink" >&2; exit 1; }
+[[ "$(readlink "$prefix/bin/tvm")" == "teevm" ]] || { echo "tvm does not point at teevm" >&2; exit 1; }
+[[ -x "$prefix/bin/teevm" ]] || { echo "teevm is not executable" >&2; exit 1; }
+[[ -f "$prefix/share/teevm/teevm_cli.wasm" ]] || { echo "installed wasm is missing" >&2; exit 1; }
+[[ -x "$prefix_env/bin/teevm" ]] || { echo "PREFIX= install did not write teevm" >&2; exit 1; }
+[[ -L "$prefix_env/bin/tvm" ]] || { echo "PREFIX= install did not write tvm" >&2; exit 1; }
+
+if (( !home_teevm_existed )) && [[ -e "$home_teevm" || -L "$home_teevm" ]]; then
+    echo "just install wrote $home_teevm" >&2
+    exit 1
+fi
+if (( !home_tvm_existed )) && [[ -e "$home_tvm" || -L "$home_tvm" ]]; then
+    echo "just install wrote $home_tvm" >&2
+    exit 1
+fi
+if (( !home_wasm_existed )) && [[ -e "$home_wasm" ]]; then
+    echo "just install wrote $home_wasm" >&2
+    exit 1
+fi
+
+export PATH="$prefix/bin:$PATH"
+
+"$prefix/bin/teevm" --help >/dev/null
+"$prefix/bin/tvm" --help >/dev/null
+teevm --help >/dev/null
+tvm --help >/dev/null
+
+mkdir -p "$other/dir with spaces" "$work/sub"
+printf 'short-root' > "$other/root.bin"
+printf 'short-root' > "$other/dir with spaces/root.bin"
+printf 'short-root' > "$work/root.bin"
+
+assert_read_root_key() {
+    local label=$1
+    shift
+    local out status
+    set +e
+    out=$("$@" 2>&1)
+    status=$?
+    set -e
+    if [[ "$out" != *"IC root key must be 133 bytes"* ]]; then
+        echo "$label: expected the CLI to read the root key file, got status $status:" >&2
+        echo "$out" >&2
+        exit 1
+    fi
+    if [[ "$out" == *"No such file"* || "$out" == *"Operation not permitted"* ]]; then
+        echo "$label: WASI could not open the root key file:" >&2
+        echo "$out" >&2
+        exit 1
+    fi
+}
+
+verify_args=(verify attestation-key --public-key 00 --certificate 00 --canister-id aaaaa-aa --now-ns 0)
+
+(
+    cd "$work"
+    assert_read_root_key "absolute root-key from another directory" \
+        tvm "${verify_args[@]}" --root-key "$other/root.bin"
+    assert_read_root_key "root-key path with spaces" \
+        teevm "${verify_args[@]}" --root-key "$other/dir with spaces/root.bin"
+)
+(
+    cd "$work/sub"
+    assert_read_root_key "relative parent root-key" \
+        teevm "${verify_args[@]}" --root-key ../root.bin
+)
+
+echo "install wrapper ok"
