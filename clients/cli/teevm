@@ -171,7 +171,7 @@ collect_preopens() {
     for arg in "$@"; do
         if [ -n "$prev" ]; then
             case $prev in
-                --wasm | --input | --identity-password-file) consider_path "$arg" ;;
+                --wasm | --input | --identity-password-file | --out | --pubkey | --key | --previous-wasm) consider_path "$arg" ;;
                 --root-key)
                     if ! is_hex266 "$arg"; then
                         consider_path "$arg"
@@ -194,7 +194,7 @@ collect_preopens() {
         fi
         case $arg in
             --) ;;
-            --wasm | --input | --root-key | --identity | --identity-password-file) prev=$arg ;;
+            --wasm | --input | --root-key | --identity | --identity-password-file | --out | --pubkey | --key | --previous-wasm) prev=$arg ;;
         esac
     done
 }
@@ -376,6 +376,9 @@ if [ -n "${ICP_HOME:-}" ]; then
     set -- run -S http=y --env HOME --env ICP_HOME "$@"
 else
     set -- run -S http=y --env HOME "$@"
+fi
+if [ "$command" = "keygen" ]; then
+    umask 077
 fi
 status=0
 wasmtime "$@" || status=$?

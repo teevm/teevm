@@ -10,7 +10,10 @@ mod args;
 #[cfg(any(test, all(target_os = "wasi", target_env = "p3")))]
 mod identity;
 
-pub use args::{Command, Flags, Invocation, VerifyCommand, help, parse};
+#[cfg(any(test, all(target_os = "wasi", target_env = "p3")))]
+mod offline;
+
+pub use args::{Command, Flags, Invocation, PreviousModule, SignDeployKey, VerifyCommand, VkSource, help, parse};
 
 /// Crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

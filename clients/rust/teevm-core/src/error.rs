@@ -69,6 +69,12 @@ pub enum ArgumentError {
         /// Scheme whose key failed to decode.
         scheme: SignatureScheme,
     },
+    /// Developer secret key did not decode for `scheme`.
+    #[error("{scheme} secret key does not decode")]
+    SecretKey {
+        /// Scheme whose key failed to decode.
+        scheme: SignatureScheme,
+    },
     /// `public_keys` or `run` was called with an empty scheme set.
     #[error("schemes must not be empty")]
     EmptySchemes,
@@ -98,6 +104,12 @@ pub enum ArgumentError {
     /// Gzip encoding of the Wasm failed.
     #[error("gzip encode failed")]
     Gzip,
+    /// Input started with the gzip magic header but did not decompress cleanly.
+    #[error("invalid gzipped Wasm")]
+    InvalidGzip,
+    /// Decompressed module did not start with the `\0asm` Wasm magic header.
+    #[error("invalid Wasm magic header")]
+    InvalidWasmMagic,
     /// `RootKey::from_der` received the wrong length.
     #[error("IC root key must be {expected} bytes, got {got}")]
     RootKeyLength {

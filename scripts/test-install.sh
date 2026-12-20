@@ -46,8 +46,9 @@ prefix=
 prefix_env=
 work=
 other=
+offline_dir=
 cleanup() {
-    rm -rf ${prefix:+"$prefix"} ${prefix_env:+"$prefix_env"} ${work:+"$work"} ${other:+"$other"} ${wasmtime_shim:+"$wasmtime_shim"}
+    rm -rf ${prefix:+"$prefix"} ${prefix_env:+"$prefix_env"} ${work:+"$work"} ${other:+"$other"} ${wasmtime_shim:+"$wasmtime_shim"} ${offline_dir:+"$offline_dir"}
 }
 trap cleanup EXIT
 
@@ -172,6 +173,57 @@ if [[ "$offline_verify" == *"icp export should not have been called"* ]]; then
     echo "$offline_verify" >&2
     exit 1
 fi
+
+offline_dir=$(mktemp -d "${TMPDIR:-/tmp}/teevm-offline-cmds.XXXXXX")
+(
+    umask 000
+    PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" keygen --out "$offline_dir/dev.json" >"$offline_dir/keygen.out"
+)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    key_mode=$(stat -f '%Lp' "$offline_dir/dev.json")
+else
+    key_mode=$(stat -c '%a' "$offline_dir/dev.json")
+fi
+if [[ "$key_mode" != "600" ]]; then
+    echo "expected keygen output mode 600, got $key_mode" >&2
+    exit 1
+fi
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" keygen --out "$offline_dir/dev.json" 2>/dev/null; then
+    echo "keygen overwrote existing file" >&2
+    exit 1
+fi
+ln -s "$offline_dir/dev.json" "$offline_dir/sym-existing.json"
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" keygen --out "$offline_dir/sym-existing.json" 2>/dev/null; then
+    echo "keygen followed symlink to existing file" >&2
+    exit 1
+fi
+ln -s "$offline_dir/missing-target.json" "$offline_dir/sym-dangling.json"
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" keygen --out "$offline_dir/sym-dangling.json" 2>/dev/null; then
+    echo "keygen followed dangling symlink" >&2
+    exit 1
+fi
+if [[ -e "$offline_dir/missing-target.json" ]]; then
+    echo "keygen created dangling symlink target" >&2
+    exit 1
+fi
+
+vk_from_keygen=$(awk '/^vk / { print $2 }' "$offline_dir/keygen.out")
+vk_from_pubkey=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" vk --pubkey "$offline_dir/dev.json")
+if [[ -z "$vk_from_keygen" || "$vk_from_keygen" != "$vk_from_pubkey" ]]; then
+    echo "vk --pubkey ($vk_from_pubkey) did not match keygen ($vk_from_keygen)" >&2
+    exit 1
+fi
+printf '\000asm\001\000\000\000' > "$offline_dir/min.wasm"
+vk_from_wasm=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" vk --wasm "$offline_dir/min.wasm")
+if [[ "${#vk_from_wasm}" -ne 64 ]]; then
+    echo "unexpected vk --wasm output: $vk_from_wasm" >&2
+    exit 1
+fi
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" >"$offline_dir/sign-imm.out"
+[[ -s "$offline_dir/min.wasm.deploy.bin" ]] || { echo "missing default sign-deploy output" >&2; exit 1; }
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" --key "$offline_dir/dev.json" --version 1 --out "$offline_dir/updatable-v1.deploy.bin" >"$offline_dir/sign-v1.out"
+[[ -s "$offline_dir/updatable-v1.deploy.bin" ]] || { echo "missing explicit sign-deploy output" >&2; exit 1; }
+rm -rf "$offline_dir"
 
 cat > "$icp_bin/icp" <<'EOF'
 #!/bin/sh

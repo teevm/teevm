@@ -26,6 +26,9 @@
 //!   and the captured mainnet certificate test.
 //! - `ed25519`: Ed25519 stdout and deploy signatures.
 //! - `secp256k1`: ECDSA and Schnorr secp256k1 stdout and deploy signatures.
+//! - `sign`: Falcon-1024 developer key generation and deploy signing
+//!   (`generate_falcon_keypair`, `sign_deploy_falcon`, and with `prove`,
+//!   `updatable_sign_falcon`). Opt-in so default and verify-only builds stay minimal.
 //! - `test-overrides`: allows setting [`PINNED_ATTESTATION_KEY`] at build time
 //!   via `TEEVM_ATTESTATION_KEY` for PocketIC, custom canister, or hedge builds.
 //!
@@ -68,6 +71,8 @@ mod pinned;
 mod proof;
 #[cfg(feature = "prove")]
 mod seal;
+#[cfg(feature = "sign")]
+mod sign;
 mod signature;
 #[cfg(feature = "prove")]
 mod transport;
@@ -81,8 +86,13 @@ pub use certificate::{
 };
 #[cfg(feature = "prove")]
 pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
+#[cfg(all(feature = "prove", feature = "sign"))]
+pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
-pub use deploy::{BuiltDeploy, MAX_WASM_BYTES, check_against_stored, immutable, updatable_first, updatable_replace};
+pub use deploy::{
+    BuiltDeploy, MAX_INGRESS_BYTES, MAX_WASM_BYTES, WASM_MAGIC, check_against_stored, decode_wasm_module, immutable,
+    immutable_auto, prepare_wire_wasm, updatable_first, updatable_replace,
+};
 #[cfg(feature = "prove")]
 pub use error::SealError;
 pub use error::{ArgumentError, ClientError, VerificationFailure};
@@ -95,6 +105,11 @@ pub use pinned::{
 pub use proof::{PinnedRun, verify_pinned_proof};
 #[cfg(feature = "prove")]
 pub use seal::seal;
+#[cfg(feature = "sign")]
+pub use sign::{
+    FALCON_SECRET_KEY_LEN, FalconKeyPair, FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, falcon_public_key_from_secret,
+    generate_falcon_keypair, sign_deploy_falcon,
+};
 pub use signature::{
     CERTIFIED_ATTESTATION_KEY_DOMAIN, PRIVATE_INPUT_INFO, PUBLIC_KEYS_CONTEXT, attestation_key_hash,
     ecdsa_prehash_is_zero, module_hash, public_key_decodes, public_key_len, public_keys_message, signature_len,

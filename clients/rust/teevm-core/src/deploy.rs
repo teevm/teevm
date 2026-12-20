@@ -1,16 +1,24 @@
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 
+use candid::encode_args;
 use flate2::Compression;
+use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use serde_bytes::ByteBuf;
 
-use crate::error::ArgumentError;
+use crate::error::{ArgumentError, ClientError};
 use crate::ids::Vk;
 use crate::signature::{module_hash, public_key_decodes, signed_message, updatable_vk, verify_deploy};
 use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
 
 /// Maximum uncompressed Wasm length accepted by the deploy builders, in bytes.
 pub const MAX_WASM_BYTES: usize = 10 * 1024 * 1024;
+/// ICP ingress message size limit, in bytes.
+pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
+/// Wasm binary magic header (`\0asm`).
+pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// A deploy request whose VK, signature, and `previous_hash` shape have been checked.
 #[derive(Clone, Debug)]
@@ -29,6 +37,103 @@ impl BuiltDeploy {
     pub fn request(&self) -> &DeployRequest {
         &self.request
     }
+
+    /// Candid-encodes [`Self::request`] as the `deploy` method argument (`DIDL...`).
+    pub fn encode_candid(&self) -> Result<Vec<u8>, ClientError> {
+        encode_args((&self.request,)).map_err(|_| ClientError::Decode)
+    }
+}
+
+/// Decodes a raw or gzip-compressed Wasm module, enforcing [`MAX_WASM_BYTES`] and [`WASM_MAGIC`].
+pub fn decode_wasm_module(bytes: &[u8]) -> Result<Vec<u8>, ArgumentError> {
+    let decompressed = if bytes.starts_with(&GZIP_MAGIC) {
+        let mut decoder = MultiGzDecoder::new(bytes);
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            let n = decoder.read(&mut chunk).map_err(|_| ArgumentError::InvalidGzip)?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > MAX_WASM_BYTES {
+                return Err(ArgumentError::WasmTooLarge { limit: MAX_WASM_BYTES });
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        out
+    } else {
+        check_len(bytes)?;
+        bytes.to_vec()
+    };
+    if !decompressed.starts_with(&WASM_MAGIC) {
+        return Err(ArgumentError::InvalidWasmMagic);
+    }
+    Ok(decompressed)
+}
+
+/// Decodes `input` via [`decode_wasm_module`] and selects gzip wire bytes only when strictly
+/// smaller than the decompressed module. Returns `(decompressed, wire)`.
+pub fn prepare_wire_wasm(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ArgumentError> {
+    let input_is_gzip = input.starts_with(&GZIP_MAGIC);
+    let decompressed = decode_wasm_module(input)?;
+    let compressed = wire_wasm(&decompressed, true)?;
+    let best_gzip = if input_is_gzip && input.len() < compressed.len() {
+        input.to_vec()
+    } else {
+        compressed
+    };
+    let wire = if best_gzip.len() < decompressed.len() {
+        best_gzip
+    } else {
+        decompressed.clone()
+    };
+    Ok((decompressed, wire))
+}
+
+/// Immutable deploy from raw or gzip-compressed Wasm, checking [`MAX_WASM_BYTES`] and
+/// [`WASM_MAGIC`] and emitting gzipped wire bytes only when strictly smaller than raw.
+pub fn immutable_auto(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
+    let (decompressed, wire) = prepare_wire_wasm(input)?;
+    let vk = Vk::new(module_hash(&decompressed));
+    Ok(BuiltDeploy {
+        vk,
+        request: DeployRequest {
+            wasm_module: ByteBuf::from(wire),
+            vk: bytes32(vk.as_bytes()),
+            signed: None,
+        },
+    })
+}
+
+/// Builds and signs a Falcon-1024 updatable deploy from raw or gzip-compressed Wasm.
+///
+/// Checks [`MAX_WASM_BYTES`] and [`WASM_MAGIC`], emits gzipped wire bytes only when strictly
+/// smaller than raw, signs [`signed_message`] under `DOMAIN_NONE` and `HASH_ID_RAW`, and verifies
+/// the signature before returning.
+#[cfg(feature = "sign")]
+pub fn updatable_sign_falcon<R: crate::sign::FnDsaCryptoRng + crate::sign::FnDsaRngCore>(
+    input: &[u8],
+    version: u32,
+    secret_key: &[u8],
+    previous_hash: Option<[u8; 32]>,
+    rng: &mut R,
+) -> Result<BuiltDeploy, ArgumentError> {
+    if version < 1 {
+        return Err(ArgumentError::VersionTooLow { version });
+    }
+    let (decompressed, wire) = prepare_wire_wasm(input)?;
+    let code_hash = module_hash(&decompressed);
+    let public_key = crate::sign::falcon_public_key_from_secret(secret_key)?;
+    let signature = crate::sign::sign_deploy_falcon(secret_key, version, &code_hash, previous_hash.as_ref(), rng)?;
+    signed_deploy_with_wire(
+        &decompressed,
+        wire,
+        version,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &public_key,
+        &signature,
+        previous_hash,
+    )
 }
 
 /// Immutable deploy. `gzip` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes.
@@ -183,7 +288,27 @@ fn signed_deploy(
     if !public_key_decodes(scheme, public_key) {
         return Err(ArgumentError::PublicKey { scheme });
     }
-    let code_hash = module_hash(wasm);
+    let wire = wire_wasm(wasm, gzip)?;
+    signed_deploy_with_wire(wasm, wire, version, scheme, public_key, signature, previous_hash)
+}
+
+fn signed_deploy_with_wire(
+    decompressed: &[u8],
+    wire: Vec<u8>,
+    version: u32,
+    scheme: SignatureScheme,
+    public_key: &[u8],
+    signature: &[u8],
+    previous_hash: Option<[u8; 32]>,
+) -> Result<BuiltDeploy, ArgumentError> {
+    check_len(decompressed)?;
+    if version < 1 {
+        return Err(ArgumentError::VersionTooLow { version });
+    }
+    if !public_key_decodes(scheme, public_key) {
+        return Err(ArgumentError::PublicKey { scheme });
+    }
+    let code_hash = module_hash(decompressed);
     let message = signed_message(version, &code_hash, previous_hash.as_ref());
     if !verify_deploy(scheme, public_key, &message, signature) {
         return Err(ArgumentError::DeploySignature);
@@ -192,7 +317,7 @@ fn signed_deploy(
     Ok(BuiltDeploy {
         vk,
         request: DeployRequest {
-            wasm_module: ByteBuf::from(wire_wasm(wasm, gzip)?),
+            wasm_module: ByteBuf::from(wire),
             vk: bytes32(vk.as_bytes()),
             signed: Some(Signed {
                 version,
