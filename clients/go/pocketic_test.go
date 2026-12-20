@@ -99,25 +99,15 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatal("mainnet-pinned build accepted PocketIC key")
 	}
 
-	// Build a separate Go Wasm guest embedding PocketIC's verified attestation key,
-	// restoring the mainnet Wasm guests in Cleanup.
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	coreWasmPath := filepath.Join("internal", "teevm_core.wasm")
-	verifyWasmPath := filepath.Join("verify", "internal", "teevm_verify.wasm")
-	origCoreWasm, err := os.ReadFile(coreWasmPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	origVerifyWasm, err := os.ReadFile(verifyWasmPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testCoreWasmPath := filepath.Join("internal", "teevm_core_test.wasm")
+	testVerifyWasmPath := filepath.Join("verify", "internal", "teevm_verify_test.wasm")
 	t.Cleanup(func() {
-		_ = os.WriteFile(coreWasmPath, origCoreWasm, 0o644)
-		_ = os.WriteFile(verifyWasmPath, origVerifyWasm, 0o644)
+		_ = os.Remove(testCoreWasmPath)
+		_ = os.Remove(testVerifyWasmPath)
 	})
 
 	buildGuest := func(targetDir string, extraArgs ...string) string {
@@ -143,18 +133,18 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(coreWasmPath, coreBytes, 0o644); err != nil {
+	if err := os.WriteFile(testCoreWasmPath, coreBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	verifyBytes, err := os.ReadFile(bakedVerify)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(verifyWasmPath, verifyBytes, 0o644); err != nil {
+	if err := os.WriteFile(testVerifyWasmPath, verifyBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	child := exec.Command("go", "test", "-tags", "pocketic", "-run", "^TestPocketICLive$", "-count=1", "-v")
+	child := exec.Command("go", "test", "-tags", "pocketic teevm_test_wasm", "-run", "^TestPocketICLive$", "-count=1", "-v")
 	child.Env = append(os.Environ(), "CGO_ENABLED=0", "TEEVM_GO_LIVE_INFO="+string(bytes.TrimSpace(line)))
 	child.Stdout = os.Stdout
 	child.Stderr = os.Stderr

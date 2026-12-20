@@ -36,6 +36,7 @@ test:
     bash clients/python/scripts/test.sh
     bash scripts/test-go.sh
     bash scripts/check-verify-only-deps.sh all
+    bash scripts/check-release-hygiene.sh all
 
 install prefix=prefix:
     rustup target add wasm32-wasip3

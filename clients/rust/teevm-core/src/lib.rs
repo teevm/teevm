@@ -76,7 +76,8 @@ mod verified;
 
 #[cfg(feature = "ic-cert")]
 pub use certificate::{
-    CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, ROOT_KEY_LEN, RootKey, verify_attestation_key, verify_certificate,
+    CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, ROOT_KEY_LEN, RootKey, certificate_time_ns, verify_attestation_key,
+    verify_certificate,
 };
 #[cfg(feature = "prove")]
 pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};

@@ -31,6 +31,15 @@ pub const MAINNET_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::MAINNE
 /// holds that build-time key instead.
 pub const PINNED_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::PINNED_ATTESTATION_KEY;
 
+#[cfg(not(feature = "test-overrides"))]
+const _: () = {
+    let mut i = 0;
+    while i < ATTESTATION_KEY_LEN {
+        assert!(PINNED_ATTESTATION_KEY[i] == MAINNET_ATTESTATION_KEY[i]);
+        i += 1;
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

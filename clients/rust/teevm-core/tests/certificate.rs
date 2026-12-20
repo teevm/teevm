@@ -7,8 +7,8 @@ use ic_certification::hash_tree::{fork, label, leaf, pruned};
 use sha2::{Digest as _, Sha256};
 use teevm_core::{
     ATTESTATION_KEY_LEN, CERTIFICATE_MAX_AGE, ClientError, MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_TEEVM,
-    Principal, ROOT_KEY_LEN, RootKey, VerificationFailure, attestation_key_hash, mainnet_teevm, verify_attestation_key,
-    verify_certificate,
+    Principal, ROOT_KEY_LEN, RootKey, VerificationFailure, attestation_key_hash, certificate_time_ns, mainnet_teevm,
+    verify_attestation_key, verify_certificate,
 };
 
 fn certificate_error(result: Result<(), ClientError>) -> bool {
@@ -328,6 +328,12 @@ fn pinned_mainnet_attestation_key_verifies_against_captured_ic_certificate() {
     let canister = mainnet_teevm();
     assert_eq!(canister.to_text(), MAINNET_TEEVM);
     assert_eq!(canister.to_text(), expected_canister);
+
+    assert_eq!(certificate_time_ns(&cert).unwrap(), captured_time_ns);
+    assert_eq!(
+        certificate_time_ns(b"not-cbor").unwrap_err(),
+        ClientError::Verification(VerificationFailure::Certificate)
+    );
 
     let verified = verify_attestation_key(
         &MAINNET_ATTESTATION_KEY,

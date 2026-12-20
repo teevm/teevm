@@ -8,8 +8,8 @@ use candid::{Decode, Encode, Principal};
 use ic_agent::Agent;
 use ic_agent::identity::AnonymousIdentity;
 use sha2::{Digest as _, Sha256};
-use teevm_client::{ATTESTATION_KEY_LEN, MAINNET_TEEVM, MAINNET_URL, RootKey, attestation_key_hash};
-use teevm_core::{AttestationKeyResult, CERTIFICATE_MAX_AGE, verify_attestation_key};
+use teevm_client::{ATTESTATION_KEY_LEN, MAINNET_ROOT_KEY, MAINNET_TEEVM, MAINNET_URL, RootKey, attestation_key_hash};
+use teevm_core::{AttestationKeyResult, CERTIFICATE_MAX_AGE, certificate_time_ns, verify_attestation_key};
 
 const DEFAULT_PIN_PATH: &str = "clients/rust/teevm-core/src/mainnet_attestation_key.hex";
 const DEFAULT_CERT_FIXTURE_PATH: &str = "clients/rust/teevm-core/tests/mainnet_attestation_cert.txt";
@@ -47,7 +47,9 @@ Options:
   --certificate HEX        Verify this CBOR IC certificate hex offline (with --public-key)
   --now-ns N               Verification Unix timestamp in nanoseconds (for offline mode)
   --write [PATH]           Write verified key hex to PATH (default: clients/rust/teevm-core/src/mainnet_attestation_key.hex
-                           and update clients/rust/teevm-core/tests/mainnet_attestation_cert.txt)
+                           and update clients/rust/teevm-core/tests/mainnet_attestation_cert.txt;
+                           bare --write refuses non-mainnet targets unless --force is set)
+  --force                  Allow bare --write to overwrite the mainnet pin for a non-mainnet target
   --raw-hex                Print only the verified 3586-character lowercase hex key
   -h, --help               Show this help
 ";
@@ -63,6 +65,8 @@ struct Args {
     certificate_hex: Option<String>,
     now_ns: Option<u128>,
     write_path: Option<PathBuf>,
+    write_default: bool,
+    force: bool,
     raw_hex: bool,
     help: bool,
 }
@@ -95,6 +99,7 @@ async fn run() -> Result<(), String> {
         Some(value) => RootKey::from_der(load_root_key(value)?).map_err(|error| error.to_string())?,
         None => RootKey::mainnet(),
     };
+    check_write_guard(args.write_default, args.force, &canister_text, &root_key)?;
     let max_age_ns = args.max_age_ns.unwrap_or(CERTIFICATE_MAX_AGE);
 
     let (public_key, certificate, now_ns) = if let Some(path) = args.from_capture.as_deref() {
@@ -189,6 +194,20 @@ async fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn check_write_guard(write_default: bool, force: bool, canister_text: &str, root_key: &RootKey) -> Result<(), String> {
+    if !write_default || force {
+        return Ok(());
+    }
+    let is_mainnet = canister_text == MAINNET_TEEVM && root_key.as_bytes() == MAINNET_ROOT_KEY.as_slice();
+    if is_mainnet {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing bare --write to {DEFAULT_PIN_PATH}: target canister {canister_text} and root key do not match \
+         MAINNET_TEEVM ({MAINNET_TEEVM}) with MAINNET_ROOT_KEY; pass --write <PATH> or --force"
+    ))
+}
+
 async fn fetch_attestation_key(
     url: &str,
     canister_id: Principal,
@@ -251,10 +270,13 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                 {
                     index += 1;
                     args.write_path = Some(PathBuf::from(next));
+                    args.write_default = false;
                 } else {
                     args.write_path = Some(repo_root().join(DEFAULT_PIN_PATH));
+                    args.write_default = true;
                 }
             }
+            "--force" => args.force = true,
             "--raw-hex" => args.raw_hex = true,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
@@ -315,8 +337,8 @@ fn parse_capture_file(path: &Path) -> Result<(Vec<u8>, Vec<u8>, u128), String> {
         .ok_or("capture file is missing `certificate hex:` section")?;
     let pk = decode_hex(&pk_hex)?;
     let cert = decode_hex(&cert_hex)?;
-    let cert_time = extract_outer_cert_time_ns(&cert)
-        .ok_or("could not locate outer certificate timestamp; pass --now-ns explicitly")?;
+    let cert_time =
+        certificate_time_ns(&cert).map_err(|_| "could not parse outer certificate /time; pass --now-ns explicitly")?;
     Ok((pk, cert, cert_time))
 }
 
@@ -338,24 +360,6 @@ fn extract_section(text: &str, heading: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Reads the first CBOR hash-tree `time` leaf (`44 "time" 82 03 <bstr(LEB128)>`) from a
-/// captured IC certificate so offline verification can default `--now-ns` to the capture time.
-fn extract_outer_cert_time_ns(cert: &[u8]) -> Option<u128> {
-    const MARKER: &[u8] = b"\x44time\x82\x03";
-    let start = cert.windows(MARKER.len()).position(|window| window == MARKER)? + MARKER.len();
-    let hdr = *cert.get(start)?;
-    let len = usize::from(hdr.checked_sub(0x40)?);
-    if len == 0 || len > 16 {
-        return None;
-    }
-    let leb = cert.get(start + 1..start + 1 + len)?;
-    let mut value = 0u128;
-    for (shift_index, byte) in leb.iter().enumerate() {
-        value |= u128::from(byte & 0x7f) << (7 * shift_index);
-    }
-    Some(value)
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -406,4 +410,42 @@ fn nibble(byte: u8) -> Option<u8> {
 
 fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn other_root_key() -> RootKey {
+        let mut bytes = MAINNET_ROOT_KEY;
+        bytes[bytes.len() - 1] ^= 1;
+        RootKey::from_der(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn bare_write_allows_mainnet_and_rejects_non_mainnet_without_force() {
+        let mainnet_root = RootKey::mainnet();
+        let other_root = other_root_key();
+
+        assert!(check_write_guard(true, false, MAINNET_TEEVM, &mainnet_root).is_ok());
+        assert!(check_write_guard(true, false, "aaaaa-aa", &mainnet_root).is_err());
+        assert!(check_write_guard(true, false, MAINNET_TEEVM, &other_root).is_err());
+        assert!(check_write_guard(true, true, "aaaaa-aa", &other_root).is_ok());
+        assert!(check_write_guard(false, false, "aaaaa-aa", &other_root).is_ok());
+    }
+
+    #[test]
+    fn parse_args_distinguishes_bare_and_explicit_write() {
+        let bare = parse_args(vec!["--write".to_string()]).unwrap();
+        assert!(bare.write_default);
+        assert!(!bare.force);
+
+        let forced = parse_args(vec!["--write".to_string(), "--force".to_string()]).unwrap();
+        assert!(forced.write_default);
+        assert!(forced.force);
+
+        let explicit = parse_args(vec!["--write".to_string(), "/tmp/custom.hex".to_string()]).unwrap();
+        assert!(!explicit.write_default);
+        assert_eq!(explicit.write_path, Some(PathBuf::from("/tmp/custom.hex")));
+    }
 }

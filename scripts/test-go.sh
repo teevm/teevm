@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-restore_mainnet_wasm() {
-  bash scripts/build-go-wasm.sh
+cleanup_test_wasm() {
+  rm -f clients/go/internal/teevm_core_test.wasm clients/go/verify/internal/teevm_verify_test.wasm
 }
-trap restore_mainnet_wasm EXIT
+trap cleanup_test_wasm EXIT
 
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
@@ -22,24 +22,20 @@ bash scripts/check-verify-only-deps.sh go
 (
   cd clients/go
   test -z "$(gofmt -l .)"
-  # Mainnet-pinned unit tests (full + verify-only).
   CGO_ENABLED=0 go test -count=1 ./...
 )
 
-# Test-vector pinned unit tests (separate build with proof-vector attestation key).
 vector_key="$(python3 -c 'import json; print(json.load(open("clients/go/testdata/proof-vector.json"))["attestationKey"])')"
 TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-test
-cp target/go-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/internal/teevm_core.wasm
+cp target/go-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/internal/teevm_core_test.wasm
 TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --no-default-features --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-verify-test
-cp target/go-verify-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/verify/internal/teevm_verify.wasm
+cp target/go-verify-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/verify/internal/teevm_verify_test.wasm
 (
   cd clients/go
-  CGO_ENABLED=0 go test -count=1 ./...
+  CGO_ENABLED=0 go test -tags teevm_test_wasm -count=1 ./...
 )
+cleanup_test_wasm
 
-# Restore mainnet Wasm before PocketIC (PocketIC tests mainnet rejection first,
-# then builds a separate guest pinned to PocketIC's verified attestation key).
-bash scripts/build-go-wasm.sh
 (
   cd clients/go
   CGO_ENABLED=0 go test -tags pocketic -timeout 15m -count=1
