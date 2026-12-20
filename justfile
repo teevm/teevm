@@ -45,3 +45,6 @@ install prefix=prefix:
     cp clients/cli/teevm "{{prefix}}/bin/teevm"
     chmod 0755 "{{prefix}}/bin/teevm"
     ln -sf teevm "{{prefix}}/bin/tvm"
+
+export-attestation-key *args:
+    bash scripts/export-attestation-key.sh {{args}}

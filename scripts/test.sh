@@ -84,7 +84,9 @@ fi
 cargo test --locked --workspace "$@"
 cargo test --locked -p teevm-core --no-default-features "$@"
 cargo test --locked -p teevm-core --no-default-features --features verify "$@"
+cargo test --locked -p teevm-core --no-default-features --features verify,ic-cert "$@"
 cargo test --locked -p teevm-wasi-p3 --no-default-features "$@"
+cargo test --locked -p teevm-wasi-p3 --no-default-features --features ic-cert "$@"
 cargo test --locked -p teevm-client --features test-overrides "$@"
 cargo test --locked --manifest-path src/signer/Cargo.toml --target-dir target "$@"
 bash scripts/test-wasi.sh

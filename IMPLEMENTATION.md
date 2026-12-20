@@ -321,6 +321,31 @@ icp canister stop -e production teevm
 ./scripts/deploy.sh teevm
 ```
 
+**Pinned mainnet attestation key and key rotation.** The mainnet Falcon-1024 attestation verifying
+key for `tacke-5iaaa-aaaay-aae4q-cai` is pinned in
+`clients/rust/teevm-core/src/mainnet_attestation_key.hex` and shared across the Rust, WASI/JS,
+CLI, Python, and Go clients. Offline verify-only clients verify proofs against this pin without
+requiring IC certificate verification, CBOR, BLS12-381, the IC root key, or a wall clock, and
+online mainnet sessions use it by default to skip the cold-start `attestation_key` query and reject
+unexpected key swaps.
+
+After any fresh install or reinstall that rotates the attestation key (once `S` is provisioned and
+`attestation_key` is certified), fetch, cryptographically verify against `MAINNET_ROOT_KEY` and the
+canister id, and update the pin:
+
+```bash
+just export-attestation-key --write
+# or: ./scripts/export-attestation-key.sh --write
+just build
+```
+
+If the production canister id also changed, update `MAINNET_TEEVM` and `MAINNET_TEEVM_PRINCIPAL`
+in `clients/rust/teevm-core/src/pinned.rs` (and `MainnetTeevm` in `clients/go/types.go` and
+`clients/go/verify/types.go`). Existing offline verifiers can pass a key list (`attestation_keys`
+/ `AttestationKeys`) containing both the old and new keys during a rotation window. To verify a
+captured `(public_key, certificate)` artifact offline without calling mainnet, run
+`./scripts/export-attestation-key.sh --from-capture <path>`.
+
 ## Stable memory and updatable modules
 
 **teeVM stable memory** (`ic-stable-structures` memory manager):
