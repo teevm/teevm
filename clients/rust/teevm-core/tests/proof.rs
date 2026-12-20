@@ -17,9 +17,9 @@ use schemes::{committed, falcon_pair, falcon_sign, stdout_signature};
 #[cfg(feature = "ic-cert")]
 use teevm_core::{CERTIFICATE_MAX_AGE, Proof, RootKey, attestation_key_hash, verify_proof};
 use teevm_core::{
-    ClientError, PUBLIC_KEYS_CONTEXT, PinnedProof, Principal, SignatureScheme, SigningNonce, VerificationFailure,
-    VerifiedRun, Vk, public_key_decodes, public_keys_message, verify_deploy, verify_proof_with_attestation_key,
-    verify_stdout,
+    ClientError, MAINNET_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, PinnedProof, PinnedRun, Principal, SignatureScheme,
+    SigningNonce, VerificationFailure, VerifiedRun, Vk, mainnet_teevm, public_key_decodes, public_keys_message,
+    verify_deploy, verify_pinned_proof, verify_proof_with_attestation_key, verify_public_keys_any, verify_stdout,
 };
 
 const FALCON: SignatureScheme = SignatureScheme::Fn_Dsa_1024_V0_4_0;
@@ -123,6 +123,102 @@ fn a_falcon_run_verifies_under_the_pinned_key() {
     assert_eq!(verified.signatures(), &run.signatures);
     assert_eq!(verified.public_keys(), &run.public_keys);
     assert_eq!(verified.attestation(), run.attestation.as_slice());
+}
+
+#[test]
+fn verify_pinned_proof_supports_mainnet_default_override_and_rotation_list() {
+    let run = run(mainnet_teevm(), &[FALCON]);
+    let (_, other_key) = falcon_pair(7);
+    let (_, third_key) = falcon_pair(8);
+
+    // Default (None) uses the pinned mainnet key and rejects a test key's attestation.
+    assert_eq!(
+        verification_failure(verify_pinned_proof(&PinnedRun {
+            canister_id: None,
+            attestation_keys: None,
+            vk: run.vk,
+            signing_nonce: run.signing_nonce,
+            public_keys: &run.public_keys,
+            attestation: &run.attestation,
+            committed: &run.committed,
+            signatures: &run.signatures,
+        })),
+        VerificationFailure::Attestation
+    );
+
+    // Single runtime override with mainnet default canister_id (None) succeeds.
+    let single = [run.attestation_key.as_slice()];
+    let verified = verify_pinned_proof(&PinnedRun {
+        canister_id: None,
+        attestation_keys: Some(&single),
+        vk: run.vk,
+        signing_nonce: run.signing_nonce,
+        public_keys: &run.public_keys,
+        attestation: &run.attestation,
+        committed: &run.committed,
+        signatures: &run.signatures,
+    })
+    .unwrap();
+    assert_eq!(verified.committed(), run.committed.as_slice());
+
+    // Key-list rotation: succeeds when the signing key is anywhere in the list.
+    let rotated = [
+        other_key.as_slice(),
+        MAINNET_ATTESTATION_KEY.as_slice(),
+        run.attestation_key.as_slice(),
+    ];
+    assert!(
+        verify_pinned_proof(&PinnedRun {
+            canister_id: None,
+            attestation_keys: Some(&rotated),
+            vk: run.vk,
+            signing_nonce: run.signing_nonce,
+            public_keys: &run.public_keys,
+            attestation: &run.attestation,
+            committed: &run.committed,
+            signatures: &run.signatures,
+        })
+        .is_ok()
+    );
+
+    // Unlisted key set fails closed.
+    let unlisted = [other_key.as_slice(), third_key.as_slice()];
+    assert_eq!(
+        verification_failure(verify_pinned_proof(&PinnedRun {
+            canister_id: None,
+            attestation_keys: Some(&unlisted),
+            vk: run.vk,
+            signing_nonce: run.signing_nonce,
+            public_keys: &run.public_keys,
+            attestation: &run.attestation,
+            committed: &run.committed,
+            signatures: &run.signatures,
+        })),
+        VerificationFailure::Attestation
+    );
+
+    // Explicit empty key list fails closed.
+    assert_eq!(
+        verification_failure(verify_pinned_proof(&PinnedRun {
+            canister_id: None,
+            attestation_keys: Some(&[]),
+            vk: run.vk,
+            signing_nonce: run.signing_nonce,
+            public_keys: &run.public_keys,
+            attestation: &run.attestation,
+            committed: &run.committed,
+            signatures: &run.signatures,
+        })),
+        VerificationFailure::Attestation
+    );
+    assert!(!verify_public_keys_any::<&[u8], _>(
+        &[],
+        &run.vk,
+        &run.signing_nonce,
+        run.canister.as_slice(),
+        &run.public_keys,
+        &run.attestation,
+    ));
 }
 
 #[test]

@@ -38,18 +38,18 @@ use teevm_core::{Client, Clock, Transport, TransportError};
 use zeroize::Zeroize;
 
 pub use teevm_core::{
-    ArgumentError, AttestationKeyResponse, AttestationKeyResult, BuiltDeploy, CERTIFICATE_MAX_AGE, ClientError,
-    Error as CanisterError, IdBytes, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, PinnedProof, Prices, Principal, Proof,
-    RootKey, RunOptions, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey,
-    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, module_hash,
-    signed_message, updatable_first, updatable_replace, updatable_vk, verify_attestation_key, verify_proof,
-    verify_proof_with_attestation_key, verify_public_keys, verify_stdout,
+    ATTESTATION_KEY_LEN, ArgumentError, AttestationKey, AttestationKeyResponse, AttestationKeyResult,
+    AttestationPolicy, BuiltDeploy, CERTIFICATE_MAX_AGE, ClientError, Error as CanisterError, IdBytes,
+    MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce,
+    PINNED_ATTESTATION_KEY, PinnedProof, PinnedRun, Prices, Principal, Proof, RootKey, RunOptions, STDOUT_LIMIT,
+    SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun, Vk,
+    attestation_key_hash, check_expected_stdout, immutable, mainnet_teevm, module_hash, signed_message,
+    updatable_first, updatable_replace, updatable_vk, verify_attestation_key, verify_pinned_proof, verify_proof,
+    verify_proof_with_attestation_key, verify_public_keys, verify_public_keys_any, verify_stdout,
 };
 
 /// Internet Computer mainnet HTTP endpoint used by [`TeevmClient::mainnet`].
 pub const MAINNET_URL: &str = "https://ic0.app";
-/// Mainnet teeVM canister id.
-pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
 /// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 
@@ -144,21 +144,29 @@ pub struct TeevmClient {
 }
 
 impl TeevmClient {
-    /// Mainnet canister ids, `https://ic0.app`, and the mainnet IC root key.
+    /// Mainnet canister ids, `https://ic0.app`, the mainnet IC root key, and the
+    /// pinned mainnet Falcon-1024 attestation key.
+    ///
+    /// `public_keys` and `run` verify directly against [`AttestationKey::pinned`]
+    /// without a cold-start `attestation_key` query, rejecting any unexpected key swap.
+    /// Call [`Self::with_pinned_attestation_keys`] for key rotation or
+    /// [`Self::with_ic_certificate_attestation`] to opt into IC-certificate fetching.
     pub fn mainnet(identity: Arc<dyn Identity>) -> Result<Self, ClientError> {
-        Self::connect(
+        Ok(Self::connect(
             MAINNET_URL,
-            principal(MAINNET_TEEVM),
+            mainnet_teevm(),
             principal(MAINNET_LEDGER),
             RootKey::mainnet(),
             identity,
-        )
+        )?
+        .with_pinned_attestation_key(AttestationKey::pinned()))
     }
 
     /// Client for `url`, `teevm`, `ledger`, and `root_key`.
     ///
     /// Available only with the `test-overrides` feature. Production builds
-    /// talk to mainnet.
+    /// talk to mainnet. Defaults to [`AttestationPolicy::IcCertificate`] so
+    /// local or test canisters verify via `attestation_key()` + IC certificate.
     #[cfg(feature = "test-overrides")]
     pub fn custom(
         url: &str,
@@ -188,6 +196,29 @@ impl TeevmClient {
         Ok(Self {
             inner: Client::new(AgentTransport { agent, caller }, SystemClock, teevm, ledger, root_key),
         })
+    }
+
+    /// Verifies `public_keys` directly against `key` without querying `attestation_key`.
+    pub fn with_pinned_attestation_key(mut self, key: AttestationKey) -> Self {
+        self.inner = self.inner.with_pinned_attestation_key(key);
+        self
+    }
+
+    /// Verifies `public_keys` directly against any key in `keys` without querying `attestation_key`.
+    pub fn with_pinned_attestation_keys(mut self, keys: impl IntoIterator<Item = AttestationKey>) -> Self {
+        self.inner = self.inner.with_pinned_attestation_keys(keys);
+        self
+    }
+
+    /// Opts into fetching `attestation_key` and verifying its IC certificate under the IC root key.
+    pub fn with_ic_certificate_attestation(mut self) -> Self {
+        self.inner = self.inner.with_ic_certificate_attestation();
+        self
+    }
+
+    /// Active attestation verification policy for this client.
+    pub fn attestation_policy(&self) -> &AttestationPolicy {
+        self.inner.attestation_policy()
     }
 
     /// Replaces the certificate age limit. The unit is nanoseconds.
@@ -317,4 +348,34 @@ impl TryCryptoRng for OsRng {}
 
 fn principal(text: &str) -> Principal {
     Principal::from_text(text).unwrap_or_else(|_| panic!("canister id {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mainnet_client_pins_attestation_key_by_default() {
+        let client = TeevmClient::mainnet(identity_ed25519([7u8; 32])).unwrap();
+        assert_eq!(
+            client.attestation_policy(),
+            &AttestationPolicy::Pinned(vec![AttestationKey::pinned()])
+        );
+        let opted_in = client.with_ic_certificate_attestation();
+        assert_eq!(opted_in.attestation_policy(), &AttestationPolicy::IcCertificate);
+    }
+
+    #[cfg(feature = "test-overrides")]
+    #[test]
+    fn custom_client_uses_ic_certificate_attestation_by_default() {
+        let client = TeevmClient::custom(
+            "http://127.0.0.1:8000",
+            Principal::from_slice(&[1]),
+            Principal::from_slice(&[2]),
+            RootKey::mainnet(),
+            identity_ed25519([8u8; 32]),
+        )
+        .unwrap();
+        assert_eq!(client.attestation_policy(), &AttestationPolicy::IcCertificate);
+    }
 }

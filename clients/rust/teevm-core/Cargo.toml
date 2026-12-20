@@ -16,9 +16,10 @@ ic-cert = [
 ]
 ed25519 = ["dep:ed25519-dalek"]
 secp256k1 = ["dep:k256"]
-verify = ["ic-cert", "ed25519", "secp256k1"]
+verify = ["ed25519", "secp256k1"]
 prove = [
     "verify",
+    "ic-cert",
     "dep:candid",
     "dep:flate2",
     "dep:hpke",
@@ -28,6 +29,7 @@ prove = [
     "dep:zeroize",
     "dep:ic-dummy-getrandom-for-wasm",
 ]
+test-overrides = []
 
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false }

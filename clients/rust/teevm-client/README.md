@@ -6,7 +6,7 @@
 
 Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use `teevm-core` when you need a custom transport, a `wasm32` build, or only the offline checks.
 
-`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key.
+`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`AttestationKey::pinned()`). By default, `public_keys` and `run` verify directly against the pinned key without a cold-start `attestation_key()` query and reject unexpected key swaps. Call `with_pinned_attestation_keys(...)` for rotation or `with_ic_certificate_attestation()` to opt into IC-certificate fetching.
 
 ## Trust assumptions
 
@@ -62,7 +62,7 @@ let ran = client.run(vk, &private_input).await?;
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network. If you only verify proofs, depend on `teevm-core` with `default-features = false` (add `features = ["verify"]` for IC certificates, Ed25519, and secp256k1).
+`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, verify against the pinned mainnet key (or a rotation key list) with `verify_pinned_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock); add `ic-cert` only if you also verify IC state-tree certificates.
 
 ```rust
 use teevm_client::{

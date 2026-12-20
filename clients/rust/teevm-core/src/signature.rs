@@ -290,7 +290,23 @@ pub fn verify_public_keys<K: AsRef<[u8]>>(
     keys: &BTreeMap<SignatureScheme, K>,
     attestation: &[u8],
 ) -> bool {
-    if keys.is_empty() || attestation.len() != FALCON_SIGNATURE_LEN {
+    verify_public_keys_any(&[attestation_key], vk, signing_nonce, canister_id, keys, attestation)
+}
+
+/// Verifies a `public_keys` attestation against any key in `attestation_keys`.
+///
+/// Supports attestation-key rotation by checking the canonical message once against each
+/// candidate Falcon-1024 key. Fails closed (returns false) when `attestation_keys` is empty,
+/// `keys` is empty, a key has the wrong length, or no key verifies `attestation`.
+pub fn verify_public_keys_any<A: AsRef<[u8]>, K: AsRef<[u8]>>(
+    attestation_keys: &[A],
+    vk: &Vk,
+    signing_nonce: &SigningNonce,
+    canister_id: &[u8],
+    keys: &BTreeMap<SignatureScheme, K>,
+    attestation: &[u8],
+) -> bool {
+    if attestation_keys.is_empty() || keys.is_empty() || attestation.len() != FALCON_SIGNATURE_LEN {
         return false;
     }
     if keys
@@ -302,7 +318,9 @@ pub fn verify_public_keys<K: AsRef<[u8]>>(
     let Some(message) = public_keys_message(vk, signing_nonce, canister_id, keys) else {
         return false;
     };
-    verify_fn_dsa(attestation_key, &PUBLIC_KEYS_DOMAIN, &message, attestation)
+    attestation_keys
+        .iter()
+        .any(|key| verify_fn_dsa(key.as_ref(), &PUBLIC_KEYS_DOMAIN, &message, attestation))
 }
 
 #[cfg(all(test, feature = "secp256k1"))]

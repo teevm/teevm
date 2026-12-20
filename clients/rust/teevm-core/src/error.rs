@@ -106,6 +106,14 @@ pub enum ArgumentError {
         /// Length that was supplied.
         got: usize,
     },
+    /// `AttestationKey::from_bytes` received the wrong length.
+    #[error("attestation key must be {expected} bytes, got {got}")]
+    AttestationKeyLength {
+        /// Required length in bytes.
+        expected: usize,
+        /// Length that was supplied.
+        got: usize,
+    },
 }
 
 /// Offline check that failed after a reply arrived.
@@ -117,6 +125,9 @@ pub enum VerificationFailure {
     /// Certified data did not bind the attestation public key.
     #[error("certified data does not bind the attestation key")]
     AttestationBinding,
+    /// Certified attestation key did not match any pinned attestation key.
+    #[error("attestation key does not match the pinned key")]
+    AttestationKeyMismatch,
     /// `public_keys` attestation did not verify, or the key set did not match.
     #[error("public_keys attestation did not verify")]
     Attestation,

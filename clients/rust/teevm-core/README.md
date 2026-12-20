@@ -94,20 +94,21 @@ If you only verify proofs, turn off default features and enable `verify`:
 teevm-core = { version = "0.1.0", default-features = false, features = ["verify"] }
 ```
 
-That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, and `flate2`. The verify-only builds of the WASI component, the Python package, and the Go wasm guest use these features.
+That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, the Candid types, and IC certificate verification (`ic-certificate-verification`, `ic-cbor`, BLS12-381, and wall-clock checks). The verify-only builds of the WASI component, the Python package, and the Go wasm guest use this feature set and verify against [`PINNED_ATTESTATION_KEY`](src/pinned.rs) (or caller-supplied key lists). Enable `ic-cert` as well if you need IC state-tree certificate checks.
 
 | Features | Adds | Pulls in |
 | --- | --- | --- |
-| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `verify_proof_with_attestation_key`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
-| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-cbor`, `ic-certificate-verification`, `ic-certification` |
+| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `AttestationKey`, `verify_pinned_proof`, `verify_proof_with_attestation_key`, `verify_public_keys_any`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
 | `ed25519` | Ed25519 stdout and deploy signatures | `ed25519-dalek` |
 | `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
-| `verify` | `ic-cert`, `ed25519`, and `secp256k1` | the three rows above |
-| `prove` (default) | `verify`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `verify` | `ed25519` and `secp256k1` (all four stdout schemes, no `ic-cert`) | the two rows above |
+| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-cbor`, `ic-certificate-verification`, `ic-certification`, `ic-verify-bls-signature` |
+| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `AttestationPolicy`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `test-overrides` | Compile-time `TEEVM_ATTESTATION_KEY` override for `PINNED_ATTESTATION_KEY` | none |
 
-The build with no features compiles for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
+The builds with no features and with `verify` compile for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
 
-A scheme whose feature is off fails closed. `verify_stdout`, `verify_deploy`, and `public_key_decodes` return false for that scheme. `verify_proof` and `verify_proof_with_attestation_key` return `VerificationFailure::UnsupportedScheme` when `public_keys` holds that scheme.
+A scheme whose feature is off fails closed. `verify_stdout`, `verify_deploy`, and `public_key_decodes` return false for that scheme. `verify_proof`, `verify_pinned_proof`, and `verify_proof_with_attestation_key` return `VerificationFailure::UnsupportedScheme` when `public_keys` holds that scheme.
 
 ### Verify a whole run
 
@@ -134,14 +135,14 @@ let verified = verify_proof(&Proof {
 
 ### Verify a run under a pinned attestation key
 
-[`verify_proof_with_attestation_key`](src/proof.rs) skips the IC certificate. It checks the `public_keys` attestation under the key you pass, then the stdout signatures. It needs no features. Pin a key only after `verify_attestation_key` accepted it, because this call trusts any key you pass.
+[`verify_pinned_proof`](src/proof.rs) skips the IC certificate, IC root key, and wall-clock checks. Setting `canister_id: None` selects `tacke-5iaaa-aaaay-aae4q-cai`, and setting `attestation_keys: None` selects [`PINNED_ATTESTATION_KEY`](src/pinned.rs). Pass `attestation_keys: Some(&[&new_key, &old_key])` for runtime override or key rotation.
 
 ```rust
-use teevm_core::{PinnedProof, verify_proof_with_attestation_key};
+use teevm_core::{PinnedRun, verify_pinned_proof};
 
-let verified = verify_proof_with_attestation_key(&PinnedProof {
-    attestation_key: &pinned_attestation_key,
-    canister_id: teevm_canister_id,
+let verified = verify_pinned_proof(&PinnedRun {
+    canister_id: None,
+    attestation_keys: None,
     vk,
     signing_nonce,
     public_keys: &keys,
@@ -151,7 +152,7 @@ let verified = verify_proof_with_attestation_key(&PinnedProof {
 })?;
 ```
 
-`verify_proof` runs the certificate check and then this call.
+[`verify_proof_with_attestation_key`](src/proof.rs) checks a single explicit key and canister id. `verify_proof` runs the IC certificate check and then delegates to it.
 
 ### Run the checks separately
 

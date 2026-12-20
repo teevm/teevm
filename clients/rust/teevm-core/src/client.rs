@@ -9,9 +9,9 @@ use crate::certificate::{CERTIFICATE_MAX_AGE, RootKey, verify_attestation_key};
 use crate::deploy::{BuiltDeploy, check_against_stored};
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
 use crate::ids::{IdBytes, Nonce, SigningNonce, Vk};
+use crate::pinned::{AttestationKey, AttestationPolicy};
 use crate::seal::seal;
-use crate::signature::verify_public_keys;
-use crate::signature::{ecdsa_prehash_is_zero, verify_stdout};
+use crate::signature::{ecdsa_prehash_is_zero, verify_public_keys, verify_public_keys_any, verify_stdout};
 use crate::transport::{Clock, Transport, TransportError};
 use crate::types::{
     AttestationKeyResult, BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult,
@@ -31,6 +31,7 @@ pub struct Client<T, C> {
     ledger: Principal,
     root_key: RootKey,
     certificate_max_age: u128,
+    attestation_policy: AttestationPolicy,
 }
 
 /// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
@@ -63,7 +64,11 @@ where
 {
     /// Builds a client for `teevm` and `ledger`.
     ///
-    /// Certificate checks use `root_key` and [`CERTIFICATE_MAX_AGE`].
+    /// Certificate checks use `root_key` and [`CERTIFICATE_MAX_AGE`]. By default,
+    /// `public_keys` and `run` fetch and verify the canister's IC certificate via
+    /// [`AttestationPolicy::IcCertificate`]. Call [`Self::with_pinned_attestation_key`]
+    /// or [`Self::with_pinned_attestation_keys`] to verify against pinned key(s)
+    /// without a cold-start `attestation_key` query.
     pub fn new(transport: T, clock: C, teevm: Principal, ledger: Principal, root_key: RootKey) -> Self {
         Self {
             transport,
@@ -72,7 +77,40 @@ where
             ledger,
             root_key,
             certificate_max_age: CERTIFICATE_MAX_AGE,
+            attestation_policy: AttestationPolicy::IcCertificate,
         }
+    }
+
+    /// Verifies `public_keys` directly against `key` without querying `attestation_key`.
+    ///
+    /// Explicit [`Self::attestation_key`] calls also verify that the certified key equals `key`.
+    pub fn with_pinned_attestation_key(self, key: AttestationKey) -> Self {
+        self.with_pinned_attestation_keys([key])
+    }
+
+    /// Verifies `public_keys` directly against any key in `keys` without querying `attestation_key`.
+    ///
+    /// Supports key rotation. An empty key list fails closed. Explicit [`Self::attestation_key`]
+    /// calls also require the certified key to appear in `keys`.
+    pub fn with_pinned_attestation_keys(mut self, keys: impl IntoIterator<Item = AttestationKey>) -> Self {
+        self.attestation_policy = AttestationPolicy::Pinned(keys.into_iter().collect());
+        self
+    }
+
+    /// Opts into fetching `attestation_key` and verifying its IC certificate under `root_key`.
+    pub fn with_ic_certificate_attestation(mut self) -> Self {
+        self.attestation_policy = AttestationPolicy::IcCertificate;
+        self
+    }
+
+    /// Active attestation verification policy for this client.
+    pub fn attestation_policy(&self) -> &AttestationPolicy {
+        &self.attestation_policy
+    }
+
+    /// Replaces the active attestation verification policy in place.
+    pub fn set_attestation_policy(&mut self, policy: AttestationPolicy) {
+        self.attestation_policy = policy;
     }
 
     /// Replaces the certificate age limit. The unit is nanoseconds.
@@ -81,7 +119,7 @@ where
         self
     }
 
-    /// Returns a client with `clock` and the same transport, canisters, and root key.
+    /// Returns a client with `clock` and the same transport, canisters, root key, and attestation policy.
     pub fn map_clock<C2: Clock>(self, clock: C2) -> Client<T, C2> {
         Client {
             transport: self.transport,
@@ -90,6 +128,7 @@ where
             ledger: self.ledger,
             root_key: self.root_key,
             certificate_max_age: self.certificate_max_age,
+            attestation_policy: self.attestation_policy,
         }
     }
 
@@ -154,28 +193,37 @@ where
     /// Fetches the canister attestation key and checks its IC certificate.
     ///
     /// The certificate must verify under this client's root key. Freshness
-    /// uses [`Clock::unix_time_ns`] and the configured max age.
+    /// uses [`Clock::unix_time_ns`] and the configured max age. When the client
+    /// uses [`AttestationPolicy::Pinned`], the certified key must also match one
+    /// of the pinned keys or [`VerificationFailure::AttestationKeyMismatch`] is returned.
     pub async fn attestation_key(&self) -> Result<VerifiedAttestationKey, ClientError> {
         let bytes = self.query("attestation_key", &empty_args()?).await?;
         let result: AttestationKeyResult = decode(&bytes)?;
         let response = result?;
-        verify_attestation_key(
+        let verified = verify_attestation_key(
             &response.public_key,
             &response.certificate,
             &self.teevm,
             &self.root_key,
             self.clock.unix_time_ns(),
             self.certificate_max_age,
-        )
+        )?;
+        if let AttestationPolicy::Pinned(pinned) = &self.attestation_policy
+            && !pinned.iter().any(|key| key.as_bytes() == verified.public_key())
+        {
+            return Err(VerificationFailure::AttestationKeyMismatch.into());
+        }
+        Ok(verified)
     }
 
     /// Fetches scheme public keys and checks the Falcon attestation.
     ///
-    /// `schemes` must not be empty. The caller must not be anonymous. The
-    /// method first loads [`Self::attestation_key`], then calls `public_keys`.
-    /// The returned keys must match `schemes`, and the attestation must verify
-    /// under the certified attestation key for this VK, signing nonce, and
-    /// canister id.
+    /// `schemes` must not be empty. The caller must not be anonymous. Under
+    /// [`AttestationPolicy::Pinned`], no `attestation_key` query is sent and the
+    /// reply is verified directly against the pinned key(s). Under
+    /// [`AttestationPolicy::IcCertificate`], [`Self::attestation_key`] is fetched
+    /// first. The returned keys must match `schemes`, and the attestation must
+    /// verify for this VK, signing nonce, and canister id.
     pub async fn public_keys(
         &self,
         vk: impl IdBytes,
@@ -188,7 +236,10 @@ where
         }
         let vk = Vk::parse_id(vk)?;
         let signing_nonce = SigningNonce::parse_id(signing_nonce)?;
-        let attestation = self.attestation_key().await?;
+        let certified_key = match &self.attestation_policy {
+            AttestationPolicy::Pinned(_) => None,
+            AttestationPolicy::IcCertificate => Some(self.attestation_key().await?),
+        };
         let request = PublicKeyRequest {
             vk: bytes32(vk.as_bytes()),
             signing_nonce: bytes32(signing_nonce.as_bytes()),
@@ -203,16 +254,29 @@ where
             .map(|(scheme, key)| (*scheme, key.to_vec()))
             .collect::<BTreeMap<_, _>>();
         let got: BTreeSet<_> = keys.keys().copied().collect();
-        if &got != schemes
-            || !verify_public_keys(
+        let attestation_ok = match (&self.attestation_policy, certified_key.as_ref()) {
+            (AttestationPolicy::Pinned(pinned), None) => {
+                let raw: Vec<&[u8]> = pinned.iter().map(AttestationKey::as_bytes).collect();
+                verify_public_keys_any(
+                    &raw,
+                    &vk,
+                    &signing_nonce,
+                    self.teevm.as_slice(),
+                    &keys,
+                    &response.attestation,
+                )
+            }
+            (AttestationPolicy::IcCertificate, Some(attestation)) => verify_public_keys(
                 attestation.public_key(),
                 &vk,
                 &signing_nonce,
                 self.teevm.as_slice(),
                 &keys,
                 &response.attestation,
-            )
-        {
+            ),
+            _ => unreachable!(),
+        };
+        if &got != schemes || !attestation_ok {
             return Err(VerificationFailure::Attestation.into());
         }
         Ok(VerifiedPublicKeys::new(keys, response.attestation.into_vec()))
