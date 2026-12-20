@@ -1,8 +1,12 @@
 # teevm-cli
 
-`teevm-cli` is a WASI 0.3 command component. Wasmtime runs it. The CLI owns argv and stdio. It uses the same `teevm-core` sealing and verification as the other clients, and the same IC HTTP transport as `clients/wasi-p3`.
+`teevm-cli` is a WASI 0.3 command component. Wasmtime runs it. The CLI owns argv and stdio. It uses the same [`teevm-core`](../rust/teevm-core/README.md) sealing and verification as the other clients, and the same IC HTTP transport as [`clients/wasi-p3`](../wasi-p3/README.md).
 
-A printed network result has already passed the matching offline check against the build-time pinned attestation key.
+A printed network result has already passed the matching offline check against the build-time pinned mainnet Falcon-1024 attestation key.
+
+## Trust assumptions
+
+Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus verifying canister attestations against the build-time pinned mainnet Falcon-1024 attestation key for `tacke-5iaaa-aaaay-aae4q-cai`. `prices` is an uncertified query. Canister controllers can upgrade the canister and read canister memory. See [`DESIGN.md`](../../DESIGN.md#trust-model) for the full trust model.
 
 ## Build
 
@@ -29,7 +33,7 @@ teevm --help
 tvm --help
 ```
 
-The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It also preopens the icp identity directory. `ICP_HOME` selects `$ICP_HOME/identity`. Otherwise the wrapper uses `~/.local/share/icp-cli/identity` on Linux, or `~/Library/Application Support/org.dfinity.icp-cli/identity` when that directory exists. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, or `--identity` path, and for a relative path that walks above the current directory.
+The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It also preopens the `icp` identity directory. `ICP_HOME` selects `$ICP_HOME/identity`. Otherwise the wrapper uses `~/.local/share/icp-cli/identity` on Linux, or `~/Library/Application Support/org.dfinity.icp-cli/identity` when that directory exists. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, or `--identity` path, and for a relative path that walks above the current directory.
 
 ## Run
 
@@ -40,30 +44,87 @@ wasmtime run -S http=y --env HOME --env ICP_HOME --dir . --dir "$HOME/.local/sha
   target/wasm32-wasip3/release/teevm_cli.wasm -- --help
 ```
 
-Network commands talk to mainnet. `--identity` is an icp identity name, a PEM path, or an identity directory. Omit it to use the active icp identity. The default identity on a fresh icp install is anonymous. Paid commands need a non-anonymous identity.
+Network commands talk to mainnet (`https://ic0.app`, teeVM canister `tacke-5iaaa-aaaay-aae4q-cai`, ledger canister `thdmq-qqaaa-aaaay-aae4a-cai`). `--identity` is an `icp` identity name, a PEM path, or an identity directory. Omit it to use the active `icp` identity. The default identity on a fresh `icp` install is anonymous. Paid commands need a non-anonymous identity with a credit account on the ledger.
 
-`--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519. `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
+`--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519 (and SEC1 `EC PRIVATE KEY` PEM for secp256k1). `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
 
-## Commands
+## Immutable programs
+
+`teevm deploy` reads a WASI preview 1 module, deploys it as an immutable program, and prints `vk <hex>`. Pass `--gzip` to compress the wire payload while keeping the same VK (`BLAKE3` of the uncompressed Wasm).
+
+`teevm run` seals private input from `--input` (or `stdin` when `--input` is omitted), runs the guest, and prints four fields only after verifying against the build-time pinned mainnet attestation key: `committed <hex>`, `signature <scheme-id> <hex>`, `public-key <scheme-id> <hex>`, and `attestation <hex>`. `--nonce` draws a fresh prepare nonce when omitted. `--signing-nonce` defaults to 32 zero bytes (64 hex zeros). `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`, and accepts a comma-separated list of scheme ids or `all`. `--expected-stdout` is optional, except ECDSA requires a 32-byte non-zero hex digest. When `--expected-stdout` is set, stdout must equal those bytes.
+
+```bash
+teevm --identity alice deploy --wasm guest.wasm
+
+teevm --identity alice run --vk <vk-hex> --input input.bin
+```
+
+To verify the returned run proof offline with no network call and no `--identity`:
+
+1. Compute `<expected-vk-hex>` locally as the 32-byte `BLAKE3` hash of the uncompressed `guest.wasm` bytes (64 hex characters, without a `0x` prefix) rather than trusting an unverified VK from a prover.
+2. Run `teevm verify public-keys` to check the Falcon-1024 attestation against the build-time pinned mainnet attestation key, expected VK, signing nonce, and mainnet canister id (default when `--canister-id` is omitted).
+3. Run `teevm verify run` to check the stdout signature over `<committed-hex>` under the attested scheme public key.
+4. Check that `<committed-hex>` equals your expected output bytes and any public inputs the guest writes to stdout. Private `stdin` is never revealed or included in the proof.
+
+```bash
+teevm verify public-keys \
+  --vk <expected-vk-hex> \
+  --signing-nonce 0000000000000000000000000000000000000000000000000000000000000000 \
+  --attestation <attestation-hex> \
+  --key fn-dsa-1024-v0-4-0:<public-key-hex>
+
+teevm verify run \
+  --committed <committed-hex> \
+  --public-key fn-dsa-1024-v0-4-0:<public-key-hex> \
+  --signature fn-dsa-1024-v0-4-0:<signature-hex>
+```
+
+Repeat `--key`, `--public-key`, and `--signature` for each scheme when multiple schemes were requested. Both `verify` commands print `ok` on success and exit non-zero on failure.
+
+## Updatable programs
+
+On `main`, `teevm deploy` deploys immutable modules only and does not build or submit developer-signed updatable deploys or updates.
+
+To deploy, update, run, and verify an updatable program:
+
+1. Deploy version 1 and any later version updates using [`teevm-client`](../rust/teevm-client/README.md), [`teevm-core`](../rust/teevm-core/README.md), the [Python client](../python/README.md), or the [Go client](../go/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`, or `UpdatableFirst` and `UpdatableReplace` with `DeployBuilt`). Record the 32-byte updatable VK, which equals `BLAKE3(scheme_id || developer_public_key)`.
+2. Run the updatable program with `teevm run`:
+
+```bash
+teevm --identity alice run --vk <updatable-vk-hex> --input input.bin
+```
+
+3. Verify the returned proof offline with `teevm verify public-keys` and `teevm verify run`, passing `<expected-updatable-vk-hex>` computed locally from the trusted developer's scheme id and verifying key (`BLAKE3(scheme_id || developer_public_key)`):
+
+```bash
+teevm verify public-keys \
+  --vk <expected-updatable-vk-hex> \
+  --signing-nonce 0000000000000000000000000000000000000000000000000000000000000000 \
+  --attestation <attestation-hex> \
+  --key fn-dsa-1024-v0-4-0:<public-key-hex>
+
+teevm verify run \
+  --committed <committed-hex> \
+  --public-key fn-dsa-1024-v0-4-0:<public-key-hex> \
+  --signature fn-dsa-1024-v0-4-0:<signature-hex>
+```
+
+4. Compare `<committed-hex>` against your expected output bytes and any public inputs the guest writes to stdout. `run` takes only the VK and stdout signatures do not include the Wasm hash, so a client cannot pin `run` to one build of an updatable module. Deploy an immutable program when the code must stay fixed.
+
+## Other commands
 
 ```bash
 teevm --identity alice prices
 
 teevm --identity alice ledger-balance
 
-teevm --identity alice deploy --wasm guest.wasm
+teevm --identity alice public-key --vk <vk-hex>
 
-teevm --identity alice prepare --vk <hex> --nonce <hex>
-
-teevm --identity alice run --vk <hex> --input input.bin
-
-teevm verify public-keys --vk <hex> --signing-nonce <hex> \
-  --attestation <hex> --key fn-dsa-1024-v0-4-0:<hex>
+teevm --identity alice prepare --vk <vk-hex> --nonce <nonce-hex>
 ```
 
-`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification against the build-time pinned attestation key. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
-
-`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys against the build-time pinned key. `verify public-keys` and `verify run` repeat those checks offline against the build-time pinned key (defaulting to the mainnet canister id when `--canister-id` is omitted).
+`prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
 
 `teevm --help <command>` prints the flags for one command.
 
