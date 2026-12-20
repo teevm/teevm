@@ -1,28 +1,32 @@
+mod common;
+
 use std::collections::BTreeMap;
 
-use candid::Principal;
+use common::{falcon_pair, falcon_sign};
 use ed25519_dalek::Signer as _;
-use fn_dsa::{
-    DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
-    SigningKey1024, sign_key_size, signature_size, vrfy_key_size,
-};
+use fn_dsa::DomainContext;
+#[cfg(feature = "prove")]
 use hpke::{
     Deserializable as _, Kem as _, OpModeR, Serializable as _, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::MlKem1024P384,
 };
 use k256::ecdsa::signature::hazmat::PrehashSigner as _;
-use rand_chacha_03::ChaCha20Rng as FalconRng;
-use rand_chacha_03::rand_core::SeedableRng as _;
+#[cfg(feature = "prove")]
 use rand_chacha_010::ChaCha20Rng;
+#[cfg(feature = "prove")]
 use rand_chacha_010::rand_core::SeedableRng as _;
 use sha2::{Digest as _, Sha256};
+#[cfg(feature = "prove")]
+use teevm_core::{Nonce, PRIVATE_INPUT_INFO, seal};
 use teevm_core::{
-    Nonce, PRIVATE_INPUT_INFO, PUBLIC_KEYS_CONTEXT, SignatureScheme, SigningNonce, Vk, ecdsa_prehash_is_zero,
-    module_hash, public_keys_message, seal, verify_deploy, verify_public_keys, verify_stdout,
+    PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme, SigningNonce, Vk, ecdsa_prehash_is_zero, module_hash,
+    public_keys_message, verify_deploy, verify_public_keys, verify_stdout,
 };
 
+#[cfg(feature = "prove")]
 type Kem = MlKem1024P384;
 
+#[cfg(feature = "prove")]
 fn info(vk: &[u8; 32], nonce: &[u8; 32], caller: &[u8]) -> Vec<u8> {
     let mut out = PRIVATE_INPUT_INFO.to_vec();
     out.extend_from_slice(vk);
@@ -32,12 +36,14 @@ fn info(vk: &[u8; 32], nonce: &[u8; 32], caller: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "prove")]
 fn hpke_pair(seed: [u8; 32]) -> (Vec<u8>, <Kem as hpke::Kem>::PrivateKey) {
     let secret = <Kem as hpke::Kem>::PrivateKey::from_bytes(&seed).unwrap();
     let public = Kem::sk_to_pk(&secret).to_bytes().to_vec();
     (public, secret)
 }
 
+#[cfg(feature = "prove")]
 fn open(secret: &<Kem as hpke::Kem>::PrivateKey, sealed: &[u8], bound: &[u8]) -> Option<Vec<u8>> {
     let (enc, ciphertext) = sealed.split_at_checked(1665)?;
     let enc = <Kem as hpke::Kem>::EncappedKey::from_bytes(enc).ok()?;
@@ -45,6 +51,7 @@ fn open(secret: &<Kem as hpke::Kem>::PrivateKey, sealed: &[u8], bound: &[u8]) ->
         .ok()
 }
 
+#[cfg(feature = "prove")]
 #[test]
 fn seal_opens_only_for_the_same_vk_nonce_and_caller() {
     let (public, secret) = hpke_pair([9u8; 32]);
@@ -90,23 +97,6 @@ fn ecdsa_key() -> k256::ecdsa::SigningKey {
 
 fn schnorr_key() -> k256::schnorr::SigningKey {
     k256::schnorr::SigningKey::from_bytes(&ecdsa_key().to_bytes()).unwrap()
-}
-
-fn falcon_pair(seed: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut secret = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
-    let mut public = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-    let mut rng = FalconRng::from_seed([seed; 32]);
-    KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret, &mut public);
-    (secret, public)
-}
-
-fn falcon_sign(secret: &[u8], domain: &DomainContext<'_>, message: &[u8]) -> Vec<u8> {
-    let mut key = SigningKey1024::decode(secret).unwrap();
-    let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-    let mut rng = FalconRng::from_seed([9u8; 32]);
-    key.sign(&mut rng, domain, &HASH_ID_RAW, message, &mut signature)
-        .unwrap();
-    signature
 }
 
 #[test]

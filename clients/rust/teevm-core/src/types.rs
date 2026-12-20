@@ -1,7 +1,10 @@
 use std::fmt;
 
+#[cfg(feature = "prove")]
 use candid::{CandidType, Int, Nat};
+#[cfg(feature = "prove")]
 use serde::Deserialize;
+#[cfg(feature = "prove")]
 use serde_bytes::ByteBuf;
 
 /// Signature scheme labels are the Candid variant names.
@@ -9,7 +12,8 @@ use serde_bytes::ByteBuf;
 /// Ordered by [`SignatureScheme::id`] in ascending UTF-8 byte order, so maps, sets, and the
 /// `public_keys` attestation share one canonical order.
 #[allow(non_camel_case_types)]
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "prove", derive(CandidType, Deserialize))]
 pub enum SignatureScheme {
     /// Raw 32-byte prehash. No extra SHA-256. Verifiers check a digest they computed.
     Ecdsa_Secp256k1,
@@ -82,6 +86,7 @@ impl SignatureScheme {
 }
 
 /// Developer signature for an updatable module under one immutable `(signature_scheme, public_key)`.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     /// At least 1 on the first deploy. On an update, not lower than the stored version.
@@ -99,6 +104,7 @@ pub struct Signed {
 }
 
 /// Candid argument of the teeVM `deploy` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployRequest {
     /// WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, at most 10 MiB decompressed).
@@ -111,6 +117,7 @@ pub struct DeployRequest {
 }
 
 /// Candid success reply of the teeVM `deploy` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeployResponse {
     /// 32-byte VK stored for this deploy.
@@ -118,9 +125,11 @@ pub struct DeployResponse {
 }
 
 /// Candid result of the teeVM `deploy` method.
+#[cfg(feature = "prove")]
 pub type DeployResult = Result<DeployResponse, Error>;
 
 /// Candid argument of the teeVM `module_metadata` query.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ModuleMetadataRequest {
     /// 32-byte VK to look up.
@@ -130,6 +139,7 @@ pub struct ModuleMetadataRequest {
 /// Uncertified query result. `Immutable` binds the VK to the Wasm hash. `Updatable` reports the
 /// stored developer key. A null `previous_hash` means the signature covers the version and the
 /// program hash. Version `u32::MAX` is frozen.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ModuleMetadata {
     /// The VK is BLAKE3 of the stored Wasm.
@@ -150,9 +160,11 @@ pub enum ModuleMetadata {
 }
 
 /// Candid result of the teeVM `module_metadata` query.
+#[cfg(feature = "prove")]
 pub type ModuleMetadataResult = Result<ModuleMetadata, Error>;
 
 /// Candid argument of the teeVM `public_keys` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeyRequest {
     /// 32-byte module VK.
@@ -165,6 +177,7 @@ pub struct PublicKeyRequest {
 }
 
 /// Candid success reply of the teeVM `public_keys` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PublicKeyResponse {
     /// Requested keys, ordered by ascending UTF-8 byte order of [`SignatureScheme::id`].
@@ -175,9 +188,11 @@ pub struct PublicKeyResponse {
 }
 
 /// Candid result of the teeVM `public_keys` method.
+#[cfg(feature = "prove")]
 pub type PublicKeyResult = Result<PublicKeyResponse, Error>;
 
 /// Candid success reply of the teeVM `attestation_key` query.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AttestationKeyResponse {
     /// 1793-byte Falcon-1024 verifying key.
@@ -188,9 +203,11 @@ pub struct AttestationKeyResponse {
 }
 
 /// Candid result of the teeVM `attestation_key` query.
+#[cfg(feature = "prove")]
 pub type AttestationKeyResult = Result<AttestationKeyResponse, Error>;
 
 /// Candid argument of the teeVM `prepare` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PrepareRequest {
     /// 32-byte module VK.
@@ -200,6 +217,7 @@ pub struct PrepareRequest {
 }
 
 /// Candid success reply of the teeVM `prepare` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PrepareResponse {
     /// MLKEM1024-P384 HPKE public key, 1665 bytes.
@@ -207,6 +225,7 @@ pub struct PrepareResponse {
 }
 
 /// Candid error reply of the teeVM `prepare` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PrepareError {
     /// Canister error.
@@ -216,9 +235,11 @@ pub struct PrepareError {
 }
 
 /// Candid result of the teeVM `prepare` method.
+#[cfg(feature = "prove")]
 pub type PrepareResult = Result<PrepareResponse, PrepareError>;
 
 /// Candid argument of the teeVM `run` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RunRequest {
     /// 32-byte module VK.
@@ -237,6 +258,7 @@ pub struct RunRequest {
 }
 
 /// Candid success reply of the teeVM `run` method.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RunResponse {
     /// Guest stdout bytes that the signatures cover.
@@ -246,9 +268,11 @@ pub struct RunResponse {
 }
 
 /// Candid result of the teeVM `run` method.
+#[cfg(feature = "prove")]
 pub type RunResult = Result<RunResponse, Error>;
 
 /// What each paid method costs, in microcents ($10⁻⁸).
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     /// Fixed `deploy` charge.
@@ -268,6 +292,7 @@ pub struct Prices {
 }
 
 /// teeVM canister error.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// Request argument was rejected. The string is the canister message.
@@ -297,6 +322,7 @@ pub enum Error {
 }
 
 /// Ledger `balance_of` errors. Variant set matches the ledger so a reply decodes.
+#[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum LedgerError {
     /// Caller is not allowed. The string is the ledger message.
@@ -316,4 +342,5 @@ pub enum LedgerError {
 }
 
 /// Candid result of the ledger `balance_of` query.
+#[cfg(feature = "prove")]
 pub type BalanceResult = Result<Int, LedgerError>;

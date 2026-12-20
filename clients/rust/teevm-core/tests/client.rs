@@ -1,8 +1,11 @@
+#![cfg(feature = "prove")]
+
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use candid::{Principal, encode_args};
-use ciborium::Value;
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
     DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
@@ -12,7 +15,6 @@ use hpke::{
     Deserializable as _, Kem as _, OpModeR, Serializable as _, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::MlKem1024P384,
 };
-use ic_certification::hash_tree::{fork, label, leaf};
 use ic_verify_bls_signature::PrivateKey;
 use rand_chacha_03::ChaCha20Rng as FalconRng;
 use rand_chacha_03::rand_core::SeedableRng as _;
@@ -22,15 +24,11 @@ use serde_bytes::ByteBuf;
 use teevm_core::{
     ArgumentError, AttestationKeyResponse, AttestationKeyResult, Client, ClientError, Clock, Nonce,
     PUBLIC_KEYS_CONTEXT, PrepareRequest, PrepareResponse, PrepareResult, PublicKeyRequest, PublicKeyResponse,
-    PublicKeyResult, ROOT_KEY_LEN, RootKey, RunOptions, RunRequest, RunResponse, RunResult, STDOUT_LIMIT,
-    SignatureScheme, SigningNonce, Transport, TransportError, VerificationFailure, Vk, attestation_key_hash,
-    public_keys_message,
+    PublicKeyResult, RootKey, RunOptions, RunRequest, RunResponse, RunResult, STDOUT_LIMIT, SignatureScheme,
+    SigningNonce, Transport, TransportError, VerificationFailure, Vk, attestation_key_hash, public_keys_message,
 };
 
 type Kem = MlKem1024P384;
-const DOMAIN: &[u8; 14] = b"\x0Dic-state-root";
-const DER_PREFIX: &[u8; 37] =
-    b"\x30\x81\x82\x30\x1d\x06\x0d\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x01\x02\x01\x06\x0c\x2b\x06\x01\x04\x01\x82\xdc\x7c\x05\x03\x02\x01\x03\x61\x00";
 
 struct FixedClock;
 
@@ -102,71 +100,11 @@ fn falcon_sign(secret: &[u8], message: &[u8]) -> Vec<u8> {
     falcon_sign_with_context(secret, PUBLIC_KEYS_CONTEXT, message)
 }
 
-fn leb128(mut n: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if n == 0 {
-            break;
-        }
-    }
-    out
-}
-
 fn certificate(public_key: &[u8], canister: &Principal) -> (RootKey, Vec<u8>) {
     let secret = PrivateKey::deserialize(&[0x11; 32]).unwrap();
-    let mut der = DER_PREFIX.to_vec();
-    der.extend_from_slice(&secret.public_key().serialize());
-    let root = RootKey::from_der(der).unwrap();
-    let certified = attestation_key_hash(public_key);
-    let time = leb128(0);
-    let tree = fork(
-        label(
-            b"canister".as_slice(),
-            label(
-                canister.as_slice().to_vec(),
-                label(b"certified_data".as_slice(), leaf(certified.to_vec())),
-            ),
-        ),
-        label(b"time".as_slice(), leaf(time.clone())),
-    );
-    let mut message = DOMAIN.to_vec();
-    message.extend_from_slice(&tree.digest());
-    let signature = secret.sign(&message).serialize();
-    let tree_cbor = Value::Array(vec![
-        Value::Integer(1.into()),
-        Value::Array(vec![
-            Value::Integer(2.into()),
-            Value::Bytes(b"canister".to_vec()),
-            Value::Array(vec![
-                Value::Integer(2.into()),
-                Value::Bytes(canister.as_slice().to_vec()),
-                Value::Array(vec![
-                    Value::Integer(2.into()),
-                    Value::Bytes(b"certified_data".to_vec()),
-                    Value::Array(vec![Value::Integer(3.into()), Value::Bytes(certified.to_vec())]),
-                ]),
-            ]),
-        ]),
-        Value::Array(vec![
-            Value::Integer(2.into()),
-            Value::Bytes(b"time".to_vec()),
-            Value::Array(vec![Value::Integer(3.into()), Value::Bytes(time)]),
-        ]),
-    ]);
-    let encoded_cert = Value::Map(vec![
-        (Value::Text("tree".into()), tree_cbor),
-        (Value::Text("signature".into()), Value::Bytes(signature.to_vec())),
-    ]);
-    let mut encoded = Vec::new();
-    ciborium::into_writer(&encoded_cert, &mut encoded).unwrap();
-    assert_eq!(root.as_bytes().len(), ROOT_KEY_LEN);
-    (root, encoded)
+    let root = RootKey::from_der(common::der_of(&secret)).unwrap();
+    let tree = common::outer_tree(canister, &attestation_key_hash(public_key), 0);
+    (root, common::signed_tree(&tree, &secret, None))
 }
 
 struct Ready {

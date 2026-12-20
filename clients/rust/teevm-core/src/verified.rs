@@ -37,6 +37,7 @@ pub struct VerifiedPublicKeys {
 }
 
 impl VerifiedPublicKeys {
+    #[cfg(feature = "prove")]
     pub(crate) fn new(keys: BTreeMap<SignatureScheme, Vec<u8>>, attestation: Vec<u8>) -> Self {
         Self { keys, attestation }
     }
