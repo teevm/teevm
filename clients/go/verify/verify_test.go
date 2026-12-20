@@ -3,7 +3,6 @@ package verify
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -97,13 +96,20 @@ func flip(b []byte, at int) {
 }
 
 func TestMainnetAndPinnedAttestationKey(t *testing.T) {
+	rawHex, err := os.ReadFile("../../rust/teevm-core/src/mainnet_attestation_key.hex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey, err := hex.DecodeString(strings.TrimSpace(string(rawHex)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	key := MainnetAttestationKey()
 	if got := len(key.Bytes()); got != AttestationKeyLen {
 		t.Fatalf("mainnet attestation key is %d bytes", got)
 	}
-	sum := sha256.Sum256(key.Bytes())
-	if got := hex.EncodeToString(sum[:]); got != "d5f3291b6d52a48075aaea2b77225877653afd60168f2fc6fe3e4f809fdf2df4" {
-		t.Fatalf("mainnet attestation key sha256 %s", got)
+	if !bytes.Equal(key.Bytes(), wantKey) {
+		t.Fatal("mainnet attestation key does not match teevm-core pin file")
 	}
 	if !bytes.Equal(PinnedAttestationKey().Bytes(), key.Bytes()) {
 		t.Fatal("default pinned key does not match mainnet key")

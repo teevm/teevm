@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -44,13 +43,14 @@ function rejects(call, payload, name) {
   assert.throws(call, (error) => error.payload === payload, `${name}: expected "${payload}"`);
 }
 
-// Verify pinned mainnet key is embedded and matches expected SHA-256.
+// Verify pinned mainnet key matches the single source of truth in teevm-core.
+const expectedPinHex = readFileSync(
+  new URL("../../rust/teevm-core/src/mainnet_attestation_key.hex", import.meta.url),
+  "utf8",
+).trim();
 const mainnetKey = verify.pinnedAttestationKey();
 assert.equal(mainnetKey.length, 1793);
-assert.equal(
-  createHash("sha256").update(mainnetKey).digest("hex"),
-  "d5f3291b6d52a48075aaea2b77225877653afd60168f2fc6fe3e4f809fdf2df4",
-);
+assert.equal(Buffer.from(mainnetKey).toString("hex"), expectedPinHex);
 assert.equal(typeof verify.verifyAttestationKey, "undefined");
 assert.equal(typeof verify.verifyProof, "undefined");
 

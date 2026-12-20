@@ -188,6 +188,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         });
     }
     let command = parse_command(&rest)?;
+    if matches!(command, Command::Verify(_)) {
+        if !flags.attestation_keys.is_empty() {
+            return Err(
+                "--attestation-key must follow `verify public-keys` (global --attestation-key applies only to network commands)"
+                    .to_string(),
+            );
+        }
+        if flags.ic_cert {
+            return Err("--ic-cert applies only to network commands".to_string());
+        }
+    }
     Ok(Invocation { flags, command })
 }
 
@@ -448,7 +459,7 @@ Flags:
   --identity ID        icp identity name, PEM path, identity directory, or anonymous.
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
-  --attestation-key KEY 1793-byte Falcon-1024 attestation key as hex or path (repeatable).
+  --attestation-key KEY 1793-byte Falcon-1024 attestation key as hex or path. Required for network commands.
   --ic-cert            Fetch attestation_key and verify its IC certificate.
   --help               Show this help. `teevm --help run` shows one command.
 
@@ -605,6 +616,41 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(conflict.contains("cannot be combined"), "{conflict}");
+
+        let misplaced_key = parse(&argv(&[
+            "teevm",
+            "--attestation-key",
+            "key1.hex",
+            "verify",
+            "public-keys",
+            "--vk",
+            "aa",
+            "--signing-nonce",
+            "bb",
+            "--key",
+            "ed25519:cc",
+            "--attestation",
+            "dd",
+        ]))
+        .unwrap_err();
+        assert!(misplaced_key.contains("verify public-keys"), "{misplaced_key}");
+
+        let misplaced_ic_cert = parse(&argv(&[
+            "teevm",
+            "--ic-cert",
+            "verify",
+            "public-keys",
+            "--vk",
+            "aa",
+            "--signing-nonce",
+            "bb",
+            "--key",
+            "ed25519:cc",
+            "--attestation",
+            "dd",
+        ]))
+        .unwrap_err();
+        assert!(misplaced_ic_cert.contains("network commands"), "{misplaced_ic_cert}");
 
         let verify_default = parse(&argv(&[
             "teevm",

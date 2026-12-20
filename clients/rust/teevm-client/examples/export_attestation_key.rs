@@ -14,7 +14,15 @@ use teevm_client::{
 };
 
 const DEFAULT_PIN_PATH: &str = "clients/rust/teevm-core/src/mainnet_attestation_key.hex";
+const DEFAULT_CERT_FIXTURE_PATH: &str = "clients/rust/teevm-core/tests/mainnet_attestation_cert.txt";
 const PRODUCTION_IDS_PATH: &str = ".icp/data/mappings/production.ids.json";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
+}
 
 const HELP: &str = "\
 export-attestation-key — fetch, verify, and export teeVM's pinned Falcon-1024 attestation key
@@ -40,7 +48,8 @@ Options:
   --public-key HEX         Verify this 1793-byte Falcon public key hex offline (with --certificate)
   --certificate HEX        Verify this CBOR IC certificate hex offline (with --public-key)
   --now-ns N               Verification Unix timestamp in nanoseconds (for offline mode)
-  --write [PATH]           Write verified key hex to PATH (default: clients/rust/teevm-core/src/mainnet_attestation_key.hex)
+  --write [PATH]           Write verified key hex to PATH (default: clients/rust/teevm-core/src/mainnet_attestation_key.hex
+                           and update clients/rust/teevm-core/tests/mainnet_attestation_cert.txt)
   --raw-hex                Print only the verified 3586-character lowercase hex key
   -h, --help               Show this help
 ";
@@ -133,11 +142,27 @@ async fn run() -> Result<(), String> {
     }
 
     let key_hex = encode_hex(verified_key);
+    let cert_hex = encode_hex(verified.certificate());
     let sha256_hex = encode_hex(&Sha256::digest(verified_key));
     let certified_data_hex = encode_hex(&attestation_key_hash(verified_key));
 
+    let default_pin = repo_root().join(DEFAULT_PIN_PATH);
+    let mut wrote_cert_fixture = None;
     if let Some(write_path) = args.write_path.as_deref() {
-        write_pin_file(write_path, &key_hex)?;
+        write_atomic(write_path, &format!("{key_hex}\n"))?;
+        if write_path == default_pin.as_path() {
+            let cert_fixture = repo_root().join(DEFAULT_CERT_FIXTURE_PATH);
+            let fixture_body = format!(
+                "canister_id: {canister_text}\n\
+                 public_key_sha256: {sha256_hex}\n\
+                 certified_data: {certified_data_hex}\n\
+                 verified_at_ns: {now_ns}\n\
+                 certificate_hex:\n\
+                 {cert_hex}\n"
+            );
+            write_atomic(&cert_fixture, &fixture_body)?;
+            wrote_cert_fixture = Some(cert_fixture);
+        }
     }
 
     if args.raw_hex {
@@ -150,6 +175,9 @@ async fn run() -> Result<(), String> {
         println!("verified_at_ns: {now_ns}");
         if let Some(write_path) = args.write_path.as_deref() {
             println!("wrote_pin: {}", write_path.display());
+        }
+        if let Some(cert_path) = wrote_cert_fixture.as_deref() {
+            println!("wrote_cert_fixture: {}", cert_path.display());
         }
         println!("public_key_hex:\n{key_hex}");
     }
@@ -226,7 +254,7 @@ fn parse_args(raw: Vec<String>) -> Result<Args, String> {
                     index += 1;
                     args.write_path = Some(PathBuf::from(next));
                 } else {
-                    args.write_path = Some(PathBuf::from(DEFAULT_PIN_PATH));
+                    args.write_path = Some(repo_root().join(DEFAULT_PIN_PATH));
                 }
             }
             "--raw-hex" => args.raw_hex = true,
@@ -244,7 +272,7 @@ fn next_value(raw: &[String], index: &mut usize, flag: &str) -> Result<String, S
 }
 
 fn read_production_teevm_id() -> Option<String> {
-    let text = fs::read_to_string(PRODUCTION_IDS_PATH).ok()?;
+    let text = fs::read_to_string(repo_root().join(PRODUCTION_IDS_PATH)).ok()?;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix("\"teevm\"") else {
             continue;
@@ -332,14 +360,14 @@ fn extract_outer_cert_time_ns(cert: &[u8]) -> Option<u128> {
     Some(value)
 }
 
-fn write_pin_file(path: &Path, key_hex: &str) -> Result<(), String> {
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|error| format!("create dir {}: {error}", parent.display()))?;
     }
-    let tmp = path.with_extension("hex.tmp");
-    fs::write(&tmp, format!("{key_hex}\n")).map_err(|error| format!("write {}: {error}", tmp.display()))?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content).map_err(|error| format!("write {}: {error}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|error| format!("rename {} -> {}: {error}", tmp.display(), path.display()))
 }
 

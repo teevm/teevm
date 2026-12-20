@@ -25,11 +25,12 @@ use sha2::{Digest as _, Sha256};
 #[cfg(feature = "ic-cert")]
 use teevm_core::CERTIFICATE_MAX_AGE;
 use teevm_core::{
-    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme, SigningNonce, Vk,
-    public_keys_message,
+    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, Principal,
+    SignatureScheme, SigningNonce, Vk, public_keys_message,
 };
 use teevm_wasi_p3::{
-    PinnedProofRequest, pinned_attestation_key, verify_keys, verify_keys_any, verify_output, verify_pinned_proof,
+    PinnedProofRequest, mainnet_attestation_key, pinned_attestation_key, verify_keys, verify_keys_any, verify_output,
+    verify_pinned_proof,
 };
 #[cfg(feature = "ic-cert")]
 use teevm_wasi_p3::{ProofRequest, verify_attestation, verify_proof};
@@ -229,7 +230,8 @@ fn pinned_error(request: &PinnedProofRequest<'_>) -> String {
 #[test]
 fn pinned_proof_verifies_with_override_and_rotation_and_rejects_default_or_tampering() {
     assert_eq!(pinned_attestation_key().len(), ATTESTATION_KEY_LEN);
-    assert_eq!(pinned_attestation_key(), &MAINNET_ATTESTATION_KEY);
+    assert_eq!(pinned_attestation_key(), &PINNED_ATTESTATION_KEY);
+    assert_eq!(mainnet_attestation_key(), &MAINNET_ATTESTATION_KEY);
 
     let vector = PinnedVector::for_canister(Principal::from_slice(&[0x0a, 0x0b]));
     let single = [vector.attestation_key.as_slice()];

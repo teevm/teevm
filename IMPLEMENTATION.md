@@ -331,7 +331,8 @@ unexpected key swaps.
 
 After any fresh install or reinstall that rotates the attestation key (once `S` is provisioned and
 `attestation_key` is certified), fetch, cryptographically verify against `MAINNET_ROOT_KEY` and the
-canister id, and update the pin:
+canister id, and update both the pinned key (`clients/rust/teevm-core/src/mainnet_attestation_key.hex`)
+and the verified IC certificate test fixture (`clients/rust/teevm-core/tests/mainnet_attestation_cert.txt`):
 
 ```bash
 just export-attestation-key --write
