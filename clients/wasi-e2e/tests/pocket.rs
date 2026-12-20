@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use candid::{CandidType, Nat, Principal, encode_args, encode_one};
+use candid::{CandidType, Nat, Principal, decode_one, encode_args, encode_one};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, query_candid_as, update_candid_as};
 use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use teevm_core::{CERTIFICATE_MAX_AGE, Error as CanisterError, RootKey, verify_attestation_key};
+use teevm_core::{CERTIFICATE_MAX_AGE, DeployResult, Error as CanisterError, RootKey, verify_attestation_key};
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 use teevm_wasi_p3::Identity;
@@ -52,13 +52,8 @@ fn required_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} is required")))
 }
 
-#[test]
-fn wasi_clients_deploy_run_and_verify_against_pocketic() {
-    if std::env::var_os("TEEVM_WASI_E2E").is_none() {
-        eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
-        return;
-    }
-    let mut pic = PocketIcBuilder::new()
+fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec<u8>) {
+    let pic = PocketIcBuilder::new()
         .with_nns_subnet()
         .with_test_threshold_keys_subnet()
         .with_application_subnet()
@@ -116,10 +111,19 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     let (provisioned,): (Result<HedgeStatus, CanisterError>,) =
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
-
     let root = pic.root_key().expect("nns root key");
     let parsed_root = RootKey::from_der(root.clone()).unwrap();
     let attestation_key = wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
+    (pic, teevm, ledger, user, root, attestation_key)
+}
+
+#[test]
+fn wasi_clients_deploy_run_and_verify_against_pocketic() {
+    if std::env::var_os("TEEVM_WASI_E2E").is_none() {
+        eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
+        return;
+    }
+    let (mut pic, teevm, ledger, _user, root, attestation_key) = setup_pocket_ic();
     let attestation_key_hex = hex(&attestation_key);
 
     // Rebuild the test WASI and CLI components with PocketIC's verified attestation key
@@ -138,6 +142,17 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     };
     run_node(&fixture);
     run_cli(&fixture);
+}
+
+#[test]
+fn wasi_cli_offline_deploy_against_pocketic() {
+    if std::env::var_os("TEEVM_WASI_E2E").is_none() {
+        eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
+        return;
+    }
+    let (pic, teevm, _ledger, user, _root, _attestation_key) = setup_pocket_ic();
+    let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
+    run_cli_offline_deploy_against_canister(&pic, teevm, user, &guest);
 }
 
 fn build_wasi_test_components(attestation_key_hex: &str) {
@@ -398,6 +413,133 @@ fn run_cli(fixture: &Fixture) {
         "cli verify public-keys: {}",
         String::from_utf8_lossy(&verified.stderr)
     );
+}
+
+fn with_custom_section(wasm: &[u8], tag: &[u8; 2]) -> Vec<u8> {
+    let mut out = wasm.to_vec();
+    out.extend_from_slice(&[0x00, 0x04, 0x02, tag[0], tag[1], 0x00]);
+    out
+}
+
+fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, user: Principal, guest: &std::path::Path) {
+    let wasmtime = required_path("TEEVM_WASMTIME");
+    let wasm = artifact_path("TEEVM_CLI_WASM", "wasm32-wasip3/release/teevm_cli.wasm");
+    let work = guest.parent().unwrap().join("offline-deploy-e2e");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let base_wasm = std::fs::read(guest).unwrap();
+    let imm_wasm = work.join("imm.wasm");
+    let v1_wasm = work.join("v1.wasm");
+    let v2_wasm = work.join("v2.wasm");
+    let v3_wasm = work.join("v3.wasm");
+    std::fs::write(&imm_wasm, with_custom_section(&base_wasm, b"im")).unwrap();
+    std::fs::write(&v1_wasm, with_custom_section(&base_wasm, b"v1")).unwrap();
+    std::fs::write(&v2_wasm, with_custom_section(&base_wasm, b"v2")).unwrap();
+    std::fs::write(&v3_wasm, with_custom_section(&base_wasm, b"v3")).unwrap();
+
+    let run = |cli_args: &[&str]| -> String {
+        let output = Command::new(&wasmtime)
+            .args([
+                "run",
+                "-S",
+                "http=y",
+                "--dir",
+                work.to_str().unwrap(),
+                wasm.to_str().unwrap(),
+                "--",
+            ])
+            .args(cli_args)
+            .output()
+            .unwrap_or_else(|error| panic!("run cli {cli_args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "cli {cli_args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let dev_key = work.join("dev.json");
+    let keygen_out = run(&["keygen", "--out", dev_key.to_str().unwrap()]);
+    let dev_vk = field(&keygen_out, "vk");
+    let pubkey_vk = run(&["vk", "--pubkey", dev_key.to_str().unwrap()]).trim().to_string();
+    assert_eq!(pubkey_vk, dev_vk);
+
+    let imm_vk = run(&["vk", "--wasm", imm_wasm.to_str().unwrap()]).trim().to_string();
+    let v2_hash = run(&["vk", "--wasm", v2_wasm.to_str().unwrap()]).trim().to_string();
+
+    let deploy_raw = |candid_path: &std::path::Path, expected_vk: &str| {
+        let payload = std::fs::read(candid_path).unwrap();
+        let reply = pic
+            .update_call(teevm, user, "deploy", payload)
+            .unwrap_or_else(|error| panic!("canister deploy {}: {error:?}", candid_path.display()));
+        let decoded: DeployResult = decode_one(&reply).expect("decode DeployResult");
+        let response = decoded.unwrap_or_else(|error| panic!("deploy {} rejected: {error:?}", candid_path.display()));
+        assert_eq!(hex(&response.vk), expected_vk);
+    };
+
+    let imm_bin = work.join("imm.deploy.bin");
+    let imm_out = run(&[
+        "sign-deploy",
+        "--wasm",
+        imm_wasm.to_str().unwrap(),
+        "--out",
+        imm_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&imm_out, "vk"), imm_vk);
+    deploy_raw(&imm_bin, &imm_vk);
+
+    let v1_bin = work.join("v1.deploy.bin");
+    let v1_out = run(&[
+        "sign-deploy",
+        "--wasm",
+        v1_wasm.to_str().unwrap(),
+        "--key",
+        dev_key.to_str().unwrap(),
+        "--version",
+        "1",
+        "--out",
+        v1_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&v1_out, "vk"), dev_vk);
+    deploy_raw(&v1_bin, &dev_vk);
+
+    let v2_bin = work.join("v2.deploy.bin");
+    let v2_out = run(&[
+        "sign-deploy",
+        "--wasm",
+        v2_wasm.to_str().unwrap(),
+        "--key",
+        dev_key.to_str().unwrap(),
+        "--version",
+        "2",
+        "--previous-wasm",
+        v1_wasm.to_str().unwrap(),
+        "--out",
+        v2_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&v2_out, "vk"), dev_vk);
+    deploy_raw(&v2_bin, &dev_vk);
+
+    let v3_bin = work.join("v3.deploy.bin");
+    let v3_out = run(&[
+        "sign-deploy",
+        "--wasm",
+        v3_wasm.to_str().unwrap(),
+        "--key",
+        dev_key.to_str().unwrap(),
+        "--version",
+        "3",
+        "--previous-hash",
+        &v2_hash,
+        "--out",
+        v3_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&v3_out, "vk"), dev_vk);
+    deploy_raw(&v3_bin, &dev_vk);
+
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 fn ed25519_pem(seed: [u8; 32]) -> String {

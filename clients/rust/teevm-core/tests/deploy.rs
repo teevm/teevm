@@ -1,12 +1,15 @@
 #![cfg(feature = "prove")]
 
 use ed25519_dalek::Signer as _;
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde_bytes::ByteBuf;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use teevm_core::{
-    ArgumentError, MAX_WASM_BYTES, ModuleMetadata, SignatureScheme, check_against_stored, immutable, module_hash,
-    signed_message, updatable_first, updatable_replace, updatable_vk, verify_stdout,
+    ArgumentError, DeployRequest, MAX_WASM_BYTES, ModuleMetadata, SignatureScheme, check_against_stored,
+    decode_wasm_module, immutable, immutable_auto, module_hash, prepare_wire_wasm, signed_message, updatable_first,
+    updatable_replace, updatable_vk, verify_stdout,
 };
 
 fn ed_key() -> ed25519_dalek::SigningKey {
@@ -189,4 +192,116 @@ fn metadata_from(deploy: &teevm_core::BuiltDeploy) -> ModuleMetadata {
         previous_hash: signed.previous_hash.clone(),
         signature: signed.signature.clone(),
     }
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn decode_and_prepare_wire_wasm_checks_magic_gzip_and_limits() {
+    let tiny = b"\0asm\x01\0\0\0";
+    assert_eq!(decode_wasm_module(tiny).unwrap(), tiny);
+    let tiny_gz = gzip_bytes(tiny);
+    assert!(tiny_gz.len() > tiny.len());
+    assert_eq!(decode_wasm_module(&tiny_gz).unwrap(), tiny);
+
+    let (decompressed, wire) = prepare_wire_wasm(tiny).unwrap();
+    assert_eq!(decompressed, tiny);
+    assert_eq!(wire, tiny, "tiny wasm stays raw when gzip is not strictly smaller");
+
+    let (decompressed_from_gz, wire_from_gz) = prepare_wire_wasm(&tiny_gz).unwrap();
+    assert_eq!(decompressed_from_gz, tiny);
+    assert_eq!(
+        wire_from_gz, tiny,
+        "tiny gzipped wasm unwraps to raw when raw is smaller"
+    );
+
+    let mut compressible = b"\0asm\x01\0\0\0".to_vec();
+    compressible.resize(4096, 0u8);
+    let (dec_comp, wire_comp) = prepare_wire_wasm(&compressible).unwrap();
+    assert_eq!(dec_comp, compressible);
+    assert_eq!(&wire_comp[..2], &[0x1f, 0x8b]);
+    assert!(wire_comp.len() < compressible.len());
+
+    let built = immutable_auto(&compressible).unwrap();
+    assert_eq!(built.vk().as_bytes(), &module_hash(&compressible));
+    let encoded = built.encode_candid().unwrap();
+    let (decoded,): (DeployRequest,) = candid::decode_args(&encoded).unwrap();
+    assert_eq!(&decoded, built.request());
+
+    assert_eq!(
+        decode_wasm_module(b"not-wasm").unwrap_err(),
+        ArgumentError::InvalidWasmMagic
+    );
+    assert_eq!(
+        decode_wasm_module(&gzip_bytes(b"not-wasm")).unwrap_err(),
+        ArgumentError::InvalidWasmMagic
+    );
+    assert_eq!(
+        decode_wasm_module(&[0x1f, 0x8b, 0x00, 0x01]).unwrap_err(),
+        ArgumentError::InvalidGzip
+    );
+
+    let mut over = b"\0asm\x01\0\0\0".to_vec();
+    over.resize(MAX_WASM_BYTES + 1, 0u8);
+    assert!(matches!(
+        decode_wasm_module(&over).unwrap_err(),
+        ArgumentError::WasmTooLarge { .. }
+    ));
+    assert!(matches!(
+        decode_wasm_module(&gzip_bytes(&over)).unwrap_err(),
+        ArgumentError::WasmTooLarge { .. }
+    ));
+}
+
+#[cfg(feature = "sign")]
+#[test]
+fn updatable_sign_falcon_builds_and_candid_round_trips() {
+    use rand_chacha_03::ChaCha20Rng;
+    use rand_chacha_03::rand_core::SeedableRng as _;
+    use teevm_core::{generate_falcon_keypair, updatable_sign_falcon, verify_deploy};
+
+    let mut rng = ChaCha20Rng::from_seed([0x33; 32]);
+    let pair = generate_falcon_keypair(&mut rng);
+    let wasm_v1 = b"\0asm\x01\0\0\0";
+    let mut wasm_v2 = b"\0asm\x01\0\0\0".to_vec();
+    wasm_v2.resize(4096, 0x42);
+
+    let deploy_v1 = updatable_sign_falcon(wasm_v1, 1, pair.secret_key(), None, &mut rng).unwrap();
+    assert_eq!(deploy_v1.vk(), pair.vk());
+    assert_eq!(deploy_v1.request().wasm_module.as_slice(), wasm_v1);
+    let encoded_v1 = deploy_v1.encode_candid().unwrap();
+    let (decoded_v1,): (DeployRequest,) = candid::decode_args(&encoded_v1).unwrap();
+    assert_eq!(&decoded_v1, deploy_v1.request());
+    let signed_v1 = decoded_v1.signed.as_ref().unwrap();
+    assert_eq!(signed_v1.version, 1);
+    assert!(signed_v1.previous_hash.is_none());
+    assert!(verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        pair.public_key(),
+        &signed_message(1, &module_hash(wasm_v1), None),
+        &signed_v1.signature
+    ));
+
+    let prev_hash = module_hash(wasm_v1);
+    let deploy_v2 = updatable_sign_falcon(&wasm_v2, 2, pair.secret_key(), Some(prev_hash), &mut rng).unwrap();
+    assert_eq!(deploy_v2.vk(), pair.vk());
+    assert_eq!(&deploy_v2.request().wasm_module[..2], &[0x1f, 0x8b]);
+    let encoded_v2 = deploy_v2.encode_candid().unwrap();
+    let (decoded_v2,): (DeployRequest,) = candid::decode_args(&encoded_v2).unwrap();
+    let signed_v2 = decoded_v2.signed.as_ref().unwrap();
+    assert_eq!(signed_v2.version, 2);
+    assert_eq!(
+        signed_v2.previous_hash.as_ref().map(|b| b.as_slice()),
+        Some(prev_hash.as_slice())
+    );
+    assert!(verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        pair.public_key(),
+        &signed_message(2, &module_hash(&wasm_v2), Some(&prev_hash)),
+        &signed_v2.signature
+    ));
 }

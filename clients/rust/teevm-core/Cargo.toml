@@ -29,6 +29,7 @@ prove = [
     "dep:zeroize",
     "dep:ic-dummy-getrandom-for-wasm",
 ]
+sign = ["dep:zeroize"]
 test-overrides = []
 
 [dependencies]

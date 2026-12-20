@@ -76,6 +76,56 @@ pub enum Command {
     },
     /// Offline verification.
     Verify(VerifyCommand),
+    /// Generate a Falcon-1024 developer key pair offline.
+    Keygen {
+        /// Output JSON file path.
+        out: String,
+    },
+    /// Compute a module VK offline.
+    Vk {
+        /// Input source (`--pubkey` or `--wasm`).
+        source: VkSource,
+    },
+    /// Build a Candid-encoded `DeployRequest` offline.
+    SignDeploy {
+        /// Wasm module path (raw or gzipped).
+        wasm: String,
+        /// Developer signing options. `None` builds an immutable deploy.
+        signed: Option<SignDeployKey>,
+        /// Output path. `None` defaults to `<wasm>.deploy.bin`.
+        out: Option<String>,
+        /// Allow Candid output larger than the 2 MiB ICP ingress limit.
+        allow_oversized: bool,
+    },
+}
+
+/// Input source for `teevm vk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VkSource {
+    /// Developer-key JSON file or raw hex public key file.
+    Pubkey(String),
+    /// Raw or gzipped Wasm module.
+    Wasm(String),
+}
+
+/// Previous module reference for an updatable `sign-deploy` replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviousModule {
+    /// Path to the previous raw or gzipped Wasm module.
+    Wasm(String),
+    /// 64-character hex BLAKE3 hash of the previous decompressed Wasm module.
+    Hash(String),
+}
+
+/// Signing parameters for an updatable `sign-deploy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignDeployKey {
+    /// Developer-key JSON file path.
+    pub key: String,
+    /// Deploy version (at least 1).
+    pub version: u32,
+    /// Previous Wasm module or hash for a replacement deploy.
+    pub previous: Option<PreviousModule>,
 }
 
 /// Offline verify subcommand.
@@ -231,8 +281,93 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             })
         }
         "verify" => parse_verify(&args[1..]),
+        "keygen" => parse_keygen(&args[1..]),
+        "vk" => parse_vk(&args[1..]),
+        "sign-deploy" => parse_sign_deploy(&args[1..]),
         other => Err(format!("unknown command {other}")),
     }
+}
+
+fn parse_keygen(args: &[String]) -> Result<Command, String> {
+    expect_flags(args, &["--out"], &[])?;
+    let out = single_required(args, "--out")?;
+    Ok(Command::Keygen { out })
+}
+
+fn parse_vk(args: &[String]) -> Result<Command, String> {
+    expect_flags(args, &["--pubkey", "--wasm"], &[])?;
+    let pubkey = single_optional(args, "--pubkey")?;
+    let wasm = single_optional(args, "--wasm")?;
+    match (pubkey, wasm) {
+        (Some(path), None) => Ok(Command::Vk {
+            source: VkSource::Pubkey(path),
+        }),
+        (None, Some(path)) => Ok(Command::Vk {
+            source: VkSource::Wasm(path),
+        }),
+        (Some(_), Some(_)) => Err("--pubkey and --wasm cannot both be set".to_string()),
+        (None, None) => Err("vk requires --pubkey or --wasm".to_string()),
+    }
+}
+
+fn parse_sign_deploy(args: &[String]) -> Result<Command, String> {
+    expect_flags(
+        args,
+        &[
+            "--wasm",
+            "--key",
+            "--version",
+            "--previous-wasm",
+            "--previous-hash",
+            "--out",
+        ],
+        &["--allow-oversized"],
+    )?;
+    let wasm = single_required(args, "--wasm")?;
+    let key = single_optional(args, "--key")?;
+    let version = single_optional(args, "--version")?;
+    let previous_wasm = single_optional(args, "--previous-wasm")?;
+    let previous_hash = single_optional(args, "--previous-hash")?;
+    let out = single_optional(args, "--out")?;
+    let allow_oversized = args.iter().any(|arg| arg == "--allow-oversized");
+
+    let signed = match key {
+        None => {
+            if version.is_some() {
+                return Err("--version requires --key".to_string());
+            }
+            if previous_wasm.is_some() {
+                return Err("--previous-wasm requires --key".to_string());
+            }
+            if previous_hash.is_some() {
+                return Err("--previous-hash requires --key".to_string());
+            }
+            None
+        }
+        Some(key) => {
+            let version_text = version.ok_or_else(|| "--version is required when --key is set".to_string())?;
+            let version = version_text
+                .parse::<u32>()
+                .map_err(|_| format!("invalid --version {version_text}"))?;
+            if version < 1 {
+                return Err(format!("version must be at least 1, got {version}"));
+            }
+            let previous = match (previous_wasm, previous_hash) {
+                (Some(_), Some(_)) => return Err("--previous-wasm and --previous-hash cannot both be set".to_string()),
+                (Some(path), None) => Some(PreviousModule::Wasm(path)),
+                (None, Some(hash)) => Some(PreviousModule::Hash(hash)),
+                (None, None) => None,
+            };
+            Some(SignDeployKey { key, version, previous })
+        }
+    };
+
+    Ok(Command::SignDeploy {
+        wasm,
+        signed,
+        out,
+        allow_oversized,
+    })
 }
 
 fn expect_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
@@ -309,6 +444,30 @@ fn optional(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].clone())
 }
 
+fn single_optional(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == name
+            && let Some(value) = args.get(index + 1)
+        {
+            values.push(value.clone());
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    match values.len() {
+        0 => Ok(None),
+        1 => Ok(values.into_iter().next()),
+        _ => Err(format!("{name} cannot be set more than once")),
+    }
+}
+
+fn single_required(args: &[String], name: &str) -> Result<String, String> {
+    single_optional(args, name)?.ok_or_else(|| format!("{name} is required"))
+}
+
 fn many(args: &[String], name: &str) -> Vec<String> {
     args.windows(2)
         .filter(|pair| pair[0] == name)
@@ -338,6 +497,9 @@ pub fn help(topic: Option<&str>) -> &'static str {
         Some("prepare") => HELP_PREPARE,
         Some("run") => HELP_RUN,
         Some("verify") => HELP_VERIFY,
+        Some("keygen") => HELP_KEYGEN,
+        Some("vk") => HELP_VK,
+        Some("sign-deploy") => HELP_SIGN_DEPLOY,
         Some(_) => HELP,
     }
 }
@@ -363,6 +525,9 @@ Commands:
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
   verify               Check an attestation or signatures offline.
+  keygen               Generate a Falcon-1024 developer key pair offline.
+  vk                   Compute a module VK from a public key or Wasm offline.
+  sign-deploy          Build a Candid-encoded deploy request offline.
 
 A network result is printed only after the matching offline check passes.
 ";
@@ -391,6 +556,9 @@ Commands:
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
   verify               Check an attestation or signatures offline.
+  keygen               Generate a Falcon-1024 developer key pair offline.
+  vk                   Compute a module VK from a public key or Wasm offline.
+  sign-deploy          Build a Candid-encoded deploy request offline.
 
 A network result is printed only after the matching offline check passes.
 ";
@@ -444,6 +612,31 @@ teevm verify public-keys --vk HEX --signing-nonce HEX [--canister-id ID] --attes
 teevm verify run --committed HEX --signature SCHEME:HEX --public-key SCHEME:HEX
 
 Offline checks against this build's pinned attestation key. These commands do not open an IC session.
+";
+
+const HELP_KEYGEN: &str = "\
+teevm keygen --out PATH
+
+Generates a Falcon-1024 (Fn_Dsa_1024_V0_4_0) developer key pair offline and writes JSON
+with scheme, public_key, secret_key, and vk. Refuses to overwrite existing files or symlinks.
+The installed wrapper sets umask 077 so the key file is created with mode 0600.
+";
+
+const HELP_VK: &str = "\
+teevm vk (--pubkey PATH | --wasm PATH)
+
+Computes a 32-byte module VK offline and prints it as lowercase hex.
+`--pubkey` accepts a developer-key JSON file or a raw hex public key file.
+`--wasm` accepts a raw or gzipped Wasm module, checks the \\0asm magic header, and hashes the decompressed bytes.
+";
+
+const HELP_SIGN_DEPLOY: &str = "\
+teevm sign-deploy --wasm PATH [--key PATH --version N [--previous-wasm PATH | --previous-hash HEX]] [--out PATH] [--allow-oversized]
+
+Builds a Candid-encoded DeployRequest offline for `icp canister call ... deploy --args-file PATH --args-format bin`.
+Omit `--key` for an immutable deploy. Pass `--key` and `--version` (at least 1) for a Falcon-1024 updatable deploy,
+with optional `--previous-wasm` or `--previous-hash` on replacements. Output defaults to `<wasm>.deploy.bin`.
+Enforces the 10 MiB decompressed Wasm limit and the 2 MiB ICP ingress limit (override ingress check with `--allow-oversized`).
 ";
 
 #[cfg(test)]
@@ -533,5 +726,178 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn keygen_vk_and_sign_deploy_argument_parsing() {
+        assert_eq!(
+            parse(&argv(&["teevm", "keygen", "--out", "dev.json"])).unwrap().command,
+            Command::Keygen {
+                out: "dev.json".to_string()
+            }
+        );
+        assert!(parse(&argv(&["teevm", "keygen"])).unwrap_err().contains("--out"));
+        assert!(
+            parse(&argv(&["teevm", "keygen", "--out", "a", "--out", "b"]))
+                .unwrap_err()
+                .contains("more than once")
+        );
+
+        assert_eq!(
+            parse(&argv(&["teevm", "vk", "--pubkey", "dev.json"])).unwrap().command,
+            Command::Vk {
+                source: VkSource::Pubkey("dev.json".to_string())
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "vk", "--wasm", "app.wasm"])).unwrap().command,
+            Command::Vk {
+                source: VkSource::Wasm("app.wasm".to_string())
+            }
+        );
+        assert!(
+            parse(&argv(&["teevm", "vk"]))
+                .unwrap_err()
+                .contains("--pubkey or --wasm")
+        );
+        assert!(
+            parse(&argv(&["teevm", "vk", "--pubkey", "a", "--wasm", "b"]))
+                .unwrap_err()
+                .contains("cannot both be set")
+        );
+
+        assert_eq!(
+            parse(&argv(&["teevm", "sign-deploy", "--wasm", "app.wasm"]))
+                .unwrap()
+                .command,
+            Command::SignDeploy {
+                wasm: "app.wasm".to_string(),
+                signed: None,
+                out: None,
+                allow_oversized: false,
+            }
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--key",
+                "dev.json",
+                "--version",
+                "2",
+                "--previous-wasm",
+                "old.wasm",
+                "--out",
+                "req.bin",
+                "--allow-oversized",
+            ]))
+            .unwrap()
+            .command,
+            Command::SignDeploy {
+                wasm: "app.wasm".to_string(),
+                signed: Some(SignDeployKey {
+                    key: "dev.json".to_string(),
+                    version: 2,
+                    previous: Some(PreviousModule::Wasm("old.wasm".to_string())),
+                }),
+                out: Some("req.bin".to_string()),
+                allow_oversized: true,
+            }
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--key",
+                "dev.json",
+                "--version",
+                "3",
+                "--previous-hash",
+                "ab",
+            ]))
+            .unwrap()
+            .command,
+            Command::SignDeploy {
+                wasm: "app.wasm".to_string(),
+                signed: Some(SignDeployKey {
+                    key: "dev.json".to_string(),
+                    version: 3,
+                    previous: Some(PreviousModule::Hash("ab".to_string())),
+                }),
+                out: None,
+                allow_oversized: false,
+            }
+        );
+
+        assert!(
+            parse(&argv(&["teevm", "sign-deploy", "--wasm", "a.wasm", "--version", "1"]))
+                .unwrap_err()
+                .contains("--version requires --key")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "a.wasm",
+                "--previous-wasm",
+                "p.wasm"
+            ]))
+            .unwrap_err()
+            .contains("--previous-wasm requires --key")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "a.wasm",
+                "--previous-hash",
+                "aa"
+            ]))
+            .unwrap_err()
+            .contains("--previous-hash requires --key")
+        );
+        assert!(
+            parse(&argv(&["teevm", "sign-deploy", "--wasm", "a.wasm", "--key", "k.json"]))
+                .unwrap_err()
+                .contains("--version is required")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "a.wasm",
+                "--key",
+                "k.json",
+                "--version",
+                "0"
+            ]))
+            .unwrap_err()
+            .contains("at least 1")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "a.wasm",
+                "--key",
+                "k.json",
+                "--version",
+                "2",
+                "--previous-wasm",
+                "p.wasm",
+                "--previous-hash",
+                "aa"
+            ]))
+            .unwrap_err()
+            .contains("cannot both be set")
+        );
     }
 }

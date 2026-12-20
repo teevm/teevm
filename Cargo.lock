@@ -4365,6 +4365,9 @@ dependencies = [
 name = "teevm-cli"
 version = "0.1.0"
 dependencies = [
+ "candid",
+ "flate2",
+ "getrandom 0.4.3",
  "pkcs8",
  "sec1",
  "serde",

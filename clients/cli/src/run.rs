@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::Path;
 
 use teevm_core::{RunOptions, SignatureScheme};
 use teevm_wasi_p3::{Session, parse_scheme, verify_keys, verify_output};
 use zeroize::Zeroizing;
 
-use crate::args::{Command, Flags, VerifyCommand, help, hex_bytes, parse};
+use crate::args::{Command, Flags, VerifyCommand, VkSource, help, hex_bytes, parse};
 use crate::identity::load;
+use crate::offline::{keygen, sign_deploy, vk_from_pubkey_file, vk_from_wasm_file};
 
 pub async fn main() -> Result<(), String> {
     let args = wasip3::cli::environment::get_arguments();
@@ -17,6 +19,35 @@ pub async fn main() -> Result<(), String> {
             Ok(())
         }
         Command::Verify(command) => verify(command),
+        Command::Keygen { out } => {
+            let vk = keygen(Path::new(&out))?;
+            println!("vk {vk}");
+            Ok(())
+        }
+        Command::Vk { source } => {
+            let vk = match source {
+                VkSource::Pubkey(path) => vk_from_pubkey_file(Path::new(&path))?,
+                VkSource::Wasm(path) => vk_from_wasm_file(Path::new(&path))?,
+            };
+            println!("{vk}");
+            Ok(())
+        }
+        Command::SignDeploy {
+            wasm,
+            signed,
+            out,
+            allow_oversized,
+        } => {
+            let result = sign_deploy(
+                Path::new(&wasm),
+                signed.as_ref(),
+                out.as_deref().map(Path::new),
+                allow_oversized,
+            )?;
+            println!("vk {}", result.vk);
+            println!("out {}", result.out_path.display());
+            Ok(())
+        }
         command => network(invocation.flags, command).await,
     }
 }
@@ -103,7 +134,11 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             }
             println!("attestation {}", hex(&output.attestation));
         }
-        Command::Help { .. } | Command::Verify(_) => unreachable!(),
+        Command::Help { .. }
+        | Command::Verify(_)
+        | Command::Keygen { .. }
+        | Command::Vk { .. }
+        | Command::SignDeploy { .. } => unreachable!(),
     }
     Ok(())
 }
