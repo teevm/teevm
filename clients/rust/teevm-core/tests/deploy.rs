@@ -1,3 +1,5 @@
+#![cfg(feature = "prove")]
+
 use ed25519_dalek::Signer as _;
 use flate2::read::GzDecoder;
 use serde_bytes::ByteBuf;

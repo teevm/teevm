@@ -13,7 +13,7 @@ The crate compiles for native targets and for `wasm32-unknown-unknown`. `Client`
 A verified result rests on three keys. Skip any one of them and a replica can forge the result.
 
 1. **IC root key.** [`RootKey`](src/certificate.rs) is the DER BLS12-381 public key of the Internet Computer. Mainnet uses [`MAINNET_ROOT_KEY`](src/certificate.rs). A local network uses that network's root key. [`verify_attestation_key`](src/certificate.rs) checks the certificate signature against this key.
-2. **Subnet certificate.** The IC certificate is a CBOR state-tree proof. The client checks that the certificate verifies under the root key. The timestamp must fall within [`CERTIFICATE_MAX_AGE`](src/certificate.rs) of [`Clock::unix_time_ns`](src/transport.rs). A delegated certificate must list canister ranges that contain the teeVM canister id. `/canister/<canister_id>/certified_data` must equal [`attestation_key_hash`](src/certificate.rs) of the Falcon-1024 key.
+2. **Subnet certificate.** The IC certificate is a CBOR state-tree proof. The client checks that the certificate verifies under the root key. The timestamp must fall within [`CERTIFICATE_MAX_AGE`](src/certificate.rs) of [`Clock::unix_time_ns`](src/transport.rs). A delegated certificate must list canister ranges that contain the teeVM canister id. `/canister/<canister_id>/certified_data` must equal [`attestation_key_hash`](src/signature.rs) of the Falcon-1024 key.
 3. **teeVM attestation key.** The certified Falcon-1024 key signs `public_keys` replies under context `teevm/v0/public-keys`. Stdout signatures then verify under those attested scheme keys. The attestation key identifies the canister, the vetKD key name, and the hedge secret `S`. Controllers can upgrade the canister. Check the certified module hash and the controller set before you pin a key.
 
 [`Client::prices`](src/client.rs) and [`Client::module_metadata`](src/client.rs) are uncertified queries. Treat those replies as hints.
@@ -85,6 +85,77 @@ You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself.
 ## Verify offline
 
 These checks need no network. Fetch the attestation key and certificate once, then verify later replies against them.
+
+### Features
+
+If you only verify proofs, turn off default features and enable `verify`:
+
+```toml
+teevm-core = { version = "0.1.0", default-features = false, features = ["verify"] }
+```
+
+That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, and `flate2`. The verify-only builds of the WASI component, the Python package, and the Go wasm guest use these features.
+
+| Features | Adds | Pulls in |
+| --- | --- | --- |
+| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `verify_proof_with_attestation_key`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
+| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-cbor`, `ic-certificate-verification`, `ic-certification` |
+| `ed25519` | Ed25519 stdout and deploy signatures | `ed25519-dalek` |
+| `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
+| `verify` | `ic-cert`, `ed25519`, and `secp256k1` | the three rows above |
+| `prove` (default) | `verify`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+
+The build with no features compiles for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
+
+A scheme whose feature is off fails closed. `verify_stdout`, `verify_deploy`, and `public_key_decodes` return false for that scheme. `verify_proof` and `verify_proof_with_attestation_key` return `VerificationFailure::UnsupportedScheme` when `public_keys` holds that scheme.
+
+### Verify a whole run
+
+Use [`verify_proof`](src/proof.rs) to run all three checks in order from the IC root key to the stdout signatures. Setting `root_key: None` uses [`RootKey::mainnet`](src/certificate.rs). Setting `max_age_ns: None` uses [`CERTIFICATE_MAX_AGE`](src/certificate.rs).
+
+```rust
+use teevm_core::{Proof, verify_proof};
+
+let verified = verify_proof(&Proof {
+    attestation_key: &public_key,
+    certificate: &certificate,
+    canister_id: teevm_canister_id,
+    root_key: None,
+    now_ns,
+    max_age_ns: None,
+    vk,
+    signing_nonce,
+    public_keys: &keys,
+    attestation: &attestation_bytes,
+    committed: stdout,
+    signatures: &signatures,
+})?;
+```
+
+### Verify a run under a pinned attestation key
+
+[`verify_proof_with_attestation_key`](src/proof.rs) skips the IC certificate. It checks the `public_keys` attestation under the key you pass, then the stdout signatures. It needs no features. Pin a key only after `verify_attestation_key` accepted it, because this call trusts any key you pass.
+
+```rust
+use teevm_core::{PinnedProof, verify_proof_with_attestation_key};
+
+let verified = verify_proof_with_attestation_key(&PinnedProof {
+    attestation_key: &pinned_attestation_key,
+    canister_id: teevm_canister_id,
+    vk,
+    signing_nonce,
+    public_keys: &keys,
+    attestation: &attestation_bytes,
+    committed: stdout,
+    signatures: &signatures,
+})?;
+```
+
+`verify_proof` runs the certificate check and then this call.
+
+### Run the checks separately
+
+You can also run the three checks separately:
 
 ```rust
 use teevm_core::{

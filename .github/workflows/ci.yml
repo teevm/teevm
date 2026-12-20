@@ -18,7 +18,7 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown, wasm32-wasip3
+          targets: wasm32-unknown-unknown, wasm32-wasip1, wasm32-wasip3
       - name: Check fn-dsa golden vector salt-tag discipline
         if: github.event_name == 'pull_request'
         env:
@@ -69,6 +69,10 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo fmt --all --manifest-path src/signer/Cargo.toml -- --check
+      - name: Check teevm-core without features on wasm
+        run: |
+          cargo check --locked -p teevm-core --no-default-features --target wasm32-wasip1
+          cargo check --locked -p teevm-core --no-default-features --target wasm32-unknown-unknown
       - name: Clippy
         run: |
           cargo clippy --locked -p teevm -- -D warnings
@@ -80,18 +84,36 @@ jobs:
           cargo clippy --locked -p falcon-fingerprint --all-targets -- -D warnings
           cargo clippy --locked -p teevm-core --all-targets -- -D warnings
           cargo clippy --locked -p teevm-core --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p teevm-core --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p teevm-core --no-default-features --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p teevm-core --no-default-features --target wasm32-wasip1 -- -D warnings
+          cargo clippy --locked -p teevm-core --no-default-features --features verify --all-targets -- -D warnings
+          cargo clippy --locked -p teevm-core --no-default-features --features verify --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p teevm-client --all-targets -- -D warnings
           cargo clippy --locked -p teevm-wasi-p3 --all-targets -- -D warnings
           cargo clippy --locked -p teevm-wasi-p3 --target wasm32-wasip3 -- -D warnings
+          cargo clippy --locked -p teevm-wasi-p3 --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-wasip3 -- -D warnings
           cargo clippy --locked -p teevm-cli --all-targets -- -D warnings
           cargo clippy --locked -p teevm-cli --target wasm32-wasip3 -- -D warnings
-          cargo doc --locked --no-deps -p teevm-wasi-p3 -p teevm-cli
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p teevm-core --no-default-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p teevm-core --no-default-features --features verify
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p teevm-wasi-p3 --no-default-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p teevm-core -p teevm-client -p teevm-wasi-p3 -p teevm-cli
           cargo doc --locked --no-deps -p teevm-wasi-p3 -p teevm-cli --target wasm32-wasip3
+      - name: Check verify-only dependency trees
+        run: |
+          bash scripts/check-verify-only-deps.sh core
+          bash scripts/check-verify-only-deps.sh wasi
       - name: teevm unit tests
         run: |
           cargo test --locked -p teevm --lib
           cargo test --locked -p teevm-hedge --lib
           cargo test --locked --manifest-path src/signer/Cargo.toml --lib
+          cargo test --locked -p teevm-core --no-default-features
+          cargo test --locked -p teevm-core --no-default-features --features verify
+          cargo test --locked -p teevm-wasi-p3 --no-default-features
 
   pocket-ic:
     name: Full test suite (PocketIC)
@@ -119,12 +141,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
+          components: clippy, rustfmt
           targets: wasm32-unknown-unknown, wasm32-wasip1
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Python headers
         run: sudo apt-get update && sudo apt-get install -y python3-dev
+      - name: Check Python Rust formatting, clippy, and verify-only deps
+        run: |
+          cargo fmt --all --manifest-path clients/python/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path clients/python/Cargo.toml -p teevm-python -- -D warnings
+          cargo clippy --locked --manifest-path clients/python/Cargo.toml -p teevm-python --no-default-features -- -D warnings
+          bash scripts/check-verify-only-deps.sh python
       - name: Run Python client tests
         run: bash clients/python/scripts/test.sh
 
@@ -146,10 +175,15 @@ jobs:
           cargo build --release --locked -p teevm --target wasm32-unknown-unknown
           cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
           cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
-      - name: Clippy wasm guest
-        run: cargo clippy --locked -p teevm-core-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy wasm guest and check verify-only deps
+        run: |
+          cargo clippy --locked -p teevm-core-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p teevm-core-wasm --no-default-features --target wasm32-unknown-unknown -- -D warnings
+          bash scripts/check-verify-only-deps.sh go-wasm
       - name: Build Go wasm guest
         run: bash scripts/build-go-wasm.sh
+      - name: Check Go verify-only deps
+        run: bash scripts/check-verify-only-deps.sh go
       - name: gofmt
         run: |
           cd clients/go

@@ -185,6 +185,50 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatal("schnorr stdout did not verify")
 	}
 
+	fresh, err := client.AttestationKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := Proof{
+		AttestationKey: fresh.PublicKey(),
+		Certificate:    fresh.Certificate(),
+		Canister:       teevmID,
+		RootKey:        root,
+		Now:            time.Now(),
+		VK:             vk,
+		SigningNonce:   signingNonce,
+		PublicKeys:     ran.PublicKeys(),
+		Attestation:    ran.Attestation(),
+		Committed:      ran.Committed(),
+		Signatures:     ran.Signatures(),
+	}
+	if _, err := verifyBoth(t, proof); err != nil {
+		t.Fatalf("live proof did not verify: %v", err)
+	}
+	tamperedStdout := proof
+	tamperedStdout.Committed = append([]byte(nil), proof.Committed...)
+	tamperedStdout.Committed[0] ^= 1
+	_, err = verifyBoth(t, tamperedStdout)
+	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
+	mainnetRoot := proof
+	mainnetRoot.RootKey = RootKey{}
+	_, err = verifyBoth(t, mainnetRoot)
+	wantError(t, err, KindVerification, "IC certificate did not verify")
+
+	edKeys, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra := proof
+	extra.PublicKeys = edKeys.Keys()
+	extra.Attestation = edKeys.Attestation()
+	_, err = verifyBoth(t, extra)
+	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
+	extra.Signatures = map[SignatureScheme][]byte{SchemeEd25519: proof.Signatures[SchemeEd25519]}
+	if _, err := verifyBoth(t, extra); err != nil {
+		t.Fatalf("ed25519-only proof did not verify: %v", err)
+	}
+
 	var openNonce Nonce
 	for i := range openNonce {
 		openNonce[i] = 0x0a

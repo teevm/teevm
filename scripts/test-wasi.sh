@@ -53,8 +53,9 @@ if [[ -z "$wasmtime_bin" ]]; then
     wasmtime_bin="$PWD/$tools/wasmtime"
 fi
 
-rustup target add wasm32-wasip3
+rustup target add wasm32-unknown-unknown wasm32-wasip3
 cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3
+cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown --target-dir target/wasi-verify
 cargo build --release --locked -p teevm-cli --target wasm32-wasip3
 cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3 --features test-overrides --target-dir target/wasi-test
 cargo build --release --locked -p teevm-cli --target wasm32-wasip3 --features test-overrides --target-dir target/wasi-test
@@ -62,14 +63,34 @@ cargo build --release --locked -p teevm-cli --target wasm32-wasip3 --features te
 "$node_bin" "$(dirname "$node_bin")/npm" install --prefix clients/wasi-p3 --no-fund --no-audit
 jco="clients/wasi-p3/node_modules/.bin/jco"
 "$jco" --version | grep -F "$jco_version"
+
+verify_wasm="target/wasi-verify/teevm_verify.wasm"
+"$jco" new target/wasi-verify/wasm32-unknown-unknown/release/teevm_wasi_p3.wasm -o "$verify_wasm"
+if command -v wasm-tools >/dev/null 2>&1; then
+    verify_wit=$(wasm-tools component wit "$verify_wasm")
+else
+    verify_wit=$("$jco" wit "$verify_wasm")
+fi
+printf '%s\n' "$verify_wit" | grep -q 'export teevm:verify/verify@0.1.0;'
+if printf '%s\n' "$verify_wit" | grep -Eq 'wasi:http|wasi:random|wasi:cli|wasi:clocks|async'; then
+    echo "verify-only component imported forbidden WASI or async interface:" >&2
+    printf '%s\n' "$verify_wit" >&2
+    exit 1
+fi
+
+jco_verify_dir="clients/wasi-p3/dist-verify"
+rm -rf "$jco_verify_dir"
+"$jco" transpile "$verify_wasm" -o "$jco_verify_dir" --name teevm-verify
+TEEVM_VERIFY_JCO_DIR="$PWD/$jco_verify_dir" "$node_bin" clients/wasi-p3/tests/verify-node.mjs
+
 jco_dir="clients/wasi-p3/dist"
 rm -rf "$jco_dir"
 "$jco" transpile target/wasm32-wasip3/release/teevm_wasi_p3.wasm -o "$jco_dir" --name teevm
 
-TEEVM_JCO_DIR="$PWD/$jco_dir" "$node_bin" clients/wasi-p3/tests/browser-check.mjs
+TEEVM_JCO_DIR="$PWD/$jco_dir" TEEVM_VERIFY_JCO_DIR="$PWD/$jco_verify_dir" "$node_bin" clients/wasi-p3/tests/browser-check.mjs
 (
     cd clients/wasi-p3
-    npx tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext js/client.d.ts
+    npx tsc --strict --noEmit --target es2022 --module nodenext --moduleResolution nodenext js/client.d.ts js/verify.d.ts
 )
 
 jco_test_dir="clients/wasi-p3/dist-test"

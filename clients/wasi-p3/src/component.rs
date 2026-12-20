@@ -168,6 +168,24 @@ impl Guest for Component {
         )
         .map_err(|error| error.to_string())
     }
+
+    fn verify_proof(request: types::VerifyProofRequest) -> Result<(), String> {
+        crate::verify_proof(&crate::ProofRequest {
+            attestation_key: &request.attestation_key,
+            certificate: &request.certificate,
+            canister_id: &request.canister_id,
+            root_key: &request.root_key,
+            now_ns: request.now_ns,
+            vk: &request.vk,
+            signing_nonce: &request.signing_nonce,
+            public_keys: &scheme_map(&request.public_keys)?,
+            attestation: &request.attestation,
+            committed: &request.committed,
+            signatures: &scheme_map(&request.signatures)?,
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+    }
 }
 
 fn take_session() -> Result<Session, String> {

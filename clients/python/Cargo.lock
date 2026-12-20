@@ -3534,6 +3534,8 @@ dependencies = [
  "ic-certificate-verification",
  "ic-certification 4.0.2",
  "ic-dummy-getrandom-for-wasm",
+ "ic-verify-bls-signature",
+ "ic_principal",
  "k256",
  "ml-kem",
  "serde",

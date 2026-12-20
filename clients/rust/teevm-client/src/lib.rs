@@ -30,7 +30,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core::convert::Infallible;
 
-use candid::Principal;
 use ic_agent::identity::{BasicIdentity, Secp256k1Identity};
 use ic_agent::{Agent, Identity};
 use k256::SecretKey;
@@ -40,10 +39,11 @@ use zeroize::Zeroize;
 
 pub use teevm_core::{
     ArgumentError, AttestationKeyResponse, AttestationKeyResult, BuiltDeploy, CERTIFICATE_MAX_AGE, ClientError,
-    Error as CanisterError, IdBytes, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, Prices, RootKey, RunOptions,
-    STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey, VerifiedPublicKeys,
-    VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, module_hash, signed_message,
-    updatable_first, updatable_replace, updatable_vk, verify_attestation_key, verify_public_keys, verify_stdout,
+    Error as CanisterError, IdBytes, MAINNET_ROOT_KEY, ModuleMetadata, Nonce, PinnedProof, Prices, Principal, Proof,
+    RootKey, RunOptions, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure, VerifiedAttestationKey,
+    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, module_hash,
+    signed_message, updatable_first, updatable_replace, updatable_vk, verify_attestation_key, verify_proof,
+    verify_proof_with_attestation_key, verify_public_keys, verify_stdout,
 };
 
 /// Internet Computer mainnet HTTP endpoint used by [`TeevmClient::mainnet`].

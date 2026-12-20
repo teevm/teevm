@@ -4,12 +4,14 @@ use crate::types::SignatureScheme;
 
 /// Falcon-1024 attestation verifying key whose IC certificate bound `certified_data` to
 /// [`crate::attestation_key_hash`] of this key.
+#[cfg(feature = "ic-cert")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAttestationKey {
     public_key: Vec<u8>,
     certificate: Vec<u8>,
 }
 
+#[cfg(feature = "ic-cert")]
 impl VerifiedAttestationKey {
     pub(crate) fn new(public_key: Vec<u8>, certificate: Vec<u8>) -> Self {
         Self {
@@ -37,6 +39,7 @@ pub struct VerifiedPublicKeys {
 }
 
 impl VerifiedPublicKeys {
+    #[cfg(feature = "prove")]
     pub(crate) fn new(keys: BTreeMap<SignatureScheme, Vec<u8>>, attestation: Vec<u8>) -> Self {
         Self { keys, attestation }
     }

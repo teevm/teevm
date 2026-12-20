@@ -6,8 +6,17 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/teevm/teevm/clients/go/verify"
 )
 
 func TestWasmLoads(t *testing.T) {
@@ -262,5 +271,296 @@ func TestRootKeyRejectsWrongLength(t *testing.T) {
 	e, ok := err.(*Error)
 	if !ok || e.Kind != KindArgument {
 		t.Fatalf("got %v", err)
+	}
+}
+
+type schemeHex struct {
+	Scheme string `json:"scheme"`
+	Bytes  string `json:"bytes"`
+}
+
+// proofVector is testdata/proof-vector.json: one run signed by test IC and teeVM keys.
+type proofVector struct {
+	AttestationKey       string      `json:"attestationKey"`
+	Certificate          string      `json:"certificate"`
+	UncoveredCertificate string      `json:"uncoveredCertificate"`
+	CanisterID           string      `json:"canisterId"`
+	RootKey              string      `json:"rootKey"`
+	NowNs                string      `json:"nowNs"`
+	VK                   string      `json:"vk"`
+	SigningNonce         string      `json:"signingNonce"`
+	PublicKeys           []schemeHex `json:"publicKeys"`
+	Attestation          string      `json:"attestation"`
+	Committed            string      `json:"committed"`
+	Signatures           []schemeHex `json:"signatures"`
+}
+
+// validProof returns a fresh copy of the vector run and the delegated certificate whose
+// canister range does not cover the canister.
+func validProof(t *testing.T) (Proof, []byte) {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/proof-vector.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v proofVector
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	unhex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	schemes := func(list []schemeHex) map[SignatureScheme][]byte {
+		out := make(map[SignatureScheme][]byte, len(list))
+		for _, item := range list {
+			out[SignatureScheme(item.Scheme)] = unhex(item.Bytes)
+		}
+		return out
+	}
+	canister, err := ParsePrincipal(v.CanisterID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ParseRootKey(unhex(v.RootKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowNs, err := strconv.ParseInt(v.NowNs, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vk, err := ParseVK(unhex(v.VK))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Proof{
+		AttestationKey: unhex(v.AttestationKey),
+		Certificate:    unhex(v.Certificate),
+		Canister:       canister,
+		RootKey:        root,
+		Now:            time.Unix(0, nowNs),
+		VK:             vk,
+		SigningNonce:   SigningNonce(unhex(v.SigningNonce)),
+		PublicKeys:     schemes(v.PublicKeys),
+		Attestation:    unhex(v.Attestation),
+		Committed:      unhex(v.Committed),
+		Signatures:     schemes(v.Signatures),
+	}, unhex(v.UncoveredCertificate)
+}
+
+// toVerifyProof copies p into the verify package's types. A zero RootKey stays zero.
+func toVerifyProof(t *testing.T, p Proof) verify.Proof {
+	t.Helper()
+	canister, err := verify.PrincipalFromBytes(p.Canister.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root verify.RootKey
+	if len(p.RootKey.bytes) > 0 {
+		root, err = verify.ParseRootKey(p.RootKey.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	schemes := func(in map[SignatureScheme][]byte) map[verify.SignatureScheme][]byte {
+		out := make(map[verify.SignatureScheme][]byte, len(in))
+		for scheme, b := range in {
+			out[verify.SignatureScheme(scheme)] = bytes.Clone(b)
+		}
+		return out
+	}
+	return verify.Proof{
+		AttestationKey: bytes.Clone(p.AttestationKey),
+		Certificate:    bytes.Clone(p.Certificate),
+		Canister:       canister,
+		RootKey:        root,
+		Now:            p.Now,
+		MaxAge:         p.MaxAge,
+		VK:             verify.VK(p.VK),
+		SigningNonce:   verify.SigningNonce(p.SigningNonce),
+		PublicKeys:     schemes(p.PublicKeys),
+		Attestation:    bytes.Clone(p.Attestation),
+		Committed:      bytes.Clone(p.Committed),
+		Signatures:     schemes(p.Signatures),
+	}
+}
+
+// verifyBoth runs p through VerifyProof in this package and in the verify package and fails
+// unless both return the same Kind and Message. It returns this package's result.
+func verifyBoth(t *testing.T, p Proof) (VerifiedRun, error) {
+	t.Helper()
+	other := toVerifyProof(t, p)
+	run, err := VerifyProof(p)
+	_, otherErr := verify.VerifyProof(other)
+	if (err == nil) != (otherErr == nil) {
+		t.Fatalf("teevm %v, verify %v", err, otherErr)
+	}
+	if err != nil {
+		var e *Error
+		var oe *verify.Error
+		if !errors.As(err, &e) || !errors.As(otherErr, &oe) {
+			t.Fatalf("teevm %v, verify %v", err, otherErr)
+		}
+		if int(e.Kind) != int(oe.Kind) || e.Message != oe.Message {
+			t.Fatalf("teevm kind %d %q, verify kind %d %q", e.Kind, e.Message, oe.Kind, oe.Message)
+		}
+	}
+	return run, err
+}
+
+func wantError(t *testing.T, err error, kind Kind, message string) {
+	t.Helper()
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("got %v, want *Error", err)
+	}
+	if e.Kind != kind || e.Message != message {
+		t.Fatalf("got kind %d %q, want kind %d %q", e.Kind, e.Message, kind, message)
+	}
+}
+
+func flip(b []byte, at int) {
+	if at < 0 {
+		at += len(b)
+	}
+	b[at] ^= 1
+}
+
+func TestVerifyProofAcceptsValidRun(t *testing.T) {
+	proof, _ := validProof(t)
+	want, _ := validProof(t)
+	run, err := verifyBoth(t, proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(run.Committed(), want.Committed) {
+		t.Fatal("committed mismatch")
+	}
+	if !maps.EqualFunc(run.Signatures(), want.Signatures, bytes.Equal) {
+		t.Fatal("signatures mismatch")
+	}
+	if !maps.EqualFunc(run.PublicKeys(), want.PublicKeys, bytes.Equal) {
+		t.Fatal("public keys mismatch")
+	}
+	if !bytes.Equal(run.Attestation(), want.Attestation) {
+		t.Fatal("attestation mismatch")
+	}
+	flip(proof.Committed, 0)
+	if !bytes.Equal(run.Committed(), want.Committed) {
+		t.Fatal("VerifiedRun shares bytes with the proof")
+	}
+}
+
+func TestVerifyProofHonorsMaxAge(t *testing.T) {
+	proof, _ := validProof(t)
+	proof.Now = proof.Now.Add(time.Hour)
+	_, err := verifyBoth(t, proof)
+	wantError(t, err, KindVerification, "IC certificate did not verify")
+	proof.MaxAge = 2 * time.Hour
+	if _, err := verifyBoth(t, proof); err != nil {
+		t.Fatalf("certificate within MaxAge rejected: %v", err)
+	}
+}
+
+func TestVerifyProofRejectsTampering(t *testing.T) {
+	other, err := ParsePrincipal("aaaaa-aa")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		certificate = "IC certificate did not verify"
+		binding     = "certified data does not bind the attestation key"
+		attestation = "public_keys attestation did not verify"
+	)
+	cases := []struct {
+		name    string
+		tamper  func(p *Proof, uncovered []byte)
+		kind    Kind
+		message string
+	}{
+		{"certificate", func(p *Proof, _ []byte) { flip(p.Certificate, -1) }, KindVerification, certificate},
+		{"uncovered canister range", func(p *Proof, uncovered []byte) { p.Certificate = uncovered }, KindVerification, certificate},
+		{"default mainnet root key", func(p *Proof, _ []byte) { p.RootKey = RootKey{} }, KindVerification, certificate},
+		{"explicit mainnet root key", func(p *Proof, _ []byte) { p.RootKey = MainnetRootKey() }, KindVerification, certificate},
+		{"other canister", func(p *Proof, _ []byte) { p.Canister = other }, KindVerification, certificate},
+		{"stale certificate", func(p *Proof, _ []byte) { p.Now = p.Now.Add(CertificateMaxAge() + time.Nanosecond) }, KindVerification, certificate},
+		{"short max age", func(p *Proof, _ []byte) { p.MaxAge, p.Now = time.Nanosecond, p.Now.Add(2*time.Nanosecond) }, KindVerification, certificate},
+		{"attestation key", func(p *Proof, _ []byte) { flip(p.AttestationKey, 100) }, KindVerification, binding},
+		{"attestation", func(p *Proof, _ []byte) { flip(p.Attestation, 10) }, KindVerification, attestation},
+		{"public key", func(p *Proof, _ []byte) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation},
+		{"vk", func(p *Proof, _ []byte) { flip(p.VK[:], 0) }, KindVerification, attestation},
+		{"signing nonce", func(p *Proof, _ []byte) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation},
+		{"falcon signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify"},
+		{"ed25519 signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify"},
+		{"missing signature", func(p *Proof, _ []byte) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify"},
+		{"stdout", func(p *Proof, _ []byte) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify"},
+		{"unknown signature scheme", func(p *Proof, _ []byte) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus"},
+		{"negative max age", func(p *Proof, _ []byte) { p.MaxAge = -time.Second }, KindArgument, "certificate max age must not be negative"},
+		{"time before epoch", func(p *Proof, _ []byte) { p.Now = time.Unix(-1, 0) }, KindArgument, "now must not be before the Unix epoch"},
+		{"zero time", func(p *Proof, _ []byte) { p.Now = time.Time{} }, KindArgument, "now must not be before the Unix epoch"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proof, uncovered := validProof(t)
+			tc.tamper(&proof, uncovered)
+			_, err := verifyBoth(t, proof)
+			wantError(t, err, tc.kind, tc.message)
+		})
+	}
+}
+
+func TestVerifyPackageMatchesClient(t *testing.T) {
+	wasm := []byte("hello teevm")
+	hash, err := ModuleHash(wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHash, err := verify.ModuleHash(wasm)
+	if err != nil || otherHash != hash {
+		t.Fatalf("module hash %x, verify %x %v", hash, otherHash, err)
+	}
+	for _, previous := range [][]byte{nil, bytes.Repeat([]byte{7}, 32)} {
+		msg, err := SignedMessage(3, hash, previous)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherMsg, err := verify.SignedMessage(3, hash, previous)
+		if err != nil || otherMsg != msg {
+			t.Fatalf("signed message %x, verify %x %v", msg, otherMsg, err)
+		}
+	}
+	vk, err := UpdatableVK(SchemeEd25519, hash[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherVK, err := verify.UpdatableVK(verify.SchemeEd25519, hash[:])
+	if err != nil || otherVK != vk {
+		t.Fatalf("updatable vk %x, verify %x %v", vk, otherVK, err)
+	}
+	if !bytes.Equal(MainnetRootKey().Bytes(), verify.MainnetRootKey().Bytes()) {
+		t.Fatal("mainnet root keys differ")
+	}
+	if CertificateMaxAge() != verify.CertificateMaxAge() {
+		t.Fatalf("max age %v, verify %v", CertificateMaxAge(), verify.CertificateMaxAge())
+	}
+}
+
+func TestClientDoesNotEmbedVerifyPackage(t *testing.T) {
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go command not on PATH")
+	}
+	out, err := exec.Command(gobin, "list", "-deps", ".").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == "github.com/teevm/teevm/clients/go/verify" {
+			t.Fatal("teevm depends on the verify package, so binaries embed both guests")
+		}
 	}
 }

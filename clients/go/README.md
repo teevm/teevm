@@ -53,7 +53,26 @@ Seal to `Client.Caller`. That principal is the immediate caller of `run`.
 
 ## Offline verification
 
-Query replies are accepted only after the node signatures verify under subnet keys from a certified `read_state` tree. Update replies are accepted only after the IC certificate verifies, including the fail-closed delegation range check. `AttestationKey`, `PublicKeys`, and `Run` already verify their replies. Repeat the checks later with `VerifyAttestationKey`, `VerifyPublicKeys`, and `VerifyStdout`.
+Query replies are accepted only after the node signatures verify under subnet keys from a certified `read_state` tree. Update replies are accepted only after the IC certificate verifies, including the fail-closed delegation range check. `AttestationKey`, `PublicKeys`, and `Run` already verify their replies. Repeat all three checks in one call with `VerifyProof`, or call `VerifyAttestationKey`, `VerifyPublicKeys`, and `VerifyStdout` separately.
+
+If you only verify proofs, import `github.com/teevm/teevm/clients/go/verify`. That package embeds the verify-only Wasm guest (`internal/teevm_verify.wasm`, built by `scripts/build-go-wasm.sh` without `prove`) and has no `net/http`, `crypto/tls`, `crypto/rand`, IC transport, or sealing code.
+
+```go
+checked, err := verify.VerifyProof(verify.Proof{
+	AttestationKey: attestationKey,
+	Certificate:    certificate,
+	Canister:       teevmID,
+	Now:            time.Now(),
+	VK:             vk,
+	SigningNonce:   signingNonce,
+	PublicKeys:     publicKeys,
+	Attestation:    attestation,
+	Committed:      committed,
+	Signatures:     signatures,
+})
+```
+
+A zero `RootKey` selects `MainnetRootKey`. A zero `MaxAge` selects `CertificateMaxAge`.
 
 ## PocketIC
 

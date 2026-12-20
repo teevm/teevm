@@ -1,17 +1,16 @@
-use candid::Principal;
 use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_size};
 use ic_cbor::{CertificateToCbor as _, parse_cbor_principals_array};
 use ic_certificate_verification::VerifyCertificate as _;
 use ic_certification::{Certificate, Delegation, HashTree, LookupResult, SubtreeLookupResult};
-use sha2::{Digest as _, Sha256};
+use ic_principal::Principal;
 
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
-use crate::signature::CERTIFIED_ATTESTATION_KEY_DOMAIN;
+use crate::signature::attestation_key_hash;
 use crate::verified::VerifiedAttestationKey;
 
 /// Five minutes, matching the usual IC ingress window.
 ///
-/// [`crate::Client`] uses this value as the default certificate age limit.
+/// `Client` uses this value as the default certificate age limit.
 /// The unit is nanoseconds.
 pub const CERTIFICATE_MAX_AGE: u128 = 5 * 60 * 1_000_000_000;
 
@@ -61,17 +60,6 @@ impl RootKey {
     }
 }
 
-/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
-///
-/// The canister writes this digest to `certified_data`. A verified certificate
-/// must carry the same digest at `/canister/<canister_id>/certified_data`.
-pub fn attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
-    hasher.update(public_key);
-    hasher.finalize().into()
-}
-
 /// Checks an IC certificate for `canister_id` under `root_key`.
 ///
 /// The BLS signature, the time window, and any subnet delegation must all pass.
@@ -85,14 +73,7 @@ pub fn verify_certificate(
     now_ns: u128,
     max_age_ns: u128,
 ) -> Result<(), ClientError> {
-    let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
-    parsed
-        .verify(canister_id.as_slice(), root_key.as_bytes(), &now_ns, &max_age_ns)
-        .map_err(|_| VerificationFailure::Certificate)?;
-    if let Some(delegation) = parsed.delegation.as_ref() {
-        delegation_covers(delegation, canister_id)?;
-    }
-    Ok(())
+    verify_parsed(certificate, canister_id, root_key, now_ns, max_age_ns).map(drop)
 }
 
 /// Checks an `attestation_key` reply against the IC root key.
@@ -118,8 +99,7 @@ pub fn verify_attestation_key(
     if public_key.len() != FALCON_PUBLIC_KEY_LEN {
         return Err(VerificationFailure::AttestationBinding.into());
     }
-    verify_certificate(certificate, canister_id, root_key, now_ns, max_age_ns)?;
-    let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
+    let parsed = verify_parsed(certificate, canister_id, root_key, now_ns, max_age_ns)?;
     let path: [&[u8]; 3] = [b"canister", canister_id.as_slice(), b"certified_data"];
     let LookupResult::Found(certified) = parsed.tree.lookup_path(&path) else {
         return Err(VerificationFailure::Certificate.into());
@@ -131,6 +111,23 @@ pub fn verify_attestation_key(
         return Err(VerificationFailure::AttestationBinding.into());
     }
     Ok(VerifiedAttestationKey::new(public_key.to_vec(), certificate.to_vec()))
+}
+
+fn verify_parsed(
+    certificate: &[u8],
+    canister_id: &Principal,
+    root_key: &RootKey,
+    now_ns: u128,
+    max_age_ns: u128,
+) -> Result<Certificate, ClientError> {
+    let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
+    parsed
+        .verify(canister_id.as_slice(), root_key.as_bytes(), &now_ns, &max_age_ns)
+        .map_err(|_| VerificationFailure::Certificate)?;
+    if let Some(delegation) = parsed.delegation.as_ref() {
+        delegation_covers(delegation, canister_id)?;
+    }
+    Ok(parsed)
 }
 
 /// Accepts a delegation only when `/canister_ranges/<subnet_id>` or the legacy

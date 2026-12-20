@@ -19,7 +19,7 @@ pub enum ArgumentError {
         /// Field name used in the error text.
         field: &'static str,
     },
-    /// Uncompressed Wasm exceeded [`crate::MAX_WASM_BYTES`].
+    /// Uncompressed Wasm exceeded `MAX_WASM_BYTES`.
     #[error("decompressed Wasm exceeds {limit} bytes")]
     WasmTooLarge {
         /// Limit in bytes.
@@ -84,7 +84,7 @@ pub enum ArgumentError {
     /// ECDSA `expected_stdout` was the secp256k1 scalar 0.
     #[error("ecdsa-secp256k1 rejects a zero digest")]
     EcdsaZero,
-    /// `expected_stdout` exceeded [`crate::STDOUT_LIMIT`].
+    /// `expected_stdout` exceeded `STDOUT_LIMIT`.
     #[error("expected stdout must be at most {limit} bytes, got {got}")]
     StdoutTooLarge {
         /// Length that was supplied.
@@ -98,7 +98,7 @@ pub enum ArgumentError {
     /// Gzip encoding of the Wasm failed.
     #[error("gzip encode failed")]
     Gzip,
-    /// [`crate::RootKey::from_der`] received the wrong length.
+    /// `RootKey::from_der` received the wrong length.
     #[error("IC root key must be {expected} bytes, got {got}")]
     RootKeyLength {
         /// Required length in bytes.
@@ -126,15 +126,22 @@ pub enum VerificationFailure {
         /// Scheme whose signature failed.
         scheme: SignatureScheme,
     },
+    /// An attested scheme needs a crate feature this build does not enable.
+    #[error("{scheme} verification is not enabled in this build")]
+    UnsupportedScheme {
+        /// Scheme this build cannot verify.
+        scheme: SignatureScheme,
+    },
     /// `run` stdout did not equal the supplied `expected_stdout`.
     #[error("stdout did not match the expected bytes")]
     Stdout,
-    /// `deploy` returned a VK that did not match [`crate::BuiltDeploy::vk`].
+    /// `deploy` returned a VK that did not match `BuiltDeploy::vk`.
     #[error("deployed vk did not match the request")]
     DeployVk,
 }
 
 /// HPKE seal failure.
+#[cfg(feature = "prove")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SealError {
     /// `encryption_key` was not a 1665-byte MLKEM1024-P384 public key.
@@ -145,41 +152,51 @@ pub enum SealError {
     Failed,
 }
 
-/// Failure from a client call.
+/// Failure from a client call or an offline check.
+///
+/// Without the `prove` feature only [`Self::Argument`] and [`Self::Verification`] exist.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ClientError {
     /// Local argument check failed.
     #[error(transparent)]
     Argument(#[from] ArgumentError),
     /// Transport or URL failure. The string is the transport message.
+    #[cfg(feature = "prove")]
     #[error("transport: {0}")]
     Transport(String),
     /// Candid encode or decode failed.
+    #[cfg(feature = "prove")]
     #[error("candid decode failed")]
     Decode,
     /// teeVM canister returned an error.
+    #[cfg(feature = "prove")]
     #[error("teevm: {0}")]
     Canister(#[from] crate::types::Error),
     /// `prepare` returned an error.
     ///
     /// When the canister includes an encryption key, it is in
     /// [`crate::PrepareError::encryption_key`].
+    #[cfg(feature = "prove")]
     #[error("prepare: {0:?}")]
     Prepare(crate::types::PrepareError),
     /// Ledger `balance_of` returned an error.
+    #[cfg(feature = "prove")]
     #[error("ledger: {0}")]
     Ledger(#[from] crate::types::LedgerError),
     /// [`crate::seal`] failed.
+    #[cfg(feature = "prove")]
     #[error(transparent)]
     Seal(#[from] SealError),
     /// An offline check failed.
     #[error(transparent)]
     Verification(#[from] VerificationFailure),
     /// Ledger balance did not fit in `i64`.
+    #[cfg(feature = "prove")]
     #[error("balance does not fit in i64")]
     BalanceRange,
 }
 
+#[cfg(feature = "prove")]
 impl std::fmt::Display for crate::types::Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -199,6 +216,7 @@ impl std::fmt::Display for crate::types::Error {
     }
 }
 
+#[cfg(feature = "prove")]
 impl std::fmt::Display for crate::types::LedgerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -213,5 +231,7 @@ impl std::fmt::Display for crate::types::LedgerError {
     }
 }
 
+#[cfg(feature = "prove")]
 impl std::error::Error for crate::types::Error {}
+#[cfg(feature = "prove")]
 impl std::error::Error for crate::types::LedgerError {}

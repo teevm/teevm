@@ -80,5 +80,31 @@ await api.verifyRun({
   publicKeys: ran.publicKeys,
 });
 
+const proof = {
+  attestationKey: attestation.publicKey,
+  certificate: attestation.certificate,
+  canisterId: process.env.TEEVM_CANISTER,
+  rootKey: bytes(process.env.TEEVM_ROOT_KEY),
+  nowNs: BigInt(Date.now()) * 1000000n,
+  vk,
+  signingNonce,
+  publicKeys: ran.publicKeys,
+  attestation: ran.attestation,
+  committed: ran.committed,
+  signatures: ran.signatures,
+};
+await api.verifyProof(proof);
+const tampered = Uint8Array.from(ran.committed);
+tampered[0] ^= 1;
+let rejected = false;
+try {
+  await api.verifyProof({ ...proof, committed: tampered });
+} catch (error) {
+  rejected = /signature did not verify/.test(error?.payload ?? error?.message ?? String(error));
+}
+if (!rejected) {
+  throw new Error("verifyProof accepted tampered stdout");
+}
+
 component._util.stop();
 console.log("node e2e ok");

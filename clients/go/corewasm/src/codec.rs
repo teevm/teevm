@@ -44,6 +44,7 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
 
+    #[cfg(feature = "prove")]
     pub fn u64(&mut self) -> Result<u64, String> {
         let bytes: [u8; 8] = self.take(8)?.try_into().expect("8 bytes");
         Ok(u64::from_le_bytes(bytes))
@@ -98,10 +99,12 @@ impl Writer {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    #[cfg(feature = "prove")]
     pub fn u64(&mut self, value: u64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
+    #[cfg(feature = "prove")]
     pub fn i64(&mut self, value: i64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }

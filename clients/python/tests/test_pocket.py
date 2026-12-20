@@ -6,7 +6,12 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 import teevm
+
+if not hasattr(teevm, "TeevmClient"):
+    pytest.skip("needs the default prove feature", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = Path(
@@ -162,6 +167,8 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
         flipped[0] ^= 1
         assert not teevm.verify_stdout(scheme, public_key, ran.committed(), bytes(flipped))
 
+    _exercise_verify_proof(attestation, vk, signing_nonce, ran, teevm_id, root)
+
     open_nonce = teevm.Nonce.parse(bytes([0x0a]) * 32)
     open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
     opened = client.run(
@@ -200,3 +207,51 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
 
     balance = client.ledger_balance()
     assert 0 < balance < 1_000 * 100_000_000
+
+
+def _exercise_verify_proof(
+    attestation: teevm.VerifiedAttestationKey,
+    vk: teevm.Vk,
+    signing_nonce: teevm.SigningNonce,
+    ran: teevm.VerifiedRun,
+    teevm_id: str,
+    root: teevm.RootKey,
+) -> None:
+    proof = {
+        "attestation_key": attestation.public_key(),
+        "certificate": attestation.certificate(),
+        "canister_id": teevm_id,
+        "now_ns": time.time_ns(),
+        "vk": vk,
+        "signing_nonce": signing_nonce,
+        "public_keys": ran.public_keys(),
+        "attestation": ran.attestation(),
+        "committed": ran.committed(),
+        "signatures": ran.signatures(),
+        "root_key": root,
+    }
+    verified = teevm.verify_proof(**proof)
+    assert verified.committed() == ran.committed()
+    assert verified.signatures() == ran.signatures()
+    assert verified.public_keys() == ran.public_keys()
+    assert verified.attestation() == ran.attestation()
+
+    falcon = teevm.SignatureScheme.FN_DSA_1024_V0_4_0
+    tampered = {
+        "certificate": _flip(attestation.certificate(), -1),
+        "attestation": _flip(ran.attestation(), 6),
+        "signatures": {**ran.signatures(), falcon: _flip(ran.signatures()[falcon], 0)},
+        "committed": _flip(ran.committed(), 0),
+    }
+    for field, value in tampered.items():
+        try:
+            teevm.verify_proof(**{**proof, field: value})
+        except teevm.VerificationError:
+            continue
+        raise AssertionError(f"verify_proof accepted a tampered {field}")
+
+
+def _flip(data: bytes, index: int) -> bytes:
+    flipped = bytearray(data)
+    flipped[index] ^= 1
+    return bytes(flipped)

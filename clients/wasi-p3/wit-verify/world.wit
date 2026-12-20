@@ -1,0 +1,114 @@
+package teevm:verify@0.1.0;
+
+/// Types for the offline teeVM checks.
+interface types {
+    /// Signature scheme of a public key or stdout signature.
+    ///
+    /// The Candid names use underscores. These labels are the scheme ids.
+    enum signature-scheme {
+        /// Raw 32-byte prehash. ECDSA rejects the scalar 0.
+        ecdsa-secp256k1,
+        /// BIP-340 over raw stdout.
+        schnorr-secp256k1,
+        /// Pure Ed25519 over raw stdout.
+        ed25519,
+        /// FN-DSA-1024 from fn-dsa 0.4.0 over raw stdout.
+        fn-dsa-1024-v0-4-0,
+    }
+
+    /// One scheme and its bytes.
+    record scheme-bytes {
+        /// Scheme that owns `bytes`.
+        scheme: signature-scheme,
+        /// Public key or signature for `scheme`.
+        bytes: list<u8>,
+    }
+
+    /// Offline attestation-key check.
+    record verify-attestation-request {
+        /// Candidate Falcon public key.
+        public-key: list<u8>,
+        /// CBOR IC certificate.
+        certificate: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// 133-byte DER root key. Empty selects the mainnet root key.
+        root-key: list<u8>,
+        /// Verification time in nanoseconds since the Unix epoch.
+        now-ns: u64,
+    }
+
+    /// Offline `public-keys` attestation check.
+    record verify-public-keys-request {
+        /// Attestation verifying key.
+        attestation-key: list<u8>,
+        /// 32-byte VK.
+        vk: list<u8>,
+        /// 32-byte signing nonce.
+        signing-nonce: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// Keys to check.
+        keys: list<scheme-bytes>,
+        /// Falcon attestation.
+        attestation: list<u8>,
+    }
+
+    /// Offline stdout signature check.
+    record verify-run-request {
+        /// Stdout bytes.
+        committed: list<u8>,
+        /// Signatures over `committed`.
+        signatures: list<scheme-bytes>,
+        /// Public keys for those schemes.
+        public-keys: list<scheme-bytes>,
+    }
+
+    /// Offline check of a whole run: certificate, attestation, then stdout signatures.
+    record verify-proof-request {
+        /// 1793-byte Falcon-1024 attestation verifying key from `attestation-key`.
+        attestation-key: list<u8>,
+        /// CBOR IC certificate from `attestation-key`.
+        certificate: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// 133-byte DER root key. Empty selects the mainnet root key.
+        root-key: list<u8>,
+        /// Verification time in nanoseconds since the Unix epoch.
+        now-ns: u64,
+        /// 32-byte VK the scheme keys were derived for.
+        vk: list<u8>,
+        /// 32-byte signing nonce the scheme keys were derived for.
+        signing-nonce: list<u8>,
+        /// Scheme public keys from `public-keys`.
+        public-keys: list<scheme-bytes>,
+        /// Falcon attestation from `public-keys`.
+        attestation: list<u8>,
+        /// Guest stdout from `run`.
+        committed: list<u8>,
+        /// Signatures over `committed` from `run`. One per scheme in `public-keys`.
+        signatures: list<scheme-bytes>,
+    }
+}
+
+/// Offline teeVM checks. Every function is synchronous and needs no host network, clock, or randomness.
+interface verify {
+    use types.{verify-attestation-request, verify-proof-request, verify-public-keys-request, verify-run-request};
+
+    /// Checks the IC certificate that binds an attestation key. Returns the verified key.
+    verify-attestation-key: func(request: verify-attestation-request) -> result<list<u8>, string>;
+
+    /// Checks the Falcon attestation of scheme public keys.
+    verify-public-keys: func(request: verify-public-keys-request) -> result<_, string>;
+
+    /// Checks stdout signatures under scheme public keys.
+    verify-run: func(request: verify-run-request) -> result<_, string>;
+
+    /// Checks a whole run: certificate, attestation, then stdout signatures.
+    verify-proof: func(request: verify-proof-request) -> result<_, string>;
+}
+
+/// Verify-only component. It exports the offline checks and imports nothing from the host for them.
+world verifier {
+    export verify;
+}

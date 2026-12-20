@@ -145,13 +145,39 @@ interface types {
         /// Public keys for those schemes.
         public-keys: list<scheme-bytes>,
     }
+
+    /// Offline check of a whole run: certificate, attestation, then stdout signatures.
+    record verify-proof-request {
+        /// 1793-byte Falcon-1024 attestation verifying key from `attestation-key`.
+        attestation-key: list<u8>,
+        /// CBOR IC certificate from `attestation-key`.
+        certificate: list<u8>,
+        /// teeVM canister principal.
+        canister-id: string,
+        /// 133-byte DER root key. Empty selects the mainnet root key.
+        root-key: list<u8>,
+        /// Verification time in nanoseconds since the Unix epoch.
+        now-ns: u64,
+        /// 32-byte VK the scheme keys were derived for.
+        vk: list<u8>,
+        /// 32-byte signing nonce the scheme keys were derived for.
+        signing-nonce: list<u8>,
+        /// Scheme public keys from `public-keys`.
+        public-keys: list<scheme-bytes>,
+        /// Falcon attestation from `public-keys`.
+        attestation: list<u8>,
+        /// Guest stdout from `run`.
+        committed: list<u8>,
+        /// Signatures over `committed` from `run`. One per scheme in `public-keys`.
+        signatures: list<scheme-bytes>,
+    }
 }
 
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
         attestation-key-result, config, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
-        verify-attestation-request, verify-public-keys-request, verify-run-request,
+        verify-attestation-request, verify-proof-request, verify-public-keys-request, verify-run-request,
     };
 
     /// Opens a PocketIC session. Returns the caller principal in text form.
@@ -187,6 +213,9 @@ interface api {
 
     /// Offline stdout signature check. Does not open a session.
     verify-run: func(request: verify-run-request) -> result<_, string>;
+
+    /// Offline check of a whole run. Does not open a session.
+    verify-proof: func(request: verify-proof-request) -> result<_, string>;
 }
 
 /// WASI 0.3 client component. The host supplies HTTP, clocks, and randomness.
