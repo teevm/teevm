@@ -35,6 +35,8 @@ pub struct Config {
     pub identity: Identity,
     /// DER root key.
     pub root_key: Vec<u8>,
+    /// Verified 1793-byte Falcon-1024 attestation key pinned by the test harness.
+    pub attestation_key: Vec<u8>,
 }
 
 /// Attestation key and the certificate that bound it.
@@ -89,20 +91,23 @@ impl Session {
         .with_pinned_attestation_keys(vec![PinnedAttestationKey::pinned()]))
     }
 
-    /// Opens a session for PocketIC or another network.
+    /// Opens a session for PocketIC or another network pinned to `config.attestation_key`.
     ///
-    /// Uses IC-certificate attestation verification by default so local test
-    /// canisters do not need a compile-time pin.
+    /// Custom and PocketIC sessions verify `public_keys` directly against the
+    /// verified attestation key pinned during setup without calling `attestation_key()`
+    /// at runtime.
     #[cfg(feature = "test-overrides")]
     pub fn open(config: Config) -> Result<Self, Error> {
         let root_key = root_key(&config.root_key)?;
-        Self::connect(
+        let attestation_key = PinnedAttestationKey::from_bytes(config.attestation_key)?;
+        Ok(Self::connect(
             config.url,
             &config.canister_id,
             &config.ledger_id,
             config.identity,
             root_key,
-        )
+        )?
+        .with_pinned_attestation_keys(vec![attestation_key]))
     }
 
     /// Verifies `public_keys` directly against `keys` without querying `attestation_key`.

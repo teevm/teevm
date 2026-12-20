@@ -144,19 +144,26 @@ def test_public_surface_matches_the_build() -> None:
 
 
 def test_pinned_mainnet_attestation_key_constants_and_type() -> None:
+    expected_key = bytes.fromhex(
+        (
+            Path(__file__).resolve().parents[2]
+            / "rust"
+            / "teevm-core"
+            / "src"
+            / "mainnet_attestation_key.hex"
+        )
+        .read_text()
+        .strip()
+    )
     assert teevm.ATTESTATION_KEY_LEN == 1793
     assert len(teevm.MAINNET_ATTESTATION_KEY) == 1793
-    assert (
-        hashlib.sha256(teevm.MAINNET_ATTESTATION_KEY).hexdigest()
-        == "d5f3291b6d52a48075aaea2b77225877653afd60168f2fc6fe3e4f809fdf2df4"
-    )
+    assert teevm.MAINNET_ATTESTATION_KEY == expected_key
     mainnet = teevm.AttestationKey.mainnet()
     assert mainnet.as_bytes() == teevm.MAINNET_ATTESTATION_KEY
     assert bytes(mainnet) == teevm.MAINNET_ATTESTATION_KEY
-    assert (
-        mainnet.certified_data_hash().hex()
-        == "1b255d7d02d83bc159123aacdd2c736ac83b07dd06a2bb8df8b5a6140367c4cf"
-    )
+    assert mainnet.certified_data_hash() == hashlib.sha256(
+        b"teevm/v0/certified-attestation-key" + expected_key
+    ).digest()
     parsed = teevm.AttestationKey.from_bytes(teevm.MAINNET_ATTESTATION_KEY)
     assert parsed == mainnet
     assert teevm.AttestationKey.pinned().as_bytes() == teevm.PINNED_ATTESTATION_KEY
@@ -346,9 +353,23 @@ def test_custom_client_rejects_bad_url_and_ids() -> None:
     if custom is None:
         pytest.skip("custom is a test-overrides constructor")
     with pytest.raises(teevm.TransportError):
-        custom("not a url", teevm.MAINNET_TEEVM, teevm.MAINNET_LEDGER, root, identity)
+        custom(
+            "not a url",
+            teevm.MAINNET_TEEVM,
+            teevm.MAINNET_LEDGER,
+            root,
+            teevm.MAINNET_ATTESTATION_KEY,
+            identity,
+        )
     with pytest.raises(teevm.ArgumentError):
-        custom(teevm.MAINNET_URL, "not-a-principal", teevm.MAINNET_LEDGER, root, identity)
+        custom(
+            teevm.MAINNET_URL,
+            "not-a-principal",
+            teevm.MAINNET_LEDGER,
+            root,
+            teevm.MAINNET_ATTESTATION_KEY,
+            identity,
+        )
 
 
 def test_verify_pinned_proof_works_without_ic_cert() -> None:

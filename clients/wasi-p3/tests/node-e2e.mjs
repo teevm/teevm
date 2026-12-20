@@ -14,6 +14,10 @@ function bytes(hexText) {
   return Uint8Array.from(Buffer.from(hexText, "hex"));
 }
 
+const attestationKey = bytes(process.env.TEEVM_ATTESTATION_KEY);
+const attestationCert = bytes(process.env.TEEVM_ATTESTATION_CERT);
+const attestationTimeNs = BigInt(process.env.TEEVM_ATTESTATION_TIME_NS);
+
 const schemes = ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0-4-0"];
 const caller = api.open({
   url: process.env.TEEVM_URL,
@@ -21,6 +25,7 @@ const caller = api.open({
   ledgerId: process.env.TEEVM_LEDGER,
   identity: { tag: "ed25519", val: bytes("51".repeat(32)) },
   rootKey: bytes(process.env.TEEVM_ROOT_KEY),
+  attestationKey,
 });
 if (!caller) {
   throw new Error("open returned an empty caller");
@@ -34,22 +39,22 @@ if (prices.deployBase !== 70000000n) {
 const guest = readFileSync(process.env.TEEVM_GUEST);
 const vk = await api.deploy(guest, false);
 
-const attestation = await api.attestationKey();
+// Offline attestation check against the key+certificate verified during setup.
 const verified = await api.verifyAttestationKey({
-  publicKey: attestation.publicKey,
-  certificate: attestation.certificate,
+  publicKey: attestationKey,
+  certificate: attestationCert,
   canisterId: process.env.TEEVM_CANISTER,
   rootKey: bytes(process.env.TEEVM_ROOT_KEY),
-  nowNs: BigInt(Date.now()) * 1000000n,
+  nowNs: attestationTimeNs,
 });
-if (hex(verified) !== hex(attestation.publicKey)) {
+if (hex(verified) !== hex(attestationKey)) {
   throw new Error("offline attestation check changed the key");
 }
 
 const signingNonce = bytes("51".repeat(32));
 const keys = await api.publicKeys(vk, signingNonce, schemes);
 await api.verifyPublicKeys({
-  attestationKey: attestation.publicKey,
+  attestationKey,
   vk,
   signingNonce,
   canisterId: process.env.TEEVM_CANISTER,
@@ -81,11 +86,11 @@ await api.verifyRun({
 });
 
 const proof = {
-  attestationKey: attestation.publicKey,
-  certificate: attestation.certificate,
+  attestationKey,
+  certificate: attestationCert,
   canisterId: process.env.TEEVM_CANISTER,
   rootKey: bytes(process.env.TEEVM_ROOT_KEY),
-  nowNs: BigInt(Date.now()) * 1000000n,
+  nowNs: attestationTimeNs,
   vk,
   signingNonce,
   publicKeys: ran.publicKeys,
@@ -96,7 +101,7 @@ const proof = {
 await api.verifyProof(proof);
 await api.verifyPinnedProof({
   canisterId: process.env.TEEVM_CANISTER,
-  attestationKeys: [attestation.publicKey],
+  attestationKeys: [attestationKey],
   vk,
   signingNonce,
   publicKeys: ran.publicKeys,
@@ -105,9 +110,7 @@ await api.verifyPinnedProof({
   signatures: ran.signatures,
 });
 
-// Online pinned session skips attestation_key() and rejects unexpected key swaps.
-api.setPinnedAttestationKeys([attestation.publicKey]);
-await api.publicKeys(vk, signingNonce, schemes);
+// Unexpected key swap is rejected when pinned to a different key.
 api.setPinnedAttestationKeys([api.pinnedAttestationKey()]);
 let swapRejected = false;
 try {
@@ -118,7 +121,7 @@ try {
 if (!swapRejected) {
   throw new Error("pinned session accepted unexpected attestation key");
 }
-api.useIcCertificateAttestation();
+api.setPinnedAttestationKeys([attestationKey]);
 
 const tampered = Uint8Array.from(ran.committed);
 tampered[0] ^= 1;

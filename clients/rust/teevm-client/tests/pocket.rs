@@ -12,9 +12,10 @@ use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use sha2::{Digest as _, Sha256};
 use teevm_client::{
-    AttestationKeyResponse, CERTIFICATE_MAX_AGE, CanisterError, ClientError, ModuleMetadata, Nonce, RootKey,
-    RunOptions, SignatureScheme, SigningNonce, TeevmClient, VerificationFailure, identity_ed25519, module_hash,
-    signed_message, updatable_first, updatable_replace, verify_attestation_key, verify_public_keys, verify_stdout,
+    AttestationKey, AttestationKeyResponse, CERTIFICATE_MAX_AGE, CanisterError, ClientError, ModuleMetadata, Nonce,
+    PinnedRun, RootKey, RunOptions, SignatureScheme, SigningNonce, TeevmClient, VerificationFailure,
+    VerifiedAttestationKey, identity_ed25519, module_hash, signed_message, updatable_first, updatable_replace,
+    verify_attestation_key, verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
@@ -110,17 +111,36 @@ fn pocketic_deploys_runs_and_verifies_offline() {
     let (provisioned,): (Result<HedgeStatus, CanisterError>,) =
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
-    wait_attestation(&pic, teevm, user);
+    let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
+    let (verified_attestation, attestation_time_ns) = wait_and_verify_attestation(&pic, teevm, user, &root);
+    let pinned_key = AttestationKey::from_bytes(verified_attestation.public_key().to_vec()).unwrap();
 
     let url = pic.make_live(None);
-    let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
-    let client = TeevmClient::custom(url.as_str(), teevm, ledger, root.clone(), identity).unwrap();
+    let client = TeevmClient::custom(url.as_str(), teevm, ledger, root.clone(), pinned_key, identity.clone()).unwrap();
+    let wrong_pin_client = TeevmClient::custom(
+        url.as_str(),
+        teevm,
+        ledger,
+        root.clone(),
+        AttestationKey::mainnet(),
+        identity,
+    )
+    .unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async move {
-        exercise(&client, &guest, teevm, &root).await;
+        exercise(
+            &client,
+            &wrong_pin_client,
+            &guest,
+            teevm,
+            &root,
+            &verified_attestation,
+            attestation_time_ns,
+        )
+        .await;
     });
 }
 
@@ -149,12 +169,29 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_attestation(pic: &PocketIc, teevm: Principal, user: Principal) {
+fn wait_and_verify_attestation(
+    pic: &PocketIc,
+    teevm: Principal,
+    user: Principal,
+    root: &RootKey,
+) -> (VerifiedAttestationKey, u128) {
     for _ in 0..100 {
         let (result,): (Result<AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
         match result {
-            Ok(_) => return,
+            Ok(response) => {
+                let now_ns = u128::from(pic.get_time().as_nanos_since_unix_epoch());
+                let verified = verify_attestation_key(
+                    &response.public_key,
+                    &response.certificate,
+                    &teevm,
+                    root,
+                    now_ns,
+                    CERTIFICATE_MAX_AGE,
+                )
+                .expect("PocketIC attestation_key certificate must verify once during setup");
+                return (verified, now_ns);
+            }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),
         }
@@ -162,7 +199,15 @@ fn wait_attestation(pic: &PocketIc, teevm: Principal, user: Principal) {
     panic!("attestation key was not certified");
 }
 
-async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &RootKey) {
+async fn exercise(
+    client: &TeevmClient,
+    wrong_pin_client: &TeevmClient,
+    guest: &[u8],
+    teevm: Principal,
+    root: &RootKey,
+    attestation: &VerifiedAttestationKey,
+    attestation_time_ns: u128,
+) {
     assert_eq!(
         client.ledger_balance().await.unwrap(),
         i64::try_from(1_000 * DOLLAR).unwrap()
@@ -220,16 +265,15 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
         ModuleMetadata::Immutable => panic!("updatable module"),
     }
 
-    let attestation = client.attestation_key().await.unwrap();
+    // Offline certificate verification checks against the key+certificate verified during setup.
     assert_eq!(attestation.public_key().len(), 1793);
     assert!(!attestation.certificate().is_empty());
-    let now = client_now();
     verify_attestation_key(
         attestation.public_key(),
         attestation.certificate(),
         &teevm,
         root,
-        now,
+        attestation_time_ns,
         CERTIFICATE_MAX_AGE,
     )
     .unwrap();
@@ -241,7 +285,7 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
             attestation.certificate(),
             &teevm,
             root,
-            now,
+            attestation_time_ns,
             CERTIFICATE_MAX_AGE
         )
         .unwrap_err(),
@@ -256,7 +300,7 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
             &bad_cert,
             &teevm,
             root,
-            now,
+            attestation_time_ns,
             CERTIFICATE_MAX_AGE
         )
         .unwrap_err(),
@@ -267,6 +311,14 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
     let schemes = BTreeSet::from(SignatureScheme::ALL);
     let scheme_list: Vec<_> = schemes.iter().copied().collect();
     let keys = client.public_keys(vk, signing_nonce, &scheme_list).await.unwrap();
+    // A client pinned to a different key rejects the canister's public_keys reply.
+    assert_eq!(
+        wrong_pin_client
+            .public_keys(vk, signing_nonce, &scheme_list)
+            .await
+            .unwrap_err(),
+        ClientError::Verification(VerificationFailure::Attestation)
+    );
     assert!(verify_public_keys(
         attestation.public_key(),
         &vk,
@@ -373,13 +425,20 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal, root: &R
         ClientError::Argument(teevm_client::ArgumentError::EcdsaRequired)
     );
 
+    let pinned_keys = [attestation.public_key()];
+    let verified_pinned = verify_pinned_proof(&PinnedRun {
+        canister_id: Some(teevm),
+        attestation_keys: Some(&pinned_keys),
+        vk,
+        signing_nonce,
+        public_keys: ran.public_keys(),
+        attestation: ran.attestation(),
+        committed: ran.committed(),
+        signatures: ran.signatures(),
+    })
+    .unwrap();
+    assert_eq!(verified_pinned.committed(), expected.as_slice());
+
     let balance = client.ledger_balance().await.unwrap();
     assert!(balance > 0 && balance < i64::try_from(1_000 * DOLLAR).unwrap());
-}
-
-fn client_now() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
 }

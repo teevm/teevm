@@ -64,11 +64,13 @@ where
 {
     /// Builds a client for `teevm` and `ledger`.
     ///
-    /// Certificate checks use `root_key` and [`CERTIFICATE_MAX_AGE`]. By default,
-    /// `public_keys` and `run` fetch and verify the canister's IC certificate via
-    /// [`AttestationPolicy::IcCertificate`]. Call [`Self::with_pinned_attestation_key`]
-    /// or [`Self::with_pinned_attestation_keys`] to verify against pinned key(s)
-    /// without a cold-start `attestation_key` query.
+    /// Certificate checks for IC HTTP transport and explicit [`Self::attestation_key`]
+    /// calls use `root_key` and [`CERTIFICATE_MAX_AGE`]. Defaults to
+    /// [`AttestationPolicy::Pinned`] with [`AttestationKey::pinned`], so `public_keys`
+    /// and `run` never issue a cold-start `attestation_key` query. Call
+    /// [`Self::with_pinned_attestation_key`] or [`Self::with_pinned_attestation_keys`]
+    /// to pin a custom or rotated key set, or [`Self::with_ic_certificate_attestation`]
+    /// to explicitly opt into IC-certificate attestation fetching.
     pub fn new(transport: T, clock: C, teevm: Principal, ledger: Principal, root_key: RootKey) -> Self {
         Self {
             transport,
@@ -77,7 +79,7 @@ where
             ledger,
             root_key,
             certificate_max_age: CERTIFICATE_MAX_AGE,
-            attestation_policy: AttestationPolicy::IcCertificate,
+            attestation_policy: AttestationPolicy::Pinned(vec![AttestationKey::pinned()]),
         }
     }
 

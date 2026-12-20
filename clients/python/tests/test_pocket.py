@@ -34,15 +34,36 @@ def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
         info = _read_fixture(proc)
         identity = teevm.identity_ed25519(bytes.fromhex(info["identity_seed"]))
         root = teevm.RootKey.from_der(bytes.fromhex(info["root_key"]))
+        attestation_key = bytes.fromhex(info["attestation_key"])
+        attestation_cert = bytes.fromhex(info["attestation_certificate"])
+        attestation_time_ns = int(info["attestation_time_ns"])
         client = teevm.TeevmClient.custom(
             info["url"],
             info["teevm"],
             info["ledger"],
             root,
+            attestation_key,
+            identity,
+        )
+        wrong_pin_client = teevm.TeevmClient.custom(
+            info["url"],
+            info["teevm"],
+            info["ledger"],
+            root,
+            teevm.MAINNET_ATTESTATION_KEY,
             identity,
         )
         guest = Path(info["guest"]).read_bytes()
-        _exercise(client, guest, info["teevm"], root)
+        _exercise(
+            client,
+            wrong_pin_client,
+            guest,
+            info["teevm"],
+            root,
+            attestation_key,
+            attestation_cert,
+            attestation_time_ns,
+        )
     finally:
         if proc.stdin is not None:
             proc.stdin.close()
@@ -72,7 +93,16 @@ def _read_fixture(proc: subprocess.Popen[str]) -> dict[str, str]:
     raise AssertionError(f"pocket fixture startup timed out: {stderr}")
 
 
-def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teevm.RootKey) -> None:
+def _exercise(
+    client: teevm.TeevmClient,
+    wrong_pin_client: teevm.TeevmClient,
+    guest: bytes,
+    teevm_id: str,
+    root: teevm.RootKey,
+    attestation_key: bytes,
+    attestation_cert: bytes,
+    attestation_time_ns: int,
+) -> None:
     assert client.ledger_balance() == 1_000 * 100_000_000
     prices = client.prices()
     assert prices.deploy_base == 70 * 100_000_000 // 100
@@ -84,27 +114,26 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     metadata = client.module_metadata(vk)
     assert metadata.kind == "immutable"
 
-    attestation = client.attestation_key()
-    assert len(attestation.public_key()) == 1793
-    now_ns = time.time_ns()
+    # Offline certificate check against the attestation key+certificate verified during setup.
+    assert len(attestation_key) == 1793
     verified = teevm.verify_attestation_key(
-        attestation.public_key(),
-        attestation.certificate(),
+        attestation_key,
+        attestation_cert,
         teevm_id,
         root,
-        now_ns,
+        attestation_time_ns,
     )
-    assert verified.public_key() == attestation.public_key()
+    assert verified.public_key() == attestation_key
 
-    tampered_key = bytearray(attestation.public_key())
+    tampered_key = bytearray(attestation_key)
     tampered_key[10] ^= 1
     try:
         teevm.verify_attestation_key(
             bytes(tampered_key),
-            attestation.certificate(),
+            attestation_cert,
             teevm_id,
             root,
-            now_ns,
+            attestation_time_ns,
         )
         raise AssertionError("tampered attestation key verified")
     except teevm.VerificationError:
@@ -113,8 +142,11 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     signing_nonce = teevm.SigningNonce.parse(bytes([0x51]) * 32)
     schemes = teevm.SignatureScheme.all()
     keys = client.public_keys(vk, signing_nonce, schemes)
+    with pytest.raises(teevm.VerificationError):
+        wrong_pin_client.public_keys(vk, signing_nonce, schemes)
+
     assert teevm.verify_public_keys(
-        attestation.public_key(),
+        attestation_key,
         vk,
         signing_nonce,
         teevm_id,
@@ -124,7 +156,7 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     bad_attestation = bytearray(keys.attestation())
     bad_attestation[6] ^= 1
     assert not teevm.verify_public_keys(
-        attestation.public_key(),
+        attestation_key,
         vk,
         signing_nonce,
         teevm_id,
@@ -142,7 +174,7 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
     assert default_ran.committed() == expected
     assert set(default_ran.signatures().keys()) == {teevm.SignatureScheme.FN_DSA_1024_V0_4_0}
     assert teevm.verify_public_keys(
-        attestation.public_key(),
+        attestation_key,
         vk.as_bytes().hex(),
         bytes(32).hex(),
         teevm_id,
@@ -167,7 +199,16 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
         flipped[0] ^= 1
         assert not teevm.verify_stdout(scheme, public_key, ran.committed(), bytes(flipped))
 
-    _exercise_verify_proof(attestation, vk, signing_nonce, ran, teevm_id, root)
+    _exercise_verify_proof(
+        attestation_key,
+        attestation_cert,
+        attestation_time_ns,
+        vk,
+        signing_nonce,
+        ran,
+        teevm_id,
+        root,
+    )
 
     open_nonce = teevm.Nonce.parse(bytes([0x0a]) * 32)
     open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
@@ -186,7 +227,7 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
         opened.signatures()[teevm.SignatureScheme.ED25519],
     )
     assert teevm.verify_public_keys(
-        attestation.public_key(),
+        attestation_key,
         vk,
         open_signing,
         teevm_id,
@@ -210,7 +251,9 @@ def _exercise(client: teevm.TeevmClient, guest: bytes, teevm_id: str, root: teev
 
 
 def _exercise_verify_proof(
-    attestation: teevm.VerifiedAttestationKey,
+    attestation_key: bytes,
+    attestation_cert: bytes,
+    attestation_time_ns: int,
     vk: teevm.Vk,
     signing_nonce: teevm.SigningNonce,
     ran: teevm.VerifiedRun,
@@ -218,10 +261,10 @@ def _exercise_verify_proof(
     root: teevm.RootKey,
 ) -> None:
     proof = {
-        "attestation_key": attestation.public_key(),
-        "certificate": attestation.certificate(),
+        "attestation_key": attestation_key,
+        "certificate": attestation_cert,
         "canister_id": teevm_id,
-        "now_ns": time.time_ns(),
+        "now_ns": attestation_time_ns,
         "vk": vk,
         "signing_nonce": signing_nonce,
         "public_keys": ran.public_keys(),
@@ -244,13 +287,13 @@ def _exercise_verify_proof(
         ran.committed(),
         ran.signatures(),
         canister_id=teevm_id,
-        attestation_key=attestation.public_key(),
+        attestation_key=attestation_key,
     )
     assert pinned.committed() == ran.committed()
 
     falcon = teevm.SignatureScheme.FN_DSA_1024_V0_4_0
     tampered = {
-        "certificate": _flip(attestation.certificate(), -1),
+        "certificate": _flip(attestation_cert, -1),
         "attestation": _flip(ran.attestation(), 6),
         "signatures": {**ran.signatures(), falcon: _flip(ran.signatures()[falcon], 0)},
         "committed": _flip(ran.committed(), 0),

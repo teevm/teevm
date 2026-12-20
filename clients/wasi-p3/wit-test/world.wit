@@ -38,6 +38,8 @@ interface types {
         identity: identity,
         /// 133-byte DER IC root key.
         root-key: list<u8>,
+        /// Verified 1793-byte Falcon-1024 attestation key pinned during test setup.
+        attestation-key: list<u8>,
     }
 
     /// Paid-method prices in microcents.

@@ -126,12 +126,15 @@ fn open_session(flags: &Flags) -> Result<Session, String> {
             Some(value) => root_key_bytes(value)?,
             None => Vec::new(),
         };
+        let first_key = flags.attestation_keys.first().ok_or("--attestation-key is required")?;
+        let attestation_key = attestation_key_bytes(first_key)?;
         Session::open(teevm_wasi_p3::Config {
             url,
             canister_id,
             ledger_id,
             identity,
             root_key,
+            attestation_key,
         })
         .map_err(|error| error.to_string())?
     };

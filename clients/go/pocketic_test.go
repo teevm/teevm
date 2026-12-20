@@ -12,17 +12,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
 
 type pocketInfo struct {
-	URL             string `json:"url"`
-	Teevm           string `json:"teevm"`
-	Ledger          string `json:"ledger"`
-	RootKeyHex      string `json:"root_key_hex"`
-	IdentitySeedHex string `json:"identity_seed_hex"`
-	GuestWasm       string `json:"guest_wasm"`
+	URL                       string `json:"url"`
+	Teevm                     string `json:"teevm"`
+	Ledger                    string `json:"ledger"`
+	RootKeyHex                string `json:"root_key_hex"`
+	AttestationKeyHex         string `json:"attestation_key_hex"`
+	AttestationCertificateHex string `json:"attestation_certificate_hex"`
+	AttestationTimeNs         string `json:"attestation_time_ns"`
+	IdentitySeedHex           string `json:"identity_seed_hex"`
+	GuestWasm                 string `json:"guest_wasm"`
 }
 
 func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
@@ -88,13 +92,35 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rawKey, err := hex.DecodeString(info.AttestationKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCert, err := hex.DecodeString(info.AttestationCertificateHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attestTimeNs, err := strconv.ParseInt(info.AttestationTimeNs, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attestTime := time.Unix(0, attestTimeNs)
+	pinnedKey, err := ParseAttestationKey(rawKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	client, err := New(ctx, info.URL, teevmID, ledgerID, root, Ed25519(seed))
+	client, err := New(ctx, info.URL, teevmID, ledgerID, root, pinnedKey, Ed25519(seed))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close(ctx)
+	wrongPinClient, err := New(ctx, info.URL, teevmID, ledgerID, root, MainnetAttestationKey(), Ed25519(seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrongPinClient.Close(ctx)
 
 	startBalance, err := client.LedgerBalance(ctx)
 	if err != nil {
@@ -117,24 +143,21 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatalf("vk %x hash %x", vk, hash)
 	}
 
-	attestation, err := client.AttestationKey(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawKey := attestation.PublicKey()
-	rawCert := attestation.Certificate()
+	// Offline certificate checks against the attestation key+certificate verified during setup.
 	if len(rawCert) == 0 {
 		t.Fatal("attestation certificate missing")
 	}
-
+	if _, err := VerifyAttestationKey(rawKey, rawCert, teevmID, root, attestTime, client.maxAge); err != nil {
+		t.Fatalf("setup attestation certificate did not verify offline: %v", err)
+	}
 	tamperedKey := append([]byte(nil), rawKey...)
 	tamperedKey[10] ^= 1
-	if _, err := VerifyAttestationKey(tamperedKey, rawCert, teevmID, root, time.Now(), client.maxAge); err == nil {
+	if _, err := VerifyAttestationKey(tamperedKey, rawCert, teevmID, root, attestTime, client.maxAge); err == nil {
 		t.Fatal("tampered attestation key verified")
 	}
 	tamperedCert := append([]byte(nil), rawCert...)
 	tamperedCert[len(tamperedCert)/2] ^= 1
-	if _, err := VerifyAttestationKey(rawKey, tamperedCert, teevmID, root, time.Now(), client.maxAge); err == nil {
+	if _, err := VerifyAttestationKey(rawKey, tamperedCert, teevmID, root, attestTime, client.maxAge); err == nil {
 		t.Fatal("tampered certificate verified")
 	}
 
@@ -146,12 +169,15 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !VerifyPublicKeys(attestation.PublicKey(), vk, signingNonce, teevmID, keys.Keys(), keys.Attestation()) {
+	if _, err := wrongPinClient.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err == nil {
+		t.Fatal("pinned public_keys accepted unexpected key swap")
+	}
+	if !VerifyPublicKeys(rawKey, vk, signingNonce, teevmID, keys.Keys(), keys.Attestation()) {
 		t.Fatal("public keys did not verify")
 	}
 	badAttest := keys.Attestation()
 	badAttest[6] ^= 1
-	if VerifyPublicKeys(attestation.PublicKey(), vk, signingNonce, teevmID, keys.Keys(), badAttest) {
+	if VerifyPublicKeys(rawKey, vk, signingNonce, teevmID, keys.Keys(), badAttest) {
 		t.Fatal("tampered public-keys attestation verified")
 	}
 
@@ -185,16 +211,12 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatal("schnorr stdout did not verify")
 	}
 
-	fresh, err := client.AttestationKey(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	proof := Proof{
-		AttestationKey: fresh.PublicKey(),
-		Certificate:    fresh.Certificate(),
+		AttestationKey: rawKey,
+		Certificate:    rawCert,
 		Canister:       teevmID,
 		RootKey:        root,
-		Now:            time.Now(),
+		Now:            attestTime,
 		VK:             vk,
 		SigningNonce:   signingNonce,
 		PublicKeys:     ran.PublicKeys(),
@@ -207,7 +229,7 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	}
 	pinnedProof := PinnedProof{
 		Canister:       teevmID,
-		AttestationKey: fresh.PublicKey(),
+		AttestationKey: rawKey,
 		VK:             vk,
 		SigningNonce:   signingNonce,
 		PublicKeys:     ran.PublicKeys(),
@@ -218,23 +240,6 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if _, err := verifyPinnedBoth(t, pinnedProof); err != nil {
 		t.Fatalf("live pinned proof did not verify: %v", err)
 	}
-	// Online pinned mode verifies directly against pinned key and rejects unexpected key swaps.
-	parsedKey, err := ParseAttestationKey(fresh.PublicKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.WithPinnedAttestationKeys(parsedKey)
-	if _, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err != nil {
-		t.Fatalf("pinned public_keys failed: %v", err)
-	}
-	client.WithPinnedAttestationKeys(MainnetAttestationKey())
-	if _, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err == nil {
-		t.Fatal("pinned public_keys accepted unexpected key swap")
-	}
-	if _, err := client.AttestationKey(ctx); err == nil {
-		t.Fatal("pinned attestation_key accepted unexpected key swap")
-	}
-	client.WithICCertificateAttestation()
 
 	tamperedStdout := proof
 	tamperedStdout.Committed = append([]byte(nil), proof.Committed...)

@@ -162,20 +162,21 @@ impl TeevmClient {
         .with_pinned_attestation_key(AttestationKey::pinned()))
     }
 
-    /// Client for `url`, `teevm`, `ledger`, and `root_key`.
+    /// Client for `url`, `teevm`, `ledger`, `root_key`, and a verified pinned `attestation_key`.
     ///
     /// Available only with the `test-overrides` feature. Production builds
-    /// talk to mainnet. Defaults to [`AttestationPolicy::IcCertificate`] so
-    /// local or test canisters verify via `attestation_key()` + IC certificate.
+    /// talk to mainnet. Custom and PocketIC clients verify `public_keys` directly
+    /// against `attestation_key` without calling `attestation_key()` at runtime.
     #[cfg(feature = "test-overrides")]
     pub fn custom(
         url: &str,
         teevm: Principal,
         ledger: Principal,
         root_key: RootKey,
+        attestation_key: AttestationKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
-        Self::connect(url, teevm, ledger, root_key, identity)
+        Ok(Self::connect(url, teevm, ledger, root_key, identity)?.with_pinned_attestation_key(attestation_key))
     }
 
     fn connect(
@@ -367,15 +368,17 @@ mod tests {
 
     #[cfg(feature = "test-overrides")]
     #[test]
-    fn custom_client_uses_ic_certificate_attestation_by_default() {
+    fn custom_client_pins_supplied_attestation_key() {
+        let pin = AttestationKey::mainnet();
         let client = TeevmClient::custom(
             "http://127.0.0.1:8000",
             Principal::from_slice(&[1]),
             Principal::from_slice(&[2]),
             RootKey::mainnet(),
+            pin.clone(),
             identity_ed25519([8u8; 32]),
         )
         .unwrap();
-        assert_eq!(client.attestation_policy(), &AttestationPolicy::IcCertificate);
+        assert_eq!(client.attestation_policy(), &AttestationPolicy::Pinned(vec![pin]));
     }
 }

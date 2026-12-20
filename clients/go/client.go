@@ -93,7 +93,7 @@ func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey R
 		caller:      caller,
 		now:         time.Now,
 		maxAge:      maxAge,
-		attestation: attestationPolicy{useICCert: true},
+		attestation: attestationPolicy{useICCert: false, pinned: [][]byte{PinnedAttestationKey().Bytes()}},
 	}
 	client.http = icHTTP{
 		url:      trimURL(url),

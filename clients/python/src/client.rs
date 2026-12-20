@@ -57,31 +57,38 @@ impl TeevmClient {
         )
     }
 
-    /// Client for `url`, `teevm`, `ledger`, and `root_key`.
+    /// Client for `url`, `teevm`, `ledger`, `root_key`, and a verified pinned `attestation_key`.
     ///
     /// Available only when the native module is built with `test-overrides`.
-    /// Uses IC-certificate verification by default unless `attestation_key` or
-    /// `attestation_keys` is supplied.
+    /// Custom and PocketIC clients verify `public_keys` directly against `attestation_key`
+    /// without calling `attestation_key()` at runtime.
     #[cfg(feature = "test-overrides")]
     #[staticmethod]
-    #[pyo3(signature = (url, teevm, ledger, root_key, identity, *, attestation_key=None, attestation_keys=None))]
+    #[pyo3(signature = (url, teevm, ledger, root_key, attestation_key, identity, *, attestation_keys=None))]
     #[allow(clippy::too_many_arguments)]
     fn custom(
         url: &str,
         teevm: &str,
         ledger: &str,
         root_key: &RootKey,
+        attestation_key: &Bound<'_, PyAny>,
         identity: &Identity,
-        attestation_key: Option<&Bound<'_, PyAny>>,
         attestation_keys: Option<Vec<Bound<'_, PyAny>>>,
     ) -> PyResult<Self> {
         let teevm = Principal::from_text(teevm)
             .map_err(|error| crate::error::ArgumentError::new_err(format!("teevm canister id is invalid: {error}")))?;
         let ledger = Principal::from_text(ledger)
             .map_err(|error| crate::error::ArgumentError::new_err(format!("ledger canister id is invalid: {error}")))?;
-        let mut native = NativeClient::custom(url, teevm, ledger, root_key.inner(), identity.inner())
+        let primary = coerce_attestation_key(attestation_key)?;
+        let mut native = NativeClient::custom(url, teevm, ledger, root_key.inner(), primary.clone(), identity.inner())
             .map_err(|error| Python::attach(|py| from_client(py, error)))?;
-        native = apply_attestation_options(native, attestation_key, attestation_keys, false)?;
+        if let Some(extra) = attestation_keys {
+            let mut list = vec![primary];
+            for item in &extra {
+                list.push(coerce_attestation_key(item)?);
+            }
+            native = native.with_pinned_attestation_keys(list);
+        }
         Self::from_native(native, teevm, ledger, root_key.inner())
     }
 

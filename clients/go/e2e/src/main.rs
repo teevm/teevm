@@ -6,7 +6,7 @@ use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder
 use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use teevm_core::RootKey;
+use teevm_core::{CERTIFICATE_MAX_AGE, RootKey, verify_attestation_key};
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
@@ -123,16 +123,20 @@ fn main() {
     let (provisioned,): (Result<HedgeStatus, CanisterError>,) =
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
-    wait_attestation(&pic, teevm, user);
+    let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
+    let (attestation_key, attestation_cert, attestation_time_ns) =
+        wait_and_verify_attestation(&pic, teevm, user, &root);
 
     let url = pic.make_live(None);
-    let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
     let guest = guest_wasm_path();
     let payload = serde_json::json!({
         "url": url.as_str(),
         "teevm": teevm.to_text(),
         "ledger": ledger.to_text(),
         "root_key_hex": hex_encode(root.as_bytes()),
+        "attestation_key_hex": hex_encode(&attestation_key),
+        "attestation_certificate_hex": hex_encode(&attestation_cert),
+        "attestation_time_ns": attestation_time_ns.to_string(),
         "identity_seed_hex": hex_encode(&seed),
         "guest_wasm": guest.display().to_string(),
     });
@@ -185,12 +189,33 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_attestation(pic: &PocketIc, teevm: Principal, user: Principal) {
+fn wait_and_verify_attestation(
+    pic: &PocketIc,
+    teevm: Principal,
+    user: Principal,
+    root: &RootKey,
+) -> (Vec<u8>, Vec<u8>, u128) {
     for _ in 0..100 {
         let (result,): (Result<teevm_core::AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
         match result {
-            Ok(_) => return,
+            Ok(response) => {
+                let now_ns = u128::from(pic.get_time().as_nanos_since_unix_epoch());
+                let verified = verify_attestation_key(
+                    &response.public_key,
+                    &response.certificate,
+                    &teevm,
+                    root,
+                    now_ns,
+                    CERTIFICATE_MAX_AGE,
+                )
+                .expect("PocketIC attestation_key certificate must verify once during setup");
+                return (
+                    verified.public_key().to_vec(),
+                    verified.certificate().to_vec(),
+                    now_ns,
+                );
+            }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),
         }

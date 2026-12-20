@@ -260,6 +260,7 @@ fn convert_config(config: types::Config) -> Result<Config, String> {
         ledger_id: config.ledger_id,
         identity: convert_identity(config.identity)?,
         root_key: config.root_key,
+        attestation_key: config.attestation_key,
     })
 }
 

@@ -141,7 +141,7 @@ impl Ready {
 
 fn open_client(ready: &Ready, run: RunResult) -> (Client<Mock, FixedClock>, CallLog) {
     let (attestation_secret, attestation_public) = falcon_pair(2);
-    let (root, certificate) = certificate(&attestation_public, &ready.canister);
+    let (root, _) = certificate(&attestation_public, &ready.canister);
     let mut keys = BTreeMap::new();
     keys.insert(SignatureScheme::Ed25519, ready.public_key.clone());
     let message = public_keys_message(&ready.vk, &ready.signing_nonce, ready.canister.as_slice(), &keys).unwrap();
@@ -149,14 +149,6 @@ fn open_client(ready: &Ready, run: RunResult) -> (Client<Mock, FixedClock>, Call
     let encryption_key = Kem::sk_to_pk(&ready.secret).to_bytes().to_vec();
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut replies = BTreeMap::new();
-    replies.insert(
-        "attestation_key".to_string(),
-        encode_args((AttestationKeyResult::Ok(AttestationKeyResponse {
-            public_key: ByteBuf::from(attestation_public),
-            certificate: ByteBuf::from(certificate),
-        }),))
-        .unwrap(),
-    );
     replies.insert(
         "public_keys".to_string(),
         encode_args((PublicKeyResult::Ok(PublicKeyResponse {
@@ -181,8 +173,10 @@ fn open_client(ready: &Ready, run: RunResult) -> (Client<Mock, FixedClock>, Call
         log: Arc::clone(&log),
         replies,
     };
+    let pinned = teevm_core::AttestationKey::from_bytes(attestation_public).unwrap();
     (
-        Client::new(mock, FixedClock, ready.canister, Principal::from_slice(&[4]), root),
+        Client::new(mock, FixedClock, ready.canister, Principal::from_slice(&[4]), root)
+            .with_pinned_attestation_key(pinned),
         log,
     )
 }
@@ -243,7 +237,8 @@ fn a_bad_certificate_does_not_start_the_paid_run() {
         Principal::from_slice(&[1, 2, 3]),
         Principal::from_slice(&[4]),
         RootKey::mainnet(),
-    );
+    )
+    .with_ic_certificate_attestation();
     let mut schemes = BTreeSet::new();
     schemes.insert(SignatureScheme::Ed25519);
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
@@ -443,7 +438,7 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
 
     let (attestation_secret, attestation_public) = falcon_pair(2);
     let (stdout_secret, stdout_public) = falcon_pair(5);
-    let (root, certificate) = certificate(&attestation_public, &canister);
+    let (root, _) = certificate(&attestation_public, &canister);
     let mut keys = BTreeMap::new();
     keys.insert(SignatureScheme::Fn_Dsa_1024_V0_4_0, stdout_public);
     let message = public_keys_message(&vk, &SigningNonce::zeros(), canister.as_slice(), &keys).unwrap();
@@ -455,14 +450,6 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
 
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut replies = BTreeMap::new();
-    replies.insert(
-        "attestation_key".to_string(),
-        encode_args((AttestationKeyResult::Ok(AttestationKeyResponse {
-            public_key: ByteBuf::from(attestation_public),
-            certificate: ByteBuf::from(certificate),
-        }),))
-        .unwrap(),
-    );
     replies.insert(
         "public_keys".to_string(),
         encode_args((PublicKeyResult::Ok(PublicKeyResponse {
@@ -486,6 +473,7 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
         encode_args((run_reply(expected.clone(), signatures),)).unwrap(),
     );
 
+    let pinned = teevm_core::AttestationKey::from_bytes(attestation_public).unwrap();
     let client = Client::new(
         Mock {
             caller,
@@ -496,7 +484,8 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
         canister,
         Principal::from_slice(&[4]),
         root,
-    );
+    )
+    .with_pinned_attestation_key(pinned);
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
     let first = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();
     let second = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();

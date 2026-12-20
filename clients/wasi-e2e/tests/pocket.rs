@@ -6,7 +6,7 @@ use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder
 use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use teevm_core::Error as CanisterError;
+use teevm_core::{CERTIFICATE_MAX_AGE, Error as CanisterError, RootKey, verify_attestation_key};
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 use teevm_wasi_p3::Identity;
@@ -116,16 +116,21 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     let (provisioned,): (Result<HedgeStatus, CanisterError>,) =
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
-    wait_attestation(&pic, teevm, user);
+    let root = pic.root_key().expect("nns root key");
+    let parsed_root = RootKey::from_der(root.clone()).unwrap();
+    let (attestation_key, attestation_cert, attestation_time_ns) =
+        wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
 
     let url = pic.make_live(None);
-    let root = pic.root_key().expect("nns root key");
     let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
     let fixture = Fixture {
         url: url.to_string(),
         canister: teevm.to_text(),
         ledger: ledger.to_text(),
         root_hex: hex(&root),
+        attestation_key_hex: hex(&attestation_key),
+        attestation_cert_hex: hex(&attestation_cert),
+        attestation_time_ns: attestation_time_ns.to_string(),
         guest,
     };
     run_node(&fixture);
@@ -137,6 +142,9 @@ struct Fixture {
     canister: String,
     ledger: String,
     root_hex: String,
+    attestation_key_hex: String,
+    attestation_cert_hex: String,
+    attestation_time_ns: String,
     guest: PathBuf,
 }
 
@@ -149,6 +157,9 @@ fn run_node(fixture: &Fixture) {
         .env("TEEVM_CANISTER", &fixture.canister)
         .env("TEEVM_LEDGER", &fixture.ledger)
         .env("TEEVM_ROOT_KEY", &fixture.root_hex)
+        .env("TEEVM_ATTESTATION_KEY", &fixture.attestation_key_hex)
+        .env("TEEVM_ATTESTATION_CERT", &fixture.attestation_cert_hex)
+        .env("TEEVM_ATTESTATION_TIME_NS", &fixture.attestation_time_ns)
         .env("TEEVM_GUEST", &fixture.guest)
         .env("TEEVM_JCO_DIR", required_path("TEEVM_JCO_DIR"))
         .status()
@@ -182,6 +193,8 @@ fn run_cli(fixture: &Fixture) {
             &identity_arg,
             "--root-key",
             &fixture.root_hex,
+            "--attestation-key",
+            &fixture.attestation_key_hex,
             "prices",
         ])
         .output()
@@ -213,6 +226,8 @@ fn run_cli(fixture: &Fixture) {
             &identity_arg,
             "--root-key",
             &fixture.root_hex,
+            "--attestation-key",
+            &fixture.attestation_key_hex,
             "deploy",
             "--wasm",
             fixture.guest.to_str().unwrap(),
@@ -248,6 +263,8 @@ fn run_cli(fixture: &Fixture) {
             &identity_arg,
             "--root-key",
             &fixture.root_hex,
+            "--attestation-key",
+            &fixture.attestation_key_hex,
             "prepare",
             "--vk",
             &vk,
@@ -285,6 +302,8 @@ fn run_cli(fixture: &Fixture) {
             &identity_arg,
             "--root-key",
             &fixture.root_hex,
+            "--attestation-key",
+            &fixture.attestation_key_hex,
             "run",
             "--vk",
             &vk,
@@ -310,40 +329,7 @@ fn run_cli(fixture: &Fixture) {
     let run_out = String::from_utf8(ran.stdout).unwrap();
     assert_eq!(field(&run_out, "committed"), expected);
 
-    let attestation = Command::new(&wasmtime)
-        .args([
-            "run",
-            "-S",
-            "http=y",
-            wasm.to_str().unwrap(),
-            "--",
-            "--url",
-            &fixture.url,
-            "--canister-id",
-            &fixture.canister,
-            "--ledger-id",
-            &fixture.ledger,
-            "--identity",
-            "anonymous",
-            "--root-key",
-            &fixture.root_hex,
-            "attestation-key",
-        ])
-        .output()
-        .expect("cli attestation");
-    assert!(
-        attestation.status.success(),
-        "cli attestation: {}",
-        String::from_utf8_lossy(&attestation.stderr)
-    );
-    let attestation_out = String::from_utf8(attestation.stdout).unwrap();
-    let public_key = field(&attestation_out, "public-key");
-    let certificate = field(&attestation_out, "certificate");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-        .to_string();
+    // Offline verify command checks the attestation key+certificate captured during setup.
     let verified = Command::new(&wasmtime)
         .args([
             "run",
@@ -354,15 +340,15 @@ fn run_cli(fixture: &Fixture) {
             "verify",
             "attestation-key",
             "--public-key",
-            &public_key,
+            &fixture.attestation_key_hex,
             "--certificate",
-            &certificate,
+            &fixture.attestation_cert_hex,
             "--canister-id",
             &fixture.canister,
             "--root-key",
             &fixture.root_hex,
             "--now-ns",
-            &now,
+            &fixture.attestation_time_ns,
         ])
         .output()
         .expect("cli verify");
@@ -455,12 +441,29 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_attestation(pic: &PocketIc, teevm: Principal, user: Principal) {
+fn wait_and_verify_attestation(
+    pic: &PocketIc,
+    teevm: Principal,
+    user: Principal,
+    root: &RootKey,
+) -> (Vec<u8>, Vec<u8>, u128) {
     for _ in 0..100 {
         let (result,): (Result<AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
         match result {
-            Ok(_) => return,
+            Ok(response) => {
+                let now_ns = u128::from(pic.get_time().as_nanos_since_unix_epoch());
+                let verified = verify_attestation_key(
+                    &response.public_key,
+                    &response.certificate,
+                    &teevm,
+                    root,
+                    now_ns,
+                    CERTIFICATE_MAX_AGE,
+                )
+                .expect("PocketIC attestation_key certificate must verify once during setup");
+                return (verified.public_key().to_vec(), verified.certificate().to_vec(), now_ns);
+            }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),
         }
