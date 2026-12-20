@@ -4,13 +4,9 @@
 
 ## What this package is
 
-Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (skipping the cold-start `attestation_key()` query and rejecting unexpected key swaps). Pass `attestation_key=...` or `attestation_keys=[...]` to override or rotate the pin, or `use_ic_certificate=True` to opt into IC-certificate fetching.
+Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`public_keys` and `run` verify directly against the pinned key without calling `attestation_key()` at runtime, rejecting unexpected key swaps). Pass `attestation_key=...` or `attestation_keys=[...]` to override or rotate the pin.
 
-A verified result rests on three keys.
-
-1. The IC root key. `TeevmClient.mainnet` pins `RootKey.mainnet()`.
-2. The IC subnet certificate. `attestation_key` checks that certificate under the root key.
-3. The teeVM attestation key. That key signs `public_keys` replies. `run` then checks stdout signatures under the attested scheme keys.
+`ic-agent` verifies IC update and `read_state` response certificates under `RootKey.mainnet()`. `public_keys` and `run` verify canister attestations against the pinned Falcon-1024 attestation key(s), then stdout signatures under the attested scheme keys.
 
 `prices` and `module_metadata` are uncertified queries. Confidentiality of the private input also needs a confidential ICP subnet.
 

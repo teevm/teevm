@@ -16,7 +16,7 @@ CGO_ENABLED=0 go test ./...
 
 ## Use
 
-`NewMainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`PinnedAttestationKey()`). By default, `PublicKeys` and `Run` verify directly against the pinned key without a cold-start `AttestationKey` query and reject unexpected key swaps. Call `WithPinnedAttestationKeys(...)` for rotation or `WithICCertificateAttestation()` to opt into IC-certificate fetching.
+`NewMainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`PinnedAttestationKey()`). `PublicKeys` and `Run` verify directly against the pinned key without calling `attestation_key()` at runtime, rejecting unexpected key swaps. Call `WithPinnedAttestationKeys(...)` for key rotation.
 
 Paid calls need a non-anonymous identity. Load an Ed25519 seed or a secp256k1 secret.
 

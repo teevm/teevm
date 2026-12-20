@@ -5,7 +5,7 @@
 //! This crate checks IC certificates, Falcon attestations, and stdout signatures
 //! offline. With the default `prove` feature it also encodes Candid requests,
 //! seals a private input, and builds deploys. It does not speak HTTP. `Client`
-//! is generic over `Transport` and `Clock`.
+//! is generic over `Transport`.
 //!
 //! Use this crate when you already have a canister transport, or when you only
 //! need the offline checks. Use `teevm-client` when you want `ic-agent` on a
@@ -95,8 +95,6 @@ pub use error::SealError;
 pub use error::{ArgumentError, ClientError, VerificationFailure};
 pub use ic_principal::Principal;
 pub use ids::{IdBytes, Nonce, SigningNonce, Vk};
-#[cfg(feature = "prove")]
-pub use pinned::AttestationPolicy;
 pub use pinned::{
     ATTESTATION_KEY_LEN, AttestationKey, MAINNET_ATTESTATION_KEY, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL,
     PINNED_ATTESTATION_KEY, mainnet_teevm,
@@ -112,7 +110,7 @@ pub use signature::{
     signed_message, updatable_vk, verify_deploy, verify_public_keys, verify_public_keys_any, verify_stdout,
 };
 #[cfg(feature = "prove")]
-pub use transport::{Clock, Transport, TransportError};
+pub use transport::{Transport, TransportError};
 pub use types::SignatureScheme;
 #[cfg(feature = "prove")]
 pub use types::{

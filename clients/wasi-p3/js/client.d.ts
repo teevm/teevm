@@ -57,14 +57,6 @@ export interface PricesResult {
   runInstructionDenominator: bigint;
 }
 
-/** Attestation key after the IC certificate check. */
-export interface AttestationKeyResult {
-  /** 1793-byte Falcon-1024 verifying key. */
-  publicKey: Uint8Array;
-  /** CBOR IC certificate. */
-  certificate: Uint8Array;
-}
-
 /** Scheme public keys after the Falcon attestation check. */
 export interface PublicKeysResult {
   /** Requested keys. */
@@ -196,21 +188,9 @@ export function open(identity: Identity): string;
 export function setPinnedAttestationKeys(keys: Uint8Array[]): void;
 
 /**
- * Switches the open session to IC-certificate attestation verification.
- * @throws Error when no session is open.
- */
-export function useIcCertificateAttestation(): void;
-
-/**
  * Returns the pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
  */
 export function pinnedAttestationKey(): Uint8Array;
-
-/**
- * Fetches the attestation key and checks its IC certificate.
- * @throws Error when the certificate or key binding fails.
- */
-export function attestationKey(): Promise<AttestationKeyResult>;
 
 /**
  * Fetches scheme public keys and checks the Falcon attestation.

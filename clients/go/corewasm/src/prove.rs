@@ -40,7 +40,6 @@ const OP_DECODE_PRICES: i32 = 15;
 const OP_DECODE_BALANCE: i32 = 16;
 const OP_ENCODE_METADATA: i32 = 17;
 const OP_DECODE_METADATA: i32 = 18;
-const OP_DECODE_ATTESTATION_KEY: i32 = 19;
 const OP_ENCODE_PUBLIC_KEYS: i32 = 20;
 const OP_DECODE_PUBLIC_KEYS: i32 = 21;
 const OP_ENCODE_PREPARE: i32 = 22;
@@ -118,7 +117,6 @@ pub fn dispatch(guest: &mut Guest, op: i32, reader: &mut Reader<'_>) -> Result<V
             })?
         }
         OP_DECODE_METADATA => decode_metadata(reader)?,
-        OP_DECODE_ATTESTATION_KEY => decode_attestation_key(reader)?,
         OP_ENCODE_PUBLIC_KEYS => encode_public_keys(reader)?,
         OP_DECODE_PUBLIC_KEYS => decode_public_keys(reader)?,
         OP_ENCODE_PREPARE => encode_prepare(reader)?,
@@ -352,16 +350,6 @@ fn encode_metadata(metadata: &ModuleMetadata) -> Vec<u8> {
         }
     }
     out.into_bytes()
-}
-
-fn decode_attestation_key(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
-    let result: teevm_core::AttestationKeyResult = decode_one(reader.blob().map_err(generic)?)?;
-    reader.finish().map_err(generic)?;
-    let response = result.map_err(canister)?;
-    let mut out = Writer::new();
-    out.blob(&response.public_key);
-    out.blob(&response.certificate);
-    Ok(out.into_bytes())
 }
 
 fn encode_public_keys(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {

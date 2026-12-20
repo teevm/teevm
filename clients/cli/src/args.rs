@@ -24,8 +24,6 @@ pub struct Flags {
     pub root_key: Option<String>,
     /// Pinned Falcon-1024 attestation key(s) as hex or file path (repeatable for key rotation).
     pub attestation_keys: Vec<String>,
-    /// Opt into fetching `attestation_key` and verifying its IC certificate instead of using the pin.
-    pub ic_cert: bool,
 }
 
 /// CLI subcommand.
@@ -36,8 +34,6 @@ pub enum Command {
         /// Optional subcommand whose help was requested.
         topic: Option<String>,
     },
-    /// Fetch the attestation key.
-    AttestationKey,
     /// Fetch scheme public keys.
     PublicKey {
         /// VK hex.
@@ -166,8 +162,6 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             flags.identity_password_file = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--attestation-key")? {
             flags.attestation_keys.push(value);
-        } else if !cfg!(feature = "test-overrides") && arg == "--ic-cert" {
-            flags.ic_cert = true;
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg}"));
         } else {
@@ -178,9 +172,6 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         }
         index += 1;
     }
-    if flags.ic_cert && !flags.attestation_keys.is_empty() {
-        return Err("--attestation-key and --ic-cert cannot be combined".to_string());
-    }
     if rest.is_empty() {
         return Ok(Invocation {
             flags,
@@ -188,16 +179,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         });
     }
     let command = parse_command(&rest)?;
-    if matches!(command, Command::Verify(_)) {
-        if !flags.attestation_keys.is_empty() {
-            return Err(
-                "--attestation-key must follow `verify public-keys` (global --attestation-key applies only to network commands)"
-                    .to_string(),
-            );
-        }
-        if flags.ic_cert {
-            return Err("--ic-cert applies only to network commands".to_string());
-        }
+    if matches!(command, Command::Verify(_)) && !flags.attestation_keys.is_empty() {
+        return Err(
+            "--attestation-key must follow `verify public-keys` (global --attestation-key applies only to network commands)"
+                .to_string(),
+        );
     }
     Ok(Invocation { flags, command })
 }
@@ -216,10 +202,6 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             Ok(Command::Help {
                 topic: args.get(1).cloned(),
             })
-        }
-        "attestation-key" => {
-            expect_flags(&args[1..], &[], &[])?;
-            Ok(Command::AttestationKey)
         }
         "prices" => {
             expect_flags(&args[1..], &[], &[])?;
@@ -404,7 +386,6 @@ pub(crate) fn hex_bytes(text: &str) -> Result<Vec<u8>, String> {
 pub fn help(topic: Option<&str>) -> &'static str {
     match topic {
         None | Some("help") => HELP,
-        Some("attestation-key") => HELP_ATTESTATION,
         Some("public-key") => HELP_PUBLIC_KEY,
         Some("prices") => HELP_PRICES,
         Some("ledger-balance") => HELP_LEDGER,
@@ -421,7 +402,7 @@ const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--identity NAME-OR-PATH] [--attestation-key KEY]... [--ic-cert] <command>
+  teevm [--identity NAME-OR-PATH] [--attestation-key KEY]... <command>
 
 Flags:
   --identity ID                 icp identity name, PEM path, or identity directory.
@@ -429,11 +410,9 @@ Flags:
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --attestation-key KEY         1793-byte Falcon-1024 attestation key as hex or file path.
                                 Repeatable for key rotation. Default is the pinned mainnet key.
-  --ic-cert                     Fetch attestation_key and verify its IC certificate instead of using the pin.
   --help                        Show this help. `teevm --help run` shows one command.
 
 Commands:
-  attestation-key      Fetch and verify the canister attestation key.
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
   ledger-balance       Read the caller's ledger balance.
@@ -463,7 +442,6 @@ Flags:
   --help               Show this help. `teevm --help run` shows one command.
 
 Commands:
-  attestation-key      Fetch and verify the canister attestation key.
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
   ledger-balance       Read the caller's ledger balance.
@@ -473,13 +451,6 @@ Commands:
   verify               Check an attestation or signatures offline.
 
 A network result is printed only after the matching offline check passes.
-";
-
-const HELP_ATTESTATION: &str = "\
-teevm attestation-key
-
-Fetches `attestation_key`, checks the IC certificate against the pinned mainnet root key,
-and prints the verified public key and certificate as hex.
 ";
 
 const HELP_PUBLIC_KEY: &str = "\
@@ -589,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn attestation_key_and_ic_cert_flags_parse_and_reject_conflicts() {
+    fn attestation_key_flag_parses_and_rejects_misplaced_verify_flag() {
         let pinned = parse(&argv(&[
             "teevm",
             "--attestation-key",
@@ -600,47 +571,12 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(pinned.flags.attestation_keys, vec!["key1.hex", "key2.hex"]);
-        assert!(!pinned.flags.ic_cert);
 
-        #[cfg(not(feature = "test-overrides"))]
-        {
-            let ic_cert = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap();
-            assert!(ic_cert.flags.ic_cert);
-            assert!(ic_cert.flags.attestation_keys.is_empty());
+        let err = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap_err();
+        assert!(err.contains("unknown flag --ic-cert"), "{err}");
 
-            let conflict = parse(&argv(&[
-                "teevm",
-                "--attestation-key",
-                "key1.hex",
-                "--ic-cert",
-                "prices",
-            ]))
-            .unwrap_err();
-            assert!(conflict.contains("cannot be combined"), "{conflict}");
-
-            let misplaced_ic_cert = parse(&argv(&[
-                "teevm",
-                "--ic-cert",
-                "verify",
-                "public-keys",
-                "--vk",
-                "aa",
-                "--signing-nonce",
-                "bb",
-                "--key",
-                "ed25519:cc",
-                "--attestation",
-                "dd",
-            ]))
-            .unwrap_err();
-            assert!(misplaced_ic_cert.contains("network commands"), "{misplaced_ic_cert}");
-        }
-
-        #[cfg(feature = "test-overrides")]
-        {
-            let err = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap_err();
-            assert!(err.contains("unknown flag --ic-cert"), "{err}");
-        }
+        let err = parse(&argv(&["teevm", "attestation-key"])).unwrap_err();
+        assert!(err.contains("unknown command attestation-key"), "{err}");
 
         let misplaced_key = parse(&argv(&[
             "teevm",

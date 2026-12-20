@@ -45,7 +45,6 @@ writeFileSync(
     `api.open(identity);\n` +
     `const pinnedKey: Uint8Array = api.pinnedAttestationKey();\n` +
     `api.setPinnedAttestationKeys([pinnedKey]);\n` +
-    `api.useIcCertificateAttestation();\n` +
     `const options: RunOptions = {\n` +
     `  schemes: ["fn-dsa-1024-v0-4-0"],\n` +
     `};\n` +

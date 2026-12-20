@@ -32,17 +32,10 @@ import { api } from "./dist/teevm.js";
 const caller = api.open({ tag: "ed25519", val: seed });
 
 const prices = await api.prices();
-const attestation = await api.attestationKey();
-api.verifyAttestationKey({
-  publicKey: attestation.publicKey,
-  certificate: attestation.certificate,
-  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
-  rootKey: new Uint8Array(),
-  nowNs: BigInt(Date.now()) * 1000000n,
-});
+const pinnedKey = api.pinnedAttestationKey();
 ```
 
-`open` talks to mainnet and pins the mainnet Falcon-1024 attestation key by default (skipping the cold-start `attestation_key` query and rejecting unexpected key swaps). Call `setPinnedAttestationKeys(keys)` to override or rotate the pin, or `useIcCertificateAttestation()` to opt into IC-certificate fetching. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
+`open` talks to mainnet and pins the mainnet Falcon-1024 attestation key (`api.pinnedAttestationKey()`), verifying `publicKeys` and `run` directly against the pin without calling `attestation_key()` at runtime and rejecting unexpected key swaps. Call `setPinnedAttestationKeys(keys)` to override or rotate the pin. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
 
 ```js
 const vk = await api.deploy(wasm, false);

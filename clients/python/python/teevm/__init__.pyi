@@ -301,7 +301,6 @@ class TeevmClient:
         *,
         attestation_key: AttestationKey | bytes | None = None,
         attestation_keys: Sequence[AttestationKey | bytes] | None = None,
-        use_ic_certificate: bool = False,
     ) -> TeevmClient:
         """Mainnet canister ids, ``https://ic0.app``, the mainnet IC root key, and pinned mainnet attestation key."""
 
@@ -317,8 +316,8 @@ class TeevmClient:
     def root_key(self) -> RootKey:
         """IC root key pinned by this client."""
 
-    def pinned_attestation_keys(self) -> Optional[list[AttestationKey]]:
-        """Pinned attestation keys used by this client, or ``None`` in IC-certificate mode."""
+    def pinned_attestation_keys(self) -> list[AttestationKey]:
+        """Pinned attestation keys trusted by this client."""
 
     def prices(self) -> Prices:
         """Uncertified ``prices`` query."""
@@ -328,9 +327,6 @@ class TeevmClient:
 
     def module_metadata(self, vk: Vk | bytes | str) -> ModuleMetadata:
         """Uncertified ``module_metadata`` query."""
-
-    def attestation_key(self) -> VerifiedAttestationKey:
-        """Fetches the canister attestation key and checks its IC certificate."""
 
     def public_keys(
         self,

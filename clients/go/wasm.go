@@ -33,7 +33,6 @@ const (
 	opDecodeBalance          int32 = 16
 	opEncodeMetadata         int32 = 17
 	opDecodeMetadata         int32 = 18
-	opDecodeAttestationKey   int32 = 19
 	opEncodePublicKeys       int32 = 20
 	opDecodePublicKeys       int32 = 21
 	opEncodePrepare          int32 = 22

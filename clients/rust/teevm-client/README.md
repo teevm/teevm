@@ -6,15 +6,11 @@
 
 Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use `teevm-core` when you need a custom transport, a `wasm32` build, or only the offline checks.
 
-`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`AttestationKey::pinned()`). By default, `public_keys` and `run` verify directly against the pinned key without a cold-start `attestation_key()` query and reject unexpected key swaps. Call `with_pinned_attestation_keys(...)` for rotation or `with_ic_certificate_attestation()` to opt into IC-certificate fetching.
+`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`AttestationKey::pinned()`). `public_keys` and `run` verify directly against the pinned key without calling `attestation_key()` at runtime, rejecting unexpected key swaps. Call `with_pinned_attestation_keys(...)` for key rotation.
 
 ## Trust assumptions
 
-A verified result rests on three keys. Skip any one of them and a replica can forge the result.
-
-1. **IC root key.** `TeevmClient::mainnet` pins `RootKey::mainnet()`. `ic-agent` uses that key for replica responses. `attestation_key` checks the IC certificate against the same key.
-2. **Subnet certificate.** `attestation_key` verifies the CBOR certificate under the root key. The timestamp must fall within `CERTIFICATE_MAX_AGE` of the client clock. A delegated certificate must list canister ranges that contain the teeVM canister id. Certified data must equal `attestation_key_hash` of the Falcon-1024 key.
-3. **teeVM attestation key.** The certified Falcon-1024 key signs `public_keys` replies. `run` then checks stdout signatures under those attested scheme keys. The attestation key identifies the canister, the vetKD key name, and the hedge secret `S`. Controllers can upgrade the canister. Check the certified module hash and the controller set before you pin a key.
+`ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against the pinned Falcon-1024 attestation key(s) (verified once at deploy/export or test-setup time via `verify_attestation_key`). Stdout signatures then verify under those attested scheme keys.
 
 `prices` and `module_metadata` are uncertified queries. Treat those replies as hints.
 

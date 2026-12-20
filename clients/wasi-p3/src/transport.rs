@@ -1,18 +1,7 @@
 use candid::Principal;
-use teevm_core::{Clock, Transport, TransportError};
+use teevm_core::{Transport, TransportError};
 
-use crate::clock::unix_time_ns;
 use crate::ic::IcHttp;
-
-/// WASI clock used by certificate checks.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WasiClock;
-
-impl Clock for WasiClock {
-    fn unix_time_ns(&self) -> u128 {
-        unix_time_ns()
-    }
-}
 
 /// [`Transport`] over IC HTTP v2 and v3.
 pub(crate) struct WasiTransport {

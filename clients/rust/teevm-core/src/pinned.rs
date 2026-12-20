@@ -95,21 +95,6 @@ impl AttestationKey {
     }
 }
 
-/// How an online client obtains and trusts the canister's Falcon-1024 attestation key.
-#[cfg(feature = "prove")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AttestationPolicy {
-    /// Trust one or more pinned Falcon-1024 attestation keys without querying
-    /// `attestation_key` during `public_keys` or `run`.
-    ///
-    /// An empty key list fails closed with [`crate::VerificationFailure::Attestation`].
-    Pinned(Vec<AttestationKey>),
-    /// Query `attestation_key` and verify its IC state-tree certificate against the
-    /// client's IC root key and clock.
-    #[cfg(feature = "ic-cert")]
-    IcCertificate,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

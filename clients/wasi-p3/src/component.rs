@@ -60,26 +60,8 @@ impl Guest for Component {
         Ok(())
     }
 
-    fn use_ic_certificate_attestation() -> Result<(), String> {
-        let mut session = take_session()?;
-        session.use_ic_certificate_attestation();
-        put_session(session);
-        Ok(())
-    }
-
     fn pinned_attestation_key() -> Vec<u8> {
         crate::pinned_attestation_key().to_vec()
-    }
-
-    async fn attestation_key() -> Result<types::AttestationKeyResult, String> {
-        let session = take_session()?;
-        let result = session.attestation_key().await.map_err(|error| error.to_string());
-        put_session(session);
-        let key = result?;
-        Ok(types::AttestationKeyResult {
-            public_key: key.public_key,
-            certificate: key.certificate,
-        })
     }
 
     async fn public_keys(

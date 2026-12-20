@@ -2,12 +2,6 @@ use std::future::Future;
 
 use candid::Principal;
 
-/// Unix clock used for IC certificate freshness.
-pub trait Clock: Send + Sync {
-    /// Current Unix time in nanoseconds.
-    fn unix_time_ns(&self) -> u128;
-}
-
 /// Bytes in and bytes out of one canister method.
 ///
 /// `query` and `update` return the candid reply. Both must already be authenticated for that

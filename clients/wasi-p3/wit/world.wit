@@ -52,14 +52,6 @@ interface types {
         bytes: list<u8>,
     }
 
-    /// Attestation key after the IC certificate check.
-    record attestation-key-result {
-        /// 1793-byte Falcon-1024 verifying key.
-        public-key: list<u8>,
-        /// CBOR IC certificate that binds `public-key`.
-        certificate: list<u8>,
-    }
-
     /// Scheme public keys after the Falcon attestation check.
     record public-keys-result {
         /// Requested keys.
@@ -183,7 +175,7 @@ interface types {
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
-        attestation-key-result, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
+        identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
         verify-attestation-request, verify-pinned-proof-request, verify-proof-request, verify-public-keys-request,
         verify-run-request,
     };
@@ -194,14 +186,8 @@ interface api {
     /// Overrides the open session's pinned attestation keys (supports key rotation).
     set-pinned-attestation-keys: func(keys: list<list<u8>>) -> result<_, string>;
 
-    /// Switches the open session to IC-certificate attestation verification.
-    use-ic-certificate-attestation: func() -> result<_, string>;
-
     /// Returns the pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
     pinned-attestation-key: func() -> list<u8>;
-
-    /// Certified attestation key. The IC certificate is checked before return.
-    attestation-key: async func() -> result<attestation-key-result, string>;
 
     /// Scheme public keys. The Falcon attestation is checked before return.
     /// Empty `schemes` selects Falcon-1024. Empty `signing-nonce` is 32 zero bytes.

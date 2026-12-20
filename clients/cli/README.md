@@ -47,8 +47,6 @@ Network commands talk to mainnet. `--identity` is an icp identity name, a PEM pa
 ## Commands
 
 ```bash
-teevm --identity alice attestation-key
-
 teevm --identity alice prices
 
 teevm --identity alice ledger-balance
@@ -59,14 +57,14 @@ teevm --identity alice prepare --vk <hex> --nonce <hex>
 
 teevm --identity alice run --vk <hex> --input input.bin
 
-teevm verify attestation-key --public-key <hex> --certificate <hex> \
-  --canister-id <id> --root-key <hex> --now-ns <n>
+teevm verify public-keys --vk <hex> --signing-nonce <hex> \
+  --attestation <hex> --key fn-dsa-1024-v0-4-0:<hex>
 ```
 
-`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
+`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification against the pinned attestation key. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes. Pass `--attestation-key <hex-or-path>` (repeatable) to override or rotate the pinned key.
 
-`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys. `verify public-keys` and `verify run` repeat those checks offline. Offline `verify attestation-key` still takes `--canister-id` and `--root-key` because those are check inputs.
+`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys against the pinned key. `verify public-keys` and `verify run` repeat those checks offline (defaulting to the pinned mainnet key and canister id when omitted). Offline `verify attestation-key` still takes `--canister-id` and `--root-key` because those are check inputs.
 
 `teevm --help <command>` prints the flags for one command.
 
-PocketIC tests build a second CLI with `--features test-overrides`. That build keeps `--url`, `--canister-id`, `--ledger-id`, and `--root-key`.
+PocketIC tests build a second CLI with `--features test-overrides`. That build adds `--url`, `--canister-id`, `--ledger-id`, and `--root-key`, and requires `--attestation-key` pinned from test setup.

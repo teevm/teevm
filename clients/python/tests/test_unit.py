@@ -188,17 +188,11 @@ def test_mainnet_teevm_and_pin_match_the_client() -> None:
         identity, attestation_keys=[teevm.AttestationKey.mainnet(), custom_key]
     )
     assert rotated.pinned_attestation_keys() == [teevm.AttestationKey.mainnet(), custom_key]
-
-    ic_cert = teevm.TeevmClient.mainnet(identity, use_ic_certificate=True)
-    assert ic_cert.pinned_attestation_keys() is None
+    assert not hasattr(teevm.TeevmClient, "attestation_key")
 
     with pytest.raises(teevm.ArgumentError):
         teevm.TeevmClient.mainnet(
             identity, attestation_key=custom_key, attestation_keys=[custom_key]
-        )
-    with pytest.raises(teevm.ArgumentError):
-        teevm.TeevmClient.mainnet(
-            identity, attestation_key=custom_key, use_ic_certificate=True
         )
 
 

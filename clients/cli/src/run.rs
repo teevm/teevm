@@ -26,11 +26,6 @@ pub async fn main() -> Result<(), String> {
 async fn network(flags: Flags, command: Command) -> Result<(), String> {
     let session = open_session(&flags)?;
     match command {
-        Command::AttestationKey => {
-            let key = session.attestation_key().await.map_err(|error| error.to_string())?;
-            println!("public-key {}", hex(&key.public_key));
-            println!("certificate {}", hex(&key.certificate));
-        }
         Command::PublicKey {
             vk,
             signing_nonce,
@@ -151,8 +146,6 @@ fn open_session(flags: &Flags) -> Result<Session, String> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         session.set_pinned_attestation_keys(keys);
-    } else if !cfg!(feature = "test-overrides") && flags.ic_cert {
-        session.use_ic_certificate_attestation();
     }
     Ok(session)
 }

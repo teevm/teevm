@@ -390,12 +390,6 @@ impl VerifiedAttestationKey {
     pub fn new(inner: CoreVerifiedAttestationKey, certificate: Vec<u8>) -> Self {
         Self { inner, certificate }
     }
-
-    #[cfg(feature = "prove")]
-    pub fn from_core(inner: CoreVerifiedAttestationKey) -> Self {
-        let certificate = inner.certificate().to_vec();
-        Self { inner, certificate }
-    }
 }
 
 /// Scheme public keys after the Falcon attestation check.

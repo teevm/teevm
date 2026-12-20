@@ -54,7 +54,7 @@ pub use offline::{
 pub use offline::{ProofRequest, verify_attestation, verify_proof};
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
-pub use session::{AttestationKey, PublicKeys, RunOutput, Session};
+pub use session::{PublicKeys, RunOutput, Session};
 
 #[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 pub use session::Config;

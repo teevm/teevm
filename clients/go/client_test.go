@@ -498,10 +498,6 @@ func TestMainnetClientDefaultsToPinnedAttestationKey(t *testing.T) {
 	if len(pins) != 1 || !bytes.Equal(pins[0].Bytes(), PinnedAttestationKey().Bytes()) {
 		t.Fatalf("expected 1 pinned mainnet key, got %d", len(pins))
 	}
-	client.WithICCertificateAttestation()
-	if pins := client.PinnedAttestationKeys(); pins != nil {
-		t.Fatalf("expected nil pinned keys in IC-cert mode, got %d", len(pins))
-	}
 }
 
 func TestVerifyProofHonorsMaxAge(t *testing.T) {

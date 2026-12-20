@@ -125,9 +125,6 @@ pub enum VerificationFailure {
     /// Certified data did not bind the attestation public key.
     #[error("certified data does not bind the attestation key")]
     AttestationBinding,
-    /// Certified attestation key did not match any pinned attestation key.
-    #[error("attestation key does not match the pinned key")]
-    AttestationKeyMismatch,
     /// `public_keys` attestation did not verify, or the key set did not match.
     #[error("public_keys attestation did not verify")]
     Attestation,
