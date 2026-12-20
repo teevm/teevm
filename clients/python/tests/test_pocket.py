@@ -2,9 +2,12 @@ import hashlib
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -54,20 +57,49 @@ def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
                 [teevm.SignatureScheme.ED25519],
             )
 
-        # 2. Rebuild the wheel with PocketIC's setup-verified attestation key baked into
-        # PINNED_ATTESTATION_KEY and exercise the live canister in a fresh Python process.
+        # 2. Build a separate wheel with PocketIC's setup-verified attestation key baked into
+        # PINNED_ATTESTATION_KEY and exercise the live canister in a fresh Python process
+        # without mutating the active environment's installed package.
         build_env = {**os.environ, "TEEVM_ATTESTATION_KEY": info["attestation_key"]}
-        subprocess.run(
-            ["maturin", "develop", "--locked", "--features", "test-overrides"],
-            cwd=str(ROOT),
-            env=build_env,
-            check=True,
-        )
-        subprocess.run(
-            [sys.executable, str(Path(__file__)), "--exercise-live"],
-            env={**os.environ, "TEEVM_POCKET_INFO": json.dumps(info)},
-            check=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="teevm-pocket-wheel-") as tmpdir:
+            tmp = Path(tmpdir)
+            wheel_dir = tmp / "wheels"
+            wheel_dir.mkdir()
+            maturin = Path(sys.executable).with_name("maturin")
+            maturin_bin = str(maturin) if maturin.is_file() else (shutil.which("maturin") or "maturin")
+            subprocess.run(
+                [
+                    maturin_bin,
+                    "build",
+                    "--locked",
+                    "--features",
+                    "test-overrides",
+                    "--interpreter",
+                    sys.executable,
+                    "--out",
+                    str(wheel_dir),
+                ],
+                cwd=str(ROOT),
+                env=build_env,
+                check=True,
+            )
+            wheels = list(wheel_dir.glob("teevm-*.whl"))
+            assert len(wheels) == 1, f"expected one built wheel, got {wheels}"
+            pkg_dir = tmp / "pkg"
+            with zipfile.ZipFile(wheels[0]) as zf:
+                zf.extractall(pkg_dir)
+            child_env = {
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(
+                    p for p in [str(pkg_dir), os.environ.get("PYTHONPATH", "")] if p
+                ),
+                "TEEVM_POCKET_INFO": json.dumps(info),
+            }
+            subprocess.run(
+                [sys.executable, str(Path(__file__)), "--exercise-live"],
+                env=child_env,
+                check=True,
+            )
     finally:
         if proc.stdin is not None:
             proc.stdin.close()

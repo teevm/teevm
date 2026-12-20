@@ -111,7 +111,9 @@ fn first_disabled(keys: &BTreeMap<SignatureScheme, Vec<u8>>) -> Option<Signature
 fn mainnet_build_rejects_test_key_and_test_build_accepts_its_pinned_key() {
     let run = run(mainnet_teevm(), &[FALCON]);
     if !test_pin_active(&run) {
-        assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        if !cfg!(feature = "test-overrides") {
+            assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        }
         assert_eq!(
             pinned_failure(&PinnedRun {
                 canister_id: None,

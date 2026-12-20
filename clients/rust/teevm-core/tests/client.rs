@@ -570,7 +570,9 @@ fn pinned_client_skips_attestation_key_query_and_rejects_key_swap() {
     assert_eq!(calls, vec!["public_keys"]);
 
     if !test_pin_is_falcon_pair_2() {
-        assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        if !cfg!(feature = "test-overrides") {
+            assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        }
         return;
     }
 

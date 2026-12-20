@@ -212,7 +212,7 @@ assert_read_identity_path() {
     out=$("$@" 2>&1)
     status=$?
     set -e
-    if [[ "$out" != *"PEM is not an Ed25519 or secp256k1 private key"* ]]; then
+    if [[ "$out" != *"identity file is not a valid PEM"* ]]; then
         echo "$label: expected the CLI to read the identity file, got status $status:" >&2
         echo "$out" >&2
         exit 1
