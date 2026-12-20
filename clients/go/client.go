@@ -9,20 +9,32 @@ import (
 	"time"
 )
 
-// Client talks to teeVM and the credit ledger over IC HTTP.
-type Client struct {
-	http     icHTTP
-	wasm     *wasmModule
-	teevm    Principal
-	ledger   Principal
-	rootKey  RootKey
-	identity Identity
-	caller   Principal
-	now      func() time.Time
-	maxAge   time.Duration
+type attestationPolicy struct {
+	useICCert bool
+	pinned    [][]byte
 }
 
-// NewMainnet builds a client for mainnet canister ids, https://ic0.app, and the mainnet root key.
+// Client talks to teeVM and the credit ledger over IC HTTP.
+type Client struct {
+	http        icHTTP
+	wasm        *wasmModule
+	teevm       Principal
+	ledger      Principal
+	rootKey     RootKey
+	identity    Identity
+	caller      Principal
+	now         func() time.Time
+	maxAge      time.Duration
+	attestation attestationPolicy
+}
+
+// NewMainnet builds a client for mainnet canister ids, https://ic0.app, the mainnet root key,
+// and the pinned mainnet Falcon-1024 attestation key.
+//
+// By default, PublicKeys and Run verify directly against PinnedAttestationKey() without a
+// cold-start AttestationKey query, rejecting any unexpected key swap. Call
+// WithPinnedAttestationKeys for key rotation or WithICCertificateAttestation to opt into
+// IC-certificate verification.
 func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	teevm, err := ParsePrincipal(MainnetTeevm)
 	if err != nil {
@@ -32,7 +44,11 @@ func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return connect(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
+	client, err := connect(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
+	if err != nil {
+		return nil, err
+	}
+	return client.WithPinnedAttestationKeys(PinnedAttestationKey()), nil
 }
 
 func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey RootKey, identity Identity) (*Client, error) {
@@ -69,14 +85,15 @@ func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey R
 	}
 	maxAge := CertificateMaxAge()
 	client := &Client{
-		wasm:     wasm,
-		teevm:    teevm,
-		ledger:   ledger,
-		rootKey:  rootKey,
-		identity: identity,
-		caller:   caller,
-		now:      time.Now,
-		maxAge:   maxAge,
+		wasm:        wasm,
+		teevm:       teevm,
+		ledger:      ledger,
+		rootKey:     rootKey,
+		identity:    identity,
+		caller:      caller,
+		now:         time.Now,
+		maxAge:      maxAge,
+		attestation: attestationPolicy{useICCert: true},
 	}
 	client.http = icHTTP{
 		url:      trimURL(url),
@@ -110,6 +127,38 @@ func (c *Client) WithCertificateMaxAge(maxAge time.Duration) (*Client, error) {
 	c.maxAge = maxAge
 	c.http.maxAgeNs = ns
 	return c, nil
+}
+
+// WithPinnedAttestationKeys configures PublicKeys and Run to verify directly against
+// keys without querying attestation_key. Supports key rotation. Passing zero keys fails
+// closed. Explicit AttestationKey calls also require the certified key to appear in keys.
+func (c *Client) WithPinnedAttestationKeys(keys ...AttestationKey) *Client {
+	pinned := make([][]byte, 0, len(keys))
+	for _, key := range keys {
+		pinned = append(pinned, key.Bytes())
+	}
+	c.attestation = attestationPolicy{useICCert: false, pinned: pinned}
+	return c
+}
+
+// WithICCertificateAttestation opts into fetching attestation_key and verifying its IC
+// state-tree certificate under the client's root key.
+func (c *Client) WithICCertificateAttestation() *Client {
+	c.attestation = attestationPolicy{useICCert: true}
+	return c
+}
+
+// PinnedAttestationKeys returns the client's pinned attestation keys, or nil when
+// using IC-certificate mode.
+func (c *Client) PinnedAttestationKeys() []AttestationKey {
+	if c.attestation.useICCert {
+		return nil
+	}
+	out := make([]AttestationKey, len(c.attestation.pinned))
+	for i, key := range c.attestation.pinned {
+		out[i] = AttestationKey{bytes: cloneBytes(key)}
+	}
+	return out
 }
 
 func maxAgeNanos(maxAge time.Duration) (uint64, error) {
@@ -281,6 +330,18 @@ func (c *Client) AttestationKey(ctx context.Context) (VerifiedAttestationKey, er
 	if err != nil {
 		return VerifiedAttestationKey{}, err
 	}
+	if !c.attestation.useICCert {
+		matched := false
+		for _, pinned := range c.attestation.pinned {
+			if bytes.Equal(pinned, verified.publicKey) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return VerifiedAttestationKey{}, &Error{Kind: KindVerification, Message: "attestation key does not match the pinned key"}
+		}
+	}
 	verified.certificate = append([]byte(nil), certificate...)
 	return verified, nil
 }
@@ -293,9 +354,15 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 	if len(schemes) == 0 {
 		schemes = append([]SignatureScheme(nil), DefaultSchemes...)
 	}
-	attestation, err := c.AttestationKey(ctx)
-	if err != nil {
-		return VerifiedPublicKeys{}, err
+	var trustedKeys [][]byte
+	if c.attestation.useICCert {
+		attestation, err := c.AttestationKey(ctx)
+		if err != nil {
+			return VerifiedPublicKeys{}, err
+		}
+		trustedKeys = [][]byte{attestation.publicKey}
+	} else {
+		trustedKeys = c.attestation.pinned
 	}
 	var w writer
 	w.blob(vk[:])
@@ -322,7 +389,7 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 	if err != nil {
 		return VerifiedPublicKeys{}, err
 	}
-	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeys(attestation.publicKey, vk, signingNonce, c.teevm, keys, attest) {
+	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeysAny(trustedKeys, vk, signingNonce, c.teevm, keys, attest) {
 		return VerifiedPublicKeys{}, &Error{Kind: KindVerification, Message: "public_keys attestation did not verify"}
 	}
 	for _, scheme := range schemes {

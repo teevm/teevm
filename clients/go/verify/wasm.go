@@ -15,18 +15,19 @@ import (
 )
 
 const (
-	opModuleHash           int32 = 33
-	opSignedMessage        int32 = 34
-	opUpdatableVK          int32 = 35
-	opVerifyAttestationKey int32 = 36
-	opVerifyPublicKeys     int32 = 37
-	opVerifyStdout         int32 = 38
-	opParsePrincipalText   int32 = 39
-	opParsePrincipalBytes  int32 = 40
-	opPrincipalText        int32 = 41
-	opMainnetRootKey       int32 = 42
-	opCertificateMaxAge    int32 = 43
-	opVerifyProof          int32 = 49
+	opModuleHash             int32 = 33
+	opSignedMessage          int32 = 34
+	opUpdatableVK            int32 = 35
+	opVerifyPublicKeys       int32 = 37
+	opVerifyStdout           int32 = 38
+	opParsePrincipalText     int32 = 39
+	opParsePrincipalBytes    int32 = 40
+	opPrincipalText          int32 = 41
+	opMainnetAttestationKey  int32 = 50
+	opPinnedAttestationKey   int32 = 51
+	opVerifyPinnedProof      int32 = 52
+	opVerifyPublicKeysAny    int32 = 53
+	opValidateAttestationKey int32 = 54
 )
 
 type wasmModule struct {

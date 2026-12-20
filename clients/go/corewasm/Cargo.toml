@@ -11,7 +11,9 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["prove"]
+ic-cert = ["teevm-core/ic-cert"]
 prove = [
+    "ic-cert",
     "teevm-core/prove",
     "dep:candid",
     "dep:ciborium",
@@ -28,6 +30,7 @@ prove = [
     "dep:zeroize",
     "dep:ic-dummy-getrandom-for-wasm",
 ]
+test-overrides = ["teevm-core/test-overrides"]
 
 [dependencies]
 candid = { version = "0.10.41", optional = true }

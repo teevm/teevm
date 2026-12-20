@@ -352,16 +352,13 @@ func validProof(t *testing.T) (Proof, []byte) {
 	}, unhex(v.UncoveredCertificate)
 }
 
-// toVerifyProof copies p into the verify package's types. A zero RootKey stays zero.
-func toVerifyProof(t *testing.T, p Proof) verify.Proof {
+// toVerifyPinnedProof copies p into the verify package's PinnedProof type.
+func toVerifyPinnedProof(t *testing.T, p PinnedProof) verify.PinnedProof {
 	t.Helper()
-	canister, err := verify.PrincipalFromBytes(p.Canister.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var root verify.RootKey
-	if len(p.RootKey.bytes) > 0 {
-		root, err = verify.ParseRootKey(p.RootKey.Bytes())
+	var canister verify.Principal
+	if len(p.Canister.Bytes()) > 0 {
+		var err error
+		canister, err = verify.PrincipalFromBytes(p.Canister.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -373,29 +370,33 @@ func toVerifyProof(t *testing.T, p Proof) verify.Proof {
 		}
 		return out
 	}
-	return verify.Proof{
-		AttestationKey: bytes.Clone(p.AttestationKey),
-		Certificate:    bytes.Clone(p.Certificate),
-		Canister:       canister,
-		RootKey:        root,
-		Now:            p.Now,
-		MaxAge:         p.MaxAge,
-		VK:             verify.VK(p.VK),
-		SigningNonce:   verify.SigningNonce(p.SigningNonce),
-		PublicKeys:     schemes(p.PublicKeys),
-		Attestation:    bytes.Clone(p.Attestation),
-		Committed:      bytes.Clone(p.Committed),
-		Signatures:     schemes(p.Signatures),
+	var keys [][]byte
+	if p.AttestationKeys != nil {
+		keys = make([][]byte, len(p.AttestationKeys))
+		for i, k := range p.AttestationKeys {
+			keys[i] = bytes.Clone(k)
+		}
+	}
+	return verify.PinnedProof{
+		Canister:        canister,
+		AttestationKey:  bytes.Clone(p.AttestationKey),
+		AttestationKeys: keys,
+		VK:              verify.VK(p.VK),
+		SigningNonce:    verify.SigningNonce(p.SigningNonce),
+		PublicKeys:      schemes(p.PublicKeys),
+		Attestation:     bytes.Clone(p.Attestation),
+		Committed:       bytes.Clone(p.Committed),
+		Signatures:      schemes(p.Signatures),
 	}
 }
 
-// verifyBoth runs p through VerifyProof in this package and in the verify package and fails
-// unless both return the same Kind and Message. It returns this package's result.
-func verifyBoth(t *testing.T, p Proof) (VerifiedRun, error) {
+// verifyPinnedBoth runs p through VerifyPinnedProof in this package and in the verify
+// package and fails unless both return the same Kind and Message.
+func verifyPinnedBoth(t *testing.T, p PinnedProof) (VerifiedRun, error) {
 	t.Helper()
-	other := toVerifyProof(t, p)
-	run, err := VerifyProof(p)
-	_, otherErr := verify.VerifyProof(other)
+	other := toVerifyPinnedProof(t, p)
+	run, err := VerifyPinnedProof(p)
+	_, otherErr := verify.VerifyPinnedProof(other)
 	if (err == nil) != (otherErr == nil) {
 		t.Fatalf("teevm %v, verify %v", err, otherErr)
 	}
@@ -433,7 +434,7 @@ func flip(b []byte, at int) {
 func TestVerifyProofAcceptsValidRun(t *testing.T) {
 	proof, _ := validProof(t)
 	want, _ := validProof(t)
-	run, err := verifyBoth(t, proof)
+	run, err := VerifyProof(proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,13 +456,61 @@ func TestVerifyProofAcceptsValidRun(t *testing.T) {
 	}
 }
 
+func TestVerifyPinnedProofMatchesVerifyPackage(t *testing.T) {
+	proof, _ := validProof(t)
+	pinned := PinnedProof{
+		Canister:       proof.Canister,
+		AttestationKey: proof.AttestationKey,
+		VK:             proof.VK,
+		SigningNonce:   proof.SigningNonce,
+		PublicKeys:     proof.PublicKeys,
+		Attestation:    proof.Attestation,
+		Committed:      proof.Committed,
+		Signatures:     proof.Signatures,
+	}
+	run, err := verifyPinnedBoth(t, pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(run.Committed(), proof.Committed) {
+		t.Fatal("committed mismatch")
+	}
+	rotated := pinned
+	rotated.AttestationKeys = [][]byte{MainnetAttestationKey().Bytes(), pinned.AttestationKey}
+	rotated.AttestationKey = nil
+	if _, err := verifyPinnedBoth(t, rotated); err != nil {
+		t.Fatal(err)
+	}
+	defaultPin := pinned
+	defaultPin.AttestationKey = nil
+	_, err = verifyPinnedBoth(t, defaultPin)
+	wantError(t, err, KindVerification, "public_keys attestation did not verify")
+}
+
+func TestMainnetClientDefaultsToPinnedAttestationKey(t *testing.T) {
+	ctx := context.Background()
+	client, err := NewMainnet(ctx, Ed25519([32]byte{1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(ctx)
+	pins := client.PinnedAttestationKeys()
+	if len(pins) != 1 || !bytes.Equal(pins[0].Bytes(), PinnedAttestationKey().Bytes()) {
+		t.Fatalf("expected 1 pinned mainnet key, got %d", len(pins))
+	}
+	client.WithICCertificateAttestation()
+	if pins := client.PinnedAttestationKeys(); pins != nil {
+		t.Fatalf("expected nil pinned keys in IC-cert mode, got %d", len(pins))
+	}
+}
+
 func TestVerifyProofHonorsMaxAge(t *testing.T) {
 	proof, _ := validProof(t)
 	proof.Now = proof.Now.Add(time.Hour)
-	_, err := verifyBoth(t, proof)
+	_, err := VerifyProof(proof)
 	wantError(t, err, KindVerification, "IC certificate did not verify")
 	proof.MaxAge = 2 * time.Hour
-	if _, err := verifyBoth(t, proof); err != nil {
+	if _, err := VerifyProof(proof); err != nil {
 		t.Fatalf("certificate within MaxAge rejected: %v", err)
 	}
 }
@@ -507,7 +556,7 @@ func TestVerifyProofRejectsTampering(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proof, uncovered := validProof(t)
 			tc.tamper(&proof, uncovered)
-			_, err := verifyBoth(t, proof)
+			_, err := VerifyProof(proof)
 			wantError(t, err, tc.kind, tc.message)
 		})
 	}
@@ -541,11 +590,11 @@ func TestVerifyPackageMatchesClient(t *testing.T) {
 	if err != nil || otherVK != vk {
 		t.Fatalf("updatable vk %x, verify %x %v", vk, otherVK, err)
 	}
-	if !bytes.Equal(MainnetRootKey().Bytes(), verify.MainnetRootKey().Bytes()) {
-		t.Fatal("mainnet root keys differ")
+	if !bytes.Equal(MainnetAttestationKey().Bytes(), verify.MainnetAttestationKey().Bytes()) {
+		t.Fatal("mainnet attestation keys differ")
 	}
-	if CertificateMaxAge() != verify.CertificateMaxAge() {
-		t.Fatalf("max age %v, verify %v", CertificateMaxAge(), verify.CertificateMaxAge())
+	if !bytes.Equal(PinnedAttestationKey().Bytes(), verify.PinnedAttestationKey().Bytes()) {
+		t.Fatal("pinned attestation keys differ")
 	}
 }
 

@@ -16,6 +16,8 @@ const (
 	StdoutLimit = 1024 * 1024
 	// RootKeyLen is the length in bytes of a DER-encoded IC BLS12-381 root public key.
 	RootKeyLen = 133
+	// AttestationKeyLen is the length in bytes of a Falcon-1024 attestation verifying key.
+	AttestationKeyLen = 1793
 )
 
 // Principal is an Internet Computer principal.
@@ -120,6 +122,57 @@ func (k RootKey) Bytes() []byte {
 	out := make([]byte, len(k.bytes))
 	copy(out, k.bytes)
 	return out
+}
+
+// AttestationKey is a validated 1793-byte Falcon-1024 attestation verifying key.
+type AttestationKey struct {
+	bytes []byte
+}
+
+// MainnetAttestationKey returns the hardcoded mainnet teeVM Falcon-1024 attestation key.
+func MainnetAttestationKey() AttestationKey {
+	mod, err := sharedModule()
+	if err != nil {
+		return AttestationKey{}
+	}
+	bytes, err := mod.call(opMainnetAttestationKey, nil)
+	if err != nil {
+		return AttestationKey{}
+	}
+	return AttestationKey{bytes: bytes}
+}
+
+// PinnedAttestationKey returns the default pinned Falcon-1024 attestation key for this build.
+func PinnedAttestationKey() AttestationKey {
+	mod, err := sharedModule()
+	if err != nil {
+		return AttestationKey{}
+	}
+	bytes, err := mod.call(opPinnedAttestationKey, nil)
+	if err != nil {
+		return AttestationKey{}
+	}
+	return AttestationKey{bytes: bytes}
+}
+
+// ParseAttestationKey validates raw Falcon-1024 attestation verifying key bytes.
+func ParseAttestationKey(bytes []byte) (AttestationKey, error) {
+	mod, err := sharedModule()
+	if err != nil {
+		return AttestationKey{}, err
+	}
+	var w writer
+	w.blob(bytes)
+	validated, err := mod.call(opValidateAttestationKey, w.buf)
+	if err != nil {
+		return AttestationKey{}, err
+	}
+	return AttestationKey{bytes: validated}, nil
+}
+
+// Bytes returns the raw 1793-byte Falcon-1024 verifying key.
+func (k AttestationKey) Bytes() []byte {
+	return cloneBytes(k.bytes)
 }
 
 // Prices is what each paid method costs, in microcents.
@@ -277,6 +330,25 @@ type Proof struct {
 	Attestation    []byte
 	Committed      []byte
 	Signatures     map[SignatureScheme][]byte
+}
+
+// PinnedProof is one run checked offline against pinned Falcon-1024 attestation key(s).
+// Needs no IC certificate, IC root key, or wall clock.
+//
+// A zero Canister selects MainnetTeevm. When both AttestationKey and AttestationKeys
+// are nil, PinnedAttestationKey() is used. Set AttestationKey for a single runtime
+// override, or AttestationKeys for a key rotation list (a non-nil empty slice fails
+// closed). Setting both AttestationKey and AttestationKeys returns KindArgument.
+type PinnedProof struct {
+	Canister        Principal
+	AttestationKey  []byte
+	AttestationKeys [][]byte
+	VK              VK
+	SigningNonce    SigningNonce
+	PublicKeys      map[SignatureScheme][]byte
+	Attestation     []byte
+	Committed       []byte
+	Signatures      map[SignatureScheme][]byte
 }
 
 func cloneKeyMap(in map[SignatureScheme][]byte) map[SignatureScheme][]byte {

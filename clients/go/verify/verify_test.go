@@ -3,6 +3,7 @@ package verify
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,8 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/tetratelabs/wazero"
 )
@@ -25,23 +24,17 @@ type schemeHex struct {
 
 // proofVector is ../testdata/proof-vector.json: one run signed by test IC and teeVM keys.
 type proofVector struct {
-	AttestationKey       string      `json:"attestationKey"`
-	Certificate          string      `json:"certificate"`
-	UncoveredCertificate string      `json:"uncoveredCertificate"`
-	CanisterID           string      `json:"canisterId"`
-	RootKey              string      `json:"rootKey"`
-	NowNs                string      `json:"nowNs"`
-	VK                   string      `json:"vk"`
-	SigningNonce         string      `json:"signingNonce"`
-	PublicKeys           []schemeHex `json:"publicKeys"`
-	Attestation          string      `json:"attestation"`
-	Committed            string      `json:"committed"`
-	Signatures           []schemeHex `json:"signatures"`
+	AttestationKey string      `json:"attestationKey"`
+	CanisterID     string      `json:"canisterId"`
+	VK             string      `json:"vk"`
+	SigningNonce   string      `json:"signingNonce"`
+	PublicKeys     []schemeHex `json:"publicKeys"`
+	Attestation    string      `json:"attestation"`
+	Committed      string      `json:"committed"`
+	Signatures     []schemeHex `json:"signatures"`
 }
 
-// validProof returns a fresh copy of the vector run and the delegated certificate whose
-// canister range does not cover the canister.
-func validProof(t *testing.T) (Proof, []byte) {
+func validPinnedProof(t *testing.T) PinnedProof {
 	t.Helper()
 	raw, err := os.ReadFile("../testdata/proof-vector.json")
 	if err != nil {
@@ -69,31 +62,20 @@ func validProof(t *testing.T) (Proof, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := ParseRootKey(unhex(v.RootKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nowNs, err := strconv.ParseInt(v.NowNs, 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
 	vk, err := ParseVK(unhex(v.VK))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Proof{
-		AttestationKey: unhex(v.AttestationKey),
-		Certificate:    unhex(v.Certificate),
+	return PinnedProof{
 		Canister:       canister,
-		RootKey:        root,
-		Now:            time.Unix(0, nowNs),
+		AttestationKey: unhex(v.AttestationKey),
 		VK:             vk,
 		SigningNonce:   SigningNonce(unhex(v.SigningNonce)),
 		PublicKeys:     schemes(v.PublicKeys),
 		Attestation:    unhex(v.Attestation),
 		Committed:      unhex(v.Committed),
 		Signatures:     schemes(v.Signatures),
-	}, unhex(v.UncoveredCertificate)
+	}
 }
 
 func wantError(t *testing.T, err error, kind Kind, message string) {
@@ -114,10 +96,30 @@ func flip(b []byte, at int) {
 	b[at] ^= 1
 }
 
-func TestVerifyProofAcceptsValidRun(t *testing.T) {
-	proof, _ := validProof(t)
-	want, _ := validProof(t)
-	run, err := VerifyProof(proof)
+func TestMainnetAndPinnedAttestationKey(t *testing.T) {
+	key := MainnetAttestationKey()
+	if got := len(key.Bytes()); got != AttestationKeyLen {
+		t.Fatalf("mainnet attestation key is %d bytes", got)
+	}
+	sum := sha256.Sum256(key.Bytes())
+	if got := hex.EncodeToString(sum[:]); got != "d5f3291b6d52a48075aaea2b77225877653afd60168f2fc6fe3e4f809fdf2df4" {
+		t.Fatalf("mainnet attestation key sha256 %s", got)
+	}
+	if !bytes.Equal(PinnedAttestationKey().Bytes(), key.Bytes()) {
+		t.Fatal("default pinned key does not match mainnet key")
+	}
+	parsed, err := ParseAttestationKey(key.Bytes())
+	if err != nil || !bytes.Equal(parsed.Bytes(), key.Bytes()) {
+		t.Fatalf("parse mainnet attestation key: %v", err)
+	}
+	_, err = ParseAttestationKey([]byte{1, 2, 3})
+	wantError(t, err, KindArgument, "attestation key must be 1793 bytes, got 3")
+}
+
+func TestVerifyPinnedProofAcceptsOverrideAndRotation(t *testing.T) {
+	proof := validPinnedProof(t)
+	want := validPinnedProof(t)
+	run, err := VerifyPinnedProof(proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,88 +139,70 @@ func TestVerifyProofAcceptsValidRun(t *testing.T) {
 	if !bytes.Equal(run.Committed(), want.Committed) {
 		t.Fatal("VerifiedRun shares bytes with the proof")
 	}
-}
 
-func TestVerifyProofHonorsMaxAge(t *testing.T) {
-	proof, _ := validProof(t)
-	proof.Now = proof.Now.Add(time.Hour)
-	_, err := VerifyProof(proof)
-	wantError(t, err, KindVerification, "IC certificate did not verify")
-	proof.MaxAge = 2 * time.Hour
-	if _, err := VerifyProof(proof); err != nil {
-		t.Fatalf("certificate within MaxAge rejected: %v", err)
+	rotated := validPinnedProof(t)
+	rotated.AttestationKeys = [][]byte{MainnetAttestationKey().Bytes(), rotated.AttestationKey}
+	rotated.AttestationKey = nil
+	if _, err := VerifyPinnedProof(rotated); err != nil {
+		t.Fatalf("key rotation list rejected: %v", err)
 	}
 }
 
-func TestVerifyProofRejectsTampering(t *testing.T) {
+func TestVerifyPinnedProofRejectsTamperingAndDefaults(t *testing.T) {
 	other, err := ParsePrincipal("aaaaa-aa")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const (
-		certificate = "IC certificate did not verify"
-		binding     = "certified data does not bind the attestation key"
-		attestation = "public_keys attestation did not verify"
-	)
+	const attestation = "public_keys attestation did not verify"
 	cases := []struct {
 		name    string
-		tamper  func(p *Proof, uncovered []byte)
+		tamper  func(p *PinnedProof)
 		kind    Kind
 		message string
 	}{
-		{"certificate", func(p *Proof, _ []byte) { flip(p.Certificate, -1) }, KindVerification, certificate},
-		{"uncovered canister range", func(p *Proof, uncovered []byte) { p.Certificate = uncovered }, KindVerification, certificate},
-		{"default mainnet root key", func(p *Proof, _ []byte) { p.RootKey = RootKey{} }, KindVerification, certificate},
-		{"explicit mainnet root key", func(p *Proof, _ []byte) { p.RootKey = MainnetRootKey() }, KindVerification, certificate},
-		{"other canister", func(p *Proof, _ []byte) { p.Canister = other }, KindVerification, certificate},
-		{"stale certificate", func(p *Proof, _ []byte) { p.Now = p.Now.Add(CertificateMaxAge() + time.Nanosecond) }, KindVerification, certificate},
-		{"short max age", func(p *Proof, _ []byte) { p.MaxAge, p.Now = time.Nanosecond, p.Now.Add(2*time.Nanosecond) }, KindVerification, certificate},
-		{"attestation key", func(p *Proof, _ []byte) { flip(p.AttestationKey, 100) }, KindVerification, binding},
-		{"attestation", func(p *Proof, _ []byte) { flip(p.Attestation, 10) }, KindVerification, attestation},
-		{"public key", func(p *Proof, _ []byte) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation},
-		{"vk", func(p *Proof, _ []byte) { flip(p.VK[:], 0) }, KindVerification, attestation},
-		{"signing nonce", func(p *Proof, _ []byte) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation},
-		{"falcon signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify"},
-		{"ed25519 signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify"},
-		{"missing signature", func(p *Proof, _ []byte) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify"},
-		{"stdout", func(p *Proof, _ []byte) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify"},
-		{"unknown signature scheme", func(p *Proof, _ []byte) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus"},
-		{"negative max age", func(p *Proof, _ []byte) { p.MaxAge = -time.Second }, KindArgument, "certificate max age must not be negative"},
-		{"time before epoch", func(p *Proof, _ []byte) { p.Now = time.Unix(-1, 0) }, KindArgument, "now must not be before the Unix epoch"},
-		{"zero time", func(p *Proof, _ []byte) { p.Now = time.Time{} }, KindArgument, "now must not be before the Unix epoch"},
+		{"default mainnet pin rejects test key", func(p *PinnedProof) { p.AttestationKey = nil }, KindVerification, attestation},
+		{"empty key list fails closed", func(p *PinnedProof) { p.AttestationKey = nil; p.AttestationKeys = [][]byte{} }, KindVerification, attestation},
+		{"default mainnet canister rejects test canister", func(p *PinnedProof) { p.Canister = Principal{} }, KindVerification, attestation},
+		{"other canister", func(p *PinnedProof) { p.Canister = other }, KindVerification, attestation},
+		{"wrong attestation key", func(p *PinnedProof) { flip(p.AttestationKey, 100) }, KindVerification, attestation},
+		{"conflicting key fields", func(p *PinnedProof) { p.AttestationKeys = [][]byte{p.AttestationKey} }, KindArgument, "set either AttestationKey or AttestationKeys, not both"},
+		{"attestation", func(p *PinnedProof) { flip(p.Attestation, 10) }, KindVerification, attestation},
+		{"public key", func(p *PinnedProof) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation},
+		{"vk", func(p *PinnedProof) { flip(p.VK[:], 0) }, KindVerification, attestation},
+		{"signing nonce", func(p *PinnedProof) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation},
+		{"falcon signature", func(p *PinnedProof) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify"},
+		{"ed25519 signature", func(p *PinnedProof) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify"},
+		{"missing signature", func(p *PinnedProof) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify"},
+		{"stdout", func(p *PinnedProof) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify"},
+		{"unknown signature scheme", func(p *PinnedProof) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			proof, uncovered := validProof(t)
-			tc.tamper(&proof, uncovered)
-			_, err := VerifyProof(proof)
+			proof := validPinnedProof(t)
+			tc.tamper(&proof)
+			_, err := VerifyPinnedProof(proof)
 			wantError(t, err, tc.kind, tc.message)
 		})
 	}
 }
 
 func TestVerifyStepsAcceptValidRun(t *testing.T) {
-	proof, _ := validProof(t)
-	key, err := VerifyAttestationKey(proof.AttestationKey, proof.Certificate, proof.Canister, proof.RootKey, proof.Now, CertificateMaxAge())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(key.PublicKey(), proof.AttestationKey) || !bytes.Equal(key.Certificate(), proof.Certificate) {
-		t.Fatal("verified attestation key mismatch")
-	}
-	_, err = VerifyAttestationKey(proof.AttestationKey, proof.Certificate, proof.Canister, RootKey{}, proof.Now, CertificateMaxAge())
-	wantError(t, err, KindVerification, "IC certificate did not verify")
-	_, err = VerifyAttestationKey(proof.AttestationKey, proof.Certificate, proof.Canister, proof.RootKey, proof.Now, -time.Second)
-	wantError(t, err, KindArgument, "certificate max age must not be negative")
-	_, err = VerifyAttestationKey(proof.AttestationKey, proof.Certificate, proof.Canister, proof.RootKey, time.Unix(-1, 0), CertificateMaxAge())
-	wantError(t, err, KindArgument, "now must not be before the Unix epoch")
-
-	if !VerifyPublicKeys(key.PublicKey(), proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+	proof := validPinnedProof(t)
+	if !VerifyPublicKeys(proof.AttestationKey, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
 		t.Fatal("public keys did not verify")
+	}
+	if !VerifyPublicKeysAny([][]byte{MainnetAttestationKey().Bytes(), proof.AttestationKey}, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+		t.Fatal("public keys rotation list did not verify")
+	}
+	if VerifyPublicKeys(nil, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+		t.Fatal("default mainnet key verified test attestation")
+	}
+	if VerifyPublicKeysAny(nil, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+		t.Fatal("empty key list verified attestation")
 	}
 	badAttestation := bytes.Clone(proof.Attestation)
 	flip(badAttestation, 10)
-	if VerifyPublicKeys(key.PublicKey(), proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, badAttestation) {
+	if VerifyPublicKeys(proof.AttestationKey, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, badAttestation) {
 		t.Fatal("tampered attestation verified")
 	}
 
@@ -251,18 +235,19 @@ func TestEmbeddedGuestIsVerifyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var proveOps []int32
+	var excludedOps []int32
 	for op := int32(1); op <= 32; op++ {
-		proveOps = append(proveOps, op)
+		excludedOps = append(excludedOps, op)
 	}
-	proveOps = append(proveOps, 45, 46, 47, 48)
-	for _, op := range proveOps {
+	// IC-certificate ops (36, 42, 43, 49) and prove-only ops (45..48) are absent.
+	excludedOps = append(excludedOps, 36, 42, 43, 45, 46, 47, 48, 49)
+	for _, op := range excludedOps {
 		_, err := mod.call(op, nil)
 		wantError(t, err, KindDecode, fmt.Sprintf("unknown wasm op %d", op))
 	}
 }
 
-func TestDependenciesExcludeNetworkClient(t *testing.T) {
+func TestDependenciesExcludeNetworkClientAndWallClock(t *testing.T) {
 	gobin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go command not on PATH")
@@ -275,6 +260,15 @@ func TestDependenciesExcludeNetworkClient(t *testing.T) {
 		switch dep {
 		case "net/http", "crypto/tls", "crypto/rand", "github.com/teevm/teevm/clients/go":
 			t.Errorf("verify depends on %s", dep)
+		}
+	}
+	direct, err := exec.Command(gobin, "list", "-f", "{{join .Imports \" \"}}", ".").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, imp := range strings.Fields(string(direct)) {
+		if imp == "time" {
+			t.Errorf("verify directly imports wall-clock package %s", imp)
 		}
 	}
 }
@@ -311,12 +305,7 @@ func TestPrincipalRoundTrip(t *testing.T) {
 	}
 }
 
-func TestRootKeyAndVKRejectWrongLength(t *testing.T) {
-	if got := len(MainnetRootKey().Bytes()); got != RootKeyLen {
-		t.Fatalf("mainnet root key is %d bytes", got)
-	}
-	_, err := ParseRootKey([]byte{1, 2, 3})
-	wantError(t, err, KindArgument, "IC root key must be 133 bytes, got 3")
-	_, err = ParseVK(make([]byte, 31))
+func TestVKRejectsWrongLength(t *testing.T) {
+	_, err := ParseVK(make([]byte, 31))
 	wantError(t, err, KindArgument, "vk must be 32 bytes, got 31")
 }

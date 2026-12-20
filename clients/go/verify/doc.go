@@ -1,10 +1,8 @@
-// Package verify checks teeVM runs offline.
+// Package verify checks teeVM runs offline against pinned Falcon-1024
+// attestation key(s).
 //
-// It embeds the verify-only teevm-core Wasm build and runs it through wazero. It has no
-// HTTP client, IC transport, input sealing, identity, or Candid, so a binary that imports
-// only this package links none of them. It builds and tests with CGO_ENABLED=0.
-//
-// A verified result rests on the IC root key, the subnet certificate, and the teeVM
-// attestation key. VerifyProof checks all three for one run. The full client in the parent
-// teevm package fetches the inputs that this package checks.
+// It embeds the verify-only teevm-core Wasm guest and carries no HTTP client,
+// IC certificate / BLS / CBOR verification, wall-clock dependency, or sealing code.
+// Use github.com/teevm/teevm/clients/go when you need online calls or IC
+// state-tree certificate verification.
 package verify

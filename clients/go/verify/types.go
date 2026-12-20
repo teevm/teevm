@@ -1,15 +1,12 @@
 package verify
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 const (
 	// MainnetTeevm is the mainnet teeVM canister id.
 	MainnetTeevm = "tacke-5iaaa-aaaay-aae4q-cai"
-	// RootKeyLen is the length in bytes of a DER-encoded IC BLS12-381 root public key.
-	RootKeyLen = 133
+	// AttestationKeyLen is the length in bytes of a Falcon-1024 attestation verifying key.
+	AttestationKeyLen = 1793
 )
 
 // Principal is an Internet Computer principal.
@@ -68,46 +65,54 @@ var AllSchemes = []SignatureScheme{
 // DefaultSchemes is the scheme set a run signs with when it names none: Falcon-1024.
 var DefaultSchemes = []SignatureScheme{SchemeFnDsa1024V040}
 
-// RootKey is a DER-encoded BLS12-381 IC root public key.
-type RootKey struct {
+// AttestationKey is a validated 1793-byte Falcon-1024 attestation verifying key.
+type AttestationKey struct {
 	bytes []byte
 }
 
-// MainnetRootKey returns the Internet Computer mainnet root key.
-func MainnetRootKey() RootKey {
+// MainnetAttestationKey returns the hardcoded mainnet teeVM Falcon-1024 attestation key.
+func MainnetAttestationKey() AttestationKey {
 	mod, err := sharedModule()
 	if err != nil {
-		return RootKey{}
+		return AttestationKey{}
 	}
-	bytes, err := mod.call(opMainnetRootKey, nil)
+	bytes, err := mod.call(opMainnetAttestationKey, nil)
 	if err != nil {
-		return RootKey{}
+		return AttestationKey{}
 	}
-	return RootKey{bytes: bytes}
+	return AttestationKey{bytes: bytes}
 }
 
-// ParseRootKey builds a root key from DER bytes.
-func ParseRootKey(bytes []byte) (RootKey, error) {
-	if len(bytes) != RootKeyLen {
-		return RootKey{}, argumentError(fmt.Sprintf("IC root key must be %d bytes, got %d", RootKeyLen, len(bytes)))
+// PinnedAttestationKey returns the default pinned Falcon-1024 attestation key for this build.
+func PinnedAttestationKey() AttestationKey {
+	mod, err := sharedModule()
+	if err != nil {
+		return AttestationKey{}
 	}
-	return RootKey{bytes: cloneBytes(bytes)}, nil
+	bytes, err := mod.call(opPinnedAttestationKey, nil)
+	if err != nil {
+		return AttestationKey{}
+	}
+	return AttestationKey{bytes: bytes}
 }
 
-// Bytes returns the DER root key.
-func (k RootKey) Bytes() []byte { return cloneBytes(k.bytes) }
-
-// VerifiedAttestationKey is a Falcon-1024 key whose IC certificate bound certified_data.
-type VerifiedAttestationKey struct {
-	publicKey   []byte
-	certificate []byte
+// ParseAttestationKey validates raw Falcon-1024 attestation verifying key bytes.
+func ParseAttestationKey(bytes []byte) (AttestationKey, error) {
+	mod, err := sharedModule()
+	if err != nil {
+		return AttestationKey{}, err
+	}
+	var w writer
+	w.blob(bytes)
+	validated, err := mod.call(opValidateAttestationKey, w.buf)
+	if err != nil {
+		return AttestationKey{}, err
+	}
+	return AttestationKey{bytes: validated}, nil
 }
 
-// PublicKey returns the certified Falcon-1024 verifying key.
-func (v VerifiedAttestationKey) PublicKey() []byte { return cloneBytes(v.publicKey) }
-
-// Certificate returns the CBOR IC certificate from the same attestation_key reply.
-func (v VerifiedAttestationKey) Certificate() []byte { return cloneBytes(v.certificate) }
+// Bytes returns the raw 1793-byte Falcon-1024 verifying key.
+func (k AttestationKey) Bytes() []byte { return cloneBytes(k.bytes) }
 
 // VerifiedRun is guest stdout whose signatures verified under attested scheme keys.
 type VerifiedRun struct {
@@ -129,24 +134,23 @@ func (v VerifiedRun) PublicKeys() map[SignatureScheme][]byte { return cloneKeyMa
 // Attestation returns the Falcon-1024 attestation of PublicKeys.
 func (v VerifiedRun) Attestation() []byte { return cloneBytes(v.attestation) }
 
-// Proof is one run as an offline verifier receives it. AttestationKey and Certificate come
-// from the attestation_key reply, PublicKeys and Attestation from public_keys, and Committed
-// and Signatures from run.
+// PinnedProof is one run checked offline against pinned Falcon-1024 attestation key(s).
+// Needs no IC certificate, IC root key, or wall clock.
 //
-// A zero RootKey selects MainnetRootKey. A zero MaxAge selects CertificateMaxAge.
-type Proof struct {
-	AttestationKey []byte
-	Certificate    []byte
-	Canister       Principal
-	RootKey        RootKey
-	Now            time.Time
-	MaxAge         time.Duration
-	VK             VK
-	SigningNonce   SigningNonce
-	PublicKeys     map[SignatureScheme][]byte
-	Attestation    []byte
-	Committed      []byte
-	Signatures     map[SignatureScheme][]byte
+// A zero Canister selects MainnetTeevm. When both AttestationKey and AttestationKeys
+// are nil, PinnedAttestationKey() is used. Set AttestationKey for a single runtime
+// override, or AttestationKeys for a key rotation list (a non-nil empty slice fails
+// closed). Setting both AttestationKey and AttestationKeys returns KindArgument.
+type PinnedProof struct {
+	Canister        Principal
+	AttestationKey  []byte
+	AttestationKeys [][]byte
+	VK              VK
+	SigningNonce    SigningNonce
+	PublicKeys      map[SignatureScheme][]byte
+	Attestation     []byte
+	Committed       []byte
+	Signatures      map[SignatureScheme][]byte
 }
 
 func cloneBytes(in []byte) []byte {

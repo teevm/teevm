@@ -202,17 +202,48 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		Committed:      ran.Committed(),
 		Signatures:     ran.Signatures(),
 	}
-	if _, err := verifyBoth(t, proof); err != nil {
+	if _, err := VerifyProof(proof); err != nil {
 		t.Fatalf("live proof did not verify: %v", err)
 	}
+	pinnedProof := PinnedProof{
+		Canister:       teevmID,
+		AttestationKey: fresh.PublicKey(),
+		VK:             vk,
+		SigningNonce:   signingNonce,
+		PublicKeys:     ran.PublicKeys(),
+		Attestation:    ran.Attestation(),
+		Committed:      ran.Committed(),
+		Signatures:     ran.Signatures(),
+	}
+	if _, err := verifyPinnedBoth(t, pinnedProof); err != nil {
+		t.Fatalf("live pinned proof did not verify: %v", err)
+	}
+	// Online pinned mode verifies directly against pinned key and rejects unexpected key swaps.
+	parsedKey, err := ParseAttestationKey(fresh.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.WithPinnedAttestationKeys(parsedKey)
+	if _, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err != nil {
+		t.Fatalf("pinned public_keys failed: %v", err)
+	}
+	client.WithPinnedAttestationKeys(MainnetAttestationKey())
+	if _, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err == nil {
+		t.Fatal("pinned public_keys accepted unexpected key swap")
+	}
+	if _, err := client.AttestationKey(ctx); err == nil {
+		t.Fatal("pinned attestation_key accepted unexpected key swap")
+	}
+	client.WithICCertificateAttestation()
+
 	tamperedStdout := proof
 	tamperedStdout.Committed = append([]byte(nil), proof.Committed...)
 	tamperedStdout.Committed[0] ^= 1
-	_, err = verifyBoth(t, tamperedStdout)
+	_, err = VerifyProof(tamperedStdout)
 	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
 	mainnetRoot := proof
 	mainnetRoot.RootKey = RootKey{}
-	_, err = verifyBoth(t, mainnetRoot)
+	_, err = VerifyProof(mainnetRoot)
 	wantError(t, err, KindVerification, "IC certificate did not verify")
 
 	edKeys, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519})
@@ -222,10 +253,10 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	extra := proof
 	extra.PublicKeys = edKeys.Keys()
 	extra.Attestation = edKeys.Attestation()
-	_, err = verifyBoth(t, extra)
+	_, err = VerifyProof(extra)
 	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
 	extra.Signatures = map[SignatureScheme][]byte{SchemeEd25519: proof.Signatures[SchemeEd25519]}
-	if _, err := verifyBoth(t, extra); err != nil {
+	if _, err := VerifyProof(extra); err != nil {
 		t.Fatalf("ed25519-only proof did not verify: %v", err)
 	}
 
