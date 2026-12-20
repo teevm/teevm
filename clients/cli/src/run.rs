@@ -151,7 +151,7 @@ fn open_session(flags: &Flags) -> Result<Session, String> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         session.set_pinned_attestation_keys(keys);
-    } else if flags.ic_cert {
+    } else if !cfg!(feature = "test-overrides") && flags.ic_cert {
         session.use_ic_certificate_attestation();
     }
     Ok(session)

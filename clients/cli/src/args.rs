@@ -166,7 +166,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             flags.identity_password_file = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--attestation-key")? {
             flags.attestation_keys.push(value);
-        } else if arg == "--ic-cert" {
+        } else if !cfg!(feature = "test-overrides") && arg == "--ic-cert" {
             flags.ic_cert = true;
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg}"));
@@ -450,7 +450,7 @@ const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] [--attestation-key KEY]... [--ic-cert] <command>
+  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] [--attestation-key KEY]... <command>
 
 Flags:
   --url URL            IC HTTP boundary. Required for network commands.
@@ -460,7 +460,6 @@ Flags:
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
   --attestation-key KEY 1793-byte Falcon-1024 attestation key as hex or path. Required for network commands.
-  --ic-cert            Fetch attestation_key and verify its IC certificate.
   --help               Show this help. `teevm --help run` shows one command.
 
 Commands:
@@ -603,19 +602,45 @@ mod tests {
         assert_eq!(pinned.flags.attestation_keys, vec!["key1.hex", "key2.hex"]);
         assert!(!pinned.flags.ic_cert);
 
-        let ic_cert = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap();
-        assert!(ic_cert.flags.ic_cert);
-        assert!(ic_cert.flags.attestation_keys.is_empty());
+        #[cfg(not(feature = "test-overrides"))]
+        {
+            let ic_cert = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap();
+            assert!(ic_cert.flags.ic_cert);
+            assert!(ic_cert.flags.attestation_keys.is_empty());
 
-        let conflict = parse(&argv(&[
-            "teevm",
-            "--attestation-key",
-            "key1.hex",
-            "--ic-cert",
-            "prices",
-        ]))
-        .unwrap_err();
-        assert!(conflict.contains("cannot be combined"), "{conflict}");
+            let conflict = parse(&argv(&[
+                "teevm",
+                "--attestation-key",
+                "key1.hex",
+                "--ic-cert",
+                "prices",
+            ]))
+            .unwrap_err();
+            assert!(conflict.contains("cannot be combined"), "{conflict}");
+
+            let misplaced_ic_cert = parse(&argv(&[
+                "teevm",
+                "--ic-cert",
+                "verify",
+                "public-keys",
+                "--vk",
+                "aa",
+                "--signing-nonce",
+                "bb",
+                "--key",
+                "ed25519:cc",
+                "--attestation",
+                "dd",
+            ]))
+            .unwrap_err();
+            assert!(misplaced_ic_cert.contains("network commands"), "{misplaced_ic_cert}");
+        }
+
+        #[cfg(feature = "test-overrides")]
+        {
+            let err = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap_err();
+            assert!(err.contains("unknown flag --ic-cert"), "{err}");
+        }
 
         let misplaced_key = parse(&argv(&[
             "teevm",
@@ -634,23 +659,6 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(misplaced_key.contains("verify public-keys"), "{misplaced_key}");
-
-        let misplaced_ic_cert = parse(&argv(&[
-            "teevm",
-            "--ic-cert",
-            "verify",
-            "public-keys",
-            "--vk",
-            "aa",
-            "--signing-nonce",
-            "bb",
-            "--key",
-            "ed25519:cc",
-            "--attestation",
-            "dd",
-        ]))
-        .unwrap_err();
-        assert!(misplaced_ic_cert.contains("network commands"), "{misplaced_ic_cert}");
 
         let verify_default = parse(&argv(&[
             "teevm",
