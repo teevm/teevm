@@ -93,14 +93,14 @@ const proof = {
   committed: ran.committed,
   signatures: ran.signatures,
 };
-api.verifyProof(proof);
+await api.verifyProof(proof);
 const tampered = Uint8Array.from(ran.committed);
 tampered[0] ^= 1;
 let rejected = false;
 try {
-  api.verifyProof({ ...proof, committed: tampered });
+  await api.verifyProof({ ...proof, committed: tampered });
 } catch (error) {
-  rejected = /signature did not verify/.test(error.payload);
+  rejected = /signature did not verify/.test(error?.payload ?? error?.message ?? String(error));
 }
 if (!rejected) {
   throw new Error("verifyProof accepted tampered stdout");
