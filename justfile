@@ -5,9 +5,9 @@ build:
     cargo build --release --locked --workspace
     cargo build --release --locked -p teevm-core --no-default-features
     cargo build --release --locked -p teevm-core --no-default-features --features verify
-    cargo build --release --locked -p teevm --target wasm32-unknown-unknown
-    cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
-    cargo build --release --locked --manifest-path src/signer/Cargo.toml --target wasm32-unknown-unknown --target-dir target
+    scripts/build-canister-wasm.sh -p teevm
+    scripts/build-canister-wasm.sh -p teevm-ledger
+    scripts/build-canister-wasm.sh --manifest-path src/signer/Cargo.toml --target-dir target
     cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
     cargo build --release --locked -p btc-sighash --target wasm32-wasip1
     cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3
