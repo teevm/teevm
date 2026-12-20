@@ -94,12 +94,12 @@ If you only verify proofs, turn off default features and enable `verify`:
 teevm-core = { version = "0.1.0", default-features = false, features = ["verify"] }
 ```
 
-That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, `candid`, `flate2`, `serde`, and `serde_bytes`. The verify-only builds of the WASI component, the Python package, and the Go wasm guest use these features.
+That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, and `flate2`. The verify-only builds of the WASI component, the Python package, and the Go wasm guest use these features.
 
 | Features | Adds | Pulls in |
 | --- | --- | --- |
 | none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `verify_proof_with_attestation_key`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
-| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-certification`, `ic-verify-bls-signature` |
+| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-cbor`, `ic-certificate-verification`, `ic-certification` |
 | `ed25519` | Ed25519 stdout and deploy signatures | `ed25519-dalek` |
 | `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
 | `verify` | `ic-cert`, `ed25519`, and `secp256k1` | the three rows above |

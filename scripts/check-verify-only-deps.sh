@@ -26,26 +26,26 @@ check_cargo_tree() {
 }
 
 check_core() {
-    local proving="candid hpke ml-kem flate2 serde serde_bytes ic-cbor ic-certificate-verification getrandom rand"
-    local schemes="ic-certification ic-verify-bls-signature ed25519-dalek k256"
+    local no_features_forbidden="candid hpke ml-kem flate2 serde serde_bytes ic-cbor ic-certificate-verification ic-certification ic-verify-bls-signature ed25519-dalek k256 getrandom rand"
+    local verify_forbidden="hpke ml-kem flate2"
     local target
     for target in native wasm32-unknown-unknown wasm32-wasip1; do
         local args=(-p teevm-core --no-default-features)
         [[ "$target" == native ]] || args+=(--target "$target")
         check_cargo_tree "teevm-core (${target}, --no-default-features)" "$runtime_edges" \
-            "$proving $schemes" "${args[@]}"
+            "$no_features_forbidden" "${args[@]}"
         check_cargo_tree "teevm-core (${target}, --no-default-features, with dev-dependencies)" all \
-            "$proving $schemes" "${args[@]}"
+            "$no_features_forbidden" "${args[@]}"
     done
     for target in native wasm32-unknown-unknown; do
         local args=(-p teevm-core --no-default-features --features verify)
         [[ "$target" == native ]] || args+=(--target "$target")
-        check_cargo_tree "teevm-core (${target}, --features verify)" "$runtime_edges" "$proving" "${args[@]}"
+        check_cargo_tree "teevm-core (${target}, --features verify)" "$runtime_edges" "$verify_forbidden" "${args[@]}"
     done
 }
 
 check_wasi() {
-    local forbidden="wasip3 ic-transport-types http http-body-util getrandom candid ciborium hpke ml-kem flate2 serde serde_bytes"
+    local forbidden="wasip3 ic-transport-types http http-body-util ciborium hpke ml-kem flate2"
     check_cargo_tree "teevm-wasi-p3 (wasm32-unknown-unknown, verify-only)" "$runtime_edges" "$forbidden" \
         -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown
     check_cargo_tree "teevm-wasi-p3 (wasm32-wasip3, verify-only)" "$runtime_edges" "$forbidden" \
@@ -53,13 +53,13 @@ check_wasi() {
 }
 
 check_go_wasm() {
-    local forbidden="candid ciborium ic-cbor ic-transport-types rand_chacha serde serde_bytes serde_cbor hpke ml-kem flate2 getrandom"
+    local forbidden="ciborium ic-transport-types rand_chacha serde_cbor hpke ml-kem flate2"
     check_cargo_tree "teevm-core-wasm (wasm32-unknown-unknown, --no-default-features)" "$runtime_edges" "$forbidden" \
         -p teevm-core-wasm --no-default-features --target wasm32-unknown-unknown
 }
 
 check_python() {
-    local forbidden="teevm-client ic-agent tokio candid hpke ml-kem flate2 serde serde_bytes reqwest hyper getrandom"
+    local forbidden="teevm-client ic-agent tokio hpke ml-kem flate2 reqwest hyper"
     check_cargo_tree "teevm-python (--no-default-features)" "$runtime_edges" "$forbidden" \
         --manifest-path clients/python/Cargo.toml -p teevm-python --no-default-features
 }

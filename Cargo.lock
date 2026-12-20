@@ -2067,6 +2067,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-certificate-verification"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1797a370e10a798e95525b10f28ebd97fadf314e8993ad370bbb7987d0f5c562"
+dependencies = [
+ "candid",
+ "ic-cbor",
+ "ic-certification 4.0.2",
+ "ic-verify-bls-signature",
+ "leb128",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ic-certification"
 version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4395,6 +4410,8 @@ dependencies = [
  "flate2",
  "fn-dsa",
  "hpke",
+ "ic-cbor",
+ "ic-certificate-verification",
  "ic-certification 4.0.2",
  "ic-dummy-getrandom-for-wasm",
  "ic-verify-bls-signature",

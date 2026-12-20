@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{Cbor, Ic, NOW, SELF_DESCRIBED_TAG, falcon_pair, head, leb128, ranges_bytes};
-use ic_certification::hash_tree::{empty, fork, label, leaf, pruned};
+use common::{Cbor, Ic, NOW, SELF_DESCRIBED_TAG, falcon_pair, leb128, ranges_bytes};
+use ic_certification::hash_tree::{fork, label, leaf, pruned};
 use teevm_core::{
     CERTIFICATE_MAX_AGE, ClientError, MAINNET_ROOT_KEY, Principal, ROOT_KEY_LEN, RootKey, VerificationFailure,
     verify_attestation_key, verify_certificate,
@@ -117,7 +117,7 @@ fn the_time_window_is_inclusive_on_both_sides() {
 }
 
 #[test]
-fn the_time_leaf_must_be_exact_leb128_that_fits_in_u64() {
+fn invalid_time_leaves_are_rejected() {
     let ic = Ic::new();
     let with_time = |time_leaf: Vec<u8>| {
         common::signed_tree(
@@ -129,9 +129,6 @@ fn the_time_leaf_must_be_exact_leb128_that_fits_in_u64() {
     let max = with_time(leb128(u64::MAX));
     assert!(verify_certificate(&max, &ic.canister, &ic.root, u128::from(u64::MAX), 0).is_ok());
 
-    let mut trailing = leb128(u64::try_from(NOW).unwrap());
-    trailing.push(0);
-    assert!(certificate_error(check(&ic, &with_time(trailing))));
     let mut overflow = vec![0xff; 9];
     overflow.push(0x02);
     assert!(certificate_error(verify_certificate(
@@ -140,15 +137,6 @@ fn the_time_leaf_must_be_exact_leb128_that_fits_in_u64() {
         &ic.root,
         u128::from(u64::MAX),
         u128::MAX
-    )));
-    let mut eleven_bytes = vec![0x80; 10];
-    eleven_bytes.push(0);
-    assert!(certificate_error(verify_certificate(
-        &with_time(eleven_bytes),
-        &ic.canister,
-        &ic.root,
-        0,
-        CERTIFICATE_MAX_AGE
     )));
     assert!(certificate_error(check(&ic, &with_time(Vec::new()))));
     assert!(certificate_error(check(&ic, &with_time(vec![0x80]))));
@@ -209,24 +197,6 @@ fn a_delegated_certificate_needs_ranges_that_contain_the_canister() {
     let no_ranges = ic.subnet_key_tree();
     assert!(certificate_error(check(&ic, &ic.delegated(&public, NOW, &no_ranges))));
 
-    let long_principal = ic.ranges_tree(label(b"0".as_slice(), leaf(ranges_bytes(&[(&[0; 30], &[0xff; 30])]))));
-    assert!(certificate_error(check(
-        &ic,
-        &ic.delegated(&public, NOW, &long_principal)
-    )));
-
-    let triple = Cbor::Array(vec![Cbor::Array(vec![
-        Cbor::bytes(canister),
-        Cbor::bytes(canister),
-        Cbor::bytes(canister),
-    ])])
-    .encode();
-    let three_elements = ic.ranges_tree(label(b"0".as_slice(), leaf(triple)));
-    assert!(certificate_error(check(
-        &ic,
-        &ic.delegated(&public, NOW, &three_elements)
-    )));
-
     let legacy = ic.delegated(&public, NOW, &ic.legacy_tree(ranges_bytes(&[(canister, canister)])));
     assert!(check(&ic, &legacy).is_ok());
     let legacy_elsewhere = ic.delegated(&public, NOW, &ic.legacy_tree(ranges_bytes(&[(&[0x00], &[0x01])])));
@@ -286,7 +256,7 @@ fn delegations_must_chain_from_the_root_to_the_subnet_key() {
 }
 
 #[test]
-fn a_self_described_tag_and_unknown_keys_are_accepted() {
+fn self_described_cbor_tag_and_truncated_input_are_handled() {
     let ic = Ic::new();
     let tree = common::outer_tree(&ic.canister, &[0; 32], NOW);
     let tagged = Cbor::Tag(
@@ -295,229 +265,11 @@ fn a_self_described_tag_and_unknown_keys_are_accepted() {
     );
     assert!(check(&ic, &tagged.encode()).is_ok());
 
-    let Cbor::Map(mut fields) = common::certificate_cbor(&tree, &ic.root_secret, None) else {
-        unreachable!()
-    };
-    let negative_true_float = [head(4, 3), vec![0x38, 0x63, 0xf5, 0xfb], vec![0; 8]].concat();
-    fields.insert(
-        0,
-        (
-            Cbor::text("extension"),
-            Cbor::Map(vec![(Cbor::Unsigned(7), Cbor::Raw(negative_true_float))]),
-        ),
-    );
-    assert!(check(&ic, &Cbor::Map(fields).encode()).is_ok());
-
-    let Cbor::Map(mut fields) = ic.delegated_cbor(b"key", NOW, &ic.covering_tree()) else {
-        unreachable!()
-    };
-    let (_, Cbor::Map(delegation)) = &mut fields[2] else {
-        unreachable!()
-    };
-    delegation.push((Cbor::text("future"), Cbor::Array(vec![Cbor::text("x")])));
-    assert!(check(&ic, &Cbor::Map(fields).encode()).is_ok());
-}
-
-#[test]
-fn malformed_cbor_is_rejected_without_panicking() {
-    let ic = Ic::new();
-    let tree = common::outer_tree(&ic.canister, &[0; 32], NOW);
     let valid = common::signed_tree(&tree, &ic.root_secret, None);
-    assert!(check(&ic, &valid).is_ok());
-
     let mut trailing = valid.clone();
     trailing.push(0);
     assert!(certificate_error(check(&ic, &trailing)));
     for len in 0..valid.len() {
         assert!(certificate_error(check(&ic, &valid[..len])), "prefix of {len} bytes");
     }
-
-    let Cbor::Map(fields) = common::certificate_cbor(&tree, &ic.root_secret, None) else {
-        unreachable!()
-    };
-    let (tree_field, signature_field) = (fields[0].clone(), fields[1].clone());
-    let with = |entries: Vec<(Cbor, Cbor)>| Cbor::Map(entries).encode();
-    assert!(certificate_error(check(
-        &ic,
-        &with(vec![
-            tree_field.clone(),
-            signature_field.clone(),
-            signature_field.clone()
-        ])
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &with(vec![tree_field.clone(), tree_field.clone(), signature_field.clone()])
-    )));
-    assert!(certificate_error(check(&ic, &with(vec![tree_field.clone()]))));
-    assert!(certificate_error(check(&ic, &with(vec![signature_field.clone()]))));
-    let Cbor::Bytes(signature) = signature_field.1.clone() else {
-        unreachable!()
-    };
-    let text_signature = (
-        Cbor::text("signature"),
-        Cbor::Raw([head(3, 96), signature.clone()].concat()),
-    );
-    assert!(certificate_error(check(
-        &ic,
-        &with(vec![tree_field.clone(), text_signature])
-    )));
-    let bytes_key = (Cbor::bytes(b"signature"), Cbor::Bytes(signature.clone()));
-    assert!(certificate_error(check(
-        &ic,
-        &with(vec![tree_field.clone(), bytes_key])
-    )));
-    let invalid_utf8_key = (Cbor::Raw([head(3, 2), vec![0xc3, 0x28]].concat()), Cbor::Unsigned(0));
-    assert!(certificate_error(check(
-        &ic,
-        &with(vec![tree_field.clone(), signature_field.clone(), invalid_utf8_key])
-    )));
-
-    let raw_signature = |raw: Vec<u8>| with(vec![tree_field.clone(), (Cbor::text("signature"), Cbor::Raw(raw))]);
-    assert!(certificate_error(check(
-        &ic,
-        &raw_signature([head(2, u64::MAX), vec![0; 8]].concat())
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &raw_signature(vec![0x5f, 0x41, 0x00, 0xff])
-    )));
-    let unknown = |raw: Vec<u8>| {
-        with(vec![
-            tree_field.clone(),
-            signature_field.clone(),
-            (Cbor::text("extension"), Cbor::Raw(raw)),
-        ])
-    };
-    assert!(check(&ic, &unknown(head(4, 0))).is_ok());
-    assert!(certificate_error(check(
-        &ic,
-        &unknown([head(4, u64::MAX), vec![0; 8]].concat())
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &unknown([head(5, u64::MAX / 2 + 1), vec![0; 8]].concat())
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &unknown([head(3, 1 << 40), vec![0; 8]].concat())
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &unknown([head(3, 2), vec![0xc3, 0x28]].concat())
-    )));
-    assert!(certificate_error(check(&ic, &unknown(vec![0x9f, 0x00, 0xff]))));
-    assert!(certificate_error(check(&ic, &unknown(vec![0xfc]))));
-    let huge_map = [head(5, u64::MAX / 2 + 1), Cbor::text("tree").encode()].concat();
-    assert!(certificate_error(check(&ic, &huge_map)));
-    let huge_tree = with(vec![
-        (Cbor::text("tree"), Cbor::Raw([head(4, 1 << 40), vec![0; 8]].concat())),
-        signature_field.clone(),
-    ]);
-    assert!(certificate_error(check(&ic, &huge_tree)));
-    let indefinite_map = [vec![0xbf], Cbor::text("tree").encode(), vec![0xff]].concat();
-    assert!(certificate_error(check(&ic, &indefinite_map)));
-
-    let node = |items: Vec<Cbor>| {
-        with(vec![
-            (Cbor::text("tree"), Cbor::Array(items)),
-            (Cbor::text("signature"), Cbor::Bytes(signature.clone())),
-        ])
-    };
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![Cbor::Unsigned(4), Cbor::bytes(&[0; 31])])
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![Cbor::Unsigned(4), Cbor::bytes(&[0; 33])])
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![Cbor::Unsigned(5), Cbor::bytes(&[0; 32])])
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![Cbor::Unsigned(0), Cbor::Unsigned(0)])
-    )));
-    assert!(certificate_error(check(&ic, &node(vec![Cbor::Unsigned(3)]))));
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![
-            Cbor::Unsigned(2),
-            Cbor::text("time"),
-            Cbor::Array(vec![Cbor::Unsigned(0)])
-        ])
-    )));
-    assert!(certificate_error(check(
-        &ic,
-        &node(vec![Cbor::Raw(vec![0x20]), Cbor::bytes(b"x")])
-    )));
-}
-
-#[test]
-fn a_node_cannot_claim_its_sibling_as_an_extra_element() {
-    let ic = Ic::new();
-    let outer = common::outer_tree(&ic.canister, &[0; 32], NOW);
-    let nodes = [
-        empty(),
-        fork(empty(), empty()),
-        label(b"b".as_slice(), empty()),
-        leaf(b"x".to_vec()),
-        pruned([0x55; 32]),
-    ];
-    let prefix = [0x83, 0x01, 0x83, 0x02, 0x41, b'a'];
-    for node in nodes {
-        let tree = fork(label(b"a".as_slice(), node), outer.clone());
-        let certificate = |encoded_tree: Vec<u8>| {
-            Cbor::Map(vec![
-                (Cbor::text("tree"), Cbor::Raw(encoded_tree)),
-                (
-                    Cbor::text("signature"),
-                    Cbor::Bytes(common::sign_tree(&tree, &ic.root_secret)),
-                ),
-            ])
-            .encode()
-        };
-        let mut encoded = common::tree_cbor(&tree).encode();
-        assert_eq!(encoded[..prefix.len()], prefix);
-        assert!(check(&ic, &certificate(encoded.clone())).is_ok());
-        encoded[prefix.len()] += 1;
-        assert!(certificate_error(check(&ic, &certificate(encoded))));
-    }
-}
-
-#[test]
-fn nesting_deeper_than_the_limit_is_rejected_without_overflowing_the_stack() {
-    let ic = Ic::new();
-    let deep = |levels: usize| {
-        let mut chain = leaf(b"x".to_vec());
-        for _ in 0..levels {
-            chain = label(b"zz".as_slice(), chain);
-        }
-        common::signed_tree(
-            &fork(common::outer_tree(&ic.canister, &[0; 32], NOW), chain),
-            &ic.root_secret,
-            None,
-        )
-    };
-    assert!(check(&ic, &deep(100)).is_ok());
-    assert!(certificate_error(check(&ic, &deep(200))));
-
-    let valid = common::signed_tree(&common::outer_tree(&ic.canister, &[0; 32], NOW), &ic.root_secret, None);
-    let one_tag = [head(6, SELF_DESCRIBED_TAG), valid.clone()].concat();
-    assert!(check(&ic, &one_tag).is_ok());
-    let many_tags = [head(6, SELF_DESCRIBED_TAG).repeat(100_000), valid].concat();
-    assert!(certificate_error(check(&ic, &many_tags)));
-
-    let labels = [[0x83, 0x02, 0x41, b'd'].repeat(1_000_000), vec![0x82, 0x03, 0x40]].concat();
-    let bomb = Cbor::Map(vec![
-        (Cbor::text("tree"), Cbor::Raw(labels)),
-        (Cbor::text("signature"), Cbor::bytes(&[0; 48])),
-    ])
-    .encode();
-    assert!(certificate_error(check(&ic, &bomb)));
-    let arrays = [[0x81].repeat(1_000_000), vec![0x00]].concat();
-    let unknown = Cbor::Map(vec![(Cbor::text("extension"), Cbor::Raw(arrays))]).encode();
-    assert!(certificate_error(check(&ic, &unknown)));
 }

@@ -1219,6 +1219,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-cbor"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5cfcf3cb34a46ab32e44e75cff6ef7a6cd700591d410e387a2d8017f84fa78a9"
+dependencies = [
+ "candid",
+ "ic-certification 4.0.2",
+ "leb128",
+ "nom",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ic-cdk"
 version = "0.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1283,6 +1296,21 @@ dependencies = [
  "serde",
  "serde_bytes",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "ic-certificate-verification"
+version = "4.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1797a370e10a798e95525b10f28ebd97fadf314e8993ad370bbb7987d0f5c562"
+dependencies = [
+ "candid",
+ "ic-cbor",
+ "ic-certification 4.0.2",
+ "ic-verify-bls-signature",
+ "leb128",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1397,6 +1425,7 @@ dependencies = [
  "ic_bls12_381",
  "lazy_static",
  "pairing",
+ "rand 0.8.8",
  "sha2 0.10.9",
 ]
 
@@ -1812,6 +1841,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1859,6 +1894,16 @@ dependencies = [
  "hybrid-array",
  "num-traits",
  "zeroize",
+]
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
 ]
 
 [[package]]
@@ -2955,6 +3000,8 @@ dependencies = [
  "flate2",
  "fn-dsa",
  "hpke",
+ "ic-cbor",
+ "ic-certificate-verification",
  "ic-certification 4.0.2",
  "ic-dummy-getrandom-for-wasm",
  "ic-verify-bls-signature",

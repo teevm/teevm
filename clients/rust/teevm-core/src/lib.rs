@@ -48,7 +48,11 @@
 //! Public items are re-exported at the crate root. The modules that define
 //! them are private.
 
-#[cfg(all(target_family = "wasm", target_os = "unknown", feature = "prove"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_os = "unknown",
+    any(feature = "ic-cert", feature = "prove")
+))]
 use ic_dummy_getrandom_for_wasm as _;
 
 #[cfg(feature = "ic-cert")]
