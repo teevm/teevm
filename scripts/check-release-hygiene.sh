@@ -49,11 +49,18 @@ check_scripts() {
         echo "error: scripts/build-go-wasm.sh references test-overrides or TEEVM_ATTESTATION_KEY" >&2
         exit 1
     fi
-    if awk '/^(build|install\b)/{flag=1;next} /^[^[:space:]]/{flag=0} flag' justfile \
-        | grep -Eq 'test-overrides|TEEVM_ATTESTATION_KEY'; then
-        echo "error: justfile build/install recipe references test-overrides or TEEVM_ATTESTATION_KEY" >&2
-        exit 1
-    fi
+    local recipe body
+    for recipe in build install; do
+        body=$(awk -v r="$recipe" '$0 ~ ("^" r "([[:space:]]|:)") {flag=1; next} /^[^[:space:]]/ {flag=0} flag' justfile)
+        if [[ -z "$body" ]]; then
+            echo "error: justfile recipe ${recipe} was not found by release hygiene check" >&2
+            exit 1
+        fi
+        if printf '%s\n' "$body" | grep -Eq 'test-overrides|TEEVM_ATTESTATION_KEY'; then
+            echo "error: justfile ${recipe} recipe references test-overrides or TEEVM_ATTESTATION_KEY" >&2
+            exit 1
+        fi
+    done
     echo "ok: production build recipes omit test-overrides and TEEVM_ATTESTATION_KEY"
 }
 

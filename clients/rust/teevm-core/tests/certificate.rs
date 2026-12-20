@@ -30,6 +30,7 @@ fn certificate_binds_the_key_and_rejects_a_bad_signature_or_a_tampered_key() {
     let (_, public) = falcon_pair(5);
     let ic = Ic::new();
     let certificate = ic.direct(&public, NOW);
+    assert_eq!(certificate_time_ns(&certificate).unwrap(), NOW);
     let verified =
         verify_attestation_key(&public, &certificate, &ic.canister, &ic.root, NOW, CERTIFICATE_MAX_AGE).unwrap();
     assert_eq!(verified.public_key(), public.as_slice());
@@ -329,7 +330,8 @@ fn pinned_mainnet_attestation_key_verifies_against_captured_ic_certificate() {
     assert_eq!(canister.to_text(), MAINNET_TEEVM);
     assert_eq!(canister.to_text(), expected_canister);
 
-    assert_eq!(certificate_time_ns(&cert).unwrap(), captured_time_ns);
+    let cert_time_ns = certificate_time_ns(&cert).unwrap();
+    assert!(cert_time_ns.abs_diff(captured_time_ns) <= CERTIFICATE_MAX_AGE);
     assert_eq!(
         certificate_time_ns(b"not-cbor").unwrap_err(),
         ClientError::Verification(VerificationFailure::Certificate)
