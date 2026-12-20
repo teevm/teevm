@@ -4,14 +4,16 @@ use candid::Principal;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
 use teevm_client::{MAINNET_LEDGER, MAINNET_TEEVM, MAINNET_URL, TeevmClient as NativeClient};
-use teevm_core::{ClientError, RunOptions, SignatureScheme as CoreScheme};
+use teevm_core::{
+    AttestationKey as CoreAttestationKey, AttestationPolicy, ClientError, RunOptions, SignatureScheme as CoreScheme,
+};
 
 use crate::error::from_client;
 use crate::identity::Identity;
 use crate::ids::{Vk, coerce_nonce, coerce_signing_nonce, coerce_vk};
 use crate::types::{
-    BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey, VerifiedPublicKeys,
-    VerifiedRun,
+    AttestationKey, BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey,
+    VerifiedPublicKeys, VerifiedRun,
 };
 
 /// Native teeVM client.
@@ -29,11 +31,26 @@ pub struct TeevmClient {
 
 #[pymethods]
 impl TeevmClient {
-    /// Mainnet canister ids, `https://ic0.app`, and the mainnet IC root key.
+    /// Mainnet canister ids, `https://ic0.app`, the mainnet IC root key, and the pinned mainnet
+    /// Falcon-1024 attestation key.
+    ///
+    /// By default, `public_keys` and `run` verify directly against the pinned key without a
+    /// cold-start `attestation_key()` query and reject unexpected key swaps.
+    /// Pass `attestation_key` or `attestation_keys` to override or rotate the pin, or
+    /// `use_ic_certificate=True` to opt into IC-certificate verification.
     #[staticmethod]
-    fn mainnet(identity: &Identity) -> PyResult<Self> {
+    #[pyo3(signature = (identity, *, attestation_key=None, attestation_keys=None, use_ic_certificate=false))]
+    fn mainnet(
+        identity: &Identity,
+        attestation_key: Option<&Bound<'_, PyAny>>,
+        attestation_keys: Option<Vec<Bound<'_, PyAny>>>,
+        use_ic_certificate: bool,
+    ) -> PyResult<Self> {
+        let mut native =
+            NativeClient::mainnet(identity.inner()).map_err(|error| Python::attach(|py| from_client(py, error)))?;
+        native = apply_attestation_options(native, attestation_key, attestation_keys, use_ic_certificate)?;
         Self::from_native(
-            NativeClient::mainnet(identity.inner()).map_err(|error| Python::attach(|py| from_client(py, error)))?,
+            native,
             principal(MAINNET_TEEVM)?,
             principal(MAINNET_LEDGER)?,
             teevm_core::RootKey::mainnet(),
@@ -43,15 +60,28 @@ impl TeevmClient {
     /// Client for `url`, `teevm`, `ledger`, and `root_key`.
     ///
     /// Available only when the native module is built with `test-overrides`.
+    /// Uses IC-certificate verification by default unless `attestation_key` or
+    /// `attestation_keys` is supplied.
     #[cfg(feature = "test-overrides")]
     #[staticmethod]
-    fn custom(url: &str, teevm: &str, ledger: &str, root_key: &RootKey, identity: &Identity) -> PyResult<Self> {
+    #[pyo3(signature = (url, teevm, ledger, root_key, identity, *, attestation_key=None, attestation_keys=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn custom(
+        url: &str,
+        teevm: &str,
+        ledger: &str,
+        root_key: &RootKey,
+        identity: &Identity,
+        attestation_key: Option<&Bound<'_, PyAny>>,
+        attestation_keys: Option<Vec<Bound<'_, PyAny>>>,
+    ) -> PyResult<Self> {
         let teevm = Principal::from_text(teevm)
             .map_err(|error| crate::error::ArgumentError::new_err(format!("teevm canister id is invalid: {error}")))?;
         let ledger = Principal::from_text(ledger)
             .map_err(|error| crate::error::ArgumentError::new_err(format!("ledger canister id is invalid: {error}")))?;
-        let native = NativeClient::custom(url, teevm, ledger, root_key.inner(), identity.inner())
+        let mut native = NativeClient::custom(url, teevm, ledger, root_key.inner(), identity.inner())
             .map_err(|error| Python::attach(|py| from_client(py, error)))?;
+        native = apply_attestation_options(native, attestation_key, attestation_keys, false)?;
         Self::from_native(native, teevm, ledger, root_key.inner())
     }
 
@@ -75,6 +105,14 @@ impl TeevmClient {
     /// IC root key pinned by this client.
     fn root_key(&self) -> RootKey {
         crate::types::RootKey::from_core(self.root_key.clone())
+    }
+
+    /// Pinned attestation keys used by this client, or `None` when using IC-certificate mode.
+    fn pinned_attestation_keys(&self) -> Option<Vec<AttestationKey>> {
+        match self.inner.attestation_policy() {
+            AttestationPolicy::Pinned(keys) => Some(keys.iter().cloned().map(AttestationKey::from_core).collect()),
+            AttestationPolicy::IcCertificate => None,
+        }
     }
 
     /// Uncertified `prices` query.
@@ -210,6 +248,43 @@ impl TeevmClient {
         py.detach(|| self.runtime.block_on(future))
             .map_err(|error| from_client(py, error))
     }
+}
+
+fn apply_attestation_options(
+    native: NativeClient,
+    attestation_key: Option<&Bound<'_, PyAny>>,
+    attestation_keys: Option<Vec<Bound<'_, PyAny>>>,
+    use_ic_certificate: bool,
+) -> PyResult<NativeClient> {
+    if attestation_key.is_some() && attestation_keys.is_some() {
+        return Err(crate::error::ArgumentError::new_err(
+            "pass either attestation_key or attestation_keys, not both",
+        ));
+    }
+    if use_ic_certificate && (attestation_key.is_some() || attestation_keys.is_some()) {
+        return Err(crate::error::ArgumentError::new_err(
+            "use_ic_certificate cannot be combined with attestation_key or attestation_keys",
+        ));
+    }
+    if use_ic_certificate {
+        return Ok(native.with_ic_certificate_attestation());
+    }
+    if let Some(key) = attestation_key {
+        return Ok(native.with_pinned_attestation_key(coerce_attestation_key(key)?));
+    }
+    if let Some(keys) = attestation_keys {
+        let parsed = keys.iter().map(coerce_attestation_key).collect::<PyResult<Vec<_>>>()?;
+        return Ok(native.with_pinned_attestation_keys(parsed));
+    }
+    Ok(native)
+}
+
+fn coerce_attestation_key(value: &Bound<'_, PyAny>) -> PyResult<CoreAttestationKey> {
+    if let Ok(key) = value.extract::<PyRef<'_, AttestationKey>>() {
+        return Ok(key.inner());
+    }
+    let bytes: Vec<u8> = value.extract()?;
+    CoreAttestationKey::from_bytes(bytes).map_err(crate::error::from_argument)
 }
 
 fn scheme_list(schemes: Option<Vec<SignatureScheme>>) -> Vec<CoreScheme> {

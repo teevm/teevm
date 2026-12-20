@@ -23,7 +23,13 @@ pip install -q 'maturin==1.16.0' pytest
     cd clients/python
     maturin develop --locked --no-default-features
 )
-python -c 'import teevm; assert not hasattr(teevm, "TeevmClient"); assert hasattr(teevm, "verify_proof")'
+python -c 'import teevm; assert not hasattr(teevm, "TeevmClient"); assert not hasattr(teevm, "verify_proof"); assert hasattr(teevm, "verify_pinned_proof")'
+pytest "$root/clients/python/tests/test_unit.py"
+(
+    cd clients/python
+    maturin develop --locked --no-default-features --features ic-cert
+)
+python -c 'import teevm; assert not hasattr(teevm, "TeevmClient"); assert hasattr(teevm, "verify_proof"); assert hasattr(teevm, "verify_pinned_proof")'
 pytest "$root/clients/python/tests/test_unit.py"
 (
     cd clients/python

@@ -4,7 +4,7 @@
 
 ## What this package is
 
-Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key.
+Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (skipping the cold-start `attestation_key()` query and rejecting unexpected key swaps). Pass `attestation_key=...` or `attestation_keys=[...]` to override or rotate the pin, or `use_ic_certificate=True` to opt into IC-certificate fetching.
 
 A verified result rests on three keys.
 
@@ -72,13 +72,29 @@ Seal to the principal of this client's identity. That principal is the immediate
 
 `attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network.
 
-To build a verify-only extension without `teevm-client`, `ic-agent`, `tokio`, or sealing dependencies, disable default features:
+To build a pinned verify-only extension without `teevm-client`, `ic-agent`, `tokio`, sealing, or IC certificate / BLS12-381 / CBOR dependencies, disable default features:
 
 ```bash
 maturin develop --no-default-features
 ```
 
-That build exposes the ids, `RootKey`, `SignatureScheme`, `verify_attestation_key`, `verify_public_keys`, `verify_stdout`, and `verify_proof`, and omits `TeevmClient`, identities, and deploy builders.
+That build exposes the ids, `AttestationKey`, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `SignatureScheme`, `verify_public_keys`, `verify_stdout`, and `verify_pinned_proof`, and omits `TeevmClient`, identities, deploy builders, and IC-certificate checks. Add `--features ic-cert` to include `RootKey`, `verify_attestation_key`, and `verify_proof`.
+
+```python
+from teevm import verify_pinned_proof
+
+checked = verify_pinned_proof(
+    vk,
+    signing_nonce,
+    ran.public_keys(),
+    ran.attestation(),
+    ran.committed(),
+    ran.signatures(),
+    # Defaults to MAINNET_TEEVM and PINNED_ATTESTATION_KEY.
+    # Pass attestation_key=... or attestation_keys=[new_key, old_key] for overrides/rotation.
+)
+assert checked.committed() == ran.committed()
+```
 
 ```python
 from teevm import verify_attestation_key, verify_proof, verify_public_keys, verify_stdout

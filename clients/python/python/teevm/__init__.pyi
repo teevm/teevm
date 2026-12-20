@@ -1,19 +1,28 @@
 """Python client for teeVM.
 
-A build without default features is an offline verifier. It omits
+A build without default features is a pinned offline verifier. It omits
 ``TeevmClient``, ``Identity``, ``Prices``, ``ModuleMetadata``, ``BuiltDeploy``,
 the ``identity_*`` functions, the deploy builders, ``MAINNET_URL``,
-``MAINNET_LEDGER``, ``STDOUT_LIMIT``, ``MAX_WASM_BYTES``, and every exception
+``MAINNET_LEDGER``, ``STDOUT_LIMIT``, ``MAX_WASM_BYTES``, and (unless
+``ic-cert`` is enabled) ``RootKey``, ``VerifiedAttestationKey``,
+``verify_attestation_key``, ``verify_proof``, ``MAINNET_ROOT_KEY``,
+``ROOT_KEY_LEN``, and ``CERTIFICATE_MAX_AGE``, plus every exception
 except ``TeevmError``, ``ArgumentError``, and ``VerificationError``.
 """
 
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
+
+ATTESTATION_KEY_LEN: int
+"""Length in bytes of a Falcon-1024 attestation verifying key (1793)."""
 
 CERTIFICATE_MAX_AGE: int
 """Five minutes, in nanoseconds. Default certificate age limit."""
 
 MAX_WASM_BYTES: int
 """Maximum uncompressed Wasm length accepted by the deploy builders."""
+
+MAINNET_ATTESTATION_KEY: bytes
+"""Hardcoded mainnet Falcon-1024 attestation verifying key for ``MAINNET_TEEVM``."""
 
 MAINNET_LEDGER: str
 """Mainnet credit-ledger canister id."""
@@ -26,6 +35,9 @@ MAINNET_TEEVM: str
 
 MAINNET_URL: str
 """Internet Computer mainnet HTTP endpoint used by ``TeevmClient.mainnet``."""
+
+PINNED_ATTESTATION_KEY: bytes
+"""Default pinned Falcon-1024 attestation verifying key for this build."""
 
 ROOT_KEY_LEN: int
 """Length in bytes of a DER-encoded IC BLS12-381 root public key."""
@@ -78,6 +90,30 @@ class Identity:
 
     def principal(self) -> str:
         """Principal of this identity, in text form."""
+
+class AttestationKey:
+    """Validated 1793-byte Falcon-1024 attestation verifying key of a teeVM canister."""
+
+    @staticmethod
+    def mainnet() -> AttestationKey:
+        """Hardcoded mainnet Falcon-1024 attestation verifying key."""
+
+    @staticmethod
+    def pinned() -> AttestationKey:
+        """Default pinned Falcon-1024 attestation verifying key for this build."""
+
+    @staticmethod
+    def from_bytes(bytes: bytes) -> AttestationKey:
+        """Builds an attestation key from 1793 raw Falcon-1024 verifying key bytes."""
+
+    def as_bytes(self) -> bytes:
+        """Raw 1793-byte Falcon-1024 verifying key."""
+
+    def certified_data_hash(self) -> bytes:
+        """SHA-256 commitment written to canister ``certified_data``."""
+
+    def __bytes__(self) -> bytes:
+        """Raw 1793-byte Falcon-1024 verifying key."""
 
 class RootKey:
     """DER-encoded BLS12-381 root public key of an Internet Computer network."""
@@ -260,8 +296,14 @@ class TeevmClient:
     """
 
     @staticmethod
-    def mainnet(identity: Identity) -> TeevmClient:
-        """Mainnet canister ids, ``https://ic0.app``, and the mainnet IC root key."""
+    def mainnet(
+        identity: Identity,
+        *,
+        attestation_key: AttestationKey | bytes | None = None,
+        attestation_keys: Sequence[AttestationKey | bytes] | None = None,
+        use_ic_certificate: bool = False,
+    ) -> TeevmClient:
+        """Mainnet canister ids, ``https://ic0.app``, the mainnet IC root key, and pinned mainnet attestation key."""
 
     def caller(self) -> str:
         """Principal of this client's identity."""
@@ -274,6 +316,9 @@ class TeevmClient:
 
     def root_key(self) -> RootKey:
         """IC root key pinned by this client."""
+
+    def pinned_attestation_keys(self) -> Optional[list[AttestationKey]]:
+        """Pinned attestation keys used by this client, or ``None`` in IC-certificate mode."""
 
     def prices(self) -> Prices:
         """Uncertified ``prices`` query."""
@@ -381,14 +426,16 @@ def verify_attestation_key(
     """Checks an ``attestation_key`` reply against the IC root key."""
 
 def verify_public_keys(
-    attestation_key: bytes,
+    attestation_key: AttestationKey | bytes | None,
     vk: Vk | bytes | str,
     signing_nonce: SigningNonce | bytes | str,
-    canister_id: str,
+    canister_id: Optional[str],
     keys: dict[SignatureScheme, bytes],
     attestation: bytes,
+    *,
+    attestation_keys: Sequence[AttestationKey | bytes] | None = None,
 ) -> bool:
-    """Verifies a ``public_keys`` attestation under the canister attestation key."""
+    """Verifies a ``public_keys`` attestation under one or more canister attestation keys."""
 
 def verify_stdout(
     scheme: SignatureScheme,
@@ -397,6 +444,25 @@ def verify_stdout(
     signature: bytes,
 ) -> bool:
     """Verifies a stdout signature. The message is the raw stdout."""
+
+def verify_pinned_proof(
+    vk: Vk | bytes | str,
+    signing_nonce: SigningNonce | bytes | str,
+    public_keys: dict[SignatureScheme, bytes],
+    attestation: bytes,
+    committed: bytes,
+    signatures: dict[SignatureScheme, bytes],
+    *,
+    canister_id: Optional[str] = None,
+    attestation_key: AttestationKey | bytes | None = None,
+    attestation_keys: Sequence[AttestationKey | bytes] | None = None,
+) -> VerifiedRun:
+    """Checks a whole run offline under pinned attestation key(s): attestation, then every stdout signature.
+
+    Needs no IC certificate, IC root key, or wall clock. ``canister_id`` defaults to
+    ``MAINNET_TEEVM``. ``attestation_key`` / ``attestation_keys`` default to
+    ``PINNED_ATTESTATION_KEY``.
+    """
 
 def verify_proof(
     attestation_key: bytes,

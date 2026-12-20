@@ -236,6 +236,18 @@ def _exercise_verify_proof(
     assert verified.public_keys() == ran.public_keys()
     assert verified.attestation() == ran.attestation()
 
+    pinned = teevm.verify_pinned_proof(
+        vk,
+        signing_nonce,
+        ran.public_keys(),
+        ran.attestation(),
+        ran.committed(),
+        ran.signatures(),
+        canister_id=teevm_id,
+        attestation_key=attestation.public_key(),
+    )
+    assert pinned.committed() == ran.committed()
+
     falcon = teevm.SignatureScheme.FN_DSA_1024_V0_4_0
     tampered = {
         "certificate": _flip(attestation.certificate(), -1),
