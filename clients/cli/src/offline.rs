@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use teevm_core::{
-    FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, MAX_INGRESS_BYTES, SignatureScheme, Vk, decode_wasm_module,
-    falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto, module_hash, public_key_decodes,
-    updatable_sign_falcon, updatable_vk,
+    FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, SignatureScheme, Vk,
+    decode_wasm_module, falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto, module_hash,
+    public_key_decodes, updatable_sign_falcon, updatable_vk,
 };
 use zeroize::Zeroizing;
 
@@ -97,13 +97,14 @@ pub struct SignDeployOutput {
 pub fn keygen(out: &Path) -> Result<String, String> {
     let pair = generate_falcon_keypair(&mut OsRng);
     let vk_hex = hex(pair.vk().as_bytes());
+    let json_capacity = 256 + pair.public_key().len() * 2 + pair.secret_key().len() * 2 + vk_hex.len();
     let doc = GeneratedKeyFile {
         scheme: FALCON_SCHEME_JSON,
         public_key: hex(pair.public_key()),
-        secret_key: SecretHex(Zeroizing::new(hex(pair.secret_key()))),
+        secret_key: SecretHex(secret_hex(pair.secret_key())),
         vk: vk_hex.clone(),
     };
-    let mut json = Zeroizing::new(Vec::new());
+    let mut json = Zeroizing::new(Vec::with_capacity(json_capacity));
     serde_json::to_writer_pretty(&mut *json, &doc).map_err(|error| format!("serialize key JSON: {error}"))?;
     json.push(b'\n');
     write_secret_file(out, &json)?;
@@ -165,6 +166,16 @@ pub fn sign_deploy(
     out: Option<&Path>,
     allow_oversized: bool,
 ) -> Result<SignDeployOutput, String> {
+    let out_path = match out {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let mut default = wasm.as_os_str().to_os_string();
+            default.push(".deploy.bin");
+            PathBuf::from(default)
+        }
+    };
+    reject_unsafe_deploy_output(&out_path, wasm, signed)?;
+
     let wasm_bytes = std::fs::read(wasm).map_err(|error| format!("read {}: {error}", wasm.display()))?;
     let built = match signed {
         None => immutable_auto(&wasm_bytes).map_err(|error| format!("{}: {error}", wasm.display()))?,
@@ -201,23 +212,16 @@ pub fn sign_deploy(
     let candid_bytes = built
         .encode_candid()
         .map_err(|error| format!("encode DeployRequest: {error}"))?;
-    if candid_bytes.len() > MAX_INGRESS_BYTES && !allow_oversized {
+    if candid_bytes.len() > MAX_INGRESS_ARG_BYTES && !allow_oversized {
         return Err(format!(
-            "Candid deploy request is {} bytes, exceeding the {} byte ICP ingress limit; pass --allow-oversized to write it anyway",
+            "Candid deploy request is {} bytes, exceeding the {} byte ICP ingress argument budget ({} byte ICP ingress limit with 4 KiB reserved for the call envelope); pass --allow-oversized to write it anyway",
             candid_bytes.len(),
+            MAX_INGRESS_ARG_BYTES,
             MAX_INGRESS_BYTES,
         ));
     }
 
-    let out_path = match out {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let mut default = wasm.as_os_str().to_os_string();
-            default.push(".deploy.bin");
-            PathBuf::from(default)
-        }
-    };
-    std::fs::write(&out_path, &candid_bytes).map_err(|error| format!("write {}: {error}", out_path.display()))?;
+    write_deploy_file(&out_path, &candid_bytes)?;
     Ok(SignDeployOutput {
         vk: hex(built.vk().as_bytes()),
         out_path,
@@ -279,12 +283,116 @@ fn parse_json_scheme(value: &str) -> Result<SignatureScheme, String> {
     }
 }
 
+fn reject_unsafe_deploy_output(out_path: &Path, wasm: &Path, signed: Option<&SignDeployKey>) -> Result<(), String> {
+    match std::fs::symlink_metadata(out_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink {}", out_path.display()));
+            }
+            if meta.is_dir() {
+                return Err(format!("refusing to overwrite directory {}", out_path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("stat {}: {error}", out_path.display())),
+    }
+
+    let mut inputs: Vec<(&str, &Path)> = vec![("--wasm", wasm)];
+    if let Some(spec) = signed {
+        inputs.push(("--key", Path::new(&spec.key)));
+        if let Some(PreviousModule::Wasm(prev_path)) = spec.previous.as_ref() {
+            inputs.push(("--previous-wasm", Path::new(prev_path)));
+        }
+    }
+    for (flag, input) in inputs {
+        if same_file_path(out_path, input) {
+            return Err(format!(
+                "refusing to overwrite {flag} input file {}",
+                out_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b || normalize_lexical(a) == normalize_lexical(b) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => parts.push(component),
+            },
+            other => parts.push(other),
+        }
+    }
+    parts.into_iter().collect()
+}
+
+fn write_deploy_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut nonce = [0u8; 8];
+    OsRng.fill_bytes(&mut nonce);
+    let tmp_path = parent.join(format!(".teevm-deploy-{}.tmp", hex(&nonce)));
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|error| format!("create {}: {error}", tmp_path.display()))?;
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {error}", path.display()));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        return Err(format!(
-            "refusing to overwrite existing file or symlink {}",
-            path.display()
-        ));
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(format!(
+                "refusing to overwrite existing file or symlink {}",
+                path.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("stat {}: {error}", path.display())),
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -306,6 +414,16 @@ fn write_secret_file(path: &Path, contents: &[u8]) -> Result<(), String> {
         return Err(format!("write {}: {error}", path.display()));
     }
     Ok(())
+}
+
+fn secret_hex(bytes: &[u8]) -> Zeroizing<String> {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &byte in bytes {
+        out.push(LUT[(byte >> 4) as usize] as char);
+        out.push(LUT[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -575,12 +693,38 @@ mod tests {
     fn sign_deploy_enforces_ingress_and_decompressed_wasm_limits() {
         let dir = temp_dir("limits");
 
+        // Just under MAX_INGRESS_ARG_BYTES passes without --allow-oversized.
+        let just_below = incompressible_wasm(MAX_INGRESS_ARG_BYTES - 256);
+        let below_path = dir.join("below.wasm");
+        std::fs::write(&below_path, &just_below).unwrap();
+        let below_out = dir.join("below.deploy.bin");
+        let below_res = sign_deploy(&below_path, None, Some(&below_out), false).unwrap();
+        assert!(std::fs::read(&below_res.out_path).unwrap().len() <= MAX_INGRESS_ARG_BYTES);
+
+        // Inside the 4 KiB IC call-envelope reserve (under 2 MiB raw, over MAX_INGRESS_ARG_BYTES)
+        // is rejected without --allow-oversized and allowed with it.
+        let in_reserve = incompressible_wasm(MAX_INGRESS_BYTES - 2048);
+        let reserve_path = dir.join("reserve.wasm");
+        std::fs::write(&reserve_path, &in_reserve).unwrap();
+        let reserve_out = dir.join("reserve.deploy.bin");
+        let err = sign_deploy(&reserve_path, None, Some(&reserve_out), false)
+            .err()
+            .unwrap();
+        assert!(err.contains("ICP ingress"), "{err}");
+        assert!(
+            !reserve_out.exists(),
+            "refused deploy in envelope reserve must not write output"
+        );
+        let allowed_reserve = sign_deploy(&reserve_path, None, Some(&reserve_out), true).unwrap();
+        assert_eq!(allowed_reserve.out_path, reserve_out);
+        assert!(reserve_out.exists());
+
         let big_incompressible = incompressible_wasm(MAX_INGRESS_BYTES + 1024);
         let big_path = dir.join("big.wasm");
         std::fs::write(&big_path, &big_incompressible).unwrap();
         let blocked_out = dir.join("blocked.deploy.bin");
         let err = sign_deploy(&big_path, None, Some(&blocked_out), false).err().unwrap();
-        assert!(err.contains("ICP ingress limit"), "{err}");
+        assert!(err.contains("ICP ingress"), "{err}");
         assert!(!blocked_out.exists(), "refused oversized deploy must not write output");
 
         let allowed = sign_deploy(&big_path, None, Some(&blocked_out), true).unwrap();
@@ -606,6 +750,85 @@ mod tests {
                 .contains("invalid Wasm magic")
         );
         assert!(!bad_out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_deploy_refuses_symlinks_and_input_file_clobber() {
+        let dir = temp_dir("safe-out");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let key_path = dir.join("dev.json");
+        keygen(&key_path).unwrap();
+        let original_key = std::fs::read(&key_path).unwrap();
+
+        let wasm_path = dir.join("app.wasm");
+        let prev_path = dir.join("prev.wasm");
+        std::fs::write(&wasm_path, b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(&prev_path, b"\0asm\x01\0\0\0").unwrap();
+
+        let spec = SignDeployKey {
+            key: key_path.to_str().unwrap().to_string(),
+            version: 2,
+            previous: Some(PreviousModule::Wasm(prev_path.to_str().unwrap().to_string())),
+        };
+
+        // Direct and relative-alias clobbers against --key, --wasm, and --previous-wasm.
+        for bad_out in [
+            key_path.clone(),
+            sub.join("../dev.json"),
+            wasm_path.clone(),
+            prev_path.clone(),
+        ] {
+            let err = sign_deploy(&wasm_path, Some(&spec), Some(&bad_out), false)
+                .err()
+                .unwrap();
+            assert!(err.contains("refusing to overwrite"), "{err}");
+        }
+        assert_eq!(std::fs::read(&key_path).unwrap(), original_key);
+        assert_eq!(std::fs::read(&wasm_path).unwrap(), b"\0asm\x01\0\0\0");
+        assert_eq!(std::fs::read(&prev_path).unwrap(), b"\0asm\x01\0\0\0");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Hard link to --key is also caught via (dev, ino).
+            let key_hardlink = dir.join("dev-hardlink.json");
+            std::fs::hard_link(&key_path, &key_hardlink).unwrap();
+            let err = sign_deploy(&wasm_path, Some(&spec), Some(&key_hardlink), false)
+                .err()
+                .unwrap();
+            assert!(err.contains("refusing to overwrite"), "{err}");
+            assert_eq!(std::fs::read(&key_path).unwrap(), original_key);
+
+            // Live symlink and dangling symlink at --out are both refused.
+            let target = dir.join("victim.txt");
+            std::fs::write(&target, b"keep-me").unwrap();
+            let live_link = dir.join("live.deploy.bin");
+            symlink(&target, &live_link).unwrap();
+            let err = sign_deploy(&wasm_path, None, Some(&live_link), false).err().unwrap();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+
+            let missing_target = dir.join("never-created.bin");
+            let dangling_link = dir.join("dangling.deploy.bin");
+            symlink(&missing_target, &dangling_link).unwrap();
+            let err = sign_deploy(&wasm_path, None, Some(&dangling_link), false)
+                .err()
+                .unwrap();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!missing_target.exists());
+        }
+
+        // Re-running sign-deploy on an existing regular output file updates it cleanly.
+        let out = dir.join("app.deploy.bin");
+        sign_deploy(&wasm_path, None, Some(&out), false).unwrap();
+        let updated = sign_deploy(&wasm_path, Some(&spec), Some(&out), false).unwrap();
+        let (req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&updated.out_path).unwrap()).unwrap();
+        assert!(req.signed.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

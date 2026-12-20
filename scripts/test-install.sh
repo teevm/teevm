@@ -223,6 +223,17 @@ PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --
 [[ -s "$offline_dir/min.wasm.deploy.bin" ]] || { echo "missing default sign-deploy output" >&2; exit 1; }
 PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" --key "$offline_dir/dev.json" --version 1 --out "$offline_dir/updatable-v1.deploy.bin" >"$offline_dir/sign-v1.out"
 [[ -s "$offline_dir/updatable-v1.deploy.bin" ]] || { echo "missing explicit sign-deploy output" >&2; exit 1; }
+# Re-running sign-deploy updates an existing regular output atomically, while refusing symlinks and input files.
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" >"$offline_dir/sign-imm-2.out"
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" --key "$offline_dir/dev.json" --version 1 --out "$offline_dir/dev.json" 2>/dev/null; then
+    echo "sign-deploy overwrote --key input file" >&2
+    exit 1
+fi
+ln -s "$offline_dir/min.wasm.deploy.bin" "$offline_dir/out-sym.deploy.bin"
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" --out "$offline_dir/out-sym.deploy.bin" 2>/dev/null; then
+    echo "sign-deploy wrote through symlink" >&2
+    exit 1
+fi
 rm -rf "$offline_dir"
 
 cat > "$icp_bin/icp" <<'EOF'

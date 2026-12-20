@@ -15,6 +15,10 @@ use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
 pub const MAX_WASM_BYTES: usize = 10 * 1024 * 1024;
 /// ICP ingress message size limit, in bytes.
 pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum Candid argument size for an ICP ingress call, reserving 4 KiB for the CBOR envelope
+/// (sender, canister id, method name, expiry, nonce, signature, and optional delegation).
+pub const MAX_INGRESS_ARG_BYTES: usize = MAX_INGRESS_BYTES - 4 * 1024;
 /// Wasm binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
