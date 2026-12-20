@@ -86,6 +86,37 @@ You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself.
 
 These checks need no network. Fetch the attestation key and certificate once, then verify later replies against them.
 
+If you only verify proofs, turn off default features to build without `prove`:
+
+```toml
+teevm-core = { version = "0.1.0", default-features = false }
+```
+
+That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, `candid`, `flate2`, `serde`, and `serde_bytes`.
+
+Use [`verify_proof`](src/proof.rs) to run all three checks in order from the IC root key to the stdout signatures. Setting `root_key: None` uses [`RootKey::mainnet`](src/certificate.rs). Setting `max_age_ns: None` uses [`CERTIFICATE_MAX_AGE`](src/certificate.rs).
+
+```rust
+use teevm_core::{Proof, verify_proof};
+
+let verified = verify_proof(&Proof {
+    attestation_key: &public_key,
+    certificate: &certificate,
+    canister_id: teevm_canister_id,
+    root_key: None,
+    now_ns,
+    max_age_ns: None,
+    vk,
+    signing_nonce,
+    public_keys: &keys,
+    attestation: &attestation_bytes,
+    committed: stdout,
+    signatures: &signatures,
+})?;
+```
+
+You can also run the three checks separately:
+
 ```rust
 use teevm_core::{
     CERTIFICATE_MAX_AGE, verify_attestation_key, verify_public_keys, verify_stdout,

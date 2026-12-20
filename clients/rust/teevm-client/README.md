@@ -62,12 +62,29 @@ let ran = client.run(vk, &private_input).await?;
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat the checks later with no network.
+`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network. If you only verify proofs, depend on `teevm-core` with `default-features = false`.
 
 ```rust
 use teevm_client::{
-    CERTIFICATE_MAX_AGE, verify_attestation_key, verify_public_keys, verify_stdout,
+    CERTIFICATE_MAX_AGE, Proof, verify_attestation_key, verify_proof, verify_public_keys,
+    verify_stdout,
 };
+
+let checked = verify_proof(&Proof {
+    attestation_key: attestation.public_key(),
+    certificate: attestation.certificate(),
+    canister_id: teevm,
+    root_key: Some(&root_key),
+    now_ns,
+    max_age_ns: None,
+    vk,
+    signing_nonce,
+    public_keys: ran.public_keys(),
+    attestation: ran.attestation(),
+    committed: ran.committed(),
+    signatures: ran.signatures(),
+})?;
+let _ = checked.committed();
 
 let verified = verify_attestation_key(
     attestation.public_key(),

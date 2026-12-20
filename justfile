@@ -3,12 +3,14 @@ prefix := env_var_or_default("PREFIX", join(env_var("HOME"), ".local"))
 build:
     rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip3
     cargo build --release --locked --workspace
+    cargo build --release --locked -p teevm-core --no-default-features
     cargo build --release --locked -p teevm --target wasm32-unknown-unknown
     cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
     cargo build --release --locked --manifest-path src/signer/Cargo.toml --target wasm32-unknown-unknown --target-dir target
     cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
     cargo build --release --locked -p btc-sighash --target wasm32-wasip1
     cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3
+    cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown --target-dir target/wasi-verify
     cargo build --release --locked -p teevm-cli --target wasm32-wasip3
     bash scripts/build-go-wasm.sh
     cd clients/go && CGO_ENABLED=0 go build ./...
@@ -23,10 +25,11 @@ build:
         fi; \
         . clients/python/.venv/bin/activate; \
         pip install -q 'maturin==1.16.0'; \
-        cd clients/python && maturin build --release --locked; \
+        cd clients/python && maturin build --release --locked && maturin build --release --locked --no-default-features; \
     fi
 
 test:
+    bash scripts/check-verify-only-deps.sh all
     bash scripts/test.sh
     bash clients/python/scripts/test.sh
     bash scripts/test-go.sh

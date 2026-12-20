@@ -13,6 +13,7 @@ export TEEVM_LEDGER_WASM="$PWD/target/wasm32-unknown-unknown/release/teevm_ledge
 export SHA256_PREIMAGE_WASM="$PWD/target/wasm32-wasip1/release/sha256-preimage.wasm"
 export TEEVM_GO_E2E="$PWD/clients/go/e2e/target/release/teevm-go-e2e"
 
+bash scripts/check-verify-only-deps.sh go
 (
   cd clients/go
   test -z "$(gofmt -l .)"

@@ -53,9 +53,43 @@ const ran = await api.run(vk, plaintext);
 
 `ledgerBalance` returns the caller's ledger balance in microcents.
 
-Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, and `verifyRun`.
+Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, `verifyRun`, and `verifyProof`.
 
 The exported TypeScript names and their meaning are in [`js/client.d.ts`](js/client.d.ts). The WIT contract is [`wit/world.wit`](wit/world.wit).
+
+## Verify-only component
+
+If you only verify proofs, build without the `prove` feature for `wasm32-unknown-unknown`. That build drops `Session`, `wasip3`, `ic-transport-types`, `http`, `getrandom`, `candid`, `ciborium`, and async WIT exports. The wrapped component imports nothing from the host, is synchronous, and needs no JSPI or WASI shim, so it runs in any browser, Node, Bun, or Worker with no network permissions.
+
+```bash
+cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component \
+  --target wasm32-unknown-unknown --target-dir target/wasi-verify
+cd clients/wasi-p3
+npm install
+npx jco new ../../target/wasi-verify/wasm32-unknown-unknown/release/teevm_wasi_p3.wasm \
+  -o ../../target/wasi-verify/teevm_verify.wasm
+npx jco transpile ../../target/wasi-verify/teevm_verify.wasm -o dist-verify --name teevm-verify
+```
+
+```js
+import { verify } from "./dist-verify/teevm-verify.js";
+
+verify.verifyProof({
+  attestationKey,
+  certificate,
+  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
+  rootKey: new Uint8Array(),
+  nowNs: BigInt(Date.now()) * 1000000n,
+  vk,
+  signingNonce,
+  publicKeys,
+  attestation,
+  committed,
+  signatures,
+});
+```
+
+An empty `rootKey` selects the mainnet IC root key. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
 
 ## Use from the browser
 

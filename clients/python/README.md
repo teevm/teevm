@@ -70,10 +70,33 @@ Seal to the principal of this client's identity. That principal is the immediate
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat the checks later with no network.
+`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network.
+
+To build a verify-only extension without `teevm-client`, `ic-agent`, `tokio`, or sealing dependencies, disable default features:
+
+```bash
+maturin develop --no-default-features
+```
+
+That build exposes the ids, `RootKey`, `SignatureScheme`, `verify_attestation_key`, `verify_public_keys`, `verify_stdout`, and `verify_proof`, and omits `TeevmClient`, identities, and deploy builders.
 
 ```python
-from teevm import verify_attestation_key, verify_public_keys, verify_stdout
+from teevm import verify_attestation_key, verify_proof, verify_public_keys, verify_stdout
+
+checked = verify_proof(
+    attestation.public_key(),
+    attestation.certificate(),
+    teevm_id,
+    now_ns,
+    vk,
+    signing_nonce,
+    ran.public_keys(),
+    ran.attestation(),
+    ran.committed(),
+    ran.signatures(),
+    root_key=root_key,  # omit or pass None for mainnet
+)
+assert checked.committed() == ran.committed()
 
 verified = verify_attestation_key(
     attestation.public_key(),
