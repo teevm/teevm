@@ -1,11 +1,12 @@
+#![cfg(feature = "ic-cert")]
+
 mod common;
 
 use common::{Cbor, Ic, NOW, SELF_DESCRIBED_TAG, falcon_pair, head, leb128, ranges_bytes};
 use ic_certification::hash_tree::{empty, fork, label, leaf, pruned};
-use sha2::{Digest as _, Sha256};
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, CERTIFIED_ATTESTATION_KEY_DOMAIN, ClientError, MAINNET_ROOT_KEY, Principal, ROOT_KEY_LEN,
-    RootKey, VerificationFailure, attestation_key_hash, verify_attestation_key, verify_certificate,
+    CERTIFICATE_MAX_AGE, ClientError, MAINNET_ROOT_KEY, Principal, ROOT_KEY_LEN, RootKey, VerificationFailure,
+    verify_attestation_key, verify_certificate,
 };
 
 fn certificate_error(result: Result<(), ClientError>) -> bool {
@@ -17,15 +18,7 @@ fn check(ic: &Ic, certificate: &[u8]) -> Result<(), ClientError> {
 }
 
 #[test]
-fn attestation_hash_is_domain_separated_and_changes_when_a_bit_flips() {
-    let (_, key) = falcon_pair(4);
-    let mut expected = Sha256::new();
-    expected.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
-    expected.update(&key);
-    assert_eq!(attestation_key_hash(&key), expected.finalize().as_slice());
-    let mut flipped = key.clone();
-    flipped[20] ^= 1;
-    assert_ne!(attestation_key_hash(&key), attestation_key_hash(&flipped));
+fn root_keys_must_be_der_length() {
     assert_eq!(MAINNET_ROOT_KEY.len(), ROOT_KEY_LEN);
     assert!(RootKey::from_der(vec![0; 10]).is_err());
 }

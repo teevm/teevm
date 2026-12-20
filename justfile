@@ -4,6 +4,7 @@ build:
     rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip3
     cargo build --release --locked --workspace
     cargo build --release --locked -p teevm-core --no-default-features
+    cargo build --release --locked -p teevm-core --no-default-features --features verify
     cargo build --release --locked -p teevm --target wasm32-unknown-unknown
     cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
     cargo build --release --locked --manifest-path src/signer/Cargo.toml --target wasm32-unknown-unknown --target-dir target

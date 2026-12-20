@@ -1,8 +1,9 @@
-mod common;
+#[path = "common/schemes.rs"]
+mod schemes;
 
 use std::collections::BTreeMap;
 
-use common::{falcon_pair, falcon_sign};
+#[cfg(feature = "ed25519")]
 use ed25519_dalek::Signer as _;
 use fn_dsa::DomainContext;
 #[cfg(feature = "prove")]
@@ -10,18 +11,21 @@ use hpke::{
     Deserializable as _, Kem as _, OpModeR, Serializable as _, aead::ChaCha20Poly1305, kdf::HkdfSha256,
     kem::MlKem1024P384,
 };
+#[cfg(feature = "secp256k1")]
 use k256::ecdsa::signature::hazmat::PrehashSigner as _;
 #[cfg(feature = "prove")]
 use rand_chacha_010::ChaCha20Rng;
 #[cfg(feature = "prove")]
 use rand_chacha_010::rand_core::SeedableRng as _;
+use schemes::{falcon_pair, falcon_sign, hex, stdout_signature};
 use sha2::{Digest as _, Sha256};
+use teevm_core::{
+    CERTIFIED_ATTESTATION_KEY_DOMAIN, PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme, SigningNonce, Vk,
+    attestation_key_hash, ecdsa_prehash_is_zero, module_hash, public_keys_message, verify_deploy, verify_public_keys,
+    verify_stdout,
+};
 #[cfg(feature = "prove")]
 use teevm_core::{Nonce, PRIVATE_INPUT_INFO, seal};
-use teevm_core::{
-    PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme, SigningNonce, Vk, ecdsa_prehash_is_zero, module_hash,
-    public_keys_message, verify_deploy, verify_public_keys, verify_stdout,
-};
 
 #[cfg(feature = "prove")]
 type Kem = MlKem1024P384;
@@ -90,17 +94,50 @@ fn seal_opens_only_for_the_same_vk_nonce_and_caller() {
     assert!(seal(&public[..1664], &vk, &nonce, &caller, b"x", &mut rng).is_err());
 }
 
+#[cfg(feature = "secp256k1")]
 fn ecdsa_key() -> k256::ecdsa::SigningKey {
     let scalar = Option::<k256::NonZeroScalar>::from(k256::NonZeroScalar::from_repr([0x22u8; 32].into())).unwrap();
     k256::ecdsa::SigningKey::from(scalar)
 }
 
+#[cfg(feature = "secp256k1")]
 fn schnorr_key() -> k256::schnorr::SigningKey {
     k256::schnorr::SigningKey::from_bytes(&ecdsa_key().to_bytes()).unwrap()
 }
 
 #[test]
-fn stdout_signatures_verify_the_raw_message_and_reject_tampering() {
+fn attestation_hash_is_domain_separated_and_changes_when_a_bit_flips() {
+    let (_, key) = falcon_pair(4);
+    let mut expected = Sha256::new();
+    expected.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
+    expected.update(&key);
+    assert_eq!(attestation_key_hash(&key), expected.finalize().as_slice());
+    let mut flipped = key.clone();
+    flipped[20] ^= 1;
+    assert_ne!(attestation_key_hash(&key), attestation_key_hash(&flipped));
+}
+
+#[test]
+fn the_ecdsa_zero_scalar_is_the_zero_digest_or_the_group_order() {
+    let order = hex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    assert!(ecdsa_prehash_is_zero(&[0u8; 32]));
+    assert!(ecdsa_prehash_is_zero(&order));
+    let mut below = order.clone();
+    below[31] -= 1;
+    assert!(!ecdsa_prehash_is_zero(&below));
+    let mut above = order.clone();
+    above[31] += 1;
+    assert!(!ecdsa_prehash_is_zero(&above));
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    assert!(!ecdsa_prehash_is_zero(&one));
+    assert!(!ecdsa_prehash_is_zero(&[0u8; 31]));
+    assert!(!ecdsa_prehash_is_zero(&[0u8; 33]));
+}
+
+#[cfg(feature = "secp256k1")]
+#[test]
+fn secp256k1_stdout_signatures_verify_the_raw_message_and_reject_tampering() {
     let digest: [u8; 32] = Sha256::digest(b"preimage").into();
     let ecdsa = ecdsa_key();
     let ecdsa_sig: k256::ecdsa::Signature = ecdsa.sign_prehash(&digest).unwrap();
@@ -150,7 +187,6 @@ fn stdout_signatures_verify_the_raw_message_and_reject_tampering() {
 
     let zero: k256::ecdsa::Signature = ecdsa.sign_prehash(&[0u8; 32]).unwrap();
     let zero = zero.normalize_s().to_bytes();
-    assert!(ecdsa_prehash_is_zero(&[0u8; 32]));
     assert!(!verify_stdout(
         SignatureScheme::Ecdsa_Secp256k1,
         &ecdsa_pk,
@@ -174,13 +210,26 @@ fn stdout_signatures_verify_the_raw_message_and_reject_tampering() {
         b"any lengtH",
         &schnorr_sig
     ));
+}
 
+#[cfg(feature = "ed25519")]
+#[test]
+fn ed25519_stdout_and_deploy_signatures_verify_the_raw_message() {
     let ed = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
     let ed_sig = ed.sign(b"stdout").to_bytes().to_vec();
     let ed_pk = ed.verifying_key().to_bytes().to_vec();
     assert!(verify_stdout(SignatureScheme::Ed25519, &ed_pk, b"stdout", &ed_sig));
     assert!(!verify_stdout(SignatureScheme::Ed25519, &ed_pk, b"stdout!", &ed_sig));
+    assert!(verify_deploy(
+        SignatureScheme::Ed25519,
+        &ed_pk,
+        &module_hash(b"wasm"),
+        &ed.sign(&module_hash(b"wasm")).to_bytes()
+    ));
+}
 
+#[test]
+fn falcon_stdout_and_deploy_signatures_verify_the_raw_message() {
     let (falcon_sk, falcon_pk) = falcon_pair(1);
     let falcon_sig = falcon_sign(&falcon_sk, &fn_dsa::DOMAIN_NONE, b"stdout");
     assert!(verify_stdout(
@@ -203,11 +252,19 @@ fn stdout_signatures_verify_the_raw_message_and_reject_tampering() {
         b"stdout",
         &bad
     ));
+    let deploy = module_hash(b"wasm");
+    let deploy_sig = falcon_sign(&falcon_sk, &fn_dsa::DOMAIN_NONE, &deploy);
     assert!(verify_deploy(
-        SignatureScheme::Ed25519,
-        &ed_pk,
-        &module_hash(b"wasm"),
-        &ed.sign(&module_hash(b"wasm")).to_bytes()
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &falcon_pk,
+        &deploy,
+        &deploy_sig
+    ));
+    assert!(!verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &falcon_pk,
+        &module_hash(b"wasm!"),
+        &deploy_sig
     ));
 }
 
@@ -216,10 +273,9 @@ fn public_keys_attestation_binds_nonce_canister_and_keys() {
     let vk = Vk::new([0x11; 32]);
     let nonce = SigningNonce::new([0x22; 32]);
     let canister = Principal::from_slice(&[0x01, 0x02]);
-    let ed = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
-    let ed_pk = ed.verifying_key().to_bytes();
+    let (ed_pk, _) = stdout_signature(SignatureScheme::Ed25519);
     let mut keys = BTreeMap::new();
-    keys.insert(SignatureScheme::Ed25519, ed_pk.to_vec());
+    keys.insert(SignatureScheme::Ed25519, ed_pk.clone());
     let message = public_keys_message(&vk, &nonce, canister.as_slice(), &keys).unwrap();
     let mut expected = Vec::new();
     expected.extend_from_slice(vk.as_bytes());

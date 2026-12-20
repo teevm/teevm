@@ -19,7 +19,7 @@ candid = { version = "0.10.41", optional = true }
 ic-agent = { version = "0.51.0", default-features = false, features = ["pem"], optional = true }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
 teevm-client = { path = "../rust/teevm-client", optional = true }
-teevm-core = { path = "../rust/teevm-core", default-features = false }
+teevm-core = { path = "../rust/teevm-core", default-features = false, features = ["verify"] }
 tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
 

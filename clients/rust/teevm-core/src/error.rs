@@ -98,7 +98,7 @@ pub enum ArgumentError {
     /// Gzip encoding of the Wasm failed.
     #[error("gzip encode failed")]
     Gzip,
-    /// [`crate::RootKey::from_der`] received the wrong length.
+    /// `RootKey::from_der` received the wrong length.
     #[error("IC root key must be {expected} bytes, got {got}")]
     RootKeyLength {
         /// Required length in bytes.
@@ -124,6 +124,12 @@ pub enum VerificationFailure {
     #[error("{scheme} signature did not verify")]
     Signature {
         /// Scheme whose signature failed.
+        scheme: SignatureScheme,
+    },
+    /// An attested scheme needs a crate feature this build does not enable.
+    #[error("{scheme} verification is not enabled in this build")]
+    UnsupportedScheme {
+        /// Scheme this build cannot verify.
         scheme: SignatureScheme,
     },
     /// `run` stdout did not equal the supplied `expected_stdout`.

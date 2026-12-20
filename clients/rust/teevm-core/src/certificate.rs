@@ -4,10 +4,9 @@ use fn_dsa::{FN_DSA_LOGN_1024, VerifyingKey as _, VerifyingKey1024, vrfy_key_siz
 use ic_certification::certificate::{Certificate, Delegation};
 use ic_certification::hash_tree::{HashTree, LookupResult, SubtreeLookupResult, empty, fork, label, leaf, pruned};
 use ic_principal::Principal;
-use sha2::{Digest as _, Sha256};
 
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
-use crate::signature::CERTIFIED_ATTESTATION_KEY_DOMAIN;
+use crate::signature::attestation_key_hash;
 use crate::verified::VerifiedAttestationKey;
 
 /// Five minutes, matching the usual IC ingress window.
@@ -70,17 +69,6 @@ impl RootKey {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-}
-
-/// `SHA-256("teevm/v0/certified-attestation-key" || public_key)`.
-///
-/// The canister writes this digest to `certified_data`. A verified certificate
-/// must carry the same digest at `/canister/<canister_id>/certified_data`.
-pub fn attestation_key_hash(public_key: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(CERTIFIED_ATTESTATION_KEY_DOMAIN);
-    hasher.update(public_key);
-    hasher.finalize().into()
 }
 
 /// Checks an IC certificate for `canister_id` under `root_key`.

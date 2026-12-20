@@ -1,14 +1,13 @@
 #![allow(dead_code)]
 
-use fn_dsa::{
-    DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
-    SigningKey1024, sign_key_size, signature_size, vrfy_key_size,
-};
+pub mod schemes;
+
 use ic_certification::hash_tree::{HashTree, HashTreeNode, fork, label, leaf};
 use ic_verify_bls_signature::PrivateKey;
-use rand_chacha_03::ChaCha20Rng;
-use rand_chacha_03::rand_core::SeedableRng as _;
 use teevm_core::{Principal, ROOT_KEY_LEN, RootKey, attestation_key_hash};
+
+#[allow(unused_imports)]
+pub use schemes::{falcon_pair, falcon_sign};
 
 pub const DOMAIN: &[u8; 14] = b"\x0Dic-state-root";
 pub const DER_PREFIX: &[u8; 37] =
@@ -106,23 +105,6 @@ pub fn leb128(mut n: u64) -> Vec<u8> {
         }
     }
     out
-}
-
-pub fn falcon_pair(seed: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut secret = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
-    let mut public = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-    let mut rng = ChaCha20Rng::from_seed([seed; 32]);
-    KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret, &mut public);
-    (secret, public)
-}
-
-pub fn falcon_sign(secret: &[u8], domain: &DomainContext<'_>, message: &[u8]) -> Vec<u8> {
-    let mut key = SigningKey1024::decode(secret).unwrap();
-    let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-    let mut rng = ChaCha20Rng::from_seed([9u8; 32]);
-    key.sign(&mut rng, domain, &HASH_ID_RAW, message, &mut signature)
-        .unwrap();
-    signature
 }
 
 pub fn der_of(secret: &PrivateKey) -> Vec<u8> {

@@ -41,7 +41,7 @@ k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"], opt
 sha2 = { version = "0.11.3", optional = true }
 ciborium = { version = "0.2.2", optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
-teevm-core = { path = "../rust/teevm-core", default-features = false }
+teevm-core = { path = "../rust/teevm-core", default-features = false, features = ["verify"] }
 zeroize = { version = "1.9.2", features = ["alloc"], optional = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]

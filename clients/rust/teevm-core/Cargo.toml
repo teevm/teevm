@@ -7,7 +7,12 @@ license.workspace = true
 
 [features]
 default = ["prove"]
+ic-cert = ["dep:ic-certification", "dep:ic-verify-bls-signature"]
+ed25519 = ["dep:ed25519-dalek"]
+secp256k1 = ["dep:k256"]
+verify = ["ic-cert", "ed25519", "secp256k1"]
 prove = [
+    "verify",
     "dep:candid",
     "dep:flate2",
     "dep:hpke",
@@ -21,14 +26,14 @@ prove = [
 [dependencies]
 blake3 = { version = "1.8.9", default-features = false }
 candid = { version = "0.10.41", optional = true }
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
 fn-dsa = "=0.4.0"
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"], optional = true }
-ic-certification = { version = "=4.0.2", default-features = false }
-ic-verify-bls-signature = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+ic-certification = { version = "=4.0.2", default-features = false, optional = true }
+ic-verify-bls-signature = { version = "=0.6.0", default-features = false, features = ["alloc"], optional = true }
 ic_principal = { version = "0.1.5", default-features = false, features = ["convert"] }
-k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"], optional = true }
 ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"], optional = true }
 serde = { version = "1.0.229", features = ["derive"], optional = true }
 serde_bytes = { version = "0.11.19", optional = true }
