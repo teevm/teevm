@@ -5,32 +5,28 @@ use hpke::rand_core::{CryptoRng, Rng};
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
 
-use crate::certificate::{CERTIFICATE_MAX_AGE, RootKey, verify_attestation_key};
 use crate::deploy::{BuiltDeploy, check_against_stored};
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
 use crate::ids::{IdBytes, Nonce, SigningNonce, Vk};
 use crate::seal::seal;
-use crate::signature::verify_public_keys;
-use crate::signature::{ecdsa_prehash_is_zero, verify_stdout};
-use crate::transport::{Clock, Transport, TransportError};
+use crate::signature::{ecdsa_prehash_is_zero, verify_public_keys, verify_stdout};
+use crate::transport::{Transport, TransportError};
 use crate::types::{
-    AttestationKeyResult, BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult,
-    Prices, PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, SignatureScheme,
+    BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult, Prices,
+    PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, SignatureScheme,
 };
-use crate::verified::{VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun};
+use crate::verified::{VerifiedPublicKeys, VerifiedRun};
 use zeroize::Zeroizing;
 
-/// teeVM client over a [`Transport`] and a [`Clock`].
+/// teeVM client over a [`Transport`].
 ///
-/// Paid methods reject the anonymous principal. `attestation_key`,
-/// `public_keys`, and `run` verify their replies before they return.
-pub struct Client<T, C> {
+/// Paid methods reject the anonymous principal. `public_keys` and `run` verify
+/// their replies against this build's compile-time [`crate::PINNED_ATTESTATION_KEY`]
+/// without calling `attestation_key()` at runtime.
+pub struct Client<T> {
     transport: T,
-    clock: C,
     teevm: Principal,
     ledger: Principal,
-    root_key: RootKey,
-    certificate_max_age: u128,
 }
 
 /// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
@@ -56,40 +52,19 @@ pub struct RunOptions {
     pub expected_stdout: Option<Vec<u8>>,
 }
 
-impl<T, C> Client<T, C>
+impl<T> Client<T>
 where
     T: Transport,
-    C: Clock,
 {
     /// Builds a client for `teevm` and `ledger`.
     ///
-    /// Certificate checks use `root_key` and [`CERTIFICATE_MAX_AGE`].
-    pub fn new(transport: T, clock: C, teevm: Principal, ledger: Principal, root_key: RootKey) -> Self {
+    /// Attestation verification always uses this build's compile-time
+    /// [`crate::PINNED_ATTESTATION_KEY`].
+    pub fn new(transport: T, teevm: Principal, ledger: Principal) -> Self {
         Self {
             transport,
-            clock,
             teevm,
             ledger,
-            root_key,
-            certificate_max_age: CERTIFICATE_MAX_AGE,
-        }
-    }
-
-    /// Replaces the certificate age limit. The unit is nanoseconds.
-    pub fn with_certificate_max_age(mut self, max_age_ns: u128) -> Self {
-        self.certificate_max_age = max_age_ns;
-        self
-    }
-
-    /// Returns a client with `clock` and the same transport, canisters, and root key.
-    pub fn map_clock<C2: Clock>(self, clock: C2) -> Client<T, C2> {
-        Client {
-            transport: self.transport,
-            clock,
-            teevm: self.teevm,
-            ledger: self.ledger,
-            root_key: self.root_key,
-            certificate_max_age: self.certificate_max_age,
         }
     }
 
@@ -151,31 +126,12 @@ where
         result.map_err(ClientError::Canister)
     }
 
-    /// Fetches the canister attestation key and checks its IC certificate.
+    /// Fetches scheme public keys and verifies the Falcon attestation against this
+    /// build's compile-time [`crate::PINNED_ATTESTATION_KEY`].
     ///
-    /// The certificate must verify under this client's root key. Freshness
-    /// uses [`Clock::unix_time_ns`] and the configured max age.
-    pub async fn attestation_key(&self) -> Result<VerifiedAttestationKey, ClientError> {
-        let bytes = self.query("attestation_key", &empty_args()?).await?;
-        let result: AttestationKeyResult = decode(&bytes)?;
-        let response = result?;
-        verify_attestation_key(
-            &response.public_key,
-            &response.certificate,
-            &self.teevm,
-            &self.root_key,
-            self.clock.unix_time_ns(),
-            self.certificate_max_age,
-        )
-    }
-
-    /// Fetches scheme public keys and checks the Falcon attestation.
-    ///
-    /// `schemes` must not be empty. The caller must not be anonymous. The
-    /// method first loads [`Self::attestation_key`], then calls `public_keys`.
-    /// The returned keys must match `schemes`, and the attestation must verify
-    /// under the certified attestation key for this VK, signing nonce, and
-    /// canister id.
+    /// `schemes` must not be empty. The caller must not be anonymous. The returned
+    /// keys must match `schemes`, and the attestation must verify for this VK,
+    /// signing nonce, and canister id.
     pub async fn public_keys(
         &self,
         vk: impl IdBytes,
@@ -188,7 +144,6 @@ where
         }
         let vk = Vk::parse_id(vk)?;
         let signing_nonce = SigningNonce::parse_id(signing_nonce)?;
-        let attestation = self.attestation_key().await?;
         let request = PublicKeyRequest {
             vk: bytes32(vk.as_bytes()),
             signing_nonce: bytes32(signing_nonce.as_bytes()),
@@ -203,16 +158,9 @@ where
             .map(|(scheme, key)| (*scheme, key.to_vec()))
             .collect::<BTreeMap<_, _>>();
         let got: BTreeSet<_> = keys.keys().copied().collect();
-        if &got != schemes
-            || !verify_public_keys(
-                attestation.public_key(),
-                &vk,
-                &signing_nonce,
-                self.teevm.as_slice(),
-                &keys,
-                &response.attestation,
-            )
-        {
+        let attestation_ok =
+            verify_public_keys(&vk, &signing_nonce, self.teevm.as_slice(), &keys, &response.attestation);
+        if &got != schemes || !attestation_ok {
             return Err(VerificationFailure::Attestation.into());
         }
         Ok(VerifiedPublicKeys::new(keys, response.attestation.into_vec()))

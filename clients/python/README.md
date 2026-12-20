@@ -4,13 +4,9 @@
 
 ## What this package is
 
-Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, and the mainnet IC root key.
+Use this package from a Python program that talks to teeVM over HTTP. `TeevmClient.mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`). `public_keys` and `run` verify directly against that constant without calling `attestation_key()` at runtime, rejecting unexpected key swaps.
 
-A verified result rests on three keys.
-
-1. The IC root key. `TeevmClient.mainnet` pins `RootKey.mainnet()`.
-2. The IC subnet certificate. `attestation_key` checks that certificate under the root key.
-3. The teeVM attestation key. That key signs `public_keys` replies. `run` then checks stdout signatures under the attested scheme keys.
+`ic-agent` verifies IC update and `read_state` response certificates under `RootKey.mainnet()`. `public_keys` and `run` verify canister attestations against the build-time constant `PINNED_ATTESTATION_KEY`, then stdout signatures under the attested scheme keys. If a different key is needed (a custom canister, a different hedge secret, or PocketIC), build a separate wheel with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`.
 
 `prices` and `module_metadata` are uncertified queries. Confidentiality of the private input also needs a confidential ICP subnet.
 
@@ -70,48 +66,36 @@ Seal to the principal of this client's identity. That principal is the immediate
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network.
+`public_keys` and `run` already verify their replies against `PINNED_ATTESTATION_KEY`. Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network, no IC certificate, no IC root key, and no wall clock.
 
-To build a verify-only extension without `teevm-client`, `ic-agent`, `tokio`, or sealing dependencies, disable default features:
+To build a pinned verify-only extension without `teevm-client`, `ic-agent`, `tokio`, sealing, or IC certificate / BLS12-381 / CBOR dependencies, disable default features:
 
 ```bash
 maturin develop --no-default-features
 ```
 
-That build exposes the ids, `RootKey`, `SignatureScheme`, `verify_attestation_key`, `verify_public_keys`, `verify_stdout`, and `verify_proof`, and omits `TeevmClient`, identities, and deploy builders.
+That build exposes the ids, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `SignatureScheme`, `verify_public_keys`, `verify_stdout`, and `verify_pinned_proof`, and omits `TeevmClient`, identities, deploy builders, and IC-certificate checks.
 
 ```python
-from teevm import verify_attestation_key, verify_proof, verify_public_keys, verify_stdout
+from teevm import SignatureScheme, verify_pinned_proof, verify_public_keys, verify_stdout
 
-checked = verify_proof(
-    attestation.public_key(),
-    attestation.certificate(),
-    teevm_id,
-    now_ns,
+checked = verify_pinned_proof(
     vk,
     signing_nonce,
     ran.public_keys(),
     ran.attestation(),
     ran.committed(),
     ran.signatures(),
-    root_key=root_key,  # omit or pass None for mainnet
+    # Defaults to canister_id=MAINNET_TEEVM; always verifies against PINNED_ATTESTATION_KEY.
 )
 assert checked.committed() == ran.committed()
 
-verified = verify_attestation_key(
-    attestation.public_key(),
-    attestation.certificate(),
-    teevm_id,
-    root_key,
-    now_ns,
-)
 assert verify_public_keys(
-    verified.public_key(),
     vk,
     signing_nonce,
-    teevm_id,
     keys.keys(),
     keys.attestation(),
+    # Defaults to canister_id=MAINNET_TEEVM; always verifies against PINNED_ATTESTATION_KEY.
 )
 assert verify_stdout(
     SignatureScheme.ED25519,
@@ -123,14 +107,10 @@ assert verify_stdout(
 
 ## Tests
 
-Unit tests need only the installed package. The PocketIC test also needs the canister Wasm files, the example guest, and the fixture binary. `clients/python/scripts/test.sh` builds the native module with `test-overrides` so PocketIC tests can call `TeevmClient.custom`.
+Unit tests need only the installed package. The PocketIC test also needs the canister Wasm files, the example guest, and the fixture binary. `clients/python/scripts/test.sh` tests the mainnet verify-only build, a test-vector verify-only build (`TEEVM_ATTESTATION_KEY` + `--features test-overrides`), and the PocketIC suite (which verifies PocketIC's IC certificate once during setup and builds a separate wheel with `TEEVM_ATTESTATION_KEY` + `--features test-overrides` for `TeevmClient.custom`).
 
 ```bash
-cargo build --release --locked -p teevm --target wasm32-unknown-unknown
-cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
-cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
-cargo build --manifest-path clients/python/Cargo.toml -p teevm-python-pocket
-pytest clients/python/tests
+bash clients/python/scripts/test.sh
 ```
 
-Run those `cargo build` commands from the repository root.
+Run that command from the repository root.

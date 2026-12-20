@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 #[cfg(feature = "prove")]
-use teevm_core::{BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices};
 use teevm_core::{
-    RootKey as CoreRootKey, SignatureScheme as CoreScheme, VerifiedAttestationKey as CoreVerifiedAttestationKey,
-    VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
+    BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices, RootKey as CoreRootKey,
+};
+use teevm_core::{
+    SignatureScheme as CoreScheme, VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
 };
 
+#[cfg(feature = "prove")]
 use crate::error::from_argument;
 #[cfg(feature = "prove")]
 use crate::ids::Vk;
@@ -87,12 +89,14 @@ fn scheme_map<'py>(py: Python<'py>, map: &BTreeMap<CoreScheme, Vec<u8>>) -> PyRe
 }
 
 /// DER-encoded BLS12-381 root public key of an Internet Computer network.
+#[cfg(feature = "prove")]
 #[pyclass(name = "RootKey", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct RootKey {
     inner: CoreRootKey,
 }
 
+#[cfg(feature = "prove")]
 #[pymethods]
 impl RootKey {
     /// Root key of Internet Computer mainnet.
@@ -117,12 +121,12 @@ impl RootKey {
     }
 }
 
+#[cfg(feature = "prove")]
 impl RootKey {
     pub fn inner(&self) -> CoreRootKey {
         self.inner.clone()
     }
 
-    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreRootKey) -> Self {
         Self { inner }
     }
@@ -291,39 +295,6 @@ impl BuiltDeploy {
 
     pub fn from_core(inner: CoreBuiltDeploy) -> Self {
         Self { inner }
-    }
-}
-
-/// Falcon-1024 attestation key after the IC certificate check.
-#[pyclass(name = "VerifiedAttestationKey", module = "teevm", frozen)]
-#[derive(Clone)]
-pub struct VerifiedAttestationKey {
-    inner: CoreVerifiedAttestationKey,
-    certificate: Vec<u8>,
-}
-
-#[pymethods]
-impl VerifiedAttestationKey {
-    /// Certified Falcon-1024 verifying key, 1793 bytes.
-    fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.public_key())
-    }
-
-    /// CBOR IC certificate from the same `attestation_key` reply.
-    fn certificate<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.certificate)
-    }
-}
-
-impl VerifiedAttestationKey {
-    pub fn new(inner: CoreVerifiedAttestationKey, certificate: Vec<u8>) -> Self {
-        Self { inner, certificate }
-    }
-
-    #[cfg(feature = "prove")]
-    pub fn from_core(inner: CoreVerifiedAttestationKey) -> Self {
-        let certificate = inner.certificate().to_vec();
-        Self { inner, certificate }
     }
 }
 

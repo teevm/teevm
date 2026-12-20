@@ -6,16 +6,22 @@ const dir = process.env.TEEVM_JCO_DIR;
 const component = await import(pathToFileURL(`${dir}/teevm.js`).href);
 const api = component.api;
 
-function hex(bytes) {
-  return Buffer.from(bytes).toString("hex");
-}
-
 function bytes(hexText) {
   return Uint8Array.from(Buffer.from(hexText, "hex"));
 }
 
+function hex(buf) {
+  return Buffer.from(buf).toString("hex");
+}
+
+const expectedAttestationKey = process.env.TEEVM_ATTESTATION_KEY;
+const pinnedKey = await api.pinnedAttestationKey();
+if (hex(pinnedKey) !== expectedAttestationKey) {
+  throw new Error("built component does not embed PocketIC's verified attestation key");
+}
+
 const schemes = ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0-4-0"];
-const caller = api.open({
+const caller = await api.open({
   url: process.env.TEEVM_URL,
   canisterId: process.env.TEEVM_CANISTER,
   ledgerId: process.env.TEEVM_LEDGER,
@@ -34,22 +40,9 @@ if (prices.deployBase !== 70000000n) {
 const guest = readFileSync(process.env.TEEVM_GUEST);
 const vk = await api.deploy(guest, false);
 
-const attestation = await api.attestationKey();
-const verified = await api.verifyAttestationKey({
-  publicKey: attestation.publicKey,
-  certificate: attestation.certificate,
-  canisterId: process.env.TEEVM_CANISTER,
-  rootKey: bytes(process.env.TEEVM_ROOT_KEY),
-  nowNs: BigInt(Date.now()) * 1000000n,
-});
-if (hex(verified) !== hex(attestation.publicKey)) {
-  throw new Error("offline attestation check changed the key");
-}
-
 const signingNonce = bytes("51".repeat(32));
 const keys = await api.publicKeys(vk, signingNonce, schemes);
 await api.verifyPublicKeys({
-  attestationKey: attestation.publicKey,
   vk,
   signingNonce,
   canisterId: process.env.TEEVM_CANISTER,
@@ -80,12 +73,8 @@ await api.verifyRun({
   publicKeys: ran.publicKeys,
 });
 
-const proof = {
-  attestationKey: attestation.publicKey,
-  certificate: attestation.certificate,
+const pinnedProof = {
   canisterId: process.env.TEEVM_CANISTER,
-  rootKey: bytes(process.env.TEEVM_ROOT_KEY),
-  nowNs: BigInt(Date.now()) * 1000000n,
   vk,
   signingNonce,
   publicKeys: ran.publicKeys,
@@ -93,17 +82,18 @@ const proof = {
   committed: ran.committed,
   signatures: ran.signatures,
 };
-await api.verifyProof(proof);
+await api.verifyPinnedProof(pinnedProof);
+
 const tampered = Uint8Array.from(ran.committed);
 tampered[0] ^= 1;
 let rejected = false;
 try {
-  await api.verifyProof({ ...proof, committed: tampered });
+  await api.verifyPinnedProof({ ...pinnedProof, committed: tampered });
 } catch (error) {
   rejected = /signature did not verify/.test(error?.payload ?? error?.message ?? String(error));
 }
 if (!rejected) {
-  throw new Error("verifyProof accepted tampered stdout");
+  throw new Error("verifyPinnedProof accepted tampered stdout");
 }
 
 component._util.stop();

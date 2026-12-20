@@ -9,15 +9,16 @@ mod types;
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyAny, PyBytes};
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, Principal, Proof, ROOT_KEY_LEN, SignatureScheme as CoreScheme,
-    module_hash as core_module_hash, signed_message as core_signed_message, updatable_vk as core_updatable_vk,
-    verify_attestation_key as core_verify_attestation, verify_public_keys as core_verify_public_keys,
+    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, MAINNET_TEEVM, PINNED_ATTESTATION_KEY, PinnedRun, Principal,
+    SignatureScheme as CoreScheme, mainnet_teevm, module_hash as core_module_hash,
+    signed_message as core_signed_message, updatable_vk as core_updatable_vk,
+    verify_pinned_proof as core_verify_pinned_proof, verify_public_keys as core_verify_public_keys,
     verify_stdout as core_verify_stdout,
 };
 #[cfg(feature = "prove")]
-use teevm_core::{MAX_WASM_BYTES, STDOUT_LIMIT};
+use teevm_core::{MAINNET_ROOT_KEY, MAX_WASM_BYTES, ROOT_KEY_LEN, STDOUT_LIMIT};
 
 #[cfg(feature = "prove")]
 use crate::client::{MAINNET_LEDGER_VALUE, MAINNET_URL_VALUE, TeevmClient};
@@ -26,10 +27,8 @@ use crate::error::from_client;
 use crate::identity::{Identity, identity_ed25519, identity_from_pem, identity_secp256k1};
 use crate::ids::{Nonce, SigningNonce, Vk, coerce_signing_nonce, coerce_vk};
 #[cfg(feature = "prove")]
-use crate::types::{BuiltDeploy, ModuleMetadata, Prices};
-use crate::types::{RootKey, SignatureScheme, VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun};
-
-const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+use crate::types::{BuiltDeploy, ModuleMetadata, Prices, RootKey};
+use crate::types::{SignatureScheme, VerifiedPublicKeys, VerifiedRun};
 
 /// Immutable deploy. `gzip` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes.
 #[cfg(feature = "prove")]
@@ -127,44 +126,23 @@ fn signed_message<'py>(
     ))
 }
 
-/// Checks an `attestation_key` reply against the IC root key.
+/// Verifies a `public_keys` attestation against this build's compile-time `PINNED_ATTESTATION_KEY`.
+///
+/// `canister_id` defaults to `MAINNET_TEEVM`.
 #[pyfunction]
-#[pyo3(signature = (public_key, certificate, canister_id, root_key, now_ns, max_age_ns=CERTIFICATE_MAX_AGE))]
-fn verify_attestation_key(
-    py: Python<'_>,
-    public_key: &[u8],
-    certificate: &[u8],
-    canister_id: &str,
-    root_key: &RootKey,
-    now_ns: u128,
-    max_age_ns: u128,
-) -> PyResult<VerifiedAttestationKey> {
-    let canister = canister(canister_id)?;
-    let verified = core_verify_attestation(
-        public_key,
-        certificate,
-        &canister,
-        &root_key.inner(),
-        now_ns,
-        max_age_ns,
-    )
-    .map_err(|error| from_client(py, error))?;
-    Ok(VerifiedAttestationKey::new(verified, certificate.to_vec()))
-}
-
-/// Verifies a `public_keys` attestation under the canister attestation key.
-#[pyfunction]
+#[pyo3(signature = (vk, signing_nonce, keys, attestation, *, canister_id=None))]
 fn verify_public_keys(
-    attestation_key: &[u8],
-    vk: &Bound<'_, pyo3::types::PyAny>,
-    signing_nonce: &Bound<'_, pyo3::types::PyAny>,
-    canister_id: &str,
+    vk: &Bound<'_, PyAny>,
+    signing_nonce: &Bound<'_, PyAny>,
     keys: BTreeMap<SignatureScheme, Vec<u8>>,
     attestation: &[u8],
+    canister_id: Option<&str>,
 ) -> PyResult<bool> {
-    let canister = canister(canister_id)?;
+    let canister = match canister_id {
+        Some(text) => canister(text)?,
+        None => mainnet_teevm(),
+    };
     Ok(core_verify_public_keys(
-        attestation_key,
         &coerce_vk(vk)?,
         &coerce_signing_nonce(signing_nonce)?,
         canister.as_slice(),
@@ -179,37 +157,29 @@ fn verify_stdout(scheme: &SignatureScheme, public_key: &[u8], message: &[u8], si
     core_verify_stdout(scheme.inner(), public_key, message, signature)
 }
 
-/// Checks a whole run offline: certificate, attestation, then every stdout signature.
+/// Checks a whole run offline under this build's `PINNED_ATTESTATION_KEY`:
+/// attestation, then every stdout signature.
 ///
-/// `root_key` defaults to the mainnet IC root key.
+/// Needs no IC certificate, IC root key, runtime key override, or wall clock.
+/// `canister_id` defaults to `MAINNET_TEEVM`.
 #[pyfunction]
-#[pyo3(signature = (attestation_key, certificate, canister_id, now_ns, vk, signing_nonce, public_keys, attestation, committed, signatures, *, root_key=None, max_age_ns=CERTIFICATE_MAX_AGE))]
+#[pyo3(signature = (vk, signing_nonce, public_keys, attestation, committed, signatures, *, canister_id=None))]
 #[allow(clippy::too_many_arguments)]
-fn verify_proof(
+fn verify_pinned_proof(
     py: Python<'_>,
-    attestation_key: &[u8],
-    certificate: &[u8],
-    canister_id: &str,
-    now_ns: u128,
-    vk: &Bound<'_, pyo3::types::PyAny>,
-    signing_nonce: &Bound<'_, pyo3::types::PyAny>,
+    vk: &Bound<'_, PyAny>,
+    signing_nonce: &Bound<'_, PyAny>,
     public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
     attestation: &[u8],
     committed: &[u8],
     signatures: BTreeMap<SignatureScheme, Vec<u8>>,
-    root_key: Option<&RootKey>,
-    max_age_ns: u128,
+    canister_id: Option<&str>,
 ) -> PyResult<VerifiedRun> {
-    let root_key = root_key.map(RootKey::inner);
+    let canister_id = canister_id.map(canister).transpose()?;
     let public_keys = core_schemes(public_keys);
     let signatures = core_schemes(signatures);
-    let proof = Proof {
-        attestation_key,
-        certificate,
-        canister_id: canister(canister_id)?,
-        root_key: root_key.as_ref(),
-        now_ns,
-        max_age_ns: Some(max_age_ns),
+    let proof = PinnedRun {
+        canister_id,
         vk: coerce_vk(vk)?,
         signing_nonce: coerce_signing_nonce(signing_nonce)?,
         public_keys: &public_keys,
@@ -217,7 +187,7 @@ fn verify_proof(
         committed,
         signatures: &signatures,
     };
-    teevm_core::verify_proof(&proof)
+    core_verify_pinned_proof(&proof)
         .map(VerifiedRun::from_core)
         .map_err(|error| from_client(py, error))
 }
@@ -239,25 +209,28 @@ mod _native {
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         crate::error::register(module)?;
-        module.add_class::<RootKey>()?;
         module.add_class::<Vk>()?;
         module.add_class::<Nonce>()?;
         module.add_class::<SigningNonce>()?;
         module.add_class::<SignatureScheme>()?;
-        module.add_class::<VerifiedAttestationKey>()?;
         module.add_class::<VerifiedPublicKeys>()?;
         module.add_class::<VerifiedRun>()?;
         module.add_function(wrap_pyfunction!(module_hash, module)?)?;
         module.add_function(wrap_pyfunction!(updatable_vk, module)?)?;
         module.add_function(wrap_pyfunction!(signed_message, module)?)?;
-        module.add_function(wrap_pyfunction!(verify_attestation_key, module)?)?;
         module.add_function(wrap_pyfunction!(verify_public_keys, module)?)?;
         module.add_function(wrap_pyfunction!(verify_stdout, module)?)?;
-        module.add_function(wrap_pyfunction!(verify_proof, module)?)?;
+        module.add_function(wrap_pyfunction!(verify_pinned_proof, module)?)?;
         module.add("MAINNET_TEEVM", MAINNET_TEEVM)?;
-        module.add("MAINNET_ROOT_KEY", PyBytes::new(module.py(), &MAINNET_ROOT_KEY))?;
-        module.add("CERTIFICATE_MAX_AGE", CERTIFICATE_MAX_AGE)?;
-        module.add("ROOT_KEY_LEN", ROOT_KEY_LEN)?;
+        module.add(
+            "MAINNET_ATTESTATION_KEY",
+            PyBytes::new(module.py(), &MAINNET_ATTESTATION_KEY),
+        )?;
+        module.add(
+            "PINNED_ATTESTATION_KEY",
+            PyBytes::new(module.py(), &PINNED_ATTESTATION_KEY),
+        )?;
+        module.add("ATTESTATION_KEY_LEN", ATTESTATION_KEY_LEN)?;
         #[cfg(feature = "prove")]
         add_prove(module)?;
         Ok(())
@@ -265,6 +238,7 @@ mod _native {
 
     #[cfg(feature = "prove")]
     fn add_prove(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.add_class::<RootKey>()?;
         module.add_class::<Identity>()?;
         module.add_class::<TeevmClient>()?;
         module.add_class::<Prices>()?;
@@ -276,6 +250,8 @@ mod _native {
         module.add_function(wrap_pyfunction!(immutable, module)?)?;
         module.add_function(wrap_pyfunction!(updatable_first, module)?)?;
         module.add_function(wrap_pyfunction!(updatable_replace, module)?)?;
+        module.add("MAINNET_ROOT_KEY", PyBytes::new(module.py(), &MAINNET_ROOT_KEY))?;
+        module.add("ROOT_KEY_LEN", ROOT_KEY_LEN)?;
         module.add("MAINNET_URL", MAINNET_URL_VALUE)?;
         module.add("MAINNET_LEDGER", MAINNET_LEDGER_VALUE)?;
         module.add("STDOUT_LIMIT", STDOUT_LIMIT)?;

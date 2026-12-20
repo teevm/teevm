@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use teevm_core::{RunOptions, SignatureScheme};
-use teevm_wasi_p3::{Session, parse_scheme, verify_attestation, verify_keys, verify_output};
+use teevm_wasi_p3::{Session, parse_scheme, verify_keys, verify_output};
 use zeroize::Zeroizing;
 
 use crate::args::{Command, Flags, VerifyCommand, help, hex_bytes, parse};
@@ -24,11 +24,6 @@ pub async fn main() -> Result<(), String> {
 async fn network(flags: Flags, command: Command) -> Result<(), String> {
     let session = open_session(&flags)?;
     match command {
-        Command::AttestationKey => {
-            let key = session.attestation_key().await.map_err(|error| error.to_string())?;
-            println!("public-key {}", hex(&key.public_key));
-            println!("certificate {}", hex(&key.certificate));
-        }
         Command::PublicKey {
             vk,
             signing_nonce,
@@ -142,25 +137,7 @@ fn open_session(flags: &Flags) -> Result<Session, String> {
 
 fn verify(command: VerifyCommand) -> Result<(), String> {
     match command {
-        VerifyCommand::AttestationKey {
-            public_key,
-            certificate,
-            canister_id,
-            root_key,
-            now_ns,
-        } => {
-            let key = verify_attestation(
-                &hex_bytes(&public_key)?,
-                &hex_bytes(&certificate)?,
-                &canister_id,
-                &root_key_bytes(&root_key)?,
-                now_ns,
-            )
-            .map_err(|error| error.to_string())?;
-            println!("public-key {}", hex(&key));
-        }
         VerifyCommand::PublicKeys {
-            attestation_key,
             vk,
             signing_nonce,
             canister_id,
@@ -168,10 +145,9 @@ fn verify(command: VerifyCommand) -> Result<(), String> {
             attestation,
         } => {
             verify_keys(
-                &hex_bytes(&attestation_key)?,
                 &hex_bytes(&vk)?,
                 &hex_bytes(&signing_nonce)?,
-                &canister_id,
+                canister_id.as_deref().unwrap_or(""),
                 &scheme_map(&keys)?,
                 &hex_bytes(&attestation)?,
             )
@@ -232,6 +208,7 @@ fn read_input(path: Option<&str>) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(feature = "test-overrides")]
 fn root_key_bytes(value: &str) -> Result<Vec<u8>, String> {
     if value.len() == 266 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         hex_bytes(value)

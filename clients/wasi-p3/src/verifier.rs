@@ -16,20 +16,12 @@ export!(Verifier);
 pub struct Verifier;
 
 impl Guest for Verifier {
-    fn verify_attestation_key(request: types::VerifyAttestationRequest) -> Result<Vec<u8>, String> {
-        crate::verify_attestation(
-            &request.public_key,
-            &request.certificate,
-            &request.canister_id,
-            &request.root_key,
-            request.now_ns,
-        )
-        .map_err(|error| error.to_string())
+    fn pinned_attestation_key() -> Vec<u8> {
+        crate::pinned_attestation_key().to_vec()
     }
 
     fn verify_public_keys(request: types::VerifyPublicKeysRequest) -> Result<(), String> {
         crate::verify_keys(
-            &request.attestation_key,
             &request.vk,
             &request.signing_nonce,
             &request.canister_id,
@@ -48,13 +40,9 @@ impl Guest for Verifier {
         .map_err(|error| error.to_string())
     }
 
-    fn verify_proof(request: types::VerifyProofRequest) -> Result<(), String> {
-        crate::verify_proof(&crate::ProofRequest {
-            attestation_key: &request.attestation_key,
-            certificate: &request.certificate,
-            canister_id: &request.canister_id,
-            root_key: &request.root_key,
-            now_ns: request.now_ns,
+    fn verify_pinned_proof(request: types::VerifyPinnedProofRequest) -> Result<(), String> {
+        crate::verify_pinned_proof(&crate::PinnedProofRequest {
+            canister_id: request.canister_id.as_deref(),
             vk: &request.vk,
             signing_nonce: &request.signing_nonce,
             public_keys: &scheme_map(&request.public_keys)?,

@@ -278,12 +278,12 @@ pub fn public_keys_message<K: AsRef<[u8]>>(
     Some(msg)
 }
 
-/// Verifies a `public_keys` attestation under [`PUBLIC_KEYS_CONTEXT`].
+/// Verifies a `public_keys` attestation under [`PUBLIC_KEYS_CONTEXT`] using this build's
+/// compile-time [`crate::PINNED_ATTESTATION_KEY`].
 ///
 /// Returns false when `keys` is empty, a key has the wrong length, or the signature does not
 /// verify over the canonical message for this `vk`, `signing_nonce`, and `canister_id`.
 pub fn verify_public_keys<K: AsRef<[u8]>>(
-    attestation_key: &[u8],
     vk: &Vk,
     signing_nonce: &SigningNonce,
     canister_id: &[u8],
@@ -302,7 +302,12 @@ pub fn verify_public_keys<K: AsRef<[u8]>>(
     let Some(message) = public_keys_message(vk, signing_nonce, canister_id, keys) else {
         return false;
     };
-    verify_fn_dsa(attestation_key, &PUBLIC_KEYS_DOMAIN, &message, attestation)
+    verify_fn_dsa(
+        &crate::pinned::PINNED_ATTESTATION_KEY,
+        &PUBLIC_KEYS_DOMAIN,
+        &message,
+        attestation,
+    )
 }
 
 #[cfg(all(test, feature = "secp256k1"))]

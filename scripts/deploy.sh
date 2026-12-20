@@ -17,6 +17,12 @@
 # ledger, then upgrade or reinstall teeVM:
 #   icp canister stop -e production teevm
 #   ./scripts/deploy.sh ledger && ./scripts/deploy.sh teevm
+#
+# After a fresh install or reinstall that rotates the attestation key (or changes
+# canister ids), provision S, verify and export the new pinned attestation key, and
+# rebuild the clients:
+#   just export-attestation-key --write
+#   just build
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

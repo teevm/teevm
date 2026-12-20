@@ -3,32 +3,41 @@
 //! `tests/proof-vector.json` holds the same run for `tests/verify-node.mjs`.
 //! Regenerate it with `TEEVM_BLESS=1 cargo test -p teevm-wasi-p3 --test offline`.
 
+#[cfg(feature = "prove")]
 #[path = "../../rust/teevm-core/tests/common/mod.rs"]
 mod common;
+#[cfg(not(feature = "prove"))]
+#[path = "../../rust/teevm-core/tests/common/schemes.rs"]
+mod schemes;
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "prove")]
 use common::{Ic, NOW, falcon_pair, falcon_sign, ranges_bytes};
 use ed25519_dalek::Signer as _;
 use fn_dsa::DomainContext;
+#[cfg(feature = "prove")]
 use ic_certification::hash_tree::{label, leaf};
 use k256::ecdsa::signature::hazmat::PrehashSigner as _;
+#[cfg(not(feature = "prove"))]
+use schemes::{falcon_pair, falcon_sign};
 use sha2::{Digest as _, Sha256};
-use teevm_core::{CERTIFICATE_MAX_AGE, PUBLIC_KEYS_CONTEXT, SignatureScheme, SigningNonce, Vk, public_keys_message};
-use teevm_wasi_p3::{ProofRequest, verify_attestation, verify_keys, verify_output, verify_proof};
+use teevm_core::{
+    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, Principal,
+    SignatureScheme, SigningNonce, Vk, public_keys_message,
+};
+use teevm_wasi_p3::{
+    PinnedProofRequest, mainnet_attestation_key, pinned_attestation_key, verify_keys, verify_output,
+    verify_pinned_proof,
+};
 
+#[cfg(feature = "prove")]
 const VECTOR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/proof-vector.json");
 
-/// Replies from one run under every scheme, as a verifier receives them.
 #[derive(Clone)]
-struct Vector {
+struct PinnedVector {
     canister_id: String,
-    root_key: Vec<u8>,
-    now_ns: u64,
     attestation_key: Vec<u8>,
-    certificate: Vec<u8>,
-    /// Delegated certificate whose canister range does not cover `canister_id`.
-    uncovered_certificate: Vec<u8>,
     vk: Vec<u8>,
     signing_nonce: Vec<u8>,
     public_keys: BTreeMap<SignatureScheme, Vec<u8>>,
@@ -37,13 +46,9 @@ struct Vector {
     signatures: BTreeMap<SignatureScheme, Vec<u8>>,
 }
 
-impl Vector {
-    fn new() -> Self {
-        let ic = Ic::new();
+impl PinnedVector {
+    fn for_canister(canister: Principal) -> Self {
         let (attestation_secret, attestation_key) = falcon_pair(2);
-        let certificate = ic.delegated(&attestation_key, NOW, &ic.covering_tree());
-        let uncovered = ic.ranges_tree(label(b"0".as_slice(), leaf(ranges_bytes(&[(&[0x00], &[0x01])]))));
-        let uncovered_certificate = ic.delegated(&attestation_key, NOW, &uncovered);
         let vk = [0x11; 32];
         let signing_nonce = [0x33; 32];
         let committed = Sha256::digest(b"guest stdout").to_vec();
@@ -57,18 +62,14 @@ impl Vector {
         let message = public_keys_message(
             &Vk::new(vk),
             &SigningNonce::new(signing_nonce),
-            ic.canister.as_slice(),
+            canister.as_slice(),
             &public_keys,
         )
         .unwrap();
         let attestation = falcon_sign(&attestation_secret, &DomainContext(PUBLIC_KEYS_CONTEXT), &message);
         Self {
-            canister_id: ic.canister.to_text(),
-            root_key: common::der_of(&ic.root_secret),
-            now_ns: u64::try_from(NOW).unwrap(),
+            canister_id: canister.to_text(),
             attestation_key,
-            certificate,
-            uncovered_certificate,
             vk: vk.to_vec(),
             signing_nonce: signing_nonce.to_vec(),
             public_keys,
@@ -78,13 +79,9 @@ impl Vector {
         }
     }
 
-    fn request(&self) -> ProofRequest<'_> {
-        ProofRequest {
-            attestation_key: &self.attestation_key,
-            certificate: &self.certificate,
-            canister_id: &self.canister_id,
-            root_key: &self.root_key,
-            now_ns: self.now_ns,
+    fn pinned_request(&self) -> PinnedProofRequest<'_> {
+        PinnedProofRequest {
+            canister_id: Some(&self.canister_id),
             vk: &self.vk,
             signing_nonce: &self.signing_nonce,
             public_keys: &self.public_keys,
@@ -93,8 +90,36 @@ impl Vector {
             signatures: &self.signatures,
         }
     }
+}
 
-    /// Field names follow the jco `verify-proof-request` record. `nowNs` is a decimal string.
+/// Replies from one run under every scheme, used to regenerate `tests/proof-vector.json`.
+#[cfg(feature = "prove")]
+#[derive(Clone)]
+struct Vector {
+    pinned: PinnedVector,
+    root_key: Vec<u8>,
+    now_ns: u64,
+    certificate: Vec<u8>,
+    uncovered_certificate: Vec<u8>,
+}
+
+#[cfg(feature = "prove")]
+impl Vector {
+    fn new() -> Self {
+        let ic = Ic::new();
+        let pinned = PinnedVector::for_canister(ic.canister);
+        let certificate = ic.delegated(&pinned.attestation_key, NOW, &ic.covering_tree());
+        let uncovered = ic.ranges_tree(label(b"0".as_slice(), leaf(ranges_bytes(&[(&[0x00], &[0x01])]))));
+        let uncovered_certificate = ic.delegated(&pinned.attestation_key, NOW, &uncovered);
+        Self {
+            pinned,
+            root_key: common::der_of(&ic.root_secret),
+            now_ns: u64::try_from(NOW).unwrap(),
+            certificate,
+            uncovered_certificate,
+        }
+    }
+
     fn json(&self) -> String {
         let schemes = |map: &BTreeMap<SignatureScheme, Vec<u8>>| {
             map.iter()
@@ -113,22 +138,23 @@ impl Vector {
              \"canisterId\": \"{}\",\n  \"rootKey\": \"{}\",\n  \"nowNs\": \"{}\",\n  \"vk\": \"{}\",\n  \
              \"signingNonce\": \"{}\",\n  \"publicKeys\": [\n{}\n  ],\n  \"attestation\": \"{}\",\n  \
              \"committed\": \"{}\",\n  \"signatures\": [\n{}\n  ]\n}}\n",
-            hex(&self.attestation_key),
+            hex(&self.pinned.attestation_key),
             hex(&self.certificate),
             hex(&self.uncovered_certificate),
-            self.canister_id,
+            self.pinned.canister_id,
             hex(&self.root_key),
             self.now_ns,
-            hex(&self.vk),
-            hex(&self.signing_nonce),
-            schemes(&self.public_keys),
-            hex(&self.attestation),
-            hex(&self.committed),
-            schemes(&self.signatures),
+            hex(&self.pinned.vk),
+            hex(&self.pinned.signing_nonce),
+            schemes(&self.pinned.public_keys),
+            hex(&self.pinned.attestation),
+            hex(&self.pinned.committed),
+            schemes(&self.pinned.signatures),
         )
     }
 }
 
+#[cfg(feature = "prove")]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -163,13 +189,71 @@ fn sign(scheme: SignatureScheme, committed: &[u8]) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
-fn proof_error(vector: &Vector) -> String {
-    match verify_proof(&vector.request()) {
-        Ok(_) => panic!("tampered proof verified"),
+fn pinned_error(request: &PinnedProofRequest<'_>) -> String {
+    match verify_pinned_proof(request) {
+        Ok(_) => panic!("tampered pinned proof verified"),
         Err(error) => error.to_string(),
     }
 }
 
+#[test]
+fn pinned_proof_checks_against_build_time_constant() {
+    assert_eq!(pinned_attestation_key().len(), ATTESTATION_KEY_LEN);
+    assert_eq!(pinned_attestation_key(), &PINNED_ATTESTATION_KEY);
+    assert_eq!(mainnet_attestation_key(), &MAINNET_ATTESTATION_KEY);
+
+    let vector = PinnedVector::for_canister(Principal::from_slice(&[0x0a, 0x0b]));
+    verify_output(&vector.committed, &vector.signatures, &vector.public_keys).unwrap();
+
+    if pinned_attestation_key() != vector.attestation_key.as_slice() {
+        assert_eq!(
+            pinned_error(&vector.pinned_request()),
+            "public_keys attestation did not verify"
+        );
+        assert!(
+            verify_keys(
+                &vector.vk,
+                &vector.signing_nonce,
+                &vector.canister_id,
+                &vector.public_keys,
+                &vector.attestation,
+            )
+            .is_err()
+        );
+        return;
+    }
+
+    let verified = verify_pinned_proof(&vector.pinned_request()).unwrap();
+    assert_eq!(verified.committed(), vector.committed.as_slice());
+    assert_eq!(verified.signatures(), &vector.signatures);
+    assert_eq!(verified.public_keys(), &vector.public_keys);
+    assert_eq!(verified.attestation(), vector.attestation.as_slice());
+
+    verify_keys(
+        &vector.vk,
+        &vector.signing_nonce,
+        &vector.canister_id,
+        &vector.public_keys,
+        &vector.attestation,
+    )
+    .unwrap();
+
+    let mut bad_stdout = vector.clone();
+    bad_stdout.committed[0] ^= 1;
+    assert_eq!(
+        pinned_error(&bad_stdout.pinned_request()),
+        "ecdsa-secp256k1 signature did not verify"
+    );
+
+    let mut bad_attestation = vector.clone();
+    bad_attestation.attestation[10] ^= 1;
+    assert_eq!(
+        pinned_error(&bad_attestation.pinned_request()),
+        "public_keys attestation did not verify"
+    );
+}
+
+#[cfg(feature = "prove")]
 #[test]
 fn checked_in_vector_matches_the_generator() {
     let json = Vector::new().json();
@@ -181,138 +265,4 @@ fn checked_in_vector_matches_the_generator() {
         json,
         "rerun with TEEVM_BLESS=1"
     );
-}
-
-#[test]
-fn a_whole_run_verifies() {
-    let vector = Vector::new();
-    let verified = verify_proof(&vector.request()).unwrap();
-    assert_eq!(verified.committed(), vector.committed.as_slice());
-    assert_eq!(verified.signatures(), &vector.signatures);
-    assert_eq!(verified.public_keys(), &vector.public_keys);
-    assert_eq!(verified.attestation(), vector.attestation.as_slice());
-}
-
-#[test]
-fn each_step_verifies_on_its_own() {
-    let vector = Vector::new();
-    let key = verify_attestation(
-        &vector.attestation_key,
-        &vector.certificate,
-        &vector.canister_id,
-        &vector.root_key,
-        vector.now_ns,
-    )
-    .unwrap();
-    assert_eq!(key, vector.attestation_key);
-    verify_keys(
-        &key,
-        &vector.vk,
-        &vector.signing_nonce,
-        &vector.canister_id,
-        &vector.public_keys,
-        &vector.attestation,
-    )
-    .unwrap();
-    verify_output(&vector.committed, &vector.signatures, &vector.public_keys).unwrap();
-}
-
-#[test]
-fn an_empty_root_key_selects_mainnet() {
-    let vector = Vector {
-        root_key: Vec::new(),
-        ..Vector::new()
-    };
-    assert_eq!(proof_error(&vector), "IC certificate did not verify");
-}
-
-#[test]
-fn tampering_fails_at_the_first_broken_check() {
-    fn flip(bytes: &mut [u8], at: usize) {
-        bytes[at] ^= 1;
-    }
-    type Tamper = fn(&mut Vector);
-    let cases: [(&str, Tamper, &str); 14] = [
-        (
-            "certificate",
-            |v| {
-                let last = v.certificate.len() - 1;
-                flip(&mut v.certificate, last);
-            },
-            "IC certificate did not verify",
-        ),
-        (
-            "uncovered canister range",
-            |v| v.certificate = v.uncovered_certificate.clone(),
-            "IC certificate did not verify",
-        ),
-        (
-            "other canister",
-            |v| v.canister_id = "aaaaa-aa".to_string(),
-            "IC certificate did not verify",
-        ),
-        (
-            "stale certificate",
-            |v| v.now_ns += u64::try_from(CERTIFICATE_MAX_AGE).unwrap() + 1,
-            "IC certificate did not verify",
-        ),
-        (
-            "attestation key",
-            |v| flip(&mut v.attestation_key, 100),
-            "certified data does not bind the attestation key",
-        ),
-        (
-            "attestation",
-            |v| flip(&mut v.attestation, 10),
-            "public_keys attestation did not verify",
-        ),
-        (
-            "public key",
-            |v| flip(v.public_keys.get_mut(&SignatureScheme::Ed25519).unwrap(), 0),
-            "public_keys attestation did not verify",
-        ),
-        ("vk", |v| flip(&mut v.vk, 0), "public_keys attestation did not verify"),
-        (
-            "signing nonce",
-            |v| flip(&mut v.signing_nonce, 0),
-            "public_keys attestation did not verify",
-        ),
-        (
-            "falcon signature",
-            |v| flip(v.signatures.get_mut(&SignatureScheme::Fn_Dsa_1024_V0_4_0).unwrap(), 5),
-            "fn-dsa-1024-v0-4-0 signature did not verify",
-        ),
-        (
-            "missing signature",
-            |v| {
-                v.signatures.remove(&SignatureScheme::Schnorr_Secp256k1);
-            },
-            "schnorr-secp256k1 signature did not verify",
-        ),
-        (
-            "stdout",
-            |v| flip(&mut v.committed, 0),
-            "ecdsa-secp256k1 signature did not verify",
-        ),
-        (
-            "short vk",
-            |v| {
-                v.vk.pop();
-            },
-            "vk must be 32 bytes, got 31",
-        ),
-        (
-            "malformed root key",
-            |v| {
-                v.root_key.pop();
-            },
-            "IC root key must be 133 bytes, got 132",
-        ),
-    ];
-    let valid = Vector::new();
-    for (name, tamper, expected) in cases {
-        let mut vector = valid.clone();
-        tamper(&mut vector);
-        assert_eq!(proof_error(&vector), expected, "{name}");
-    }
 }

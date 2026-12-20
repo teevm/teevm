@@ -76,6 +76,37 @@ pub fn verify_certificate(
     verify_parsed(certificate, canister_id, root_key, now_ns, max_age_ns).map(drop)
 }
 
+/// Extracts the `/time` Unix timestamp in nanoseconds from a CBOR IC certificate.
+pub fn certificate_time_ns(certificate: &[u8]) -> Result<u128, ClientError> {
+    let parsed = Certificate::from_cbor(certificate).map_err(|_| VerificationFailure::Certificate)?;
+    let LookupResult::Found(encoded) = parsed.tree.lookup_path(&[b"time".as_slice()]) else {
+        return Err(VerificationFailure::Certificate.into());
+    };
+    decode_uleb128(encoded).ok_or_else(|| VerificationFailure::Certificate.into())
+}
+
+fn decode_uleb128(bytes: &[u8]) -> Option<u128> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let shift = index * 7;
+        if shift >= 64 {
+            return None;
+        }
+        let low = u64::from(byte & 0x7f);
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        value |= low << shift;
+        if byte & 0x80 == 0 {
+            return (index + 1 == bytes.len()).then_some(u128::from(value));
+        }
+    }
+    None
+}
+
 /// Checks an `attestation_key` reply against the IC root key.
 ///
 /// `public_key` must be a 1793-byte Falcon-1024 verifying key. `certificate`

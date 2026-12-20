@@ -8,7 +8,7 @@ use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use teevm_client::identity_ed25519;
-use teevm_core::Error as CanisterError;
+use teevm_core::{CERTIFICATE_MAX_AGE, Error as CanisterError, RootKey, verify_attestation_key};
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 
@@ -109,15 +109,17 @@ fn main() {
     let (provisioned,): (Result<HedgeStatus, CanisterError>,) =
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
-    wait_attestation(&pic, teevm, user);
+    let root = pic.root_key().expect("nns root key");
+    let parsed_root = RootKey::from_der(root.clone()).unwrap();
+    let attestation_key = wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
 
     let url = pic.make_live(None);
-    let root = pic.root_key().expect("nns root key");
     let info = serde_json::json!({
         "url": url.as_str(),
         "teevm": teevm.to_text(),
         "ledger": ledger.to_text(),
         "root_key": hex(&root),
+        "attestation_key": hex(&attestation_key),
         "identity_seed": hex(&IDENTITY_SEED),
         "guest": artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm"),
     });
@@ -153,12 +155,24 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_attestation(pic: &PocketIc, teevm: Principal, user: Principal) {
+fn wait_and_verify_attestation(pic: &PocketIc, teevm: Principal, user: Principal, root: &RootKey) -> Vec<u8> {
     for _ in 0..100 {
         let (result,): (Result<AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
         match result {
-            Ok(_) => return,
+            Ok(response) => {
+                let now_ns = u128::from(pic.get_time().as_nanos_since_unix_epoch());
+                let verified = verify_attestation_key(
+                    &response.public_key,
+                    &response.certificate,
+                    &teevm,
+                    root,
+                    now_ns,
+                    CERTIFICATE_MAX_AGE,
+                )
+                .expect("PocketIC attestation_key certificate must verify once during setup");
+                return verified.public_key().to_vec();
+            }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),
         }

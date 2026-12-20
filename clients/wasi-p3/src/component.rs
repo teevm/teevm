@@ -48,15 +48,8 @@ impl Guest for Component {
         Ok(caller)
     }
 
-    async fn attestation_key() -> Result<types::AttestationKeyResult, String> {
-        let session = take_session()?;
-        let result = session.attestation_key().await.map_err(|error| error.to_string());
-        put_session(session);
-        let key = result?;
-        Ok(types::AttestationKeyResult {
-            public_key: key.public_key,
-            certificate: key.certificate,
-        })
+    fn pinned_attestation_key() -> Vec<u8> {
+        crate::pinned_attestation_key().to_vec()
     }
 
     async fn public_keys(
@@ -137,20 +130,8 @@ impl Guest for Component {
         })
     }
 
-    fn verify_attestation_key(request: types::VerifyAttestationRequest) -> Result<Vec<u8>, String> {
-        crate::verify_attestation(
-            &request.public_key,
-            &request.certificate,
-            &request.canister_id,
-            &request.root_key,
-            request.now_ns,
-        )
-        .map_err(|error| error.to_string())
-    }
-
     fn verify_public_keys(request: types::VerifyPublicKeysRequest) -> Result<(), String> {
         crate::verify_keys(
-            &request.attestation_key,
             &request.vk,
             &request.signing_nonce,
             &request.canister_id,
@@ -169,13 +150,9 @@ impl Guest for Component {
         .map_err(|error| error.to_string())
     }
 
-    fn verify_proof(request: types::VerifyProofRequest) -> Result<(), String> {
-        crate::verify_proof(&crate::ProofRequest {
-            attestation_key: &request.attestation_key,
-            certificate: &request.certificate,
-            canister_id: &request.canister_id,
-            root_key: &request.root_key,
-            now_ns: request.now_ns,
+    fn verify_pinned_proof(request: types::VerifyPinnedProofRequest) -> Result<(), String> {
+        crate::verify_pinned_proof(&crate::PinnedProofRequest {
+            canister_id: request.canister_id.as_deref(),
             vk: &request.vk,
             signing_nonce: &request.signing_nonce,
             public_keys: &scheme_map(&request.public_keys)?,

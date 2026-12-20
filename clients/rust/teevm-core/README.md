@@ -1,20 +1,20 @@
 # teevm-core
 
-`teevm-core` is the transport-agnostic teeVM client. It encodes Candid requests, seals a private input, and checks IC certificates, Falcon attestations, and stdout signatures offline.
+`teevm-core` is the transport-agnostic teeVM client. It encodes Candid requests, seals a private input, and checks Falcon attestations and stdout signatures offline against a single build-time constant.
 
 ## When to use this crate
 
 Use `teevm-core` when you already have a canister transport, or when you only need the offline checks. Use [`teevm-client`](../teevm-client/README.md) when you want `ic-agent` on a native host.
 
-The crate compiles for native targets and for `wasm32-unknown-unknown`. `Client` is generic over [`Transport`](src/transport.rs) and [`Clock`](src/transport.rs).
+The crate compiles for native targets and for `wasm32-unknown-unknown`. `Client` is generic over [`Transport`](src/transport.rs).
 
 ## Trust assumptions
 
-A verified result rests on three keys. Skip any one of them and a replica can forge the result.
+A verified result rests on one Falcon-1024 attestation key baked into the build as [`PINNED_ATTESTATION_KEY`](src/pinned.rs) (bound to the canister at deploy/export or test-setup time via an IC state-tree certificate under [`RootKey`](src/certificate.rs)).
 
-1. **IC root key.** [`RootKey`](src/certificate.rs) is the DER BLS12-381 public key of the Internet Computer. Mainnet uses [`MAINNET_ROOT_KEY`](src/certificate.rs). A local network uses that network's root key. [`verify_attestation_key`](src/certificate.rs) checks the certificate signature against this key.
-2. **Subnet certificate.** The IC certificate is a CBOR state-tree proof. The client checks that the certificate verifies under the root key. The timestamp must fall within [`CERTIFICATE_MAX_AGE`](src/certificate.rs) of [`Clock::unix_time_ns`](src/transport.rs). A delegated certificate must list canister ranges that contain the teeVM canister id. `/canister/<canister_id>/certified_data` must equal [`attestation_key_hash`](src/signature.rs) of the Falcon-1024 key.
-3. **teeVM attestation key.** The certified Falcon-1024 key signs `public_keys` replies under context `teevm/v0/public-keys`. Stdout signatures then verify under those attested scheme keys. The attestation key identifies the canister, the vetKD key name, and the hedge secret `S`. Controllers can upgrade the canister. Check the certified module hash and the controller set before you pin a key.
+1. **IC root key (export / setup only).** [`RootKey`](src/certificate.rs) is the DER BLS12-381 public key of the Internet Computer. Mainnet uses [`MAINNET_ROOT_KEY`](src/certificate.rs). A local network uses that network's root key. [`verify_attestation_key`](src/certificate.rs) (behind `ic-cert`) checks the certificate signature against this key when exporting the key or setting up a build.
+2. **Subnet certificate (export / setup only).** The IC certificate is a CBOR state-tree proof checked during key export or build setup. The timestamp must fall within [`CERTIFICATE_MAX_AGE`](src/certificate.rs). A delegated certificate must list canister ranges that contain the teeVM canister id. `/canister/<canister_id>/certified_data` must equal [`attestation_key_hash`](src/signature.rs) of the Falcon-1024 key.
+3. **teeVM attestation key.** One build-time constant [`PINNED_ATTESTATION_KEY`](src/pinned.rs) verifies `public_keys` replies under context `teevm/v0/public-keys`. Online clients and offline verify-only builds read this constant directly without querying `attestation_key()` at runtime and without runtime key overrides or rotation lists. Stdout signatures then verify under those attested scheme keys. The attestation key identifies the canister, the vetKD key name, and the hedge secret `S`. If a different key is needed (a new mainnet key, a custom canister, a different hedge secret, or PocketIC), make a different build. Controllers can upgrade the canister. Check the certified module hash and the controller set before you pin a key.
 
 [`Client::prices`](src/client.rs) and [`Client::module_metadata`](src/client.rs) are uncertified queries. Treat those replies as hints.
 
@@ -72,7 +72,7 @@ Version `0` is rejected. A version lower than the stored version is rejected. An
 
 ## Run with a sealed input
 
-`Client::run` draws a prepare nonce from `rng`, uses 32 zero bytes as the signing nonce, and requests Falcon-1024. It loads attested public keys, calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks each requested signature over stdout.
+`Client::run` draws a prepare nonce from `rng`, uses 32 zero bytes as the signing nonce, and requests Falcon-1024. It loads attested public keys (verified against `PINNED_ATTESTATION_KEY`), calls `prepare`, seals `plaintext` to the caller, calls `run`, then checks each requested signature over stdout.
 
 ```rust
 let ran = client.run(vk, &private_input, &mut rng).await?;
@@ -84,7 +84,7 @@ You can also call [`prepare`](src/client.rs) and [`seal`](src/seal.rs) yourself.
 
 ## Verify offline
 
-These checks need no network. Fetch the attestation key and certificate once, then verify later replies against them.
+These checks need no network, no IC certificate, no IC root key, and no wall clock.
 
 ### Features
 
@@ -94,35 +94,31 @@ If you only verify proofs, turn off default features and enable `verify`:
 teevm-core = { version = "0.1.0", default-features = false, features = ["verify"] }
 ```
 
-That build drops `Client`, `Transport`, `Clock`, `seal`, the deploy builders, and the Candid types, along with `hpke`, `ml-kem`, and `flate2`. The verify-only builds of the WASI component, the Python package, and the Go wasm guest use these features.
+That build drops `Client`, `Transport`, `seal`, the deploy builders, the Candid types, and IC certificate verification (`ic-certificate-verification`, `ic-cbor`, BLS12-381, and wall-clock checks). The verify-only builds of the WASI component, the Python package, and the Go wasm guest use this feature set and verify against the build-time constant [`PINNED_ATTESTATION_KEY`](src/pinned.rs).
 
 | Features | Adds | Pulls in |
 | --- | --- | --- |
-| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `verify_proof_with_attestation_key`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
-| `ic-cert` | `RootKey`, `verify_certificate`, `verify_attestation_key`, `Proof`, and `verify_proof` | `ic-cbor`, `ic-certificate-verification`, `ic-certification` |
+| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `verify_pinned_proof`, `verify_public_keys`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
 | `ed25519` | Ed25519 stdout and deploy signatures | `ed25519-dalek` |
 | `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
-| `verify` | `ic-cert`, `ed25519`, and `secp256k1` | the three rows above |
-| `prove` (default) | `verify`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `verify` | `ed25519` and `secp256k1` (all four stdout schemes, no `ic-cert`) | the two rows above |
+| `ic-cert` | `RootKey`, `verify_certificate`, and `verify_attestation_key` (used by IC HTTP transport, key export, build/setup, and the captured mainnet certificate test) | `ic-cbor`, `ic-certificate-verification`, `ic-certification`, `ic-verify-bls-signature` |
+| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `test-overrides` | Compile-time `TEEVM_ATTESTATION_KEY` override for `PINNED_ATTESTATION_KEY` | none |
 
-The build with no features compiles for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
+The builds with no features and with `verify` compile for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.
 
-A scheme whose feature is off fails closed. `verify_stdout`, `verify_deploy`, and `public_key_decodes` return false for that scheme. `verify_proof` and `verify_proof_with_attestation_key` return `VerificationFailure::UnsupportedScheme` when `public_keys` holds that scheme.
+A scheme whose feature is off fails closed. `verify_stdout`, `verify_deploy`, and `public_key_decodes` return false for that scheme. `verify_pinned_proof` returns `VerificationFailure::UnsupportedScheme` when `public_keys` holds that scheme.
 
-### Verify a whole run
+### Verify a run under the build-time pinned attestation key
 
-Use [`verify_proof`](src/proof.rs) to run all three checks in order from the IC root key to the stdout signatures. Setting `root_key: None` uses [`RootKey::mainnet`](src/certificate.rs). Setting `max_age_ns: None` uses [`CERTIFICATE_MAX_AGE`](src/certificate.rs).
+[`verify_pinned_proof`](src/proof.rs) verifies the Falcon-1024 `public_keys` attestation against [`PINNED_ATTESTATION_KEY`](src/pinned.rs) and then checks every stdout signature. Setting `canister_id: None` selects `tacke-5iaaa-aaaay-aae4q-cai`.
 
 ```rust
-use teevm_core::{Proof, verify_proof};
+use teevm_core::{PinnedRun, verify_pinned_proof};
 
-let verified = verify_proof(&Proof {
-    attestation_key: &public_key,
-    certificate: &certificate,
-    canister_id: teevm_canister_id,
-    root_key: None,
-    now_ns,
-    max_age_ns: None,
+let verified = verify_pinned_proof(&PinnedRun {
+    canister_id: None,
     vk,
     signing_nonce,
     public_keys: &keys,
@@ -131,48 +127,15 @@ let verified = verify_proof(&Proof {
     signatures: &signatures,
 })?;
 ```
-
-### Verify a run under a pinned attestation key
-
-[`verify_proof_with_attestation_key`](src/proof.rs) skips the IC certificate. It checks the `public_keys` attestation under the key you pass, then the stdout signatures. It needs no features. Pin a key only after `verify_attestation_key` accepted it, because this call trusts any key you pass.
-
-```rust
-use teevm_core::{PinnedProof, verify_proof_with_attestation_key};
-
-let verified = verify_proof_with_attestation_key(&PinnedProof {
-    attestation_key: &pinned_attestation_key,
-    canister_id: teevm_canister_id,
-    vk,
-    signing_nonce,
-    public_keys: &keys,
-    attestation: &attestation_bytes,
-    committed: stdout,
-    signatures: &signatures,
-})?;
-```
-
-`verify_proof` runs the certificate check and then this call.
 
 ### Run the checks separately
 
-You can also run the three checks separately:
+You can also run the two offline checks separately:
 
 ```rust
-use teevm_core::{
-    CERTIFICATE_MAX_AGE, verify_attestation_key, verify_public_keys, verify_stdout,
-};
-
-let attestation = verify_attestation_key(
-    &public_key,
-    &certificate,
-    &teevm_canister_id,
-    &root_key,
-    now_ns,
-    CERTIFICATE_MAX_AGE,
-)?;
+use teevm_core::{verify_public_keys, verify_stdout};
 
 assert!(verify_public_keys(
-    attestation.public_key(),
     &vk,
     &signing_nonce,
     teevm_canister_id.as_slice(),
@@ -185,21 +148,17 @@ assert!(verify_stdout(scheme, &scheme_public_key, stdout, signature));
 
 `verify_stdout` takes raw stdout. ECDSA treats those bytes as a 32-byte prehash. BIP-340, Ed25519, and `fn-dsa-1024-v0-4-0` accept any length. The caller and `signing_nonce` are not inputs to the stdout signature.
 
-## Custom Clock and Transport
+### Non-mainnet builds
 
-`Client::new` takes any `Transport` and any `Clock`. `Clock::unix_time_ns` is the certificate freshness clock. `Transport::query` and `Transport::update` return the Candid reply bytes. Both calls must already authenticate the replica for that canister and method.
+Mainnet builds embed [`MAINNET_ATTESTATION_KEY`](src/pinned.rs) from `src/mainnet_attestation_key.hex`. PocketIC tests, custom teeVM canisters, or deployments with a different hedge secret `S` verify the canister's IC certificate once during export or setup with `verify_attestation_key`, then compile a separate build with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<3586-hex-chars>` so `PINNED_ATTESTATION_KEY` bakes in that key.
+
+## Custom Transport
+
+`Client::new` takes any `Transport`. `Transport::query` and `Transport::update` return the Candid reply bytes. Both calls must already authenticate the replica for that canister and method. `Client` verifies `public_keys` replies directly against `PINNED_ATTESTATION_KEY`.
 
 ```rust
 use candid::Principal;
-use teevm_core::{Client, Clock, RootKey, Transport, TransportError};
-
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn unix_time_ns(&self) -> u128 {
-        1_700_000_000_000_000_000
-    }
-}
+use teevm_core::{Client, Transport, TransportError};
 
 struct MyTransport {
     caller: Principal,
@@ -233,13 +192,5 @@ impl Transport for MyTransport {
     }
 }
 
-let client = Client::new(
-    MyTransport { caller },
-    FixedClock,
-    teevm,
-    ledger,
-    RootKey::mainnet(),
-);
+let client = Client::new(MyTransport { caller }, teevm, ledger);
 ```
-
-`Client::with_certificate_max_age` replaces the five-minute default. `Client::map_clock` swaps the clock and keeps the transport.

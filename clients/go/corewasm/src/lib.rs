@@ -9,8 +9,9 @@
 //! canister or ledger variant blob.
 //!
 //! The default `prove` feature adds identity signing, the IC HTTP envelope, Candid,
-//! sealing, and deploy building for `clients/go`. Without it only the offline checks
-//! remain, for `clients/go/verify`. Ops outside the build fail as unknown.
+//! sealing, and deploy building for `clients/go`. Without it only the pinned offline
+//! verification ops remain, for `clients/go/verify` (no IC certificate, CBOR,
+//! BLS12-381, or wall-clock dependencies). Ops outside the build fail as unknown.
 
 #[cfg(all(target_family = "wasm", target_os = "unknown", feature = "prove"))]
 use ic_dummy_getrandom_for_wasm as _;
@@ -27,26 +28,31 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 use teevm_core::{
-    ArgumentError, CERTIFICATE_MAX_AGE, ClientError, MAINNET_ROOT_KEY, Principal, Proof, RootKey, SignatureScheme,
-    SigningNonce, Vk, ecdsa_prehash_is_zero, module_hash, signed_message, updatable_vk, verify_attestation_key,
-    verify_proof, verify_public_keys, verify_stdout,
+    ArgumentError, ClientError, MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, PinnedRun, Principal, SignatureScheme,
+    SigningNonce, Vk, ecdsa_prehash_is_zero, mainnet_teevm, module_hash, signed_message, updatable_vk,
+    verify_pinned_proof, verify_public_keys, verify_stdout,
 };
+#[cfg(feature = "prove")]
+use teevm_core::{CERTIFICATE_MAX_AGE, MAINNET_ROOT_KEY, RootKey};
 
 use crate::codec::{Reader, Writer};
 
 const OP_MODULE_HASH: i32 = 33;
 const OP_SIGNED_MESSAGE: i32 = 34;
 const OP_UPDATABLE_VK: i32 = 35;
-const OP_VERIFY_ATTESTATION_KEY: i32 = 36;
 const OP_VERIFY_PUBLIC_KEYS: i32 = 37;
 const OP_VERIFY_STDOUT: i32 = 38;
 const OP_PARSE_PRINCIPAL_TEXT: i32 = 39;
 const OP_PARSE_PRINCIPAL_BYTES: i32 = 40;
 const OP_PRINCIPAL_TEXT: i32 = 41;
+#[cfg(feature = "prove")]
 const OP_MAINNET_ROOT_KEY: i32 = 42;
+#[cfg(feature = "prove")]
 const OP_CERTIFICATE_MAX_AGE: i32 = 43;
 const OP_ECDSA_PREHASH_IS_ZERO: i32 = 44;
-const OP_VERIFY_PROOF: i32 = 49;
+const OP_MAINNET_ATTESTATION_KEY: i32 = 50;
+const OP_PINNED_ATTESTATION_KEY: i32 = 51;
+const OP_VERIFY_PINNED_PROOF: i32 = 52;
 
 const ERR_GENERIC: u16 = 1;
 const ERR_ARGUMENT: u16 = 2;
@@ -55,6 +61,7 @@ const ERR_VERIFICATION: u16 = 8;
 struct Guest {
     #[cfg(feature = "prove")]
     identity: identity::Identity,
+    #[cfg(feature = "prove")]
     root_key: RootKey,
     last_error: Vec<u8>,
 }
@@ -64,6 +71,7 @@ impl Guest {
         Self {
             #[cfg(feature = "prove")]
             identity: identity::Identity::anonymous(),
+            #[cfg(feature = "prove")]
             root_key: RootKey::mainnet(),
             last_error: Vec::new(),
         }
@@ -166,6 +174,7 @@ impl Fail {
 }
 
 fn dispatch(guest: &mut Guest, op: i32, input: &[u8]) -> Result<Vec<u8>, Fail> {
+    let _ = guest;
     let mut reader = Reader::new(input);
     let output = match op {
         OP_MODULE_HASH => module_hash(reader.blob().map_err(generic)?).to_vec(),
@@ -176,7 +185,6 @@ fn dispatch(guest: &mut Guest, op: i32, input: &[u8]) -> Result<Vec<u8>, Fail> {
             reader.finish().map_err(generic)?;
             updatable_vk(scheme, key).to_vec()
         }
-        OP_VERIFY_ATTESTATION_KEY => verify_attestation(guest, &mut reader)?,
         OP_VERIFY_PUBLIC_KEYS => verify_keys(&mut reader)?,
         OP_VERIFY_STDOUT => verify_output(&mut reader)?,
         OP_PARSE_PRINCIPAL_TEXT => {
@@ -197,14 +205,18 @@ fn dispatch(guest: &mut Guest, op: i32, input: &[u8]) -> Result<Vec<u8>, Fail> {
             reader.finish().map_err(generic)?;
             principal.to_text().into_bytes()
         }
+        #[cfg(feature = "prove")]
         OP_MAINNET_ROOT_KEY => MAINNET_ROOT_KEY.to_vec(),
+        #[cfg(feature = "prove")]
         OP_CERTIFICATE_MAX_AGE => CERTIFICATE_MAX_AGE.to_le_bytes().to_vec(),
         OP_ECDSA_PREHASH_IS_ZERO => {
             let bytes = reader.blob().map_err(generic)?;
             reader.finish().map_err(generic)?;
             vec![u8::from(ecdsa_prehash_is_zero(bytes))]
         }
-        OP_VERIFY_PROOF => check_proof(&mut reader)?,
+        OP_MAINNET_ATTESTATION_KEY => MAINNET_ATTESTATION_KEY.to_vec(),
+        OP_PINNED_ATTESTATION_KEY => PINNED_ATTESTATION_KEY.to_vec(),
+        OP_VERIFY_PINNED_PROOF => check_pinned_proof(&mut reader)?,
         #[cfg(feature = "prove")]
         _ => return prove::dispatch(guest, op, &mut reader),
         #[cfg(not(feature = "prove"))]
@@ -228,30 +240,14 @@ fn signed_msg(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
     Ok(signed_message(version, &new_hash, previous.as_ref()).to_vec())
 }
 
-fn verify_attestation(guest: &Guest, reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
-    let public_key = reader.blob().map_err(generic)?;
-    let certificate = reader.blob().map_err(generic)?;
-    let canister = principal_bytes(reader.blob().map_err(generic)?)?;
-    let root_bytes = reader.blob().map_err(generic)?;
-    let now_ns = reader.u128().map_err(generic)?;
-    let max_age_ns = reader.u128().map_err(generic)?;
-    reader.finish().map_err(generic)?;
-    let root_key = root_from_input(guest, root_bytes)?;
-    let verified =
-        verify_attestation_key(public_key, certificate, &canister, &root_key, now_ns, max_age_ns).map_err(client)?;
-    Ok(verified.public_key().to_vec())
-}
-
 fn verify_keys(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
-    let attestation_key = reader.blob().map_err(generic)?;
     let vk = Vk::parse(reader.blob().map_err(generic)?).map_err(argument)?;
     let signing_nonce = SigningNonce::parse(reader.blob().map_err(generic)?).map_err(argument)?;
-    let canister = principal_bytes(reader.blob().map_err(generic)?)?;
+    let canister = principal_or_mainnet(reader.blob().map_err(generic)?)?;
     let keys = read_key_map(reader)?;
     let attestation = reader.blob().map_err(generic)?;
     reader.finish().map_err(generic)?;
     Ok(vec![u8::from(verify_public_keys(
-        attestation_key,
         &vk,
         &signing_nonce,
         canister.as_slice(),
@@ -269,16 +265,12 @@ fn verify_output(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
     Ok(vec![u8::from(verify_stdout(scheme, public_key, message, signature))])
 }
 
-fn check_proof(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
-    let attestation_key = reader.blob().map_err(generic)?;
-    let certificate = reader.blob().map_err(generic)?;
-    let canister_id = principal_bytes(reader.blob().map_err(generic)?)?;
-    let root_bytes = reader.blob().map_err(generic)?;
-    let now_ns = reader.u128().map_err(generic)?;
-    let max_age_ns = match reader.u8().map_err(generic)? {
-        0 => None,
-        1 => Some(reader.u128().map_err(generic)?),
-        _ => return Err(Fail::new(ERR_GENERIC, "max age flag must be 0 or 1")),
+fn check_pinned_proof(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
+    let canister_raw = reader.blob().map_err(generic)?;
+    let canister_id = if canister_raw.is_empty() {
+        None
+    } else {
+        Some(principal_bytes(canister_raw)?)
     };
     let vk = Vk::parse(reader.blob().map_err(generic)?).map_err(argument)?;
     let signing_nonce = SigningNonce::parse(reader.blob().map_err(generic)?).map_err(argument)?;
@@ -287,18 +279,8 @@ fn check_proof(reader: &mut Reader<'_>) -> Result<Vec<u8>, Fail> {
     let committed = reader.blob().map_err(generic)?;
     let signatures = read_key_map(reader)?;
     reader.finish().map_err(generic)?;
-    let root_key = if root_bytes.is_empty() {
-        None
-    } else {
-        Some(RootKey::from_der(root_bytes.to_vec()).map_err(argument)?)
-    };
-    verify_proof(&Proof {
-        attestation_key,
-        certificate,
+    verify_pinned_proof(&PinnedRun {
         canister_id,
-        root_key: root_key.as_ref(),
-        now_ns,
-        max_age_ns,
         vk,
         signing_nonce,
         public_keys: &public_keys,
@@ -322,6 +304,7 @@ fn read_key_map(reader: &mut Reader<'_>) -> Result<BTreeMap<SignatureScheme, Vec
     Ok(keys)
 }
 
+#[cfg(feature = "prove")]
 fn root_from_input(guest: &Guest, bytes: &[u8]) -> Result<RootKey, Fail> {
     if bytes.is_empty() {
         Ok(guest.root_key.clone())
@@ -335,6 +318,14 @@ fn parse_scheme(id: &str) -> Result<SignatureScheme, Fail> {
         .into_iter()
         .find(|scheme| scheme.id() == id)
         .ok_or_else(|| Fail::new(ERR_ARGUMENT, format!("unknown scheme {id}")))
+}
+
+fn principal_or_mainnet(bytes: &[u8]) -> Result<Principal, Fail> {
+    if bytes.is_empty() {
+        Ok(mainnet_teevm())
+    } else {
+        principal_bytes(bytes)
+    }
 }
 
 fn principal_bytes(bytes: &[u8]) -> Result<Principal, Fail> {

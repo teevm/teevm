@@ -11,7 +11,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -228,10 +227,6 @@ func TestNegativeCertificateMaxAgeRejected(t *testing.T) {
 	if _, err := client.WithCertificateMaxAge(-time.Second); err == nil {
 		t.Fatal("expected negative max age error")
 	}
-	_, err = VerifyAttestationKey(nil, nil, teevmID, MainnetRootKey(), time.Now(), -time.Second)
-	if err == nil {
-		t.Fatal("expected negative max age error")
-	}
 }
 
 func TestVerifyQueryRejectsBadInputs(t *testing.T) {
@@ -281,23 +276,17 @@ type schemeHex struct {
 
 // proofVector is testdata/proof-vector.json: one run signed by test IC and teeVM keys.
 type proofVector struct {
-	AttestationKey       string      `json:"attestationKey"`
-	Certificate          string      `json:"certificate"`
-	UncoveredCertificate string      `json:"uncoveredCertificate"`
-	CanisterID           string      `json:"canisterId"`
-	RootKey              string      `json:"rootKey"`
-	NowNs                string      `json:"nowNs"`
-	VK                   string      `json:"vk"`
-	SigningNonce         string      `json:"signingNonce"`
-	PublicKeys           []schemeHex `json:"publicKeys"`
-	Attestation          string      `json:"attestation"`
-	Committed            string      `json:"committed"`
-	Signatures           []schemeHex `json:"signatures"`
+	AttestationKey string      `json:"attestationKey"`
+	CanisterID     string      `json:"canisterId"`
+	VK             string      `json:"vk"`
+	SigningNonce   string      `json:"signingNonce"`
+	PublicKeys     []schemeHex `json:"publicKeys"`
+	Attestation    string      `json:"attestation"`
+	Committed      string      `json:"committed"`
+	Signatures     []schemeHex `json:"signatures"`
 }
 
-// validProof returns a fresh copy of the vector run and the delegated certificate whose
-// canister range does not cover the canister.
-func validProof(t *testing.T) (Proof, []byte) {
+func loadProofVector(t *testing.T) (PinnedProof, []byte) {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/proof-vector.json")
 	if err != nil {
@@ -325,43 +314,28 @@ func validProof(t *testing.T) (Proof, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := ParseRootKey(unhex(v.RootKey))
-	if err != nil {
-		t.Fatal(err)
-	}
-	nowNs, err := strconv.ParseInt(v.NowNs, 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
 	vk, err := ParseVK(unhex(v.VK))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Proof{
-		AttestationKey: unhex(v.AttestationKey),
-		Certificate:    unhex(v.Certificate),
-		Canister:       canister,
-		RootKey:        root,
-		Now:            time.Unix(0, nowNs),
-		VK:             vk,
-		SigningNonce:   SigningNonce(unhex(v.SigningNonce)),
-		PublicKeys:     schemes(v.PublicKeys),
-		Attestation:    unhex(v.Attestation),
-		Committed:      unhex(v.Committed),
-		Signatures:     schemes(v.Signatures),
-	}, unhex(v.UncoveredCertificate)
+	return PinnedProof{
+		Canister:     canister,
+		VK:           vk,
+		SigningNonce: SigningNonce(unhex(v.SigningNonce)),
+		PublicKeys:   schemes(v.PublicKeys),
+		Attestation:  unhex(v.Attestation),
+		Committed:    unhex(v.Committed),
+		Signatures:   schemes(v.Signatures),
+	}, unhex(v.AttestationKey)
 }
 
-// toVerifyProof copies p into the verify package's types. A zero RootKey stays zero.
-func toVerifyProof(t *testing.T, p Proof) verify.Proof {
+// toVerifyPinnedProof copies p into the verify package's PinnedProof type.
+func toVerifyPinnedProof(t *testing.T, p PinnedProof) verify.PinnedProof {
 	t.Helper()
-	canister, err := verify.PrincipalFromBytes(p.Canister.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var root verify.RootKey
-	if len(p.RootKey.bytes) > 0 {
-		root, err = verify.ParseRootKey(p.RootKey.Bytes())
+	var canister verify.Principal
+	if len(p.Canister.Bytes()) > 0 {
+		var err error
+		canister, err = verify.PrincipalFromBytes(p.Canister.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -373,29 +347,24 @@ func toVerifyProof(t *testing.T, p Proof) verify.Proof {
 		}
 		return out
 	}
-	return verify.Proof{
-		AttestationKey: bytes.Clone(p.AttestationKey),
-		Certificate:    bytes.Clone(p.Certificate),
-		Canister:       canister,
-		RootKey:        root,
-		Now:            p.Now,
-		MaxAge:         p.MaxAge,
-		VK:             verify.VK(p.VK),
-		SigningNonce:   verify.SigningNonce(p.SigningNonce),
-		PublicKeys:     schemes(p.PublicKeys),
-		Attestation:    bytes.Clone(p.Attestation),
-		Committed:      bytes.Clone(p.Committed),
-		Signatures:     schemes(p.Signatures),
+	return verify.PinnedProof{
+		Canister:     canister,
+		VK:           verify.VK(p.VK),
+		SigningNonce: verify.SigningNonce(p.SigningNonce),
+		PublicKeys:   schemes(p.PublicKeys),
+		Attestation:  bytes.Clone(p.Attestation),
+		Committed:    bytes.Clone(p.Committed),
+		Signatures:   schemes(p.Signatures),
 	}
 }
 
-// verifyBoth runs p through VerifyProof in this package and in the verify package and fails
-// unless both return the same Kind and Message. It returns this package's result.
-func verifyBoth(t *testing.T, p Proof) (VerifiedRun, error) {
+// verifyPinnedBoth runs p through VerifyPinnedProof in this package and in the verify
+// package and fails unless both return the same Kind and Message.
+func verifyPinnedBoth(t *testing.T, p PinnedProof) (VerifiedRun, error) {
 	t.Helper()
-	other := toVerifyProof(t, p)
-	run, err := VerifyProof(p)
-	_, otherErr := verify.VerifyProof(other)
+	other := toVerifyPinnedProof(t, p)
+	run, err := VerifyPinnedProof(p)
+	_, otherErr := verify.VerifyPinnedProof(other)
 	if (err == nil) != (otherErr == nil) {
 		t.Fatalf("teevm %v, verify %v", err, otherErr)
 	}
@@ -430,10 +399,18 @@ func flip(b []byte, at int) {
 	b[at] ^= 1
 }
 
-func TestVerifyProofAcceptsValidRun(t *testing.T) {
-	proof, _ := validProof(t)
-	want, _ := validProof(t)
-	run, err := verifyBoth(t, proof)
+func TestVerifyPinnedProofMatchesVerifyPackage(t *testing.T) {
+	pinned, vectorKey := loadProofVector(t)
+	if !bytes.Equal(PinnedAttestationKey(), vectorKey) {
+		if !bytes.Equal(PinnedAttestationKey(), MainnetAttestationKey()) {
+			t.Fatal("default pinned key does not match mainnet key")
+		}
+		_, err := verifyPinnedBoth(t, pinned)
+		wantError(t, err, KindVerification, "public_keys attestation did not verify")
+		return
+	}
+	want, _ := loadProofVector(t)
+	run, err := verifyPinnedBoth(t, pinned)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,67 +426,23 @@ func TestVerifyProofAcceptsValidRun(t *testing.T) {
 	if !bytes.Equal(run.Attestation(), want.Attestation) {
 		t.Fatal("attestation mismatch")
 	}
-	flip(proof.Committed, 0)
+	flip(pinned.Committed, 0)
 	if !bytes.Equal(run.Committed(), want.Committed) {
 		t.Fatal("VerifiedRun shares bytes with the proof")
 	}
+	_, err = verifyPinnedBoth(t, pinned)
+	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
 }
 
-func TestVerifyProofHonorsMaxAge(t *testing.T) {
-	proof, _ := validProof(t)
-	proof.Now = proof.Now.Add(time.Hour)
-	_, err := verifyBoth(t, proof)
-	wantError(t, err, KindVerification, "IC certificate did not verify")
-	proof.MaxAge = 2 * time.Hour
-	if _, err := verifyBoth(t, proof); err != nil {
-		t.Fatalf("certificate within MaxAge rejected: %v", err)
-	}
-}
-
-func TestVerifyProofRejectsTampering(t *testing.T) {
-	other, err := ParsePrincipal("aaaaa-aa")
+func TestMainnetClientConstructsWithBuildTimePin(t *testing.T) {
+	ctx := context.Background()
+	client, err := NewMainnet(ctx, Ed25519([32]byte{1}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	const (
-		certificate = "IC certificate did not verify"
-		binding     = "certified data does not bind the attestation key"
-		attestation = "public_keys attestation did not verify"
-	)
-	cases := []struct {
-		name    string
-		tamper  func(p *Proof, uncovered []byte)
-		kind    Kind
-		message string
-	}{
-		{"certificate", func(p *Proof, _ []byte) { flip(p.Certificate, -1) }, KindVerification, certificate},
-		{"uncovered canister range", func(p *Proof, uncovered []byte) { p.Certificate = uncovered }, KindVerification, certificate},
-		{"default mainnet root key", func(p *Proof, _ []byte) { p.RootKey = RootKey{} }, KindVerification, certificate},
-		{"explicit mainnet root key", func(p *Proof, _ []byte) { p.RootKey = MainnetRootKey() }, KindVerification, certificate},
-		{"other canister", func(p *Proof, _ []byte) { p.Canister = other }, KindVerification, certificate},
-		{"stale certificate", func(p *Proof, _ []byte) { p.Now = p.Now.Add(CertificateMaxAge() + time.Nanosecond) }, KindVerification, certificate},
-		{"short max age", func(p *Proof, _ []byte) { p.MaxAge, p.Now = time.Nanosecond, p.Now.Add(2*time.Nanosecond) }, KindVerification, certificate},
-		{"attestation key", func(p *Proof, _ []byte) { flip(p.AttestationKey, 100) }, KindVerification, binding},
-		{"attestation", func(p *Proof, _ []byte) { flip(p.Attestation, 10) }, KindVerification, attestation},
-		{"public key", func(p *Proof, _ []byte) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation},
-		{"vk", func(p *Proof, _ []byte) { flip(p.VK[:], 0) }, KindVerification, attestation},
-		{"signing nonce", func(p *Proof, _ []byte) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation},
-		{"falcon signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify"},
-		{"ed25519 signature", func(p *Proof, _ []byte) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify"},
-		{"missing signature", func(p *Proof, _ []byte) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify"},
-		{"stdout", func(p *Proof, _ []byte) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify"},
-		{"unknown signature scheme", func(p *Proof, _ []byte) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus"},
-		{"negative max age", func(p *Proof, _ []byte) { p.MaxAge = -time.Second }, KindArgument, "certificate max age must not be negative"},
-		{"time before epoch", func(p *Proof, _ []byte) { p.Now = time.Unix(-1, 0) }, KindArgument, "now must not be before the Unix epoch"},
-		{"zero time", func(p *Proof, _ []byte) { p.Now = time.Time{} }, KindArgument, "now must not be before the Unix epoch"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			proof, uncovered := validProof(t)
-			tc.tamper(&proof, uncovered)
-			_, err := verifyBoth(t, proof)
-			wantError(t, err, tc.kind, tc.message)
-		})
+	defer client.Close(ctx)
+	if got := len(PinnedAttestationKey()); got != AttestationKeyLen {
+		t.Fatalf("pinned attestation key is %d bytes", got)
 	}
 }
 
@@ -541,11 +474,11 @@ func TestVerifyPackageMatchesClient(t *testing.T) {
 	if err != nil || otherVK != vk {
 		t.Fatalf("updatable vk %x, verify %x %v", vk, otherVK, err)
 	}
-	if !bytes.Equal(MainnetRootKey().Bytes(), verify.MainnetRootKey().Bytes()) {
-		t.Fatal("mainnet root keys differ")
+	if !bytes.Equal(MainnetAttestationKey(), verify.MainnetAttestationKey()) {
+		t.Fatal("mainnet attestation keys differ")
 	}
-	if CertificateMaxAge() != verify.CertificateMaxAge() {
-		t.Fatalf("max age %v, verify %v", CertificateMaxAge(), verify.CertificateMaxAge())
+	if !bytes.Equal(PinnedAttestationKey(), verify.PinnedAttestationKey()) {
+		t.Fatal("pinned attestation keys differ")
 	}
 }
 

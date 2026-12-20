@@ -216,38 +216,14 @@ func CheckAgainstStored(stored *ModuleMetadata, built BuiltDeploy) error {
 	return err
 }
 
-// VerifyAttestationKey checks an attestation_key reply against rootKey.
-func VerifyAttestationKey(publicKey, certificate []byte, canister Principal, rootKey RootKey, now time.Time, maxAge time.Duration) (VerifiedAttestationKey, error) {
-	maxAgeNs, err := maxAgeNanos(maxAge)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	mod, err := sharedModule()
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	var w writer
-	w.blob(publicKey)
-	w.blob(certificate)
-	w.blob(canister.bytes)
-	w.blob(rootKey.bytes)
-	w.u128(u128le(uint64(now.UnixNano())))
-	w.u128(u128le(maxAgeNs))
-	verified, err := mod.call(opVerifyAttestationKey, w.buf)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	return VerifiedAttestationKey{publicKey: verified, certificate: append([]byte(nil), certificate...)}, nil
-}
-
-// VerifyPublicKeys reports whether attestation verifies for keys under attestationKey.
-func VerifyPublicKeys(attestationKey []byte, vk VK, signingNonce SigningNonce, canister Principal, keys map[SignatureScheme][]byte, attestation []byte) bool {
+// VerifyPublicKeys reports whether attestation verifies for keys under PinnedAttestationKey().
+// A zero canister selects MainnetTeevm.
+func VerifyPublicKeys(vk VK, signingNonce SigningNonce, canister Principal, keys map[SignatureScheme][]byte, attestation []byte) bool {
 	mod, err := sharedModule()
 	if err != nil {
 		return false
 	}
 	var w writer
-	w.blob(attestationKey)
 	w.blob(vk[:])
 	w.blob(signingNonce[:])
 	w.blob(canister.bytes)
@@ -257,42 +233,23 @@ func VerifyPublicKeys(attestationKey []byte, vk VK, signingNonce SigningNonce, c
 	return err == nil && len(out) == 1 && out[0] == 1
 }
 
-// VerifyProof checks a whole run offline: the IC certificate that binds AttestationKey, the
-// Falcon attestation of PublicKeys, then a stdout signature for every scheme in PublicKeys.
-// Signatures must hold no other scheme. It stops at the first failed check and returns
-// KindVerification.
-func VerifyProof(proof Proof) (VerifiedRun, error) {
-	maxAgeNs, err := maxAgeNanos(proof.MaxAge)
-	if err != nil {
-		return VerifiedRun{}, err
-	}
-	nowNs := proof.Now.UnixNano()
-	if nowNs < 0 {
-		return VerifiedRun{}, argumentError("now must not be before the Unix epoch")
-	}
+// VerifyPinnedProof checks a whole run offline under PinnedAttestationKey():
+// the Falcon attestation of PublicKeys, then a stdout signature for every scheme
+// in PublicKeys. Needs no IC certificate, IC root key, or wall clock.
+func VerifyPinnedProof(proof PinnedProof) (VerifiedRun, error) {
 	mod, err := sharedModule()
 	if err != nil {
 		return VerifiedRun{}, err
 	}
 	var w writer
-	w.blob(proof.AttestationKey)
-	w.blob(proof.Certificate)
 	w.blob(proof.Canister.bytes)
-	w.blob(proof.RootKey.bytes)
-	w.u128(u128le(uint64(nowNs)))
-	if maxAgeNs == 0 {
-		w.u8(0)
-	} else {
-		w.u8(1)
-		w.u128(u128le(maxAgeNs))
-	}
 	w.blob(proof.VK[:])
 	w.blob(proof.SigningNonce[:])
 	writeKeyMap(&w, proof.PublicKeys)
 	w.blob(proof.Attestation)
 	w.blob(proof.Committed)
 	writeKeyMap(&w, proof.Signatures)
-	if _, err := mod.call(opVerifyProof, w.buf); err != nil {
+	if _, err := mod.call(opVerifyPinnedProof, w.buf); err != nil {
 		return VerifiedRun{}, err
 	}
 	return VerifiedRun{

@@ -22,7 +22,11 @@ type Client struct {
 	maxAge   time.Duration
 }
 
-// NewMainnet builds a client for mainnet canister ids, https://ic0.app, and the mainnet root key.
+// NewMainnet builds a client for mainnet canister ids, https://ic0.app, the mainnet root key,
+// and the build-time pinned Falcon-1024 attestation key.
+//
+// PublicKeys and Run verify directly against PinnedAttestationKey() without calling
+// attestation_key() at runtime, rejecting any unexpected key swap.
 func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	teevm, err := ParsePrincipal(MainnetTeevm)
 	if err != nil {
@@ -252,50 +256,13 @@ func decodeMetadata(raw []byte) (ModuleMetadata, error) {
 	return meta, nil
 }
 
-// AttestationKey fetches the canister attestation key and checks its IC certificate.
-func (c *Client) AttestationKey(ctx context.Context) (VerifiedAttestationKey, error) {
-	args, err := c.wasm.call(opCandidEmpty, nil)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	reply, err := c.query(ctx, c.teevm, "attestation_key", args)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	var dw writer
-	dw.blob(reply)
-	raw, err := c.wasm.call(opDecodeAttestationKey, dw.buf)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	r := reader{buf: raw}
-	publicKey, err := r.blob()
-	if err != nil {
-		return VerifiedAttestationKey{}, decodeError(err.Error())
-	}
-	certificate, err := r.blob()
-	if err != nil {
-		return VerifiedAttestationKey{}, decodeError(err.Error())
-	}
-	verified, err := VerifyAttestationKey(publicKey, certificate, c.teevm, c.rootKey, c.now(), c.maxAge)
-	if err != nil {
-		return VerifiedAttestationKey{}, err
-	}
-	verified.certificate = append([]byte(nil), certificate...)
-	return verified, nil
-}
-
-// PublicKeys fetches scheme public keys and checks the Falcon attestation.
+// PublicKeys fetches scheme public keys and verifies the Falcon attestation against PinnedAttestationKey().
 func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonce, schemes []SignatureScheme) (VerifiedPublicKeys, error) {
 	if err := c.paid(); err != nil {
 		return VerifiedPublicKeys{}, err
 	}
 	if len(schemes) == 0 {
 		schemes = append([]SignatureScheme(nil), DefaultSchemes...)
-	}
-	attestation, err := c.AttestationKey(ctx)
-	if err != nil {
-		return VerifiedPublicKeys{}, err
 	}
 	var w writer
 	w.blob(vk[:])
@@ -322,7 +289,7 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 	if err != nil {
 		return VerifiedPublicKeys{}, err
 	}
-	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeys(attestation.publicKey, vk, signingNonce, c.teevm, keys, attest) {
+	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeys(vk, signingNonce, c.teevm, keys, attest) {
 		return VerifiedPublicKeys{}, &Error{Kind: KindVerification, Message: "public_keys attestation did not verify"}
 	}
 	for _, scheme := range schemes {

@@ -26,7 +26,7 @@ interface types {
         secp256k1(list<u8>),
     }
 
-    /// PocketIC connection settings. Production builds omit this record.
+    /// PocketIC or custom canister connection settings. Production builds omit this record.
     record config {
         /// IC HTTP boundary URL, for example `http://127.0.0.1:8000`.
         url: string,
@@ -66,14 +66,6 @@ interface types {
         bytes: list<u8>,
     }
 
-    /// Attestation key after the IC certificate check.
-    record attestation-key-result {
-        /// 1793-byte Falcon-1024 verifying key.
-        public-key: list<u8>,
-        /// CBOR IC certificate that binds `public-key`.
-        certificate: list<u8>,
-    }
-
     /// Scheme public keys after the Falcon attestation check.
     record public-keys-result {
         /// Requested keys.
@@ -106,29 +98,13 @@ interface types {
         attestation: list<u8>,
     }
 
-    /// Offline attestation-key check.
-    record verify-attestation-request {
-        /// Candidate Falcon public key.
-        public-key: list<u8>,
-        /// CBOR IC certificate.
-        certificate: list<u8>,
-        /// teeVM canister principal.
-        canister-id: string,
-        /// 133-byte DER root key. Empty selects the mainnet root key.
-        root-key: list<u8>,
-        /// Verification time in nanoseconds since the Unix epoch.
-        now-ns: u64,
-    }
-
-    /// Offline `public-keys` attestation check.
+    /// Offline `public-keys` attestation check against this build's pinned attestation key.
     record verify-public-keys-request {
-        /// Attestation verifying key.
-        attestation-key: list<u8>,
         /// 32-byte VK.
         vk: list<u8>,
         /// 32-byte signing nonce.
         signing-nonce: list<u8>,
-        /// teeVM canister principal.
+        /// teeVM canister principal. Empty selects the mainnet canister id.
         canister-id: string,
         /// Keys to check.
         keys: list<scheme-bytes>,
@@ -146,18 +122,10 @@ interface types {
         public-keys: list<scheme-bytes>,
     }
 
-    /// Offline check of a whole run: certificate, attestation, then stdout signatures.
-    record verify-proof-request {
-        /// 1793-byte Falcon-1024 attestation verifying key from `attestation-key`.
-        attestation-key: list<u8>,
-        /// CBOR IC certificate from `attestation-key`.
-        certificate: list<u8>,
-        /// teeVM canister principal.
-        canister-id: string,
-        /// 133-byte DER root key. Empty selects the mainnet root key.
-        root-key: list<u8>,
-        /// Verification time in nanoseconds since the Unix epoch.
-        now-ns: u64,
+    /// Offline check of a run under this build's pinned attestation key: attestation, then stdout signatures.
+    record verify-pinned-proof-request {
+        /// teeVM canister principal. Absent or empty selects the mainnet canister id.
+        canister-id: option<string>,
         /// 32-byte VK the scheme keys were derived for.
         vk: list<u8>,
         /// 32-byte signing nonce the scheme keys were derived for.
@@ -176,17 +144,17 @@ interface types {
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
-        attestation-key-result, config, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
-        verify-attestation-request, verify-proof-request, verify-public-keys-request, verify-run-request,
+        config, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
+        verify-pinned-proof-request, verify-public-keys-request, verify-run-request,
     };
 
-    /// Opens a PocketIC session. Returns the caller principal in text form.
+    /// Opens a PocketIC or custom session verified against this build's pinned attestation key. Returns the caller principal in text form.
     open: func(config: config) -> result<string, string>;
 
-    /// Certified attestation key. The IC certificate is checked before return.
-    attestation-key: async func() -> result<attestation-key-result, string>;
+    /// Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
+    pinned-attestation-key: func() -> list<u8>;
 
-    /// Scheme public keys. The Falcon attestation is checked before return.
+    /// Scheme public keys. The Falcon attestation is checked against this build's pinned key before return.
     /// Empty `schemes` selects Falcon-1024. Empty `signing-nonce` is 32 zero bytes.
     public-keys: async func(vk: list<u8>, signing-nonce: list<u8>, schemes: list<signature-scheme>) -> result<public-keys-result, string>;
 
@@ -205,17 +173,14 @@ interface api {
     /// Loads attested keys, prepares, seals `plaintext`, runs, and verifies stdout signatures.
     run: async func(vk: list<u8>, plaintext: list<u8>, options: option<run-options>) -> result<run-output, string>;
 
-    /// Offline attestation-key check. Does not open a session.
-    verify-attestation-key: func(request: verify-attestation-request) -> result<list<u8>, string>;
-
-    /// Offline `public-keys` attestation check. Does not open a session.
+    /// Offline `public-keys` attestation check against this build's pinned key. Does not open a session.
     verify-public-keys: func(request: verify-public-keys-request) -> result<_, string>;
 
     /// Offline stdout signature check. Does not open a session.
     verify-run: func(request: verify-run-request) -> result<_, string>;
 
-    /// Offline check of a whole run. Does not open a session.
-    verify-proof: func(request: verify-proof-request) -> result<_, string>;
+    /// Offline check of a run under this build's pinned attestation key. Does not open a session.
+    verify-pinned-proof: func(request: verify-pinned-proof-request) -> result<_, string>;
 }
 
 /// WASI 0.3 client component. The host supplies HTTP, clocks, and randomness.

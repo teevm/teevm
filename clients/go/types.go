@@ -1,9 +1,6 @@
 package teevm
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 const (
 	// MainnetURL is the Internet Computer mainnet HTTP endpoint.
@@ -16,6 +13,8 @@ const (
 	StdoutLimit = 1024 * 1024
 	// RootKeyLen is the length in bytes of a DER-encoded IC BLS12-381 root public key.
 	RootKeyLen = 133
+	// AttestationKeyLen is the length in bytes of a Falcon-1024 attestation verifying key.
+	AttestationKeyLen = 1793
 )
 
 // Principal is an Internet Computer principal.
@@ -122,6 +121,32 @@ func (k RootKey) Bytes() []byte {
 	return out
 }
 
+// MainnetAttestationKey returns the hardcoded mainnet teeVM Falcon-1024 attestation key.
+func MainnetAttestationKey() []byte {
+	mod, err := sharedModule()
+	if err != nil {
+		return nil
+	}
+	bytes, err := mod.call(opMainnetAttestationKey, nil)
+	if err != nil {
+		return nil
+	}
+	return bytes
+}
+
+// PinnedAttestationKey returns the build-time pinned Falcon-1024 attestation key.
+func PinnedAttestationKey() []byte {
+	mod, err := sharedModule()
+	if err != nil {
+		return nil
+	}
+	bytes, err := mod.call(opPinnedAttestationKey, nil)
+	if err != nil {
+		return nil
+	}
+	return bytes
+}
+
 // Prices is what each paid method costs, in microcents.
 type Prices struct {
 	DeployBase                uint64
@@ -188,26 +213,6 @@ type RunOptions struct {
 // DefaultSchemes is the default run and public-keys scheme set: Falcon-1024.
 var DefaultSchemes = []SignatureScheme{SchemeFnDsa1024V040}
 
-// VerifiedAttestationKey is a Falcon-1024 key whose IC certificate bound certified_data.
-type VerifiedAttestationKey struct {
-	publicKey   []byte
-	certificate []byte
-}
-
-// PublicKey returns the certified Falcon-1024 verifying key.
-func (v VerifiedAttestationKey) PublicKey() []byte {
-	out := make([]byte, len(v.publicKey))
-	copy(out, v.publicKey)
-	return out
-}
-
-// Certificate returns the CBOR IC certificate from the same attestation_key reply.
-func (v VerifiedAttestationKey) Certificate() []byte {
-	out := make([]byte, len(v.certificate))
-	copy(out, v.certificate)
-	return out
-}
-
 // VerifiedPublicKeys are scheme keys whose Falcon attestation verified.
 type VerifiedPublicKeys struct {
 	keys        map[SignatureScheme][]byte
@@ -259,24 +264,18 @@ func (v VerifiedRun) Attestation() []byte {
 	return out
 }
 
-// Proof is one run as an offline verifier receives it. AttestationKey and Certificate come
-// from the attestation_key reply, PublicKeys and Attestation from public_keys, and Committed
-// and Signatures from run.
+// PinnedProof is one run checked offline against PinnedAttestationKey().
+// Needs no IC certificate, IC root key, or wall clock.
 //
-// A zero RootKey selects MainnetRootKey. A zero MaxAge selects CertificateMaxAge.
-type Proof struct {
-	AttestationKey []byte
-	Certificate    []byte
-	Canister       Principal
-	RootKey        RootKey
-	Now            time.Time
-	MaxAge         time.Duration
-	VK             VK
-	SigningNonce   SigningNonce
-	PublicKeys     map[SignatureScheme][]byte
-	Attestation    []byte
-	Committed      []byte
-	Signatures     map[SignatureScheme][]byte
+// A zero Canister selects MainnetTeevm.
+type PinnedProof struct {
+	Canister     Principal
+	VK           VK
+	SigningNonce SigningNonce
+	PublicKeys   map[SignatureScheme][]byte
+	Attestation  []byte
+	Committed    []byte
+	Signatures   map[SignatureScheme][]byte
 }
 
 func cloneKeyMap(in map[SignatureScheme][]byte) map[SignatureScheme][]byte {

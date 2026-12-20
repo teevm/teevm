@@ -19,12 +19,24 @@ fi
 # shellcheck disable=SC1091
 source clients/python/.venv/bin/activate
 pip install -q 'maturin==1.16.0' pytest
+
+# 1. Production pinned verify-only wheel (mainnet attestation key baked in).
 (
     cd clients/python
     maturin develop --locked --no-default-features
 )
-python -c 'import teevm; assert not hasattr(teevm, "TeevmClient"); assert hasattr(teevm, "verify_proof")'
+python -c 'import teevm; assert not hasattr(teevm, "TeevmClient"); assert not hasattr(teevm, "verify_proof"); assert hasattr(teevm, "verify_pinned_proof")'
 pytest "$root/clients/python/tests/test_unit.py"
+
+# 2. Verify-only wheel with deterministic test-vector key baked in via test-overrides.
+vector_key=$(python -c 'import json; print(json.load(open("clients/python/tests/proof_vector.json"))["attestation_key"])')
+(
+    cd clients/python
+    TEEVM_ATTESTATION_KEY="$vector_key" maturin develop --locked --no-default-features --features test-overrides
+)
+pytest "$root/clients/python/tests/test_unit.py"
+
+# 3. Full wheel with test-overrides + PocketIC (which rebuilds with PocketIC's verified key).
 (
     cd clients/python
     maturin develop --locked --features test-overrides

@@ -20,9 +20,9 @@ use rand_chacha_010::rand_core::SeedableRng as _;
 use schemes::{falcon_pair, falcon_sign, hex, stdout_signature};
 use sha2::{Digest as _, Sha256};
 use teevm_core::{
-    CERTIFIED_ATTESTATION_KEY_DOMAIN, PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme, SigningNonce, Vk,
-    attestation_key_hash, ecdsa_prehash_is_zero, module_hash, public_keys_message, verify_deploy, verify_public_keys,
-    verify_stdout,
+    CERTIFIED_ATTESTATION_KEY_DOMAIN, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, Principal, SignatureScheme,
+    SigningNonce, Vk, attestation_key_hash, ecdsa_prehash_is_zero, module_hash, public_keys_message, verify_deploy,
+    verify_public_keys, verify_stdout,
 };
 #[cfg(feature = "prove")]
 use teevm_core::{Nonce, PRIVATE_INPUT_INFO, seal};
@@ -291,8 +291,19 @@ fn public_keys_attestation_binds_nonce_canister_and_keys() {
 
     let (secret, public) = falcon_pair(2);
     let attestation = falcon_sign(&secret, &DomainContext(PUBLIC_KEYS_CONTEXT), &message);
+    if PINNED_ATTESTATION_KEY.as_slice() != public.as_slice() {
+        // Production/mainnet build: pinned constant rejects attestations from non-mainnet keys.
+        assert!(!verify_public_keys(
+            &vk,
+            &nonce,
+            canister.as_slice(),
+            &keys,
+            &attestation
+        ));
+        return;
+    }
+
     assert!(verify_public_keys(
-        &public,
         &vk,
         &nonce,
         canister.as_slice(),
@@ -302,25 +313,16 @@ fn public_keys_attestation_binds_nonce_canister_and_keys() {
 
     let other_nonce = SigningNonce::new([0x23; 32]);
     assert!(!verify_public_keys(
-        &public,
         &vk,
         &other_nonce,
         canister.as_slice(),
         &keys,
         &attestation
     ));
-    assert!(!verify_public_keys(
-        &public,
-        &vk,
-        &nonce,
-        &[0x01, 0x03],
-        &keys,
-        &attestation
-    ));
+    assert!(!verify_public_keys(&vk, &nonce, &[0x01, 0x03], &keys, &attestation));
     let mut tampered_keys = keys.clone();
     tampered_keys.get_mut(&SignatureScheme::Ed25519).unwrap()[0] ^= 1;
     assert!(!verify_public_keys(
-        &public,
         &vk,
         &nonce,
         canister.as_slice(),
@@ -329,18 +331,10 @@ fn public_keys_attestation_binds_nonce_canister_and_keys() {
     ));
     let mut bad = attestation.clone();
     bad[4] ^= 1;
-    assert!(!verify_public_keys(
-        &public,
-        &vk,
-        &nonce,
-        canister.as_slice(),
-        &keys,
-        &bad
-    ));
+    assert!(!verify_public_keys(&vk, &nonce, canister.as_slice(), &keys, &bad));
 
     let stdout_sig = falcon_sign(&secret, &fn_dsa::DOMAIN_NONE, &message);
     assert!(!verify_public_keys(
-        &public,
         &vk,
         &nonce,
         canister.as_slice(),
@@ -354,7 +348,6 @@ fn public_keys_attestation_binds_nonce_canister_and_keys() {
         &attestation
     ));
     assert!(!verify_public_keys(
-        &public,
         &vk,
         &nonce,
         canister.as_slice(),

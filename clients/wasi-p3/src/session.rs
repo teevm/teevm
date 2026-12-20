@@ -9,16 +9,16 @@ use crate::identity::Identity;
 #[cfg(feature = "test-overrides")]
 use crate::offline::root_key;
 use crate::rng::OsRng;
-use crate::transport::{WasiClock, WasiTransport};
+use crate::transport::WasiTransport;
 
 /// Mainnet HTTP endpoint.
 pub const MAINNET_URL: &str = "https://ic0.app";
 /// Mainnet teeVM canister id.
-pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+pub const MAINNET_TEEVM: &str = teevm_core::MAINNET_TEEVM;
 /// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 
-/// Session configuration for PocketIC. Production sessions use [`Session::mainnet`].
+/// Session configuration for PocketIC or a custom canister. Production sessions use [`Session::mainnet`].
 #[cfg(feature = "test-overrides")]
 #[derive(Clone)]
 pub struct Config {
@@ -32,15 +32,6 @@ pub struct Config {
     pub identity: Identity,
     /// DER root key.
     pub root_key: Vec<u8>,
-}
-
-/// Attestation key and the certificate that bound it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AttestationKey {
-    /// Falcon public key.
-    pub public_key: Vec<u8>,
-    /// IC certificate.
-    pub certificate: Vec<u8>,
 }
 
 /// Attested scheme public keys.
@@ -67,11 +58,12 @@ pub struct RunOutput {
 
 /// One open client session.
 pub struct Session {
-    client: teevm_core::Client<WasiTransport, WasiClock>,
+    client: teevm_core::Client<WasiTransport>,
 }
 
 impl Session {
-    /// Opens a mainnet session.
+    /// Opens a mainnet session verified against this build's compile-time
+    /// [`teevm_core::PINNED_ATTESTATION_KEY`].
     pub fn mainnet(identity: Identity) -> Result<Self, Error> {
         Self::connect(
             MAINNET_URL.to_string(),
@@ -83,6 +75,10 @@ impl Session {
     }
 
     /// Opens a session for PocketIC or another network.
+    ///
+    /// Attestation verification uses this build's compile-time
+    /// [`teevm_core::PINNED_ATTESTATION_KEY`] (set via `TEEVM_ATTESTATION_KEY`
+    /// when building with `test-overrides`).
     #[cfg(feature = "test-overrides")]
     pub fn open(config: Config) -> Result<Self, Error> {
         let root_key = root_key(&config.root_key)?;
@@ -104,23 +100,14 @@ impl Session {
     ) -> Result<Self, Error> {
         let canister = Principal::from_text(canister_id).map_err(|error| Error::new(error.to_string()))?;
         let ledger = Principal::from_text(ledger_id).map_err(|error| Error::new(error.to_string()))?;
-        let http = IcHttp::new(url, identity, root_key.clone());
-        let client = teevm_core::Client::new(WasiTransport::new(http), WasiClock, canister, ledger, root_key);
+        let http = IcHttp::new(url, identity, root_key);
+        let client = teevm_core::Client::new(WasiTransport::new(http), canister, ledger);
         Ok(Self { client })
     }
 
     /// Caller principal text.
     pub fn caller(&self) -> String {
         self.client.caller().to_text()
-    }
-
-    /// Fetches the attestation key and verifies that same reply's certificate.
-    pub async fn attestation_key(&self) -> Result<AttestationKey, Error> {
-        let verified = self.client.attestation_key().await?;
-        Ok(AttestationKey {
-            public_key: verified.public_key().to_vec(),
-            certificate: verified.certificate().to_vec(),
-        })
     }
 
     /// Fetches and verifies scheme public keys.

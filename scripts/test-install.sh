@@ -200,11 +200,11 @@ fi
 rm -rf "$icp_offline" "$icp_bin" "$export_tmp"
 
 mkdir -p "$other/dir with spaces" "$work/sub"
-printf 'short-root' > "$other/root.bin"
-printf 'short-root' > "$other/dir with spaces/root.bin"
-printf 'short-root' > "$work/root.bin"
+printf 'short-pem' > "$other/id.pem"
+printf 'short-pem' > "$other/dir with spaces/id.pem"
+printf 'short-pem' > "$work/id.pem"
 
-assert_read_root_key() {
+assert_read_identity_path() {
     local label=$1
     shift
     local out status
@@ -212,31 +212,29 @@ assert_read_root_key() {
     out=$("$@" 2>&1)
     status=$?
     set -e
-    if [[ "$out" != *"IC root key must be 133 bytes"* ]]; then
-        echo "$label: expected the CLI to read the root key file, got status $status:" >&2
+    if [[ "$out" != *"identity file is not a valid PEM"* ]]; then
+        echo "$label: expected the CLI to read the identity file, got status $status:" >&2
         echo "$out" >&2
         exit 1
     fi
-    if [[ "$out" == *"No such file"* || "$out" == *"Operation not permitted"* ]]; then
-        echo "$label: WASI could not open the root key file:" >&2
+    if [[ "$out" == *"No such file"* || "$out" == *"Operation not permitted"* || "$out" == *"ic0.app"* ]]; then
+        echo "$label: WASI could not open the identity file locally:" >&2
         echo "$out" >&2
         exit 1
     fi
 }
 
-verify_args=(verify attestation-key --public-key 00 --certificate 00 --canister-id aaaaa-aa --now-ns 0)
-
 (
     cd "$work"
-    assert_read_root_key "absolute root-key from another directory" \
-        tvm "${verify_args[@]}" --root-key "$other/root.bin"
-    assert_read_root_key "root-key path with spaces" \
-        teevm "${verify_args[@]}" --root-key "$other/dir with spaces/root.bin"
+    assert_read_identity_path "absolute identity from another directory" \
+        tvm --identity "$other/id.pem" prices
+    assert_read_identity_path "identity path with spaces" \
+        teevm --identity "$other/dir with spaces/id.pem" prices
 )
 (
     cd "$work/sub"
-    assert_read_root_key "relative parent root-key" \
-        teevm "${verify_args[@]}" --root-key ../root.bin
+    assert_read_identity_path "relative parent identity" \
+        teevm --identity ../id.pem prices
 )
 
 echo "install wrapper ok"

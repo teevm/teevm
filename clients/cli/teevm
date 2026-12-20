@@ -161,7 +161,7 @@ identity_dir() {
 
 needs_identity() {
     case ${1:-} in
-        attestation-key | public-key | prices | ledger-balance | deploy | prepare | run) return 0 ;;
+        public-key | prices | ledger-balance | deploy | prepare | run) return 0 ;;
         *) return 1 ;;
     esac
 }

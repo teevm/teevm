@@ -1,6 +1,6 @@
 package teevm:verify@0.1.0;
 
-/// Types for the offline teeVM checks.
+/// Types for the offline pinned-key teeVM checks.
 interface types {
     /// Signature scheme of a public key or stdout signature.
     ///
@@ -24,29 +24,13 @@ interface types {
         bytes: list<u8>,
     }
 
-    /// Offline attestation-key check.
-    record verify-attestation-request {
-        /// Candidate Falcon public key.
-        public-key: list<u8>,
-        /// CBOR IC certificate.
-        certificate: list<u8>,
-        /// teeVM canister principal.
-        canister-id: string,
-        /// 133-byte DER root key. Empty selects the mainnet root key.
-        root-key: list<u8>,
-        /// Verification time in nanoseconds since the Unix epoch.
-        now-ns: u64,
-    }
-
-    /// Offline `public-keys` attestation check.
+    /// Offline `public-keys` attestation check against this build's pinned attestation key.
     record verify-public-keys-request {
-        /// Attestation verifying key.
-        attestation-key: list<u8>,
         /// 32-byte VK.
         vk: list<u8>,
         /// 32-byte signing nonce.
         signing-nonce: list<u8>,
-        /// teeVM canister principal.
+        /// teeVM canister principal. Empty selects the mainnet canister id.
         canister-id: string,
         /// Keys to check.
         keys: list<scheme-bytes>,
@@ -64,18 +48,11 @@ interface types {
         public-keys: list<scheme-bytes>,
     }
 
-    /// Offline check of a whole run: certificate, attestation, then stdout signatures.
-    record verify-proof-request {
-        /// 1793-byte Falcon-1024 attestation verifying key from `attestation-key`.
-        attestation-key: list<u8>,
-        /// CBOR IC certificate from `attestation-key`.
-        certificate: list<u8>,
-        /// teeVM canister principal.
-        canister-id: string,
-        /// 133-byte DER root key. Empty selects the mainnet root key.
-        root-key: list<u8>,
-        /// Verification time in nanoseconds since the Unix epoch.
-        now-ns: u64,
+    /// Offline check of a run under this build's pinned attestation key: attestation, then stdout signatures.
+    /// Needs no IC certificate, IC root key, runtime key override, or wall clock.
+    record verify-pinned-proof-request {
+        /// teeVM canister principal. Absent or empty selects the mainnet canister id.
+        canister-id: option<string>,
         /// 32-byte VK the scheme keys were derived for.
         vk: list<u8>,
         /// 32-byte signing nonce the scheme keys were derived for.
@@ -93,22 +70,22 @@ interface types {
 
 /// Offline teeVM checks. Every function is synchronous and needs no host network, clock, or randomness.
 interface verify {
-    use types.{verify-attestation-request, verify-proof-request, verify-public-keys-request, verify-run-request};
+    use types.{verify-pinned-proof-request, verify-public-keys-request, verify-run-request};
 
-    /// Checks the IC certificate that binds an attestation key. Returns the verified key.
-    verify-attestation-key: func(request: verify-attestation-request) -> result<list<u8>, string>;
+    /// Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes).
+    pinned-attestation-key: func() -> list<u8>;
 
-    /// Checks the Falcon attestation of scheme public keys.
+    /// Checks the Falcon attestation of scheme public keys against this build's pinned attestation key.
     verify-public-keys: func(request: verify-public-keys-request) -> result<_, string>;
 
     /// Checks stdout signatures under scheme public keys.
     verify-run: func(request: verify-run-request) -> result<_, string>;
 
-    /// Checks a whole run: certificate, attestation, then stdout signatures.
-    verify-proof: func(request: verify-proof-request) -> result<_, string>;
+    /// Checks a whole run under this build's pinned attestation key: attestation, then stdout signatures.
+    verify-pinned-proof: func(request: verify-pinned-proof-request) -> result<_, string>;
 }
 
-/// Verify-only component. It exports the offline checks and imports nothing from the host for them.
+/// Verify-only component. It exports the pinned offline checks and imports nothing from the host.
 world verifier {
     export verify;
 }

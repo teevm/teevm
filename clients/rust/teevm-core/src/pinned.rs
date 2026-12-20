@@ -1,0 +1,71 @@
+use fn_dsa::{FN_DSA_LOGN_1024, vrfy_key_size};
+use ic_principal::Principal;
+
+/// Mainnet teeVM canister id in text form.
+pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+
+/// Mainnet teeVM canister principal (`tacke-5iaaa-aaaay-aae4q-cai`).
+pub const MAINNET_TEEVM_PRINCIPAL: Principal =
+    Principal::from_slice(&[0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x39, 0x01, 0x01]);
+
+/// Length in bytes of a Falcon-1024 attestation verifying key.
+pub const ATTESTATION_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
+
+/// Mainnet teeVM canister principal (`tacke-5iaaa-aaaay-aae4q-cai`).
+pub const fn mainnet_teevm() -> Principal {
+    MAINNET_TEEVM_PRINCIPAL
+}
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/mainnet_attestation_key.rs"));
+}
+
+/// Falcon-1024 attestation verifying key pinned for the mainnet teeVM canister
+/// (`tacke-5iaaa-aaaay-aae4q-cai`).
+pub const MAINNET_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::MAINNET_ATTESTATION_KEY;
+
+/// Build-time pinned Falcon-1024 attestation verifying key for this build.
+///
+/// Equals [`MAINNET_ATTESTATION_KEY`] in production builds. When compiled with the
+/// `test-overrides` feature and `TEEVM_ATTESTATION_KEY` set to a 1793-byte hex key,
+/// holds that build-time key instead.
+pub const PINNED_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::PINNED_ATTESTATION_KEY;
+
+#[cfg(not(feature = "test-overrides"))]
+const _: () = {
+    let mut i = 0;
+    while i < ATTESTATION_KEY_LEN {
+        assert!(PINNED_ATTESTATION_KEY[i] == MAINNET_ATTESTATION_KEY[i]);
+        i += 1;
+    }
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signature::public_key_decodes;
+    use crate::types::SignatureScheme;
+
+    #[test]
+    fn mainnet_principal_matches_text() {
+        assert_eq!(MAINNET_TEEVM_PRINCIPAL.to_text(), MAINNET_TEEVM);
+        assert_eq!(mainnet_teevm(), Principal::from_text(MAINNET_TEEVM).unwrap());
+    }
+
+    #[test]
+    fn pinned_attestation_key_constant_matches_build_mode() {
+        assert_eq!(MAINNET_ATTESTATION_KEY.len(), ATTESTATION_KEY_LEN);
+        assert!(public_key_decodes(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            &MAINNET_ATTESTATION_KEY
+        ));
+        #[cfg(not(feature = "test-overrides"))]
+        assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        #[cfg(feature = "test-overrides")]
+        if option_env!("TEEVM_ATTESTATION_KEY").is_some_and(|v| !v.trim().is_empty()) {
+            assert_ne!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        } else {
+            assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        }
+    }
+}

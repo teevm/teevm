@@ -26,7 +26,7 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], o
 [features]
 default = ["prove"]
 prove = ["teevm-core/prove", "dep:candid", "dep:ic-agent", "dep:teevm-client", "dep:tokio", "dep:zeroize"]
-test-overrides = ["prove", "teevm-client/test-overrides"]
+test-overrides = ["teevm-core/test-overrides", "teevm-client?/test-overrides"]
 
 # pocket-ic 16.1.0 pins thiserror =2.0.18. ic-agent 0.51 needs thiserror 2.0.21.
 [patch.crates-io]

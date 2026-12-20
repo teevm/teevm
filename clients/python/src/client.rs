@@ -9,10 +9,7 @@ use teevm_core::{ClientError, RunOptions, SignatureScheme as CoreScheme};
 use crate::error::from_client;
 use crate::identity::Identity;
 use crate::ids::{Vk, coerce_nonce, coerce_signing_nonce, coerce_vk};
-use crate::types::{
-    BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey, VerifiedPublicKeys,
-    VerifiedRun,
-};
+use crate::types::{BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedPublicKeys, VerifiedRun};
 
 /// Native teeVM client.
 ///
@@ -29,11 +26,14 @@ pub struct TeevmClient {
 
 #[pymethods]
 impl TeevmClient {
-    /// Mainnet canister ids, `https://ic0.app`, and the mainnet IC root key.
+    /// Mainnet canister ids, `https://ic0.app`, the mainnet IC root key, and this
+    /// build's compile-time `PINNED_ATTESTATION_KEY`.
     #[staticmethod]
     fn mainnet(identity: &Identity) -> PyResult<Self> {
+        let native =
+            NativeClient::mainnet(identity.inner()).map_err(|error| Python::attach(|py| from_client(py, error)))?;
         Self::from_native(
-            NativeClient::mainnet(identity.inner()).map_err(|error| Python::attach(|py| from_client(py, error)))?,
+            native,
             principal(MAINNET_TEEVM)?,
             principal(MAINNET_LEDGER)?,
             teevm_core::RootKey::mainnet(),
@@ -43,6 +43,7 @@ impl TeevmClient {
     /// Client for `url`, `teevm`, `ledger`, and `root_key`.
     ///
     /// Available only when the native module is built with `test-overrides`.
+    /// Attestation verification uses this build's compile-time `PINNED_ATTESTATION_KEY`.
     #[cfg(feature = "test-overrides")]
     #[staticmethod]
     fn custom(url: &str, teevm: &str, ledger: &str, root_key: &RootKey, identity: &Identity) -> PyResult<Self> {
@@ -95,13 +96,7 @@ impl TeevmClient {
         Ok(ModuleMetadata::from_core(metadata))
     }
 
-    /// Fetches the canister attestation key and checks its IC certificate.
-    fn attestation_key(&self, py: Python<'_>) -> PyResult<VerifiedAttestationKey> {
-        let verified = self.block_on(py, self.inner.attestation_key())?;
-        Ok(VerifiedAttestationKey::from_core(verified))
-    }
-
-    /// Fetches scheme public keys and checks the Falcon attestation.
+    /// Fetches scheme public keys and checks the Falcon attestation against `PINNED_ATTESTATION_KEY`.
     ///
     /// `schemes` defaults to Falcon-1024.
     #[pyo3(signature = (vk, signing_nonce=None, schemes=None))]

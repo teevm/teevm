@@ -1,45 +1,36 @@
 use std::collections::BTreeMap;
 
+#[cfg(all(feature = "prove", feature = "test-overrides"))]
+use teevm_core::RootKey;
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, Principal, Proof, RootKey, SignatureScheme, SigningNonce, VerifiedRun, Vk,
-    verify_attestation_key, verify_public_keys, verify_stdout,
+    MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, PinnedRun, Principal, SignatureScheme, SigningNonce, VerifiedRun,
+    Vk, mainnet_teevm, verify_public_keys, verify_stdout,
 };
 
 use crate::error::Error;
 
-/// Offline attestation-key check.
-pub fn verify_attestation(
-    public_key: &[u8],
-    certificate: &[u8],
-    canister_id: &str,
-    root_key_bytes: &[u8],
-    now_ns: u64,
-) -> Result<Vec<u8>, Error> {
-    let canister = principal(canister_id)?;
-    let root = root_key(root_key_bytes)?;
-    let verified = verify_attestation_key(
-        public_key,
-        certificate,
-        &canister,
-        &root,
-        u128::from(now_ns),
-        CERTIFICATE_MAX_AGE,
-    )?;
-    Ok(verified.public_key().to_vec())
+/// Hardcoded mainnet Falcon-1024 attestation key for `tacke-5iaaa-aaaay-aae4q-cai` (1793 bytes).
+pub fn mainnet_attestation_key() -> &'static [u8] {
+    &MAINNET_ATTESTATION_KEY
 }
 
-/// Offline `public-keys` attestation check.
+/// Build-time pinned Falcon-1024 attestation key for this build (1793 bytes).
+pub fn pinned_attestation_key() -> &'static [u8] {
+    &PINNED_ATTESTATION_KEY
+}
+
+/// Offline `public-keys` attestation check against this build's [`pinned_attestation_key`].
+///
+/// Empty `canister_id` selects mainnet (`tacke-5iaaa-aaaay-aae4q-cai`).
 pub fn verify_keys(
-    attestation_key: &[u8],
     vk: &[u8],
     signing_nonce: &[u8],
     canister_id: &str,
     keys: &BTreeMap<SignatureScheme, Vec<u8>>,
     attestation: &[u8],
 ) -> Result<(), Error> {
-    let canister = principal(canister_id)?;
+    let canister = principal_or_mainnet(canister_id)?;
     if verify_public_keys(
-        attestation_key,
         &Vk::parse(vk)?,
         &SigningNonce::parse(signing_nonce)?,
         canister.as_slice(),
@@ -72,19 +63,13 @@ pub fn verify_output(
     Ok(())
 }
 
-/// Replies from one teeVM run in wire form, as the `verify-proof-request` WIT record carries them.
+/// Replies from one teeVM run verified offline against this build's [`pinned_attestation_key`].
+///
+/// Needs no IC certificate, IC root key, runtime key override, or wall clock.
 #[derive(Clone, Debug)]
-pub struct ProofRequest<'a> {
-    /// 1793-byte Falcon-1024 attestation verifying key.
-    pub attestation_key: &'a [u8],
-    /// CBOR IC certificate whose `certified_data` binds `attestation_key`.
-    pub certificate: &'a [u8],
-    /// teeVM canister principal in text form.
-    pub canister_id: &'a str,
-    /// 133-byte DER IC root key. Empty selects the mainnet root key.
-    pub root_key: &'a [u8],
-    /// Unix time in nanoseconds used for certificate freshness.
-    pub now_ns: u64,
+pub struct PinnedProofRequest<'a> {
+    /// teeVM canister principal in text form. `None` or `Some("")` selects mainnet.
+    pub canister_id: Option<&'a str>,
     /// 32-byte module VK the scheme keys were derived for.
     pub vk: &'a [u8],
     /// 32-byte signing nonce the scheme keys were derived for.
@@ -99,17 +84,16 @@ pub struct ProofRequest<'a> {
     pub signatures: &'a BTreeMap<SignatureScheme, Vec<u8>>,
 }
 
-/// Offline check of a whole run: certificate, attestation, then every stdout signature.
+/// Offline check of a run under this build's [`pinned_attestation_key`]: attestation, then every stdout signature.
 ///
-/// Certificate age is bounded by [`CERTIFICATE_MAX_AGE`]. See [`teevm_core::verify_proof`] for the order of checks.
-pub fn verify_proof(request: &ProofRequest<'_>) -> Result<VerifiedRun, Error> {
-    Ok(teevm_core::verify_proof(&Proof {
-        attestation_key: request.attestation_key,
-        certificate: request.certificate,
-        canister_id: principal(request.canister_id)?,
-        root_key: Some(&root_key(request.root_key)?),
-        now_ns: u128::from(request.now_ns),
-        max_age_ns: None,
+/// Needs no IC certificate, IC root key, or wall clock. See [`teevm_core::verify_pinned_proof`].
+pub fn verify_pinned_proof(request: &PinnedProofRequest<'_>) -> Result<VerifiedRun, Error> {
+    let canister_id = match request.canister_id {
+        None | Some("") => None,
+        Some(text) => Some(principal(text)?),
+    };
+    Ok(teevm_core::verify_pinned_proof(&PinnedRun {
+        canister_id,
         vk: Vk::parse(request.vk)?,
         signing_nonce: SigningNonce::parse(request.signing_nonce)?,
         public_keys: request.public_keys,
@@ -141,11 +125,20 @@ pub fn now_ns() -> u64 {
     }
 }
 
+#[cfg(all(feature = "prove", feature = "test-overrides"))]
 pub(crate) fn root_key(bytes: &[u8]) -> Result<RootKey, Error> {
     if bytes.is_empty() {
         Ok(RootKey::mainnet())
     } else {
         RootKey::from_der(bytes.to_vec()).map_err(Error::from)
+    }
+}
+
+fn principal_or_mainnet(text: &str) -> Result<Principal, Error> {
+    if text.is_empty() {
+        Ok(mainnet_teevm())
+    } else {
+        principal(text)
     }
 }
 

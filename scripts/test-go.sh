@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+cleanup_test_wasm() {
+  rm -f clients/go/internal/teevm_core_test.wasm clients/go/verify/internal/teevm_verify_test.wasm
+}
+trap cleanup_test_wasm EXIT
+
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
 cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
@@ -17,6 +22,21 @@ bash scripts/check-verify-only-deps.sh go
 (
   cd clients/go
   test -z "$(gofmt -l .)"
-  CGO_ENABLED=0 go test ./...
+  CGO_ENABLED=0 go test -count=1 ./...
+)
+
+vector_key="$(python3 -c 'import json; print(json.load(open("clients/go/testdata/proof-vector.json"))["attestationKey"])')"
+TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-test
+cp target/go-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/internal/teevm_core_test.wasm
+TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --no-default-features --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-verify-test
+cp target/go-verify-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/verify/internal/teevm_verify_test.wasm
+(
+  cd clients/go
+  CGO_ENABLED=0 go test -tags teevm_test_wasm -count=1 ./...
+)
+cleanup_test_wasm
+
+(
+  cd clients/go
   CGO_ENABLED=0 go test -tags pocketic -timeout 15m -count=1
 )

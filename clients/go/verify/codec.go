@@ -20,8 +20,6 @@ func (w *writer) u32(v uint32) {
 	w.buf = binary.LittleEndian.AppendUint32(w.buf, v)
 }
 
-func (w *writer) u128(v [16]byte) { w.buf = append(w.buf, v[:]...) }
-
 func (w *writer) blob(v []byte) {
 	w.u32(uint32(len(v)))
 	w.buf = append(w.buf, v...)
@@ -104,10 +102,4 @@ func (r *reader) optionalBlob() ([]byte, bool, error) {
 	default:
 		return nil, false, fmt.Errorf("optional flag must be 0 or 1")
 	}
-}
-
-func u128le(n uint64) [16]byte {
-	var out [16]byte
-	binary.LittleEndian.PutUint64(out[:8], n)
-	return out
 }

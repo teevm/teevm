@@ -28,6 +28,7 @@ prove = [
     "dep:zeroize",
     "dep:ic-dummy-getrandom-for-wasm",
 ]
+test-overrides = ["teevm-core/test-overrides"]
 
 [dependencies]
 candid = { version = "0.10.41", optional = true }

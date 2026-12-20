@@ -32,17 +32,10 @@ import { api } from "./dist/teevm.js";
 const caller = api.open({ tag: "ed25519", val: seed });
 
 const prices = await api.prices();
-const attestation = await api.attestationKey();
-api.verifyAttestationKey({
-  publicKey: attestation.publicKey,
-  certificate: attestation.certificate,
-  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
-  rootKey: new Uint8Array(),
-  nowNs: BigInt(Date.now()) * 1000000n,
-});
+const pinnedKey = api.pinnedAttestationKey();
 ```
 
-`open` talks to mainnet. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
+`open` talks to mainnet and verifies `publicKeys` and `run` directly against the build-time constant `api.pinnedAttestationKey()` without calling `attestation_key()` at runtime, rejecting unexpected key swaps. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
 
 ```js
 const vk = await api.deploy(wasm, false);
@@ -53,13 +46,13 @@ const ran = await api.run(vk, plaintext);
 
 `ledgerBalance` returns the caller's ledger balance in microcents.
 
-Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, `verifyRun`, and `verifyProof`.
+Offline checks do not need an open session: `verifyPublicKeys`, `verifyRun`, and `verifyPinnedProof`.
 
 The exported TypeScript names and their meaning are in [`js/client.d.ts`](js/client.d.ts). The WIT contract is [`wit/world.wit`](wit/world.wit).
 
 ## Verify-only component
 
-If you only verify proofs, build without the `prove` feature for `wasm32-unknown-unknown`. That build drops `Session`, `wasip3`, `ic-transport-types`, `http`, `getrandom`, `candid`, `ciborium`, and async WIT exports. The wrapped component imports nothing from the host, is synchronous, and needs no JSPI or WASI shim, so it runs in any browser, Node, Bun, or Worker with no network permissions.
+If you only verify proofs, build without the `prove` feature for `wasm32-unknown-unknown`. That build drops `Session`, `wasip3`, `ic-transport-types`, `http`, `getrandom`, `candid`, `ciborium`, IC certificate verification (`ic-certificate-verification`, `ic-cbor`, BLS12-381), wall clocks, and async WIT exports. The wrapped component imports nothing from the host, is synchronous, and needs no JSPI or WASI shim, so it runs in any browser, Node, Bun, or Worker with no network permissions.
 
 ```bash
 cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component \
@@ -74,12 +67,7 @@ npx jco transpile ../../target/wasi-verify/teevm_verify.wasm -o dist-verify --na
 ```js
 import { verify } from "./dist-verify/teevm-verify.js";
 
-verify.verifyProof({
-  attestationKey,
-  certificate,
-  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
-  rootKey: new Uint8Array(),
-  nowNs: BigInt(Date.now()) * 1000000n,
+verify.verifyPinnedProof({
   vk,
   signingNonce,
   publicKeys,
@@ -89,7 +77,7 @@ verify.verifyProof({
 });
 ```
 
-An empty `rootKey` selects the mainnet IC root key. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
+Omitting `canisterId` selects `tacke-5iaaa-aaaay-aae4q-cai`. Verification always uses the build-time constant `verify.pinnedAttestationKey()`. If a different attestation key is needed (a custom canister, a different hedge secret, or PocketIC), compile a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
 
 ## Use from the browser
 
@@ -105,4 +93,4 @@ The same `api` functions are available after the bundle loads. Node 26 JSPI is t
 
 The crate also exports `Session`, `Identity`, and the offline verify functions for other WASI 0.3 components. `Session::mainnet` opens a mainnet session. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
 
-PocketIC tests build a second component with `--features test-overrides`. That build restores `open(config)` with URL, canister id, ledger id, and root key.
+PocketIC tests and custom or hedge deployments build a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified key into `PINNED_ATTESTATION_KEY` and restores `open(config)` with URL, canister id, ledger id, and root key.

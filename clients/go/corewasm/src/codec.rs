@@ -50,6 +50,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    #[cfg(feature = "prove")]
     pub fn u128(&mut self) -> Result<u128, String> {
         let bytes: [u8; 16] = self.take(16)?.try_into().expect("16 bytes");
         Ok(u128::from_le_bytes(bytes))

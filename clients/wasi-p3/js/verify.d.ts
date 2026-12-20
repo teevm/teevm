@@ -3,13 +3,13 @@
  *
  * Build the crate for `wasm32-unknown-unknown` without the `prove` feature, wrap the
  * module with `jco new`, then run `jco transpile`. Import `verify` from that module.
- * The component imports nothing from the host, so every function is synchronous and
- * runs in a browser or Node without JSPI or a WASI shim.
+ * The component imports nothing from the host and excludes IC certificate / BLS / CBOR
+ * verification, so every function is synchronous and runs in a browser or Node without
+ * JSPI or a WASI shim.
  */
 
 import type {
-  VerifyAttestationRequest,
-  VerifyProofRequest,
+  VerifyPinnedProofRequest,
   VerifyPublicKeysRequest,
   VerifyRunRequest,
 } from "./client.js";
@@ -17,21 +17,19 @@ import type {
 export type {
   SchemeBytes,
   SignatureScheme,
-  VerifyAttestationRequest,
-  VerifyProofRequest,
+  VerifyPinnedProofRequest,
   VerifyPublicKeysRequest,
   VerifyRunRequest,
 } from "./client.js";
 
 /**
- * Checks the IC certificate that binds an attestation key.
- * @returns The verified public key.
- * @throws Error when the certificate or key binding fails.
+ * Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes).
  */
-export function verifyAttestationKey(request: VerifyAttestationRequest): Uint8Array;
+export function pinnedAttestationKey(): Uint8Array;
 
 /**
- * Checks the Falcon attestation of scheme public keys.
+ * Checks the Falcon attestation of scheme public keys against this build's pinned key.
+ * Empty `canisterId` selects the mainnet teeVM canister id.
  * @throws Error when the attestation does not verify.
  */
 export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
@@ -43,7 +41,8 @@ export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
 export function verifyRun(request: VerifyRunRequest): void;
 
 /**
- * Checks a whole run: certificate, attestation, then every stdout signature.
+ * Checks a whole run offline under this build's pinned attestation key: attestation,
+ * then every stdout signature. Needs no IC certificate, IC root key, or wall clock.
  * @throws Error naming the first check that fails.
  */
-export function verifyProof(request: VerifyProofRequest): void;
+export function verifyPinnedProof(request: VerifyPinnedProofRequest): void;

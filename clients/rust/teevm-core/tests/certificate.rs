@@ -4,8 +4,10 @@ mod common;
 
 use common::{Cbor, Ic, NOW, SELF_DESCRIBED_TAG, falcon_pair, leb128, ranges_bytes};
 use ic_certification::hash_tree::{fork, label, leaf, pruned};
+use sha2::{Digest as _, Sha256};
 use teevm_core::{
-    CERTIFICATE_MAX_AGE, ClientError, MAINNET_ROOT_KEY, Principal, ROOT_KEY_LEN, RootKey, VerificationFailure,
+    ATTESTATION_KEY_LEN, CERTIFICATE_MAX_AGE, ClientError, MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_TEEVM,
+    Principal, ROOT_KEY_LEN, RootKey, VerificationFailure, attestation_key_hash, certificate_time_ns, mainnet_teevm,
     verify_attestation_key, verify_certificate,
 };
 
@@ -28,6 +30,7 @@ fn certificate_binds_the_key_and_rejects_a_bad_signature_or_a_tampered_key() {
     let (_, public) = falcon_pair(5);
     let ic = Ic::new();
     let certificate = ic.direct(&public, NOW);
+    assert_eq!(certificate_time_ns(&certificate).unwrap(), NOW);
     let verified =
         verify_attestation_key(&public, &certificate, &ic.canister, &ic.root, NOW, CERTIFICATE_MAX_AGE).unwrap();
     assert_eq!(verified.public_key(), public.as_slice());
@@ -272,4 +275,133 @@ fn self_described_cbor_tag_and_truncated_input_are_handled() {
     for len in 0..valid.len() {
         assert!(certificate_error(check(&ic, &valid[..len])), "prefix of {len} bytes");
     }
+}
+
+/// Captured mainnet IC state-tree certificate fixture updated alongside `src/mainnet_attestation_key.hex`
+/// by `scripts/export-attestation-key.sh --write`.
+const MAINNET_CERT_FIXTURE: &str = include_str!("mainnet_attestation_cert.txt");
+
+fn fixture_field<'a>(name: &str) -> &'a str {
+    MAINNET_CERT_FIXTURE
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("missing {name} in mainnet_attestation_cert.txt"))
+        .trim()
+}
+
+fn fixture_cert_hex() -> String {
+    let mut lines = MAINNET_CERT_FIXTURE.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "certificate_hex:" {
+            return lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+        }
+    }
+    panic!("missing certificate_hex in mainnet_attestation_cert.txt")
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0);
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn pinned_mainnet_attestation_key_verifies_against_captured_ic_certificate() {
+    let cert = decode_hex(&fixture_cert_hex());
+    let expected_canister = fixture_field("canister_id");
+    let expected_sha256 = fixture_field("public_key_sha256");
+    let expected_certified_data = fixture_field("certified_data");
+    let captured_time_ns: u128 = fixture_field("verified_at_ns").parse().unwrap();
+
+    assert_eq!(MAINNET_ATTESTATION_KEY.len(), ATTESTATION_KEY_LEN);
+    assert_eq!(encode_hex(&Sha256::digest(MAINNET_ATTESTATION_KEY)), expected_sha256);
+    assert_eq!(
+        encode_hex(&attestation_key_hash(&MAINNET_ATTESTATION_KEY)),
+        expected_certified_data
+    );
+
+    let canister = mainnet_teevm();
+    assert_eq!(canister.to_text(), MAINNET_TEEVM);
+    assert_eq!(canister.to_text(), expected_canister);
+
+    let cert_time_ns = certificate_time_ns(&cert).unwrap();
+    assert!(cert_time_ns.abs_diff(captured_time_ns) <= CERTIFICATE_MAX_AGE);
+    assert_eq!(
+        certificate_time_ns(b"not-cbor").unwrap_err(),
+        ClientError::Verification(VerificationFailure::Certificate)
+    );
+
+    let verified = verify_attestation_key(
+        &MAINNET_ATTESTATION_KEY,
+        &cert,
+        &canister,
+        &RootKey::mainnet(),
+        captured_time_ns,
+        CERTIFICATE_MAX_AGE,
+    )
+    .expect("captured mainnet IC certificate must verify against MAINNET_ROOT_KEY");
+    assert_eq!(verified.public_key(), &MAINNET_ATTESTATION_KEY);
+    assert_eq!(verified.certificate(), cert.as_slice());
+
+    let mut tampered_key = MAINNET_ATTESTATION_KEY;
+    tampered_key[100] ^= 1;
+    assert_eq!(
+        verify_attestation_key(
+            &tampered_key,
+            &cert,
+            &canister,
+            &RootKey::mainnet(),
+            captured_time_ns,
+            CERTIFICATE_MAX_AGE,
+        )
+        .unwrap_err(),
+        ClientError::Verification(VerificationFailure::AttestationBinding)
+    );
+
+    let mut tampered_cert = cert.clone();
+    *tampered_cert.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify_attestation_key(
+            &MAINNET_ATTESTATION_KEY,
+            &tampered_cert,
+            &canister,
+            &RootKey::mainnet(),
+            captured_time_ns,
+            CERTIFICATE_MAX_AGE,
+        )
+        .unwrap_err(),
+        ClientError::Verification(VerificationFailure::Certificate)
+    );
+
+    assert_eq!(
+        verify_attestation_key(
+            &MAINNET_ATTESTATION_KEY,
+            &cert,
+            &Principal::from_text("aaaaa-aa").unwrap(),
+            &RootKey::mainnet(),
+            captured_time_ns,
+            CERTIFICATE_MAX_AGE,
+        )
+        .unwrap_err(),
+        ClientError::Verification(VerificationFailure::Certificate)
+    );
+
+    assert_eq!(
+        verify_attestation_key(
+            &MAINNET_ATTESTATION_KEY,
+            &cert,
+            &canister,
+            &RootKey::mainnet(),
+            captured_time_ns + CERTIFICATE_MAX_AGE + 1,
+            CERTIFICATE_MAX_AGE,
+        )
+        .unwrap_err(),
+        ClientError::Verification(VerificationFailure::Certificate)
+    );
 }

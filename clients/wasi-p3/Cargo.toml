@@ -32,7 +32,7 @@ prove = [
     "wit-bindgen?/async",
 ]
 component = ["dep:wit-bindgen"]
-test-overrides = ["prove"]
+test-overrides = ["teevm-core/test-overrides"]
 
 [dependencies]
 candid = { version = "0.10.41", optional = true }

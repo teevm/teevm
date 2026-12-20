@@ -1,3 +1,5 @@
+//go:build !teevm_test_wasm
+
 package teevm
 
 import _ "embed"
