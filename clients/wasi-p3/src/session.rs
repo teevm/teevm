@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::Principal;
-use teevm_core::{AttestationKey, Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
+use teevm_core::{Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
 
 use crate::error::Error;
 use crate::ic::IcHttp;
@@ -18,7 +18,7 @@ pub const MAINNET_TEEVM: &str = teevm_core::MAINNET_TEEVM;
 /// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 
-/// Session configuration for PocketIC. Production sessions use [`Session::mainnet`].
+/// Session configuration for PocketIC or a custom canister. Production sessions use [`Session::mainnet`].
 #[cfg(feature = "test-overrides")]
 #[derive(Clone)]
 pub struct Config {
@@ -32,8 +32,6 @@ pub struct Config {
     pub identity: Identity,
     /// DER root key.
     pub root_key: Vec<u8>,
-    /// Verified 1793-byte Falcon-1024 attestation key pinned by the test harness.
-    pub attestation_key: Vec<u8>,
 }
 
 /// Attested scheme public keys.
@@ -64,10 +62,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// Opens a mainnet session pinned to [`AttestationKey::pinned`].
-    ///
-    /// `public_keys` and `run` verify directly against the pinned key without calling
-    /// `attestation_key()` at runtime, rejecting any unexpected key swap.
+    /// Opens a mainnet session verified against this build's compile-time
+    /// [`teevm_core::PINNED_ATTESTATION_KEY`].
     pub fn mainnet(identity: Identity) -> Result<Self, Error> {
         Self::connect(
             MAINNET_URL.to_string(),
@@ -75,38 +71,24 @@ impl Session {
             MAINNET_LEDGER,
             identity,
             RootKey::mainnet(),
-            AttestationKey::pinned(),
         )
     }
 
-    /// Opens a session for PocketIC or another network pinned to `config.attestation_key`.
+    /// Opens a session for PocketIC or another network.
     ///
-    /// Custom and PocketIC sessions verify `public_keys` directly against the
-    /// verified attestation key pinned during setup without calling `attestation_key()`
-    /// at runtime.
+    /// Attestation verification uses this build's compile-time
+    /// [`teevm_core::PINNED_ATTESTATION_KEY`] (set via `TEEVM_ATTESTATION_KEY`
+    /// when building with `test-overrides`).
     #[cfg(feature = "test-overrides")]
     pub fn open(config: Config) -> Result<Self, Error> {
         let root_key = root_key(&config.root_key)?;
-        let attestation_key = AttestationKey::from_bytes(config.attestation_key)?;
         Self::connect(
             config.url,
             &config.canister_id,
             &config.ledger_id,
             config.identity,
             root_key,
-            attestation_key,
         )
-    }
-
-    /// Verifies `public_keys` directly against `keys`.
-    pub fn with_pinned_attestation_keys(mut self, keys: Vec<AttestationKey>) -> Self {
-        self.set_pinned_attestation_keys(keys);
-        self
-    }
-
-    /// Replaces the session's pinned attestation keys in place.
-    pub fn set_pinned_attestation_keys(&mut self, keys: Vec<AttestationKey>) {
-        self.client.set_pinned_attestation_keys(keys);
     }
 
     fn connect(
@@ -115,13 +97,11 @@ impl Session {
         ledger_id: &str,
         identity: Identity,
         root_key: RootKey,
-        attestation_key: AttestationKey,
     ) -> Result<Self, Error> {
         let canister = Principal::from_text(canister_id).map_err(|error| Error::new(error.to_string()))?;
         let ledger = Principal::from_text(ledger_id).map_err(|error| Error::new(error.to_string()))?;
         let http = IcHttp::new(url, identity, root_key);
-        let client = teevm_core::Client::new(WasiTransport::new(http), canister, ledger)
-            .with_pinned_attestation_key(attestation_key);
+        let client = teevm_core::Client::new(WasiTransport::new(http), canister, ledger);
         Ok(Self { client })
     }
 

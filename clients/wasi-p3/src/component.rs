@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use teevm_core::{AttestationKey, Nonce, RunOptions, SignatureScheme, SigningNonce};
+use teevm_core::{Nonce, RunOptions, SignatureScheme, SigningNonce};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::Identity;
@@ -46,18 +46,6 @@ impl Guest for Component {
         let caller = session.caller();
         *SESSION.lock().expect("session lock") = Some(session);
         Ok(caller)
-    }
-
-    fn set_pinned_attestation_keys(keys: Vec<Vec<u8>>) -> Result<(), String> {
-        let parsed = keys
-            .into_iter()
-            .map(AttestationKey::from_bytes)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        let mut session = take_session()?;
-        session.set_pinned_attestation_keys(parsed);
-        put_session(session);
-        Ok(())
     }
 
     fn pinned_attestation_key() -> Vec<u8> {
@@ -142,20 +130,8 @@ impl Guest for Component {
         })
     }
 
-    fn verify_attestation_key(request: types::VerifyAttestationRequest) -> Result<Vec<u8>, String> {
-        crate::verify_attestation(
-            &request.public_key,
-            &request.certificate,
-            &request.canister_id,
-            &request.root_key,
-            request.now_ns,
-        )
-        .map_err(|error| error.to_string())
-    }
-
     fn verify_public_keys(request: types::VerifyPublicKeysRequest) -> Result<(), String> {
         crate::verify_keys(
-            &request.attestation_key,
             &request.vk,
             &request.signing_nonce,
             &request.canister_id,
@@ -174,32 +150,9 @@ impl Guest for Component {
         .map_err(|error| error.to_string())
     }
 
-    fn verify_proof(request: types::VerifyProofRequest) -> Result<(), String> {
-        crate::verify_proof(&crate::ProofRequest {
-            attestation_key: &request.attestation_key,
-            certificate: &request.certificate,
-            canister_id: &request.canister_id,
-            root_key: &request.root_key,
-            now_ns: request.now_ns,
-            vk: &request.vk,
-            signing_nonce: &request.signing_nonce,
-            public_keys: &scheme_map(&request.public_keys)?,
-            attestation: &request.attestation,
-            committed: &request.committed,
-            signatures: &scheme_map(&request.signatures)?,
-        })
-        .map(drop)
-        .map_err(|error| error.to_string())
-    }
-
     fn verify_pinned_proof(request: types::VerifyPinnedProofRequest) -> Result<(), String> {
-        let key_slices: Option<Vec<&[u8]>> = request
-            .attestation_keys
-            .as_ref()
-            .map(|keys| keys.iter().map(Vec::as_slice).collect());
         crate::verify_pinned_proof(&crate::PinnedProofRequest {
             canister_id: request.canister_id.as_deref(),
-            attestation_keys: key_slices.as_deref(),
             vk: &request.vk,
             signing_nonce: &request.signing_nonce,
             public_keys: &scheme_map(&request.public_keys)?,
@@ -242,7 +195,6 @@ fn convert_config(config: types::Config) -> Result<Config, String> {
         ledger_id: config.ledger_id,
         identity: convert_identity(config.identity)?,
         root_key: config.root_key,
-        attestation_key: config.attestation_key,
     })
 }
 

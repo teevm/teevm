@@ -19,10 +19,10 @@ use rand_chacha_010::ChaCha20Rng;
 use rand_chacha_010::rand_core::SeedableRng as _;
 use serde_bytes::ByteBuf;
 use teevm_core::{
-    ArgumentError, AttestationKey, Client, ClientError, Nonce, PUBLIC_KEYS_CONTEXT, PrepareRequest, PrepareResponse,
-    PrepareResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunOptions, RunRequest, RunResponse,
-    RunResult, STDOUT_LIMIT, SignatureScheme, SigningNonce, Transport, TransportError, VerificationFailure, Vk,
-    public_keys_message,
+    ArgumentError, Client, ClientError, MAINNET_ATTESTATION_KEY, Nonce, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT,
+    PrepareRequest, PrepareResponse, PrepareResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunOptions,
+    RunRequest, RunResponse, RunResult, STDOUT_LIMIT, SignatureScheme, SigningNonce, Transport, TransportError,
+    VerificationFailure, Vk, public_keys_message,
 };
 
 type Kem = MlKem1024P384;
@@ -121,8 +121,13 @@ impl Ready {
     }
 }
 
+fn test_pin_is_falcon_pair_2() -> bool {
+    let (_, expected) = falcon_pair(2);
+    PINNED_ATTESTATION_KEY.as_slice() == expected.as_slice()
+}
+
 fn open_client(ready: &Ready, run: RunResult) -> (Client<Mock>, CallLog) {
-    let (attestation_secret, attestation_public) = falcon_pair(2);
+    let (attestation_secret, _) = falcon_pair(2);
     let mut keys = BTreeMap::new();
     keys.insert(SignatureScheme::Ed25519, ready.public_key.clone());
     let message = public_keys_message(&ready.vk, &ready.signing_nonce, ready.canister.as_slice(), &keys).unwrap();
@@ -154,11 +159,7 @@ fn open_client(ready: &Ready, run: RunResult) -> (Client<Mock>, CallLog) {
         log: Arc::clone(&log),
         replies,
     };
-    let pinned = AttestationKey::from_bytes(attestation_public).unwrap();
-    (
-        Client::new(mock, ready.canister, Principal::from_slice(&[4])).with_pinned_attestation_key(pinned),
-        log,
-    )
+    (Client::new(mock, ready.canister, Principal::from_slice(&[4])), log)
 }
 
 fn options(ready: &Ready) -> RunOptions {
@@ -197,7 +198,6 @@ fn ed_sig(signature: &[u8]) -> BTreeMap<SignatureScheme, ByteBuf> {
 #[test]
 fn a_bad_attestation_does_not_start_prepare_or_run() {
     let ready = Ready::new();
-    let (_, other_public) = falcon_pair(9);
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut replies = BTreeMap::new();
     replies.insert(
@@ -216,8 +216,7 @@ fn a_bad_attestation_does_not_start_prepare_or_run() {
         },
         ready.canister,
         Principal::from_slice(&[4]),
-    )
-    .with_pinned_attestation_key(AttestationKey::from_bytes(other_public).unwrap());
+    );
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
     let error = run_ready(&client, &ready, options(&ready), &mut rng).unwrap_err();
     assert_eq!(error, ClientError::Verification(VerificationFailure::Attestation));
@@ -266,6 +265,9 @@ fn an_oversized_expected_stdout_is_rejected_before_prepare() {
 
 #[test]
 fn run_seals_to_the_caller_and_rejects_a_bad_reply() {
+    if !test_pin_is_falcon_pair_2() {
+        return;
+    }
     let ready = Ready::new();
     let (client, log) = open_client(&ready, run_reply(ready.expected.clone(), ed_sig(&ready.signature)));
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
@@ -331,6 +333,9 @@ fn run_seals_to_the_caller_and_rejects_a_bad_reply() {
 
 #[test]
 fn omitted_expected_stdout_skips_the_match_and_still_checks_signatures() {
+    if !test_pin_is_falcon_pair_2() {
+        return;
+    }
     let ready = Ready::new();
     let (client, log) = open_client(&ready, run_reply(ready.expected.clone(), ed_sig(&ready.signature)));
     let mut request = options(&ready);
@@ -389,13 +394,16 @@ fn ecdsa_rejects_omitted_expected_stdout_before_prepare() {
 
 #[test]
 fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
+    if !test_pin_is_falcon_pair_2() {
+        return;
+    }
     let canister = Principal::from_slice(&[0x0a, 0x0b]);
     let caller = Principal::self_authenticating([7u8; 32]);
     let secret = <Kem as hpke::Kem>::PrivateKey::from_bytes(&[9u8; 32]).unwrap();
     let vk = Vk::new([2u8; 32]);
     let expected = b"default-output".to_vec();
 
-    let (attestation_secret, attestation_public) = falcon_pair(2);
+    let (attestation_secret, _) = falcon_pair(2);
     let (stdout_secret, stdout_public) = falcon_pair(5);
     let mut keys = BTreeMap::new();
     keys.insert(SignatureScheme::Fn_Dsa_1024_V0_4_0, stdout_public);
@@ -431,7 +439,6 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
         encode_args((run_reply(expected.clone(), signatures),)).unwrap(),
     );
 
-    let pinned = AttestationKey::from_bytes(attestation_public).unwrap();
     let client = Client::new(
         Mock {
             caller,
@@ -440,8 +447,7 @@ fn default_run_uses_falcon_zero_signing_nonce_and_fresh_prepare_nonces() {
         },
         canister,
         Principal::from_slice(&[4]),
-    )
-    .with_pinned_attestation_key(pinned);
+    );
     let mut rng = ChaCha20Rng::from_seed([1u8; 32]);
     let first = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();
     let second = pollster::block_on(client.run(vk, b"secret", &mut rng)).unwrap();
@@ -526,109 +532,74 @@ fn anonymous_paid_calls_do_not_reach_the_replica() {
 #[test]
 fn pinned_client_skips_attestation_key_query_and_rejects_key_swap() {
     let ready = Ready::new();
-    let (attestation_secret, attestation_public) = falcon_pair(11);
-    let (_, other_public) = falcon_pair(12);
+    let (attestation_secret, _) = falcon_pair(2);
+    let (wrong_secret, _) = falcon_pair(11);
 
     let keys_map = BTreeMap::from([(SignatureScheme::Ed25519, ready.public_key.clone())]);
     let message = public_keys_message(&ready.vk, &ready.signing_nonce, ready.canister.as_slice(), &keys_map).unwrap();
-    let attestation = falcon_sign(&attestation_secret, &message);
 
-    // Deliberately omit an "attestation_key" reply from the mock transport so any
-    // cold-start attestation_key() call would fail with a transport error.
-    let mut replies = BTreeMap::new();
-    replies.insert(
+    // Wrong key is always rejected against this build's PINNED_ATTESTATION_KEY without querying attestation_key.
+    let wrong_log = Arc::new(Mutex::new(Vec::new()));
+    let wrong_replies = BTreeMap::from([(
         "public_keys".to_string(),
         encode_args((PublicKeyResult::Ok(PublicKeyResponse {
             keys: BTreeMap::from([(SignatureScheme::Ed25519, ByteBuf::from(ready.public_key.clone()))]),
-            attestation: ByteBuf::from(attestation),
+            attestation: ByteBuf::from(falcon_sign(&wrong_secret, &message)),
         }),))
         .unwrap(),
-    );
-
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let pinned = AttestationKey::from_bytes(attestation_public).unwrap();
-    let other = AttestationKey::from_bytes(other_public).unwrap();
-
-    let client = Client::new(
+    )]);
+    let wrong_client = Client::new(
         Mock {
             caller: ready.caller,
-            log: Arc::clone(&log),
-            replies: replies.clone(),
+            log: Arc::clone(&wrong_log),
+            replies: wrong_replies,
         },
         ready.canister,
         Principal::from_slice(&[2]),
-    )
-    .with_pinned_attestation_key(pinned.clone());
+    );
+    assert_eq!(
+        pollster::block_on(wrong_client.public_keys(
+            ready.vk,
+            ready.signing_nonce,
+            &BTreeSet::from([SignatureScheme::Ed25519]),
+        ))
+        .unwrap_err(),
+        ClientError::Verification(VerificationFailure::Attestation)
+    );
+    let calls: Vec<String> = wrong_log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+    assert_eq!(calls, vec!["public_keys"]);
 
-    let verified = pollster::block_on(client.public_keys(
+    if !test_pin_is_falcon_pair_2() {
+        assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        return;
+    }
+
+    // Matching build-time pinned key verifies directly with only a public_keys call.
+    let ok_log = Arc::new(Mutex::new(Vec::new()));
+    let ok_replies = BTreeMap::from([(
+        "public_keys".to_string(),
+        encode_args((PublicKeyResult::Ok(PublicKeyResponse {
+            keys: BTreeMap::from([(SignatureScheme::Ed25519, ByteBuf::from(ready.public_key.clone()))]),
+            attestation: ByteBuf::from(falcon_sign(&attestation_secret, &message)),
+        }),))
+        .unwrap(),
+    )]);
+    let ok_client = Client::new(
+        Mock {
+            caller: ready.caller,
+            log: Arc::clone(&ok_log),
+            replies: ok_replies,
+        },
+        ready.canister,
+        Principal::from_slice(&[2]),
+    );
+    let verified = pollster::block_on(ok_client.public_keys(
         ready.vk,
         ready.signing_nonce,
         &BTreeSet::from([SignatureScheme::Ed25519]),
     ))
     .unwrap();
     assert_eq!(verified.keys()[&SignatureScheme::Ed25519], ready.public_key);
-    let calls: Vec<String> = log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
-    assert_eq!(calls, vec!["public_keys"]);
-
-    // Key rotation list accepts when the canister key is in the list.
-    let rotated = Client::new(
-        Mock {
-            caller: ready.caller,
-            log: Arc::new(Mutex::new(Vec::new())),
-            replies: replies.clone(),
-        },
-        ready.canister,
-        Principal::from_slice(&[2]),
-    )
-    .with_pinned_attestation_keys([other.clone(), pinned]);
-    assert!(
-        pollster::block_on(rotated.public_keys(
-            ready.vk,
-            ready.signing_nonce,
-            &BTreeSet::from([SignatureScheme::Ed25519]),
-        ))
-        .is_ok()
-    );
-
-    // Unexpected key swap on public_keys is rejected.
-    let swapped = Client::new(
-        Mock {
-            caller: ready.caller,
-            log: Arc::new(Mutex::new(Vec::new())),
-            replies: replies.clone(),
-        },
-        ready.canister,
-        Principal::from_slice(&[2]),
-    )
-    .with_pinned_attestation_key(other);
-    assert_eq!(
-        pollster::block_on(swapped.public_keys(
-            ready.vk,
-            ready.signing_nonce,
-            &BTreeSet::from([SignatureScheme::Ed25519]),
-        ))
-        .unwrap_err(),
-        ClientError::Verification(VerificationFailure::Attestation)
-    );
-
-    // Empty pin list fails closed.
-    let empty = Client::new(
-        Mock {
-            caller: ready.caller,
-            log: Arc::new(Mutex::new(Vec::new())),
-            replies,
-        },
-        ready.canister,
-        Principal::from_slice(&[2]),
-    )
-    .with_pinned_attestation_keys([]);
-    assert_eq!(
-        pollster::block_on(empty.public_keys(
-            ready.vk,
-            ready.signing_nonce,
-            &BTreeSet::from([SignatureScheme::Ed25519]),
-        ))
-        .unwrap_err(),
-        ClientError::Verification(VerificationFailure::Attestation)
-    );
+    let ok_calls: Vec<String> = ok_log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+    assert_eq!(ok_calls, vec!["public_keys"]);
 }

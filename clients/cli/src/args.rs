@@ -22,8 +22,6 @@ pub struct Flags {
     pub identity_password_file: Option<String>,
     /// Root key hex or path. Test builds only.
     pub root_key: Option<String>,
-    /// Pinned Falcon-1024 attestation key(s) as hex or file path (repeatable for key rotation).
-    pub attestation_keys: Vec<String>,
 }
 
 /// CLI subcommand.
@@ -83,23 +81,8 @@ pub enum Command {
 /// Offline verify subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyCommand {
-    /// Check an attestation key certificate.
-    AttestationKey {
-        /// Public key hex.
-        public_key: String,
-        /// Certificate hex.
-        certificate: String,
-        /// Canister id.
-        canister_id: String,
-        /// Root key hex or path.
-        root_key: String,
-        /// Unix time in nanoseconds.
-        now_ns: u64,
-    },
-    /// Check a public-keys attestation.
+    /// Check a public-keys attestation against this build's pinned attestation key.
     PublicKeys {
-        /// Attestation key(s) as hex or path. Empty selects the pinned mainnet key.
-        attestation_keys: Vec<String>,
         /// VK hex.
         vk: String,
         /// Signing nonce hex.
@@ -160,8 +143,6 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             flags.identity = Some(value);
         } else if let Some(value) = flag_value(args, &mut index, "--identity-password-file")? {
             flags.identity_password_file = Some(value);
-        } else if let Some(value) = flag_value(args, &mut index, "--attestation-key")? {
-            flags.attestation_keys.push(value);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg}"));
         } else {
@@ -179,12 +160,6 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         });
     }
     let command = parse_command(&rest)?;
-    if matches!(command, Command::Verify(_)) && !flags.attestation_keys.is_empty() {
-        return Err(
-            "--attestation-key must follow `verify public-keys` (global --attestation-key applies only to network commands)"
-                .to_string(),
-        );
-    }
     Ok(Invocation { flags, command })
 }
 
@@ -288,46 +263,16 @@ fn expect_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> R
 
 fn parse_verify(args: &[String]) -> Result<Command, String> {
     let Some(kind) = args.first() else {
-        return Err("verify needs attestation-key, public-keys, or run".to_string());
+        return Err("verify needs public-keys or run".to_string());
     };
     match kind.as_str() {
-        "attestation-key" => {
-            expect_flags(
-                &args[1..],
-                &[
-                    "--public-key",
-                    "--certificate",
-                    "--canister-id",
-                    "--root-key",
-                    "--now-ns",
-                ],
-                &[],
-            )?;
-            Ok(Command::Verify(VerifyCommand::AttestationKey {
-                public_key: required(args, "--public-key")?,
-                certificate: required(args, "--certificate")?,
-                canister_id: required(args, "--canister-id")?,
-                root_key: required(args, "--root-key")?,
-                now_ns: required(args, "--now-ns")?
-                    .parse()
-                    .map_err(|_| "--now-ns must be an integer".to_string())?,
-            }))
-        }
         "public-keys" => {
             expect_flags(
                 &args[1..],
-                &[
-                    "--attestation-key",
-                    "--vk",
-                    "--signing-nonce",
-                    "--canister-id",
-                    "--key",
-                    "--attestation",
-                ],
+                &["--vk", "--signing-nonce", "--canister-id", "--key", "--attestation"],
                 &[],
             )?;
             Ok(Command::Verify(VerifyCommand::PublicKeys {
-                attestation_keys: many(args, "--attestation-key"),
                 vk: required(args, "--vk")?,
                 signing_nonce: required(args, "--signing-nonce")?,
                 canister_id: optional(args, "--canister-id"),
@@ -402,14 +347,12 @@ const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--identity NAME-OR-PATH] [--attestation-key KEY]... <command>
+  teevm [--identity NAME-OR-PATH] <command>
 
 Flags:
   --identity ID                 icp identity name, PEM path, or identity directory.
                                 Default is the active icp identity.
   --identity-password-file PATH Password file for an encrypted identity PEM.
-  --attestation-key KEY         1793-byte Falcon-1024 attestation key as hex or file path.
-                                Repeatable for key rotation. Default is the pinned mainnet key.
   --help                        Show this help. `teevm --help run` shows one command.
 
 Commands:
@@ -429,7 +372,7 @@ const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] [--attestation-key KEY]... <command>
+  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] <command>
 
 Flags:
   --url URL            IC HTTP boundary. Required for network commands.
@@ -438,7 +381,6 @@ Flags:
   --identity ID        icp identity name, PEM path, identity directory, or anonymous.
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
-  --attestation-key KEY 1793-byte Falcon-1024 attestation key as hex or path. Required for network commands.
   --help               Show this help. `teevm --help run` shows one command.
 
 Commands:
@@ -456,8 +398,8 @@ A network result is printed only after the matching offline check passes.
 const HELP_PUBLIC_KEY: &str = "\
 teevm public-key --vk HEX [--signing-nonce HEX] [--scheme falcon|all|SCHEME]
 
-Fetches scheme public keys and checks the Falcon attestation under the verified
-attestation key. `--scheme` may be a comma-separated list. `falcon` is
+Fetches scheme public keys and checks the Falcon attestation under this build's
+pinned attestation key. `--scheme` may be a comma-separated list. `falcon` is
 `fn-dsa-1024-v0-4-0`. `all` requests every scheme. The default scheme is falcon.
 An omitted `--signing-nonce` is 32 zero bytes.
 ";
@@ -498,12 +440,10 @@ When the flag is set, stdout must equal those bytes.
 ";
 
 const HELP_VERIFY: &str = "\
-teevm verify attestation-key --public-key HEX --certificate HEX --canister-id ID --root-key KEY --now-ns N
-teevm verify public-keys [--attestation-key HEX_OR_PATH]... --vk HEX --signing-nonce HEX [--canister-id ID] --attestation HEX --key SCHEME:HEX
+teevm verify public-keys --vk HEX --signing-nonce HEX [--canister-id ID] --attestation HEX --key SCHEME:HEX
 teevm verify run --committed HEX --signature SCHEME:HEX --public-key SCHEME:HEX
 
-Offline checks. These commands do not open an IC session.
-`verify public-keys` defaults to the pinned mainnet attestation key and canister id when omitted.
+Offline checks against this build's pinned attestation key. These commands do not open an IC session.
 ";
 
 #[cfg(test)]
@@ -560,17 +500,9 @@ mod tests {
     }
 
     #[test]
-    fn attestation_key_flag_parses_and_rejects_misplaced_verify_flag() {
-        let pinned = parse(&argv(&[
-            "teevm",
-            "--attestation-key",
-            "key1.hex",
-            "--attestation-key",
-            "key2.hex",
-            "prices",
-        ]))
-        .unwrap();
-        assert_eq!(pinned.flags.attestation_keys, vec!["key1.hex", "key2.hex"]);
+    fn runtime_attestation_override_and_cert_commands_are_rejected() {
+        let err = parse(&argv(&["teevm", "--attestation-key", "key.hex", "prices"])).unwrap_err();
+        assert!(err.contains("unknown flag --attestation-key"), "{err}");
 
         let err = parse(&argv(&["teevm", "--ic-cert", "prices"])).unwrap_err();
         assert!(err.contains("unknown flag --ic-cert"), "{err}");
@@ -578,23 +510,8 @@ mod tests {
         let err = parse(&argv(&["teevm", "attestation-key"])).unwrap_err();
         assert!(err.contains("unknown command attestation-key"), "{err}");
 
-        let misplaced_key = parse(&argv(&[
-            "teevm",
-            "--attestation-key",
-            "key1.hex",
-            "verify",
-            "public-keys",
-            "--vk",
-            "aa",
-            "--signing-nonce",
-            "bb",
-            "--key",
-            "ed25519:cc",
-            "--attestation",
-            "dd",
-        ]))
-        .unwrap_err();
-        assert!(misplaced_key.contains("verify public-keys"), "{misplaced_key}");
+        let err = parse(&argv(&["teevm", "verify", "attestation-key"])).unwrap_err();
+        assert!(err.contains("unknown verify command attestation-key"), "{err}");
 
         let verify_default = parse(&argv(&[
             "teevm",
@@ -611,12 +528,7 @@ mod tests {
         ]))
         .unwrap();
         match verify_default.command {
-            Command::Verify(VerifyCommand::PublicKeys {
-                attestation_keys,
-                canister_id,
-                ..
-            }) => {
-                assert!(attestation_keys.is_empty());
+            Command::Verify(VerifyCommand::PublicKeys { canister_id, .. }) => {
                 assert_eq!(canister_id, None);
             }
             other => panic!("{other:?}"),

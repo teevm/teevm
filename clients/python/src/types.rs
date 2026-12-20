@@ -2,15 +2,15 @@ use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
-use teevm_core::{
-    AttestationKey as CoreAttestationKey, SignatureScheme as CoreScheme, VerifiedPublicKeys as CoreVerifiedPublicKeys,
-    VerifiedRun as CoreVerifiedRun,
-};
 #[cfg(feature = "prove")]
-use teevm_core::{BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices};
-#[cfg(feature = "ic-cert")]
-use teevm_core::{RootKey as CoreRootKey, VerifiedAttestationKey as CoreVerifiedAttestationKey};
+use teevm_core::{
+    BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices, RootKey as CoreRootKey,
+};
+use teevm_core::{
+    SignatureScheme as CoreScheme, VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
+};
 
+#[cfg(feature = "prove")]
 use crate::error::from_argument;
 #[cfg(feature = "prove")]
 use crate::ids::Vk;
@@ -88,78 +88,15 @@ fn scheme_map<'py>(py: Python<'py>, map: &BTreeMap<CoreScheme, Vec<u8>>) -> PyRe
     Ok(dict)
 }
 
-/// Validated 1793-byte Falcon-1024 attestation verifying key of a teeVM canister.
-#[pyclass(name = "AttestationKey", module = "teevm", frozen, eq)]
-#[derive(Clone, PartialEq, Eq)]
-pub struct AttestationKey {
-    inner: CoreAttestationKey,
-}
-
-#[pymethods]
-impl AttestationKey {
-    /// Hardcoded mainnet Falcon-1024 attestation verifying key.
-    #[staticmethod]
-    fn mainnet() -> Self {
-        Self {
-            inner: CoreAttestationKey::mainnet(),
-        }
-    }
-
-    /// Default pinned Falcon-1024 attestation verifying key for this build.
-    #[staticmethod]
-    fn pinned() -> Self {
-        Self {
-            inner: CoreAttestationKey::pinned(),
-        }
-    }
-
-    /// Builds an attestation key from 1793 raw Falcon-1024 verifying key bytes.
-    #[staticmethod]
-    fn from_bytes(bytes: &[u8]) -> PyResult<Self> {
-        Ok(Self {
-            inner: CoreAttestationKey::from_bytes(bytes.to_vec()).map_err(from_argument)?,
-        })
-    }
-
-    /// Raw 1793-byte Falcon-1024 verifying key.
-    fn as_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.as_bytes())
-    }
-
-    /// `SHA-256("teevm/v0/certified-attestation-key" || key)` committed in canister `certified_data`.
-    fn certified_data_hash<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.inner.certified_data_hash())
-    }
-
-    fn __bytes__<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.as_bytes())
-    }
-}
-
-impl AttestationKey {
-    pub fn inner(&self) -> CoreAttestationKey {
-        self.inner.clone()
-    }
-
-    pub fn as_slice(&self) -> &[u8] {
-        self.inner.as_bytes()
-    }
-
-    #[cfg(feature = "prove")]
-    pub fn from_core(inner: CoreAttestationKey) -> Self {
-        Self { inner }
-    }
-}
-
 /// DER-encoded BLS12-381 root public key of an Internet Computer network.
-#[cfg(feature = "ic-cert")]
+#[cfg(feature = "prove")]
 #[pyclass(name = "RootKey", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct RootKey {
     inner: CoreRootKey,
 }
 
-#[cfg(feature = "ic-cert")]
+#[cfg(feature = "prove")]
 #[pymethods]
 impl RootKey {
     /// Root key of Internet Computer mainnet.
@@ -184,13 +121,12 @@ impl RootKey {
     }
 }
 
-#[cfg(feature = "ic-cert")]
+#[cfg(feature = "prove")]
 impl RootKey {
     pub fn inner(&self) -> CoreRootKey {
         self.inner.clone()
     }
 
-    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreRootKey) -> Self {
         Self { inner }
     }
@@ -359,36 +295,6 @@ impl BuiltDeploy {
 
     pub fn from_core(inner: CoreBuiltDeploy) -> Self {
         Self { inner }
-    }
-}
-
-/// Falcon-1024 attestation key after the IC certificate check.
-#[cfg(feature = "ic-cert")]
-#[pyclass(name = "VerifiedAttestationKey", module = "teevm", frozen)]
-#[derive(Clone)]
-pub struct VerifiedAttestationKey {
-    inner: CoreVerifiedAttestationKey,
-    certificate: Vec<u8>,
-}
-
-#[cfg(feature = "ic-cert")]
-#[pymethods]
-impl VerifiedAttestationKey {
-    /// Certified Falcon-1024 verifying key, 1793 bytes.
-    fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, self.inner.public_key())
-    }
-
-    /// CBOR IC certificate from the same `attestation_key` reply.
-    fn certificate<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.certificate)
-    }
-}
-
-#[cfg(feature = "ic-cert")]
-impl VerifiedAttestationKey {
-    pub fn new(inner: CoreVerifiedAttestationKey, certificate: Vec<u8>) -> Self {
-        Self { inner, certificate }
     }
 }
 

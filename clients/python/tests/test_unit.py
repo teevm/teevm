@@ -1,4 +1,3 @@
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,9 +12,7 @@ MC4CAQAwBQYDK2VwBCIEIMjE/+EsQZBcWJL1P3h+q7VFdimC7UNK38OvJb4RgdLD
 """
 
 PROVE = hasattr(teevm, "TeevmClient")
-IC_CERT = hasattr(teevm, "verify_proof")
 prove_only = pytest.mark.skipif(not PROVE, reason="needs the default prove feature")
-ic_cert_only = pytest.mark.skipif(not IC_CERT, reason="needs the ic-cert feature")
 
 PINNED_VERIFY_API = {
     "ATTESTATION_KEY_LEN",
@@ -23,7 +20,6 @@ PINNED_VERIFY_API = {
     "MAINNET_TEEVM",
     "PINNED_ATTESTATION_KEY",
     "ArgumentError",
-    "AttestationKey",
     "TeevmError",
     "VerificationError",
     "Nonce",
@@ -40,20 +36,12 @@ PINNED_VERIFY_API = {
     "verify_stdout",
 }
 
-IC_CERT_API = {
-    "CERTIFICATE_MAX_AGE",
-    "MAINNET_ROOT_KEY",
-    "ROOT_KEY_LEN",
-    "RootKey",
-    "VerifiedAttestationKey",
-    "verify_attestation_key",
-    "verify_proof",
-}
-
 PROVE_API = {
     "MAINNET_LEDGER",
+    "MAINNET_ROOT_KEY",
     "MAINNET_URL",
     "MAX_WASM_BYTES",
+    "ROOT_KEY_LEN",
     "STDOUT_LIMIT",
     "BalanceRangeError",
     "CanisterError",
@@ -67,6 +55,7 @@ PROVE_API = {
     "Identity",
     "ModuleMetadata",
     "Prices",
+    "RootKey",
     "TeevmClient",
     "identity_ed25519",
     "identity_from_pem",
@@ -79,6 +68,11 @@ PROVE_API = {
 VECTOR = json.loads((Path(__file__).parent / "proof_vector.json").read_text())
 SCHEMES = {scheme.id: scheme for scheme in teevm.SignatureScheme.all()}
 ED25519 = teevm.SignatureScheme.ED25519
+TEST_PIN_ACTIVE = teevm.PINNED_ATTESTATION_KEY == bytes.fromhex(VECTOR["attestation_key"])
+requires_test_pin = pytest.mark.skipif(
+    not TEST_PIN_ACTIVE,
+    reason="requires build compiled with TEEVM_ATTESTATION_KEY matching proof_vector.json",
+)
 
 
 def _scheme_map(entries: dict[str, str]) -> dict[teevm.SignatureScheme, bytes]:
@@ -102,25 +96,6 @@ def _pinned_proof(**changes: Any) -> dict[str, Any]:
         "committed": _vector("committed"),
         "signatures": _scheme_map(VECTOR["signatures"]),
         "canister_id": VECTOR["canister_id"],
-        "attestation_key": _vector("attestation_key"),
-    }
-    proof.update(changes)
-    return proof
-
-
-def _proof(**changes: Any) -> dict[str, Any]:
-    proof: dict[str, Any] = {
-        "attestation_key": _vector("attestation_key"),
-        "certificate": _vector("certificate"),
-        "canister_id": VECTOR["canister_id"],
-        "now_ns": VECTOR["now_ns"],
-        "vk": _vector("vk"),
-        "signing_nonce": _vector("signing_nonce"),
-        "public_keys": _scheme_map(VECTOR["public_keys"]),
-        "attestation": _vector("attestation"),
-        "committed": _vector("committed"),
-        "signatures": _scheme_map(VECTOR["signatures"]),
-        "root_key": teevm.RootKey.from_der(_vector("root_key")),
     }
     proof.update(changes)
     return proof
@@ -133,17 +108,16 @@ def _flip(data: bytes, index: int) -> bytes:
 
 
 def test_public_surface_matches_the_build() -> None:
-    expected = (
-        PINNED_VERIFY_API
-        | (IC_CERT_API if IC_CERT else set())
-        | (PROVE_API if PROVE else set())
-    )
-    all_known = PINNED_VERIFY_API | IC_CERT_API | PROVE_API
+    expected = PINNED_VERIFY_API | (PROVE_API if PROVE else set())
+    all_known = PINNED_VERIFY_API | PROVE_API
     assert set(teevm.__all__) == expected
     assert {name for name in all_known if hasattr(teevm, name)} == expected
+    assert not hasattr(teevm, "verify_attestation_key")
+    assert not hasattr(teevm, "verify_proof")
+    assert not hasattr(teevm, "AttestationKey")
 
 
-def test_pinned_mainnet_attestation_key_constants_and_type() -> None:
+def test_pinned_mainnet_attestation_key_constants() -> None:
     expected_key = bytes.fromhex(
         (
             Path(__file__).resolve().parents[2]
@@ -158,42 +132,16 @@ def test_pinned_mainnet_attestation_key_constants_and_type() -> None:
     assert teevm.ATTESTATION_KEY_LEN == 1793
     assert len(teevm.MAINNET_ATTESTATION_KEY) == 1793
     assert teevm.MAINNET_ATTESTATION_KEY == expected_key
-    mainnet = teevm.AttestationKey.mainnet()
-    assert mainnet.as_bytes() == teevm.MAINNET_ATTESTATION_KEY
-    assert bytes(mainnet) == teevm.MAINNET_ATTESTATION_KEY
-    assert mainnet.certified_data_hash() == hashlib.sha256(
-        b"teevm/v0/certified-attestation-key" + expected_key
-    ).digest()
-    parsed = teevm.AttestationKey.from_bytes(teevm.MAINNET_ATTESTATION_KEY)
-    assert parsed == mainnet
-    assert teevm.AttestationKey.pinned().as_bytes() == teevm.PINNED_ATTESTATION_KEY
-    with pytest.raises(teevm.ArgumentError):
-        teevm.AttestationKey.from_bytes(b"short")
-    with pytest.raises(teevm.ArgumentError):
-        teevm.AttestationKey.from_bytes(bytes([0x00]) + bytes([0xFF]) * 1792)
+    assert len(teevm.PINNED_ATTESTATION_KEY) == 1793
 
 
 @prove_only
-def test_mainnet_teevm_and_pin_match_the_client() -> None:
+def test_mainnet_teevm_matches_the_client() -> None:
     identity = teevm.identity_ed25519(bytes([5]) * 32)
     client = teevm.TeevmClient.mainnet(identity)
     assert client.teevm() == teevm.MAINNET_TEEVM
-    assert client.pinned_attestation_keys() == [teevm.AttestationKey.pinned()]
-
-    custom_key = teevm.AttestationKey.from_bytes(_vector("attestation_key"))
-    overridden = teevm.TeevmClient.mainnet(identity, attestation_key=custom_key)
-    assert overridden.pinned_attestation_keys() == [custom_key]
-
-    rotated = teevm.TeevmClient.mainnet(
-        identity, attestation_keys=[teevm.AttestationKey.mainnet(), custom_key]
-    )
-    assert rotated.pinned_attestation_keys() == [teevm.AttestationKey.mainnet(), custom_key]
     assert not hasattr(teevm.TeevmClient, "attestation_key")
-
-    with pytest.raises(teevm.ArgumentError):
-        teevm.TeevmClient.mainnet(
-            identity, attestation_key=custom_key, attestation_keys=[custom_key]
-        )
+    assert not hasattr(teevm.TeevmClient, "pinned_attestation_keys")
 
 
 @prove_only
@@ -233,7 +181,7 @@ def test_ids_require_32_bytes() -> None:
         teevm.SigningNonce.parse(b"short")
 
 
-@ic_cert_only
+@prove_only
 def test_root_key_length_and_mainnet() -> None:
     mainnet = teevm.RootKey.mainnet()
     assert mainnet.as_bytes() == teevm.MAINNET_ROOT_KEY
@@ -296,12 +244,11 @@ def test_ids_accept_hex() -> None:
     assert teevm.SigningNonce.parse(prefixed).as_bytes() == raw
 
     assert not teevm.verify_public_keys(
-        bytes(1793),
         hex_id,
         prefixed,
-        teevm.MAINNET_TEEVM,
         {teevm.SignatureScheme.ED25519: bytes(32)},
         bytes(1280),
+        canister_id=teevm.MAINNET_TEEVM,
     )
 
 
@@ -347,26 +294,21 @@ def test_custom_client_rejects_bad_url_and_ids() -> None:
     if custom is None:
         pytest.skip("custom is a test-overrides constructor")
     with pytest.raises(teevm.TransportError):
-        custom(
-            "not a url",
-            teevm.MAINNET_TEEVM,
-            teevm.MAINNET_LEDGER,
-            root,
-            teevm.MAINNET_ATTESTATION_KEY,
-            identity,
-        )
+        custom("not a url", teevm.MAINNET_TEEVM, teevm.MAINNET_LEDGER, root, identity)
     with pytest.raises(teevm.ArgumentError):
-        custom(
-            teevm.MAINNET_URL,
-            "not-a-principal",
-            teevm.MAINNET_LEDGER,
-            root,
-            teevm.MAINNET_ATTESTATION_KEY,
-            identity,
-        )
+        custom(teevm.MAINNET_URL, "not-a-principal", teevm.MAINNET_LEDGER, root, identity)
 
 
-def test_verify_pinned_proof_works_without_ic_cert() -> None:
+def test_mainnet_build_rejects_test_vector() -> None:
+    if TEST_PIN_ACTIVE:
+        pytest.skip("running under test-vector pin")
+    assert teevm.PINNED_ATTESTATION_KEY == teevm.MAINNET_ATTESTATION_KEY
+    with pytest.raises(teevm.VerificationError):
+        teevm.verify_pinned_proof(**_pinned_proof())
+
+
+@requires_test_pin
+def test_verify_pinned_proof_accepts_vector_under_baked_key() -> None:
     proof = _pinned_proof()
     verified = teevm.verify_pinned_proof(**proof)
     assert isinstance(verified, teevm.VerifiedRun)
@@ -375,44 +317,16 @@ def test_verify_pinned_proof_works_without_ic_cert() -> None:
     assert verified.public_keys() == proof["public_keys"]
     assert verified.attestation() == proof["attestation"]
 
-    # Accepts AttestationKey wrapper and key-list rotation.
-    key_obj = teevm.AttestationKey.from_bytes(_vector("attestation_key"))
-    teevm.verify_pinned_proof(**_pinned_proof(attestation_key=key_obj))
-    rotated = _pinned_proof(
-        attestation_key=None,
-        attestation_keys=[teevm.AttestationKey.mainnet(), key_obj],
-    )
-    teevm.verify_pinned_proof(**rotated)
-
-    # Default mainnet pin rejects test key; empty key list fails closed.
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_pinned_proof(**_pinned_proof(attestation_key=None))
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_pinned_proof(**_pinned_proof(attestation_key=None, attestation_keys=[]))
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_pinned_proof(**_pinned_proof(canister_id=None))
-
-    # Passing both attestation_key and attestation_keys is an ArgumentError.
-    with pytest.raises(teevm.ArgumentError):
-        teevm.verify_pinned_proof(
-            **_pinned_proof(attestation_key=key_obj, attestation_keys=[key_obj])
-        )
-
-    # verify_public_keys also supports key rotation and None defaults.
     assert teevm.verify_public_keys(
-        None,
         proof["vk"],
         proof["signing_nonce"],
-        proof["canister_id"],
         proof["public_keys"],
         proof["attestation"],
-        attestation_keys=[teevm.MAINNET_ATTESTATION_KEY, key_obj],
+        canister_id=proof["canister_id"],
     )
     assert not teevm.verify_public_keys(
-        None,
         proof["vk"],
         proof["signing_nonce"],
-        None,
         proof["public_keys"],
         proof["attestation"],
     )
@@ -420,7 +334,7 @@ def test_verify_pinned_proof_works_without_ic_cert() -> None:
 
 PINNED_TAMPERED = {
     "canister id": {"canister_id": teevm.MAINNET_TEEVM},
-    "attestation key": {"attestation_key": _flip(_vector("attestation_key"), 100)},
+    "default mainnet canister": {"canister_id": None},
     "scheme public key": {"public_keys": {ED25519: _flip(_ed25519("public_keys"), 0)}},
     "vk": {"vk": bytes([0x12]) * 32},
     "signing nonce": {"signing_nonce": bytes(32)},
@@ -444,121 +358,6 @@ def test_verify_pinned_proof_rejects_tampering(changes: dict[str, Any]) -> None:
         teevm.verify_pinned_proof(**_pinned_proof(**changes))
 
 
-@ic_cert_only
-def test_single_stage_checks_accept_the_vector() -> None:
-    proof = _proof()
-    verified = teevm.verify_attestation_key(
-        proof["attestation_key"],
-        proof["certificate"],
-        proof["canister_id"],
-        proof["root_key"],
-        proof["now_ns"],
-    )
-    assert verified.public_key() == proof["attestation_key"]
-    assert teevm.verify_public_keys(
-        verified.public_key(),
-        proof["vk"],
-        proof["signing_nonce"],
-        proof["canister_id"],
-        proof["public_keys"],
-        proof["attestation"],
-    )
-    assert teevm.verify_stdout(
-        ED25519,
-        proof["public_keys"][ED25519],
-        proof["committed"],
-        proof["signatures"][ED25519],
-    )
-
-
-@ic_cert_only
-def test_verify_proof_accepts_a_valid_run() -> None:
-    proof = _proof()
-    verified = teevm.verify_proof(
-        proof["attestation_key"],
-        proof["certificate"],
-        proof["canister_id"],
-        proof["now_ns"],
-        proof["vk"],
-        proof["signing_nonce"],
-        proof["public_keys"],
-        proof["attestation"],
-        proof["committed"],
-        proof["signatures"],
-        root_key=proof["root_key"],
-    )
-    assert isinstance(verified, teevm.VerifiedRun)
-    assert verified.committed() == proof["committed"]
-    assert verified.signatures() == proof["signatures"]
-    assert verified.public_keys() == proof["public_keys"]
-    assert verified.attestation() == proof["attestation"]
-
-
-@ic_cert_only
-def test_verify_proof_accepts_typed_and_hex_ids() -> None:
-    typed = _proof(
-        vk=teevm.Vk.parse(_vector("vk")),
-        signing_nonce=teevm.SigningNonce.parse(_vector("signing_nonce")),
-    )
-    teevm.verify_proof(**typed)
-    teevm.verify_proof(**_proof(vk=VECTOR["vk"], signing_nonce="0x" + VECTOR["signing_nonce"]))
-
-
-@ic_cert_only
-def test_verify_proof_defaults_to_the_mainnet_root_key() -> None:
-    without_root = _proof()
-    del without_root["root_key"]
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**without_root)
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**_proof(root_key=None))
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**_proof(root_key=teevm.RootKey.mainnet()))
-
-
-@ic_cert_only
-def test_verify_proof_enforces_the_certificate_age() -> None:
-    now = VECTOR["now_ns"]
-    max_age = teevm.CERTIFICATE_MAX_AGE
-    teevm.verify_proof(**_proof(now_ns=now + max_age))
-    teevm.verify_proof(**_proof(now_ns=now - max_age))
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**_proof(now_ns=now + max_age + 1))
-    teevm.verify_proof(**_proof(now_ns=now + 2 * max_age, max_age_ns=2 * max_age))
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**_proof(now_ns=now + 1, max_age_ns=0))
-
-
-TAMPERED = {
-    "certificate": {"certificate": _flip(_vector("certificate"), -1)},
-    "root key": {"root_key": lambda: teevm.RootKey.from_der(_flip(_vector("root_key"), -1))},
-    "canister id": {"canister_id": teevm.MAINNET_TEEVM},
-    "attestation key": {"attestation_key": _flip(_vector("attestation_key"), 100)},
-    "scheme public key": {"public_keys": {ED25519: _flip(_ed25519("public_keys"), 0)}},
-    "vk": {"vk": bytes([0x12]) * 32},
-    "signing nonce": {"signing_nonce": bytes(32)},
-    "attestation": {"attestation": _flip(_vector("attestation"), 10)},
-    "no scheme keys": {"public_keys": {}, "signatures": {}},
-    "missing signature": {"signatures": {}},
-    "extra signature": {
-        "signatures": {
-            **_scheme_map(VECTOR["signatures"]),
-            teevm.SignatureScheme.SCHNORR_SECP256K1: bytes(64),
-        }
-    },
-    "signature": {"signatures": {ED25519: _flip(_ed25519("signatures"), 5)}},
-    "stdout": {"committed": _flip(_vector("committed"), 0)},
-}
-
-
-@ic_cert_only
-@pytest.mark.parametrize("changes", TAMPERED.values(), ids=TAMPERED.keys())
-def test_verify_proof_rejects_tampering(changes: dict[str, Any]) -> None:
-    resolved = {k: (v() if callable(v) else v) for k, v in changes.items()}
-    with pytest.raises(teevm.VerificationError):
-        teevm.verify_proof(**_proof(**resolved))
-
-
 def test_verify_pinned_proof_rejects_malformed_arguments() -> None:
     with pytest.raises(teevm.ArgumentError):
         teevm.verify_pinned_proof(**_pinned_proof(canister_id="not-a-principal"))
@@ -566,13 +365,3 @@ def test_verify_pinned_proof_rejects_malformed_arguments() -> None:
         teevm.verify_pinned_proof(**_pinned_proof(vk=b"short"))
     with pytest.raises(teevm.ArgumentError):
         teevm.verify_pinned_proof(**_pinned_proof(signing_nonce="zz"))
-
-
-@ic_cert_only
-def test_verify_proof_rejects_malformed_arguments() -> None:
-    with pytest.raises(teevm.ArgumentError):
-        teevm.verify_proof(**_proof(canister_id="not-a-principal"))
-    with pytest.raises(teevm.ArgumentError):
-        teevm.verify_proof(**_proof(vk=b"short"))
-    with pytest.raises(teevm.ArgumentError):
-        teevm.verify_proof(**_proof(signing_nonce="zz"))

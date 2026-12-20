@@ -65,54 +65,31 @@ var AllSchemes = []SignatureScheme{
 // DefaultSchemes is the scheme set a run signs with when it names none: Falcon-1024.
 var DefaultSchemes = []SignatureScheme{SchemeFnDsa1024V040}
 
-// AttestationKey is a validated 1793-byte Falcon-1024 attestation verifying key.
-type AttestationKey struct {
-	bytes []byte
-}
-
 // MainnetAttestationKey returns the hardcoded mainnet teeVM Falcon-1024 attestation key.
-func MainnetAttestationKey() AttestationKey {
+func MainnetAttestationKey() []byte {
 	mod, err := sharedModule()
 	if err != nil {
-		return AttestationKey{}
+		return nil
 	}
 	bytes, err := mod.call(opMainnetAttestationKey, nil)
 	if err != nil {
-		return AttestationKey{}
+		return nil
 	}
-	return AttestationKey{bytes: bytes}
+	return bytes
 }
 
-// PinnedAttestationKey returns the default pinned Falcon-1024 attestation key for this build.
-func PinnedAttestationKey() AttestationKey {
+// PinnedAttestationKey returns the build-time pinned Falcon-1024 attestation key.
+func PinnedAttestationKey() []byte {
 	mod, err := sharedModule()
 	if err != nil {
-		return AttestationKey{}
+		return nil
 	}
 	bytes, err := mod.call(opPinnedAttestationKey, nil)
 	if err != nil {
-		return AttestationKey{}
+		return nil
 	}
-	return AttestationKey{bytes: bytes}
+	return bytes
 }
-
-// ParseAttestationKey validates raw Falcon-1024 attestation verifying key bytes.
-func ParseAttestationKey(bytes []byte) (AttestationKey, error) {
-	mod, err := sharedModule()
-	if err != nil {
-		return AttestationKey{}, err
-	}
-	var w writer
-	w.blob(bytes)
-	validated, err := mod.call(opValidateAttestationKey, w.buf)
-	if err != nil {
-		return AttestationKey{}, err
-	}
-	return AttestationKey{bytes: validated}, nil
-}
-
-// Bytes returns the raw 1793-byte Falcon-1024 verifying key.
-func (k AttestationKey) Bytes() []byte { return cloneBytes(k.bytes) }
 
 // VerifiedRun is guest stdout whose signatures verified under attested scheme keys.
 type VerifiedRun struct {
@@ -134,23 +111,18 @@ func (v VerifiedRun) PublicKeys() map[SignatureScheme][]byte { return cloneKeyMa
 // Attestation returns the Falcon-1024 attestation of PublicKeys.
 func (v VerifiedRun) Attestation() []byte { return cloneBytes(v.attestation) }
 
-// PinnedProof is one run checked offline against pinned Falcon-1024 attestation key(s).
+// PinnedProof is one run checked offline against PinnedAttestationKey().
 // Needs no IC certificate, IC root key, or wall clock.
 //
-// A zero Canister selects MainnetTeevm. When both AttestationKey and AttestationKeys
-// are nil, PinnedAttestationKey() is used. Set AttestationKey for a single runtime
-// override, or AttestationKeys for a key rotation list (a non-nil empty slice fails
-// closed). Setting both AttestationKey and AttestationKeys returns KindArgument.
+// A zero Canister selects MainnetTeevm.
 type PinnedProof struct {
-	Canister        Principal
-	AttestationKey  []byte
-	AttestationKeys [][]byte
-	VK              VK
-	SigningNonce    SigningNonce
-	PublicKeys      map[SignatureScheme][]byte
-	Attestation     []byte
-	Committed       []byte
-	Signatures      map[SignatureScheme][]byte
+	Canister     Principal
+	VK           VK
+	SigningNonce SigningNonce
+	PublicKeys   map[SignatureScheme][]byte
+	Attestation  []byte
+	Committed    []byte
+	Signatures   map[SignatureScheme][]byte
 }
 
 func cloneBytes(in []byte) []byte {

@@ -321,18 +321,21 @@ icp canister stop -e production teevm
 ./scripts/deploy.sh teevm
 ```
 
-**Pinned mainnet attestation key and key rotation.** The mainnet Falcon-1024 attestation verifying
-key for `tacke-5iaaa-aaaay-aae4q-cai` is pinned in
-`clients/rust/teevm-core/src/mainnet_attestation_key.hex` and shared across the Rust, WASI/JS,
-CLI, Python, and Go clients. Offline verify-only clients verify proofs against this pin without
-requiring IC certificate verification, CBOR, BLS12-381, the IC root key, or a wall clock, and
-online mainnet sessions use it by default to skip the cold-start `attestation_key` query and reject
-unexpected key swaps.
+**Pinned attestation key.** The mainnet Falcon-1024 attestation verifying key for
+`tacke-5iaaa-aaaay-aae4q-cai` is baked into every mainnet client build as a single compile-time
+constant from `clients/rust/teevm-core/src/mainnet_attestation_key.hex` and shared across the Rust,
+WASI/JS, CLI, Python, and Go clients. There are no runtime key lists, runtime overrides, or
+rotation APIs: offline verify-only clients and online mainnet sessions verify `public_keys`
+attestations directly against the build-time constant without requiring IC certificate
+verification, CBOR, BLS12-381, the IC root key, or a wall clock at verification time, and reject
+any unexpected key swap.
 
-After any fresh install or reinstall that rotates the attestation key (once `S` is provisioned and
-`attestation_key` is certified), fetch, cryptographically verify against `MAINNET_ROOT_KEY` and the
-canister id, and update both the pinned key (`clients/rust/teevm-core/src/mainnet_attestation_key.hex`)
-and the verified IC certificate test fixture (`clients/rust/teevm-core/tests/mainnet_attestation_cert.txt`):
+Once a new attestation key is in use, the old key is dead and clients must be rebuilt with the new
+constant. After any fresh install or reinstall that replaces the mainnet attestation key (once `S`
+is provisioned and `attestation_key` is certified), fetch, cryptographically verify against
+`MAINNET_ROOT_KEY` and the canister id, update both the pinned key
+(`clients/rust/teevm-core/src/mainnet_attestation_key.hex`) and the verified IC certificate test
+fixture (`clients/rust/teevm-core/tests/mainnet_attestation_cert.txt`), and rebuild:
 
 ```bash
 just export-attestation-key --write
@@ -342,10 +345,11 @@ just build
 
 If the production canister id also changed, update `MAINNET_TEEVM` and `MAINNET_TEEVM_PRINCIPAL`
 in `clients/rust/teevm-core/src/pinned.rs` (and `MainnetTeevm` in `clients/go/types.go` and
-`clients/go/verify/types.go`). Existing offline verifiers can pass a key list (`attestation_keys`
-/ `AttestationKeys`) containing both the old and new keys during a rotation window. To verify a
-captured `(public_key, certificate)` artifact offline without calling mainnet, run
-`./scripts/export-attestation-key.sh --from-capture <path>`.
+`clients/go/verify/types.go`). A custom teeVM canister, a different hedge secret `S`, or a
+PocketIC test instance uses a separate build compiled with `--features test-overrides` and
+`TEEVM_ATTESTATION_KEY=<verified-hex>` (or with its verified key written to
+`mainnet_attestation_key.hex`). To verify a captured `(public_key, certificate)` artifact offline
+without calling mainnet, run `./scripts/export-attestation-key.sh --from-capture <path>`.
 
 ## Stable memory and updatable modules
 

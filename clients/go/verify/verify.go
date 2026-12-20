@@ -26,39 +26,20 @@ func UpdatableVK(scheme SignatureScheme, publicKey []byte) ([32]byte, error) {
 	return call32(opUpdatableVK, "updatable vk", w.buf)
 }
 
-// VerifyPublicKeys reports whether attestation verifies for keys under attestationKey.
-// Empty attestationKey selects PinnedAttestationKey(). A zero canister selects MainnetTeevm.
-func VerifyPublicKeys(attestationKey []byte, vk VK, signingNonce SigningNonce, canister Principal, keys map[SignatureScheme][]byte, attestation []byte) bool {
+// VerifyPublicKeys reports whether attestation verifies for keys under PinnedAttestationKey().
+// A zero canister selects MainnetTeevm.
+func VerifyPublicKeys(vk VK, signingNonce SigningNonce, canister Principal, keys map[SignatureScheme][]byte, attestation []byte) bool {
 	mod, err := sharedModule()
 	if err != nil {
 		return false
 	}
 	var w writer
-	w.blob(attestationKey)
 	w.blob(vk[:])
 	w.blob(signingNonce[:])
 	w.blob(canister.bytes)
 	writeKeyMap(&w, keys)
 	w.blob(attestation)
 	out, err := mod.call(opVerifyPublicKeys, w.buf)
-	return err == nil && len(out) == 1 && out[0] == 1
-}
-
-// VerifyPublicKeysAny reports whether attestation verifies for keys under any key in attestationKeys.
-// A zero canister selects MainnetTeevm. An empty attestationKeys slice fails closed.
-func VerifyPublicKeysAny(attestationKeys [][]byte, vk VK, signingNonce SigningNonce, canister Principal, keys map[SignatureScheme][]byte, attestation []byte) bool {
-	mod, err := sharedModule()
-	if err != nil {
-		return false
-	}
-	var w writer
-	writeBlobList(&w, attestationKeys)
-	w.blob(vk[:])
-	w.blob(signingNonce[:])
-	w.blob(canister.bytes)
-	writeKeyMap(&w, keys)
-	w.blob(attestation)
-	out, err := mod.call(opVerifyPublicKeysAny, w.buf)
 	return err == nil && len(out) == 1 && out[0] == 1
 }
 
@@ -77,30 +58,17 @@ func VerifyStdout(scheme SignatureScheme, publicKey, committed, signature []byte
 	return err == nil && len(out) == 1 && out[0] == 1
 }
 
-// VerifyPinnedProof checks a whole run offline under pinned attestation key(s):
+// VerifyPinnedProof checks a whole run offline under PinnedAttestationKey():
 // the Falcon attestation of PublicKeys, then a stdout signature for every scheme
 // in PublicKeys. Signatures must hold no other scheme. Needs no IC certificate,
 // IC root key, or wall clock.
 func VerifyPinnedProof(proof PinnedProof) (VerifiedRun, error) {
-	if proof.AttestationKey != nil && proof.AttestationKeys != nil {
-		return VerifiedRun{}, argumentError("set either AttestationKey or AttestationKeys, not both")
-	}
 	mod, err := sharedModule()
 	if err != nil {
 		return VerifiedRun{}, err
 	}
 	var w writer
 	w.blob(proof.Canister.bytes)
-	switch {
-	case proof.AttestationKey != nil:
-		w.u8(1)
-		writeBlobList(&w, [][]byte{proof.AttestationKey})
-	case proof.AttestationKeys != nil:
-		w.u8(1)
-		writeBlobList(&w, proof.AttestationKeys)
-	default:
-		w.u8(0)
-	}
 	w.blob(proof.VK[:])
 	w.blob(proof.SigningNonce[:])
 	writeKeyMap(&w, proof.PublicKeys)
@@ -116,13 +84,6 @@ func VerifyPinnedProof(proof PinnedProof) (VerifiedRun, error) {
 		publicKeys:  cloneKeyMap(proof.PublicKeys),
 		attestation: cloneBytes(proof.Attestation),
 	}, nil
-}
-
-func writeBlobList(w *writer, items [][]byte) {
-	w.u32(uint32(len(items)))
-	for _, item := range items {
-		w.blob(item)
-	}
 }
 
 func writeKeyMap(w *writer, keys map[SignatureScheme][]byte) {

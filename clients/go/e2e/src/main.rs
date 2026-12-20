@@ -124,8 +124,7 @@ fn main() {
         update_candid_as(&pic, teevm, controller, "provision", (ByteBuf::from(sealed),)).unwrap();
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
     let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
-    let (attestation_key, attestation_cert, attestation_time_ns) =
-        wait_and_verify_attestation(&pic, teevm, user, &root);
+    let attestation_key = wait_and_verify_attestation(&pic, teevm, user, &root);
 
     let url = pic.make_live(None);
     let guest = guest_wasm_path();
@@ -135,8 +134,6 @@ fn main() {
         "ledger": ledger.to_text(),
         "root_key_hex": hex_encode(root.as_bytes()),
         "attestation_key_hex": hex_encode(&attestation_key),
-        "attestation_certificate_hex": hex_encode(&attestation_cert),
-        "attestation_time_ns": attestation_time_ns.to_string(),
         "identity_seed_hex": hex_encode(&seed),
         "guest_wasm": guest.display().to_string(),
     });
@@ -189,12 +186,7 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_and_verify_attestation(
-    pic: &PocketIc,
-    teevm: Principal,
-    user: Principal,
-    root: &RootKey,
-) -> (Vec<u8>, Vec<u8>, u128) {
+fn wait_and_verify_attestation(pic: &PocketIc, teevm: Principal, user: Principal, root: &RootKey) -> Vec<u8> {
     for _ in 0..100 {
         let (result,): (Result<teevm_core::AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
@@ -210,11 +202,7 @@ fn wait_and_verify_attestation(
                     CERTIFICATE_MAX_AGE,
                 )
                 .expect("PocketIC attestation_key certificate must verify once during setup");
-                return (
-                    verified.public_key().to_vec(),
-                    verified.certificate().to_vec(),
-                    now_ns,
-                );
+                return verified.public_key().to_vec();
             }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),

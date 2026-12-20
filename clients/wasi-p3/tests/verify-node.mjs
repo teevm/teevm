@@ -25,11 +25,10 @@ function byScheme(list, scheme) {
   return list.find((item) => item.scheme === scheme).bytes;
 }
 
-/** Fresh copy of the valid pinned run, safe to tamper with. */
+/** Fresh copy of the vector run, safe to tamper with. */
 function pinnedProof() {
   return {
     canisterId: vector.canisterId,
-    attestationKeys: [bytes(vector.attestationKey)],
     vk: bytes(vector.vk),
     signingNonce: bytes(vector.signingNonce),
     publicKeys: schemes(vector.publicKeys),
@@ -43,44 +42,62 @@ function rejects(call, payload, name) {
   assert.throws(call, (error) => error.payload === payload, `${name}: expected "${payload}"`);
 }
 
-// Verify pinned mainnet key matches the single source of truth in teevm-core.
-const expectedPinHex = readFileSync(
-  new URL("../../rust/teevm-core/src/mainnet_attestation_key.hex", import.meta.url),
-  "utf8",
-).trim();
-const mainnetKey = verify.pinnedAttestationKey();
-assert.equal(mainnetKey.length, 1793);
-assert.equal(Buffer.from(mainnetKey).toString("hex"), expectedPinHex);
 assert.equal(typeof verify.verifyAttestationKey, "undefined");
 assert.equal(typeof verify.verifyProof, "undefined");
+const pinnedKey = verify.pinnedAttestationKey();
+assert.equal(pinnedKey.length, 1793);
+const pinnedHex = Buffer.from(pinnedKey).toString("hex");
 
 const valid = pinnedProof();
+verify.verifyRun({
+  committed: valid.committed,
+  signatures: valid.signatures,
+  publicKeys: valid.publicKeys,
+});
+
+const jspi = typeof WebAssembly.Suspending === "function" ? "present" : "absent";
+
+if (pinnedHex !== vector.attestationKey) {
+  // Production mainnet verify-only build: must match mainnet_attestation_key.hex and reject test key.
+  const expectedPinHex = readFileSync(
+    new URL("../../rust/teevm-core/src/mainnet_attestation_key.hex", import.meta.url),
+    "utf8",
+  ).trim();
+  assert.equal(pinnedHex, expectedPinHex);
+  rejects(
+    () => verify.verifyPinnedProof(valid),
+    "public_keys attestation did not verify",
+    "mainnet pin rejects test vector",
+  );
+  rejects(
+    () =>
+      verify.verifyPublicKeys({
+        vk: valid.vk,
+        signingNonce: valid.signingNonce,
+        canisterId: valid.canisterId,
+        keys: valid.publicKeys,
+        attestation: valid.attestation,
+      }),
+    "public_keys attestation did not verify",
+    "verifyPublicKeys mainnet pin rejects test vector",
+  );
+  console.log(`verify node ok (mainnet pin): test vector rejected, JSPI ${jspi}`);
+  process.exit(0);
+}
+
+// Build with proof-vector attestation key baked into PINNED_ATTESTATION_KEY.
 verify.verifyPublicKeys({
-  attestationKey: bytes(vector.attestationKey),
   vk: valid.vk,
   signingNonce: valid.signingNonce,
   canisterId: valid.canisterId,
   keys: valid.publicKeys,
   attestation: valid.attestation,
 });
-verify.verifyRun({
-  committed: valid.committed,
-  signatures: valid.signatures,
-  publicKeys: valid.publicKeys,
-});
 assert.equal(verify.verifyPinnedProof(valid), undefined);
 
-// Key rotation list: accepts when signing key is alongside the pinned mainnet key.
-const rotated = pinnedProof();
-rotated.attestationKeys = [mainnetKey, bytes(vector.attestationKey)];
-assert.equal(verify.verifyPinnedProof(rotated), undefined);
-
 const cases = [
-  ["default mainnet pin rejects test key", (p) => { delete p.attestationKeys; }, "public_keys attestation did not verify"],
-  ["empty attestationKeys fails closed", (p) => { p.attestationKeys = []; }, "public_keys attestation did not verify"],
   ["default mainnet canister id rejects test canister", (p) => { delete p.canisterId; }, "public_keys attestation did not verify"],
   ["other canister", (p) => { p.canisterId = "aaaaa-aa"; }, "public_keys attestation did not verify"],
-  ["wrong attestation key", (p) => flip(p.attestationKeys[0], 100), "public_keys attestation did not verify"],
   ["attestation", (p) => flip(p.attestation, 10), "public_keys attestation did not verify"],
   ["public key", (p) => flip(byScheme(p.publicKeys, "ed25519"), 0), "public_keys attestation did not verify"],
   ["vk", (p) => flip(p.vk, 0), "public_keys attestation did not verify"],
@@ -104,7 +121,6 @@ flip(tampered.committed, 0);
 rejects(
   () =>
     verify.verifyPublicKeys({
-      attestationKey: new Uint8Array(),
       vk: tampered.vk,
       signingNonce: tampered.signingNonce,
       canisterId: "",
@@ -125,5 +141,4 @@ rejects(
   "verifyRun",
 );
 
-const jspi = typeof WebAssembly.Suspending === "function" ? "present" : "absent";
-console.log(`verify node ok: ${cases.length} tampered pinned proofs rejected, JSPI ${jspi}`);
+console.log(`verify node ok (test pin): ${cases.length} tampered pinned proofs rejected, JSPI ${jspi}`);

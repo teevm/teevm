@@ -33,7 +33,7 @@ type proofVector struct {
 	Signatures     []schemeHex `json:"signatures"`
 }
 
-func validPinnedProof(t *testing.T) PinnedProof {
+func loadProofVector(t *testing.T) (PinnedProof, []byte) {
 	t.Helper()
 	raw, err := os.ReadFile("../testdata/proof-vector.json")
 	if err != nil {
@@ -66,15 +66,14 @@ func validPinnedProof(t *testing.T) PinnedProof {
 		t.Fatal(err)
 	}
 	return PinnedProof{
-		Canister:       canister,
-		AttestationKey: unhex(v.AttestationKey),
-		VK:             vk,
-		SigningNonce:   SigningNonce(unhex(v.SigningNonce)),
-		PublicKeys:     schemes(v.PublicKeys),
-		Attestation:    unhex(v.Attestation),
-		Committed:      unhex(v.Committed),
-		Signatures:     schemes(v.Signatures),
-	}
+		Canister:     canister,
+		VK:           vk,
+		SigningNonce: SigningNonce(unhex(v.SigningNonce)),
+		PublicKeys:   schemes(v.PublicKeys),
+		Attestation:  unhex(v.Attestation),
+		Committed:    unhex(v.Committed),
+		Signatures:   schemes(v.Signatures),
+	}, unhex(v.AttestationKey)
 }
 
 func wantError(t *testing.T, err error, kind Kind, message string) {
@@ -105,26 +104,38 @@ func TestMainnetAndPinnedAttestationKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := MainnetAttestationKey()
-	if got := len(key.Bytes()); got != AttestationKeyLen {
+	if got := len(key); got != AttestationKeyLen {
 		t.Fatalf("mainnet attestation key is %d bytes", got)
 	}
-	if !bytes.Equal(key.Bytes(), wantKey) {
+	if !bytes.Equal(key, wantKey) {
 		t.Fatal("mainnet attestation key does not match teevm-core pin file")
 	}
-	if !bytes.Equal(PinnedAttestationKey().Bytes(), key.Bytes()) {
-		t.Fatal("default pinned key does not match mainnet key")
+	if got := len(PinnedAttestationKey()); got != AttestationKeyLen {
+		t.Fatalf("pinned attestation key is %d bytes", got)
 	}
-	parsed, err := ParseAttestationKey(key.Bytes())
-	if err != nil || !bytes.Equal(parsed.Bytes(), key.Bytes()) {
-		t.Fatalf("parse mainnet attestation key: %v", err)
-	}
-	_, err = ParseAttestationKey([]byte{1, 2, 3})
-	wantError(t, err, KindArgument, "attestation key must be 1793 bytes, got 3")
 }
 
-func TestVerifyPinnedProofAcceptsOverrideAndRotation(t *testing.T) {
-	proof := validPinnedProof(t)
-	want := validPinnedProof(t)
+func TestMainnetBuildRejectsTestVector(t *testing.T) {
+	proof, vectorKey := loadProofVector(t)
+	if bytes.Equal(PinnedAttestationKey(), vectorKey) {
+		t.Skip("running under test-vector pin")
+	}
+	if !bytes.Equal(PinnedAttestationKey(), MainnetAttestationKey()) {
+		t.Fatal("default pinned key does not match mainnet key")
+	}
+	_, err := VerifyPinnedProof(proof)
+	wantError(t, err, KindVerification, "public_keys attestation did not verify")
+	if VerifyPublicKeys(proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+		t.Fatal("mainnet key verified test attestation")
+	}
+}
+
+func TestVerifyPinnedProofAcceptsBakedKey(t *testing.T) {
+	proof, vectorKey := loadProofVector(t)
+	if !bytes.Equal(PinnedAttestationKey(), vectorKey) {
+		t.Skip("requires verify wasm built with TEEVM_ATTESTATION_KEY matching proof-vector.json")
+	}
+	want, _ := loadProofVector(t)
 	run, err := VerifyPinnedProof(proof)
 	if err != nil {
 		t.Fatal(err)
@@ -145,46 +156,41 @@ func TestVerifyPinnedProofAcceptsOverrideAndRotation(t *testing.T) {
 	if !bytes.Equal(run.Committed(), want.Committed) {
 		t.Fatal("VerifiedRun shares bytes with the proof")
 	}
-
-	rotated := validPinnedProof(t)
-	rotated.AttestationKeys = [][]byte{MainnetAttestationKey().Bytes(), rotated.AttestationKey}
-	rotated.AttestationKey = nil
-	if _, err := VerifyPinnedProof(rotated); err != nil {
-		t.Fatalf("key rotation list rejected: %v", err)
-	}
 }
 
-func TestVerifyPinnedProofRejectsTamperingAndDefaults(t *testing.T) {
+func TestVerifyPinnedProofRejectsTampering(t *testing.T) {
+	_, vectorKey := loadProofVector(t)
+	testPinActive := bytes.Equal(PinnedAttestationKey(), vectorKey)
 	other, err := ParsePrincipal("aaaaa-aa")
 	if err != nil {
 		t.Fatal(err)
 	}
 	const attestation = "public_keys attestation did not verify"
 	cases := []struct {
-		name    string
-		tamper  func(p *PinnedProof)
-		kind    Kind
-		message string
+		name         string
+		tamper       func(p *PinnedProof)
+		kind         Kind
+		message      string
+		needsTestPin bool
 	}{
-		{"default mainnet pin rejects test key", func(p *PinnedProof) { p.AttestationKey = nil }, KindVerification, attestation},
-		{"empty key list fails closed", func(p *PinnedProof) { p.AttestationKey = nil; p.AttestationKeys = [][]byte{} }, KindVerification, attestation},
-		{"default mainnet canister rejects test canister", func(p *PinnedProof) { p.Canister = Principal{} }, KindVerification, attestation},
-		{"other canister", func(p *PinnedProof) { p.Canister = other }, KindVerification, attestation},
-		{"wrong attestation key", func(p *PinnedProof) { flip(p.AttestationKey, 100) }, KindVerification, attestation},
-		{"conflicting key fields", func(p *PinnedProof) { p.AttestationKeys = [][]byte{p.AttestationKey} }, KindArgument, "set either AttestationKey or AttestationKeys, not both"},
-		{"attestation", func(p *PinnedProof) { flip(p.Attestation, 10) }, KindVerification, attestation},
-		{"public key", func(p *PinnedProof) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation},
-		{"vk", func(p *PinnedProof) { flip(p.VK[:], 0) }, KindVerification, attestation},
-		{"signing nonce", func(p *PinnedProof) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation},
-		{"falcon signature", func(p *PinnedProof) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify"},
-		{"ed25519 signature", func(p *PinnedProof) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify"},
-		{"missing signature", func(p *PinnedProof) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify"},
-		{"stdout", func(p *PinnedProof) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify"},
-		{"unknown signature scheme", func(p *PinnedProof) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus"},
+		{"default mainnet canister rejects test canister", func(p *PinnedProof) { p.Canister = Principal{} }, KindVerification, attestation, false},
+		{"other canister", func(p *PinnedProof) { p.Canister = other }, KindVerification, attestation, false},
+		{"attestation", func(p *PinnedProof) { flip(p.Attestation, 10) }, KindVerification, attestation, false},
+		{"public key", func(p *PinnedProof) { flip(p.PublicKeys[SchemeEd25519], 0) }, KindVerification, attestation, false},
+		{"vk", func(p *PinnedProof) { flip(p.VK[:], 0) }, KindVerification, attestation, false},
+		{"signing nonce", func(p *PinnedProof) { flip(p.SigningNonce[:], 0) }, KindVerification, attestation, false},
+		{"falcon signature", func(p *PinnedProof) { flip(p.Signatures[SchemeFnDsa1024V040], 5) }, KindVerification, "fn-dsa-1024-v0-4-0 signature did not verify", true},
+		{"ed25519 signature", func(p *PinnedProof) { flip(p.Signatures[SchemeEd25519], 0) }, KindVerification, "ed25519 signature did not verify", true},
+		{"missing signature", func(p *PinnedProof) { delete(p.Signatures, SchemeSchnorrSecp256k1) }, KindVerification, "schnorr-secp256k1 signature did not verify", true},
+		{"stdout", func(p *PinnedProof) { flip(p.Committed, 0) }, KindVerification, "ecdsa-secp256k1 signature did not verify", true},
+		{"unknown signature scheme", func(p *PinnedProof) { p.Signatures["bogus"] = []byte{1} }, KindArgument, "unknown scheme bogus", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			proof := validPinnedProof(t)
+			if tc.needsTestPin && !testPinActive {
+				t.Skip("requires verify wasm built with TEEVM_ATTESTATION_KEY matching proof-vector.json")
+			}
+			proof, _ := loadProofVector(t)
 			tc.tamper(&proof)
 			_, err := VerifyPinnedProof(proof)
 			wantError(t, err, tc.kind, tc.message)
@@ -193,23 +199,19 @@ func TestVerifyPinnedProofRejectsTamperingAndDefaults(t *testing.T) {
 }
 
 func TestVerifyStepsAcceptValidRun(t *testing.T) {
-	proof := validPinnedProof(t)
-	if !VerifyPublicKeys(proof.AttestationKey, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
-		t.Fatal("public keys did not verify")
-	}
-	if !VerifyPublicKeysAny([][]byte{MainnetAttestationKey().Bytes(), proof.AttestationKey}, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
-		t.Fatal("public keys rotation list did not verify")
-	}
-	if VerifyPublicKeys(nil, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
-		t.Fatal("default mainnet key verified test attestation")
-	}
-	if VerifyPublicKeysAny(nil, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
-		t.Fatal("empty key list verified attestation")
-	}
-	badAttestation := bytes.Clone(proof.Attestation)
-	flip(badAttestation, 10)
-	if VerifyPublicKeys(proof.AttestationKey, proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, badAttestation) {
-		t.Fatal("tampered attestation verified")
+	proof, vectorKey := loadProofVector(t)
+	if bytes.Equal(PinnedAttestationKey(), vectorKey) {
+		if !VerifyPublicKeys(proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, proof.Attestation) {
+			t.Fatal("public keys did not verify")
+		}
+		if VerifyPublicKeys(proof.VK, proof.SigningNonce, Principal{}, proof.PublicKeys, proof.Attestation) {
+			t.Fatal("default mainnet canister verified test attestation")
+		}
+		badAttestation := bytes.Clone(proof.Attestation)
+		flip(badAttestation, 10)
+		if VerifyPublicKeys(proof.VK, proof.SigningNonce, proof.Canister, proof.PublicKeys, badAttestation) {
+			t.Fatal("tampered attestation verified")
+		}
 	}
 
 	for scheme, publicKey := range proof.PublicKeys {
@@ -245,8 +247,8 @@ func TestEmbeddedGuestIsVerifyOnly(t *testing.T) {
 	for op := int32(1); op <= 32; op++ {
 		excludedOps = append(excludedOps, op)
 	}
-	// IC-certificate ops (36, 42, 43, 49) and prove-only ops (45..48) are absent.
-	excludedOps = append(excludedOps, 36, 42, 43, 45, 46, 47, 48, 49)
+	// Prove-only and deleted runtime ops are absent from verify-only Wasm.
+	excludedOps = append(excludedOps, 36, 42, 43, 45, 46, 47, 48, 49, 53, 54)
 	for _, op := range excludedOps {
 		_, err := mod.call(op, nil)
 		wantError(t, err, KindDecode, fmt.Sprintf("unknown wasm op %d", op))

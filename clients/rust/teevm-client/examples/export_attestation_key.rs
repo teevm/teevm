@@ -8,10 +8,8 @@ use candid::{Decode, Encode, Principal};
 use ic_agent::Agent;
 use ic_agent::identity::AnonymousIdentity;
 use sha2::{Digest as _, Sha256};
-use teevm_client::{
-    ATTESTATION_KEY_LEN, AttestationKeyResult, CERTIFICATE_MAX_AGE, MAINNET_TEEVM, MAINNET_URL, RootKey,
-    attestation_key_hash, verify_attestation_key,
-};
+use teevm_client::{ATTESTATION_KEY_LEN, MAINNET_TEEVM, MAINNET_URL, RootKey, attestation_key_hash};
+use teevm_core::{AttestationKeyResult, CERTIFICATE_MAX_AGE, verify_attestation_key};
 
 const DEFAULT_PIN_PATH: &str = "clients/rust/teevm-core/src/mainnet_attestation_key.hex";
 const DEFAULT_CERT_FIXTURE_PATH: &str = "clients/rust/teevm-core/tests/mainnet_attestation_cert.txt";

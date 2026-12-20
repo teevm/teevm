@@ -2,7 +2,7 @@
 
 `teevm-cli` is a WASI 0.3 command component. Wasmtime runs it. The CLI owns argv and stdio. It uses the same `teevm-core` sealing and verification as the other clients, and the same IC HTTP transport as `clients/wasi-p3`.
 
-A printed network result has already passed the matching offline check.
+A printed network result has already passed the matching offline check against the build-time pinned attestation key.
 
 ## Build
 
@@ -61,10 +61,10 @@ teevm verify public-keys --vk <hex> --signing-nonce <hex> \
   --attestation <hex> --key fn-dsa-1024-v0-4-0:<hex>
 ```
 
-`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification against the pinned attestation key. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes. Pass `--attestation-key <hex-or-path>` (repeatable) to override or rotate the pinned key.
+`run` reads stdin when `--input` is omitted. It draws a prepare nonce unless `--nonce` is set. `--signing-nonce` defaults to 32 zero bytes. `--scheme` defaults to `falcon`, which is `fn-dsa-1024-v0-4-0`. It seals the input, runs the guest, and prints stdout, signatures, public keys, and the attestation only after verification against the build-time pinned attestation key. `--expected-stdout` is optional. ECDSA requires it. When the flag is set, stdout must equal those bytes.
 
-`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys against the pinned key. `verify public-keys` and `verify run` repeat those checks offline (defaulting to the pinned mainnet key and canister id when omitted). Offline `verify attestation-key` still takes `--canister-id` and `--root-key` because those are check inputs.
+`prepare` still requires `--nonce`. `public-key --vk` fetches and verifies scheme keys against the build-time pinned key. `verify public-keys` and `verify run` repeat those checks offline against the build-time pinned key (defaulting to the mainnet canister id when `--canister-id` is omitted).
 
 `teevm --help <command>` prints the flags for one command.
 
-PocketIC tests build a second CLI with `--features test-overrides`. That build adds `--url`, `--canister-id`, `--ledger-id`, and `--root-key`, and requires `--attestation-key` pinned from test setup.
+PocketIC tests and custom or hedge deployments build a separate CLI with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified attestation key into the binary and adds `--url`, `--canister-id`, `--ledger-id`, and `--root-key`.

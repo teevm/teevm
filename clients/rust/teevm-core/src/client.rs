@@ -8,9 +8,8 @@ use serde_bytes::ByteBuf;
 use crate::deploy::{BuiltDeploy, check_against_stored};
 use crate::error::{ArgumentError, ClientError, VerificationFailure};
 use crate::ids::{IdBytes, Nonce, SigningNonce, Vk};
-use crate::pinned::AttestationKey;
 use crate::seal::seal;
-use crate::signature::{ecdsa_prehash_is_zero, verify_public_keys_any, verify_stdout};
+use crate::signature::{ecdsa_prehash_is_zero, verify_public_keys, verify_stdout};
 use crate::transport::{Transport, TransportError};
 use crate::types::{
     BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult, Prices,
@@ -22,13 +21,12 @@ use zeroize::Zeroizing;
 /// teeVM client over a [`Transport`].
 ///
 /// Paid methods reject the anonymous principal. `public_keys` and `run` verify
-/// their replies against the client's pinned Falcon-1024 attestation key(s)
+/// their replies against this build's compile-time [`crate::PINNED_ATTESTATION_KEY`]
 /// without calling `attestation_key()` at runtime.
 pub struct Client<T> {
     transport: T,
     teevm: Principal,
     ledger: Principal,
-    pinned_attestation_keys: Vec<AttestationKey>,
 }
 
 /// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
@@ -58,41 +56,16 @@ impl<T> Client<T>
 where
     T: Transport,
 {
-    /// Builds a client for `teevm` and `ledger` pinned to [`AttestationKey::pinned`].
+    /// Builds a client for `teevm` and `ledger`.
     ///
-    /// Call [`Self::with_pinned_attestation_key`] or [`Self::with_pinned_attestation_keys`]
-    /// to pin a custom or rotated key set.
+    /// Attestation verification always uses this build's compile-time
+    /// [`crate::PINNED_ATTESTATION_KEY`].
     pub fn new(transport: T, teevm: Principal, ledger: Principal) -> Self {
         Self {
             transport,
             teevm,
             ledger,
-            pinned_attestation_keys: vec![AttestationKey::pinned()],
         }
-    }
-
-    /// Verifies `public_keys` directly against `key`.
-    pub fn with_pinned_attestation_key(self, key: AttestationKey) -> Self {
-        self.with_pinned_attestation_keys([key])
-    }
-
-    /// Verifies `public_keys` directly against any key in `keys`.
-    ///
-    /// Supports key rotation. An empty key list fails closed with
-    /// [`VerificationFailure::Attestation`].
-    pub fn with_pinned_attestation_keys(mut self, keys: impl IntoIterator<Item = AttestationKey>) -> Self {
-        self.pinned_attestation_keys = keys.into_iter().collect();
-        self
-    }
-
-    /// Replaces the pinned attestation keys in place.
-    pub fn set_pinned_attestation_keys(&mut self, keys: impl IntoIterator<Item = AttestationKey>) {
-        self.pinned_attestation_keys = keys.into_iter().collect();
-    }
-
-    /// Pinned Falcon-1024 attestation keys trusted by this client.
-    pub fn pinned_attestation_keys(&self) -> &[AttestationKey] {
-        &self.pinned_attestation_keys
     }
 
     /// Query `canister.method` with Candid `args` and return the reply bytes.
@@ -153,8 +126,8 @@ where
         result.map_err(ClientError::Canister)
     }
 
-    /// Fetches scheme public keys and verifies the Falcon attestation against the
-    /// client's pinned attestation key(s).
+    /// Fetches scheme public keys and verifies the Falcon attestation against this
+    /// build's compile-time [`crate::PINNED_ATTESTATION_KEY`].
     ///
     /// `schemes` must not be empty. The caller must not be anonymous. The returned
     /// keys must match `schemes`, and the attestation must verify for this VK,
@@ -185,19 +158,8 @@ where
             .map(|(scheme, key)| (*scheme, key.to_vec()))
             .collect::<BTreeMap<_, _>>();
         let got: BTreeSet<_> = keys.keys().copied().collect();
-        let raw: Vec<&[u8]> = self
-            .pinned_attestation_keys
-            .iter()
-            .map(AttestationKey::as_bytes)
-            .collect();
-        let attestation_ok = verify_public_keys_any(
-            &raw,
-            &vk,
-            &signing_nonce,
-            self.teevm.as_slice(),
-            &keys,
-            &response.attestation,
-        );
+        let attestation_ok =
+            verify_public_keys(&vk, &signing_nonce, self.teevm.as_slice(), &keys, &response.attestation);
         if &got != schemes || !attestation_ok {
             return Err(VerificationFailure::Attestation.into());
         }

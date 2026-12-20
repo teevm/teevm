@@ -12,24 +12,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
+
+	"github.com/teevm/teevm/clients/go/verify"
 )
 
 type pocketInfo struct {
-	URL                       string `json:"url"`
-	Teevm                     string `json:"teevm"`
-	Ledger                    string `json:"ledger"`
-	RootKeyHex                string `json:"root_key_hex"`
-	AttestationKeyHex         string `json:"attestation_key_hex"`
-	AttestationCertificateHex string `json:"attestation_certificate_hex"`
-	AttestationTimeNs         string `json:"attestation_time_ns"`
-	IdentitySeedHex           string `json:"identity_seed_hex"`
-	GuestWasm                 string `json:"guest_wasm"`
+	URL               string `json:"url"`
+	Teevm             string `json:"teevm"`
+	Ledger            string `json:"ledger"`
+	RootKeyHex        string `json:"root_key_hex"`
+	AttestationKeyHex string `json:"attestation_key_hex"`
+	IdentitySeedHex   string `json:"identity_seed_hex"`
+	GuestWasm         string `json:"guest_wasm"`
 }
 
 func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
+	if os.Getenv("TEEVM_GO_LIVE_INFO") != "" {
+		t.Skip("orchestrator skipped in child test process")
+	}
 	helper := os.Getenv("TEEVM_GO_E2E")
 	if helper == "" {
 		helper = filepath.Join("e2e", "target", "release", "teevm-go-e2e")
@@ -55,9 +57,11 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	}()
 
 	stdoutReader := bufio.NewReader(stdout)
+	var line []byte
 	var info pocketInfo
 	for {
-		line, err := stdoutReader.ReadBytes('\n')
+		var err error
+		line, err = stdoutReader.ReadBytes('\n')
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -70,57 +74,123 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		break
 	}
 
-	rootBytes, err := hex.DecodeString(info.RootKeyHex)
+	// Verify the default mainnet-pinned build rejects PocketIC's public_keys.
+	root, seed, teevmID, ledgerID := decodePocketParams(t, info)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	mainnetBuildClient, err := New(ctx, info.URL, teevmID, ledgerID, root, Ed25519(seed))
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := ParseRootKey(rootBytes)
+	defer mainnetBuildClient.Close(ctx)
+	guest, err := os.ReadFile(info.GuestWasm)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedBytes, err := hex.DecodeString(info.IdentitySeedHex)
+	vk, err := mainnetBuildClient.Deploy(ctx, guest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var seed [32]byte
-	copy(seed[:], seedBytes)
-	teevmID, err := ParsePrincipal(info.Teevm)
+	var signingNonce SigningNonce
+	for i := range signingNonce {
+		signingNonce[i] = 0x51
+	}
+	if _, err := mainnetBuildClient.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err == nil {
+		t.Fatal("mainnet-pinned build accepted PocketIC key")
+	}
+
+	// Build a separate Go Wasm guest embedding PocketIC's verified attestation key,
+	// restoring the mainnet Wasm guests in Cleanup.
+	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ledgerID, err := ParsePrincipal(info.Ledger)
+	coreWasmPath := filepath.Join("internal", "teevm_core.wasm")
+	verifyWasmPath := filepath.Join("verify", "internal", "teevm_verify.wasm")
+	origCoreWasm, err := os.ReadFile(coreWasmPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	origVerifyWasm, err := os.ReadFile(verifyWasmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.WriteFile(coreWasmPath, origCoreWasm, 0o644)
+		_ = os.WriteFile(verifyWasmPath, origVerifyWasm, 0o644)
+	})
+
+	buildGuest := func(targetDir string, extraArgs ...string) string {
+		args := append([]string{
+			"build", "--release", "--locked", "-p", "teevm-core-wasm",
+			"--target", "wasm32-unknown-unknown",
+			"--target-dir", filepath.Join(repoRoot, targetDir),
+		}, extraArgs...)
+		c := exec.Command("cargo", args...)
+		c.Dir = repoRoot
+		c.Env = append(os.Environ(), "TEEVM_ATTESTATION_KEY="+info.AttestationKeyHex)
+		c.Stdout = os.Stdout
+		c.Stderr = os.Stderr
+		if err := c.Run(); err != nil {
+			t.Fatalf("cargo %v: %v", args, err)
+		}
+		return filepath.Join(repoRoot, targetDir, "wasm32-unknown-unknown", "release", "teevm_core_wasm.wasm")
+	}
+	bakedCore := buildGuest("target/go-test", "--features", "test-overrides")
+	bakedVerify := buildGuest("target/go-verify-test", "--no-default-features", "--features", "test-overrides")
+
+	coreBytes, err := os.ReadFile(bakedCore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(coreWasmPath, coreBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	verifyBytes, err := os.ReadFile(bakedVerify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verifyWasmPath, verifyBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	child := exec.Command("go", "test", "-tags", "pocketic", "-run", "^TestPocketICLive$", "-count=1", "-v")
+	child.Env = append(os.Environ(), "CGO_ENABLED=0", "TEEVM_GO_LIVE_INFO="+string(bytes.TrimSpace(line)))
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	if err := child.Run(); err != nil {
+		t.Fatalf("pocketic live build failed: %v", err)
+	}
+}
+
+func TestPocketICLive(t *testing.T) {
+	rawInfo := os.Getenv("TEEVM_GO_LIVE_INFO")
+	if rawInfo == "" {
+		t.Skip("run via TestPocketICDeployRunVerifyAndTamper")
+	}
+	var info pocketInfo
+	if err := json.Unmarshal([]byte(rawInfo), &info); err != nil {
+		t.Fatal(err)
+	}
+	root, seed, teevmID, ledgerID := decodePocketParams(t, info)
 	rawKey, err := hex.DecodeString(info.AttestationKeyHex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawCert, err := hex.DecodeString(info.AttestationCertificateHex)
-	if err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(PinnedAttestationKey(), rawKey) {
+		t.Fatal("baked teevm PinnedAttestationKey does not match PocketIC key")
 	}
-	attestTimeNs, err := strconv.ParseInt(info.AttestationTimeNs, 10, 64)
-	if err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(verify.PinnedAttestationKey(), rawKey) {
+		t.Fatal("baked verify PinnedAttestationKey does not match PocketIC key")
 	}
-	attestTime := time.Unix(0, attestTimeNs)
-	pinnedKey, err := ParseAttestationKey(rawKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	client, err := New(ctx, info.URL, teevmID, ledgerID, root, pinnedKey, Ed25519(seed))
+	client, err := New(ctx, info.URL, teevmID, ledgerID, root, Ed25519(seed))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.Close(ctx)
-	wrongPinClient, err := New(ctx, info.URL, teevmID, ledgerID, root, MainnetAttestationKey(), Ed25519(seed))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wrongPinClient.Close(ctx)
 
 	startBalance, err := client.LedgerBalance(ctx)
 	if err != nil {
@@ -143,24 +213,6 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatalf("vk %x hash %x", vk, hash)
 	}
 
-	// Offline certificate checks against the attestation key+certificate verified during setup.
-	if len(rawCert) == 0 {
-		t.Fatal("attestation certificate missing")
-	}
-	if _, err := VerifyAttestationKey(rawKey, rawCert, teevmID, root, attestTime, client.maxAge); err != nil {
-		t.Fatalf("setup attestation certificate did not verify offline: %v", err)
-	}
-	tamperedKey := append([]byte(nil), rawKey...)
-	tamperedKey[10] ^= 1
-	if _, err := VerifyAttestationKey(tamperedKey, rawCert, teevmID, root, attestTime, client.maxAge); err == nil {
-		t.Fatal("tampered attestation key verified")
-	}
-	tamperedCert := append([]byte(nil), rawCert...)
-	tamperedCert[len(tamperedCert)/2] ^= 1
-	if _, err := VerifyAttestationKey(rawKey, tamperedCert, teevmID, root, attestTime, client.maxAge); err == nil {
-		t.Fatal("tampered certificate verified")
-	}
-
 	var signingNonce SigningNonce
 	for i := range signingNonce {
 		signingNonce[i] = 0x51
@@ -169,15 +221,12 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wrongPinClient.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519}); err == nil {
-		t.Fatal("pinned public_keys accepted unexpected key swap")
-	}
-	if !VerifyPublicKeys(rawKey, vk, signingNonce, teevmID, keys.Keys(), keys.Attestation()) {
+	if !VerifyPublicKeys(vk, signingNonce, teevmID, keys.Keys(), keys.Attestation()) {
 		t.Fatal("public keys did not verify")
 	}
 	badAttest := keys.Attestation()
 	badAttest[6] ^= 1
-	if VerifyPublicKeys(rawKey, vk, signingNonce, teevmID, keys.Keys(), badAttest) {
+	if VerifyPublicKeys(vk, signingNonce, teevmID, keys.Keys(), badAttest) {
 		t.Fatal("tampered public-keys attestation verified")
 	}
 
@@ -211,58 +260,37 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 		t.Fatal("schnorr stdout did not verify")
 	}
 
-	proof := Proof{
-		AttestationKey: rawKey,
-		Certificate:    rawCert,
-		Canister:       teevmID,
-		RootKey:        root,
-		Now:            attestTime,
-		VK:             vk,
-		SigningNonce:   signingNonce,
-		PublicKeys:     ran.PublicKeys(),
-		Attestation:    ran.Attestation(),
-		Committed:      ran.Committed(),
-		Signatures:     ran.Signatures(),
-	}
-	if _, err := VerifyProof(proof); err != nil {
-		t.Fatalf("live proof did not verify: %v", err)
-	}
 	pinnedProof := PinnedProof{
-		Canister:       teevmID,
-		AttestationKey: rawKey,
-		VK:             vk,
-		SigningNonce:   signingNonce,
-		PublicKeys:     ran.PublicKeys(),
-		Attestation:    ran.Attestation(),
-		Committed:      ran.Committed(),
-		Signatures:     ran.Signatures(),
+		Canister:     teevmID,
+		VK:           vk,
+		SigningNonce: signingNonce,
+		PublicKeys:   ran.PublicKeys(),
+		Attestation:  ran.Attestation(),
+		Committed:    ran.Committed(),
+		Signatures:   ran.Signatures(),
 	}
 	if _, err := verifyPinnedBoth(t, pinnedProof); err != nil {
 		t.Fatalf("live pinned proof did not verify: %v", err)
 	}
 
-	tamperedStdout := proof
-	tamperedStdout.Committed = append([]byte(nil), proof.Committed...)
+	tamperedStdout := pinnedProof
+	tamperedStdout.Committed = append([]byte(nil), pinnedProof.Committed...)
 	tamperedStdout.Committed[0] ^= 1
-	_, err = VerifyProof(tamperedStdout)
+	_, err = verifyPinnedBoth(t, tamperedStdout)
 	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
-	mainnetRoot := proof
-	mainnetRoot.RootKey = RootKey{}
-	_, err = VerifyProof(mainnetRoot)
-	wantError(t, err, KindVerification, "IC certificate did not verify")
 
 	edKeys, err := client.PublicKeys(ctx, vk, signingNonce, []SignatureScheme{SchemeEd25519})
 	if err != nil {
 		t.Fatal(err)
 	}
-	extra := proof
+	extra := pinnedProof
 	extra.PublicKeys = edKeys.Keys()
 	extra.Attestation = edKeys.Attestation()
-	_, err = VerifyProof(extra)
+	_, err = verifyPinnedBoth(t, extra)
 	wantError(t, err, KindVerification, "ecdsa-secp256k1 signature did not verify")
-	extra.Signatures = map[SignatureScheme][]byte{SchemeEd25519: proof.Signatures[SchemeEd25519]}
-	if _, err := VerifyProof(extra); err != nil {
-		t.Fatalf("ed25519-only proof did not verify: %v", err)
+	extra.Signatures = map[SignatureScheme][]byte{SchemeEd25519: pinnedProof.Signatures[SchemeEd25519]}
+	if _, err := verifyPinnedBoth(t, extra); err != nil {
+		t.Fatalf("ed25519-only pinned proof did not verify: %v", err)
 	}
 
 	var openNonce Nonce
@@ -321,6 +349,33 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	if _, err := verifyQuery(client, body, requestID, cert, teevmID, time.Now().Add(time.Hour), client.maxAge); err == nil {
 		t.Fatal("stale query signature verified")
 	}
+}
+
+func decodePocketParams(t *testing.T, info pocketInfo) (RootKey, [32]byte, Principal, Principal) {
+	t.Helper()
+	rootBytes, err := hex.DecodeString(info.RootKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ParseRootKey(rootBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedBytes, err := hex.DecodeString(info.IdentitySeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seed [32]byte
+	copy(seed[:], seedBytes)
+	teevmID, err := ParsePrincipal(info.Teevm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerID, err := ParsePrincipal(info.Ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root, seed, teevmID, ledgerID
 }
 
 func liveQuery(t *testing.T, ctx context.Context, client *Client, canister Principal) ([]byte, []byte, []byte) {

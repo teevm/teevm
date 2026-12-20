@@ -11,9 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["prove"]
-ic-cert = ["teevm-core/ic-cert"]
 prove = [
-    "ic-cert",
     "teevm-core/prove",
     "dep:candid",
     "dep:ciborium",

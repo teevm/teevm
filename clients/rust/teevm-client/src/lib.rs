@@ -2,8 +2,8 @@
 //! Native teeVM client backed by `ic-agent`.
 //!
 //! [`TeevmClient`] wraps the `teevm-core` client with HTTP transport, PEM and
-//! raw-key identities, the mainnet canister ids, and the pinned mainnet
-//! Falcon-1024 attestation key. Offline checks and Candid types are re-exported
+//! raw-key identities, the mainnet canister ids, and this build's compile-time
+//! [`PINNED_ATTESTATION_KEY`]. Offline checks and Candid types are re-exported
 //! from `teevm-core`.
 //!
 //! Use this crate from a native Rust program. Use `teevm-core` when you need a
@@ -14,7 +14,7 @@
 //!
 //! `ic-agent` verifies IC update and `read_state` response certificates under
 //! the configured IC root key. `public_keys` and `run` verify canister
-//! attestations directly against the pinned Falcon-1024 attestation key(s)
+//! attestations directly against the build-time constant [`PINNED_ATTESTATION_KEY`]
 //! without calling `attestation_key()` at runtime.
 //!
 //! [`TeevmClient::prices`] and [`TeevmClient::module_metadata`] are uncertified
@@ -34,14 +34,12 @@ use teevm_core::{Client, Transport, TransportError};
 use zeroize::Zeroize;
 
 pub use teevm_core::{
-    ATTESTATION_KEY_LEN, ArgumentError, AttestationKey, AttestationKeyResponse, AttestationKeyResult, BuiltDeploy,
-    CERTIFICATE_MAX_AGE, ClientError, Error as CanisterError, IdBytes, MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY,
-    MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedProof, PinnedRun,
-    Prices, Principal, Proof, RootKey, RunOptions, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure,
-    VerifiedAttestationKey, VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout,
-    immutable, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk,
-    verify_attestation_key, verify_pinned_proof, verify_proof, verify_proof_with_attestation_key, verify_public_keys,
-    verify_public_keys_any, verify_stdout,
+    ATTESTATION_KEY_LEN, ArgumentError, BuiltDeploy, ClientError, Error as CanisterError, IdBytes,
+    MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce,
+    PINNED_ATTESTATION_KEY, PinnedRun, Prices, Principal, RootKey, RunOptions, STDOUT_LIMIT, SignatureScheme,
+    SigningNonce, VerificationFailure, VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash,
+    check_expected_stdout, immutable, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace,
+    updatable_vk, verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 
 /// Internet Computer mainnet HTTP endpoint used by [`TeevmClient::mainnet`].
@@ -127,38 +125,33 @@ pub struct TeevmClient {
 }
 
 impl TeevmClient {
-    /// Mainnet canister ids, `https://ic0.app`, the mainnet IC root key, and the
-    /// pinned mainnet Falcon-1024 attestation key.
-    ///
-    /// `public_keys` and `run` verify directly against [`AttestationKey::pinned`]
-    /// without calling `attestation_key()` at runtime, rejecting any unexpected key
-    /// swap. Call [`Self::with_pinned_attestation_keys`] for key rotation.
+    /// Mainnet canister ids, `https://ic0.app`, the mainnet IC root key, and this
+    /// build's compile-time [`PINNED_ATTESTATION_KEY`].
     pub fn mainnet(identity: Arc<dyn Identity>) -> Result<Self, ClientError> {
         Self::connect(
             MAINNET_URL,
             mainnet_teevm(),
             principal(MAINNET_LEDGER),
             RootKey::mainnet(),
-            AttestationKey::pinned(),
             identity,
         )
     }
 
-    /// Client for `url`, `teevm`, `ledger`, `root_key`, and a verified pinned `attestation_key`.
+    /// Client for `url`, `teevm`, `ledger`, and `root_key`.
     ///
-    /// Available only with the `test-overrides` feature. Production builds
-    /// talk to mainnet. Custom and PocketIC clients verify `public_keys` directly
-    /// against `attestation_key` without calling `attestation_key()` at runtime.
+    /// Available only with the `test-overrides` feature. Production builds talk to
+    /// mainnet. Attestation verification uses this build's compile-time
+    /// [`PINNED_ATTESTATION_KEY`] (set via `TEEVM_ATTESTATION_KEY` when building
+    /// for PocketIC or a custom canister).
     #[cfg(feature = "test-overrides")]
     pub fn custom(
         url: &str,
         teevm: Principal,
         ledger: Principal,
         root_key: RootKey,
-        attestation_key: AttestationKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
-        Self::connect(url, teevm, ledger, root_key, attestation_key, identity)
+        Self::connect(url, teevm, ledger, root_key, identity)
     }
 
     fn connect(
@@ -166,7 +159,6 @@ impl TeevmClient {
         teevm: Principal,
         ledger: Principal,
         root_key: RootKey,
-        attestation_key: AttestationKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
         url::Url::parse(url).map_err(|error| ClientError::Transport(error.to_string()))?;
@@ -178,26 +170,8 @@ impl TeevmClient {
         agent.set_root_key(root_key.as_bytes().to_vec());
         let caller = agent.get_principal().map_err(ClientError::Transport)?;
         Ok(Self {
-            inner: Client::new(AgentTransport { agent, caller }, teevm, ledger)
-                .with_pinned_attestation_key(attestation_key),
+            inner: Client::new(AgentTransport { agent, caller }, teevm, ledger),
         })
-    }
-
-    /// Verifies `public_keys` directly against `key`.
-    pub fn with_pinned_attestation_key(mut self, key: AttestationKey) -> Self {
-        self.inner = self.inner.with_pinned_attestation_key(key);
-        self
-    }
-
-    /// Verifies `public_keys` directly against any key in `keys`.
-    pub fn with_pinned_attestation_keys(mut self, keys: impl IntoIterator<Item = AttestationKey>) -> Self {
-        self.inner = self.inner.with_pinned_attestation_keys(keys);
-        self
-    }
-
-    /// Pinned Falcon-1024 attestation keys trusted by this client.
-    pub fn pinned_attestation_keys(&self) -> &[AttestationKey] {
-        self.inner.pinned_attestation_keys()
     }
 
     /// Principal of this client's identity.
@@ -222,7 +196,8 @@ impl TeevmClient {
         self.inner.module_metadata(vk).await
     }
 
-    /// Fetches scheme public keys and verifies the Falcon attestation against the pinned key(s).
+    /// Fetches scheme public keys and verifies the Falcon attestation against
+    /// [`PINNED_ATTESTATION_KEY`].
     ///
     /// An empty `schemes` slice selects Falcon-1024.
     pub async fn public_keys(
@@ -316,31 +291,4 @@ impl TryCryptoRng for OsRng {}
 
 fn principal(text: &str) -> Principal {
     Principal::from_text(text).unwrap_or_else(|_| panic!("canister id {text}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mainnet_client_pins_attestation_key_by_default() {
-        let client = TeevmClient::mainnet(identity_ed25519([7u8; 32])).unwrap();
-        assert_eq!(client.pinned_attestation_keys(), &[AttestationKey::pinned()]);
-    }
-
-    #[cfg(feature = "test-overrides")]
-    #[test]
-    fn custom_client_pins_supplied_attestation_key() {
-        let pin = AttestationKey::mainnet();
-        let client = TeevmClient::custom(
-            "http://127.0.0.1:8000",
-            Principal::from_slice(&[1]),
-            Principal::from_slice(&[2]),
-            RootKey::mainnet(),
-            pin.clone(),
-            identity_ed25519([8u8; 32]),
-        )
-        .unwrap();
-        assert_eq!(client.pinned_attestation_keys(), &[pin]);
-    }
 }

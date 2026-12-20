@@ -2,18 +2,20 @@
 
 //! WASI 0.3 teeVM client.
 //!
-//! The session owns the IC HTTP transport. `teevm-core` owns sealing and offline verification.
-//! A network result is returned only after the matching offline check passes.
+//! The session owns the IC HTTP transport. `teevm-core` owns sealing and offline verification
+//! against this build's compile-time [`pinned_attestation_key`]. A network result is returned
+//! only after the matching offline check passes.
 //!
 //! # Features
 //!
 //! - `prove` (default): `Identity`, the IC HTTP `Session`, and the async network calls.
-//! - `ic-cert`: IC certificate verification (`verify_attestation`, `verify_proof`). Enabled by `prove`.
 //! - `component` (default): exports `teevm:client/api@0.1.0` (world `client`) on `wasm32-wasip3`.
 //!   Without `prove` it exports `teevm:verify/verify@0.1.0` (world `verifier`) on any Wasm target:
 //!   synchronous pinned-key offline checks with no IC certificate / BLS / CBOR dependencies and no host imports.
 //!   Build that world for `wasm32-unknown-unknown`. On `wasm32-wasip3` the standard library adds
 //!   `wasi:cli` and `wasi:clocks` imports, and jco bindings for those need JSPI.
+//! - `test-overrides`: enables build-time `TEEVM_ATTESTATION_KEY` override (and `Session::open`
+//!   with custom endpoints when `prove` is also enabled).
 
 mod error;
 mod offline;
@@ -47,16 +49,14 @@ pub use identity::{Identity, IdentityError};
 #[cfg(feature = "prove")]
 pub use offline::now_ns;
 pub use offline::{
-    PinnedProofRequest, mainnet_attestation_key, parse_scheme, pinned_attestation_key, verify_keys, verify_keys_any,
-    verify_output, verify_pinned_proof,
+    PinnedProofRequest, mainnet_attestation_key, parse_scheme, pinned_attestation_key, verify_keys, verify_output,
+    verify_pinned_proof,
 };
-#[cfg(feature = "ic-cert")]
-pub use offline::{ProofRequest, verify_attestation, verify_proof};
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
 pub use session::{PublicKeys, RunOutput, Session};
 
-#[cfg(all(feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
+#[cfg(all(feature = "prove", feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 pub use session::Config;
 
 #[cfg(all(target_os = "wasi", target_env = "p3"))]

@@ -3,6 +3,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -34,35 +35,38 @@ def test_pocketic_deploys_runs_verifies_and_rejects_tampering() -> None:
         info = _read_fixture(proc)
         identity = teevm.identity_ed25519(bytes.fromhex(info["identity_seed"]))
         root = teevm.RootKey.from_der(bytes.fromhex(info["root_key"]))
-        attestation_key = bytes.fromhex(info["attestation_key"])
-        attestation_cert = bytes.fromhex(info["attestation_certificate"])
-        attestation_time_ns = int(info["attestation_time_ns"])
-        client = teevm.TeevmClient.custom(
-            info["url"],
-            info["teevm"],
-            info["ledger"],
-            root,
-            attestation_key,
-            identity,
-        )
-        wrong_pin_client = teevm.TeevmClient.custom(
-            info["url"],
-            info["teevm"],
-            info["ledger"],
-            root,
-            teevm.MAINNET_ATTESTATION_KEY,
-            identity,
-        )
         guest = Path(info["guest"]).read_bytes()
-        _exercise(
-            client,
-            wrong_pin_client,
-            guest,
+
+        # 1. A wheel built with MAINNET_ATTESTATION_KEY rejects PocketIC's public_keys attestation.
+        assert teevm.PINNED_ATTESTATION_KEY == teevm.MAINNET_ATTESTATION_KEY
+        mainnet_pinned = teevm.TeevmClient.custom(
+            info["url"],
             info["teevm"],
+            info["ledger"],
             root,
-            attestation_key,
-            attestation_cert,
-            attestation_time_ns,
+            identity,
+        )
+        vk = mainnet_pinned.deploy(guest)
+        with pytest.raises(teevm.VerificationError):
+            mainnet_pinned.public_keys(
+                vk,
+                teevm.SigningNonce.parse(bytes([0x51]) * 32),
+                [teevm.SignatureScheme.ED25519],
+            )
+
+        # 2. Rebuild the wheel with PocketIC's setup-verified attestation key baked into
+        # PINNED_ATTESTATION_KEY and exercise the live canister in a fresh Python process.
+        build_env = {**os.environ, "TEEVM_ATTESTATION_KEY": info["attestation_key"]}
+        subprocess.run(
+            ["maturin", "develop", "--locked", "--features", "test-overrides"],
+            cwd=str(ROOT),
+            env=build_env,
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(Path(__file__)), "--exercise-live"],
+            env={**os.environ, "TEEVM_POCKET_INFO": json.dumps(info)},
+            check=True,
         )
     finally:
         if proc.stdin is not None:
@@ -93,17 +97,24 @@ def _read_fixture(proc: subprocess.Popen[str]) -> dict[str, str]:
     raise AssertionError(f"pocket fixture startup timed out: {stderr}")
 
 
-def _exercise(
-    client: teevm.TeevmClient,
-    wrong_pin_client: teevm.TeevmClient,
-    guest: bytes,
-    teevm_id: str,
-    root: teevm.RootKey,
-    attestation_key: bytes,
-    attestation_cert: bytes,
-    attestation_time_ns: int,
-) -> None:
-    assert client.ledger_balance() == 1_000 * 100_000_000
+def _exercise_live(info: dict[str, str]) -> None:
+    expected_key = bytes.fromhex(info["attestation_key"])
+    assert teevm.PINNED_ATTESTATION_KEY == expected_key
+
+    identity = teevm.identity_ed25519(bytes.fromhex(info["identity_seed"]))
+    root = teevm.RootKey.from_der(bytes.fromhex(info["root_key"]))
+    teevm_id = info["teevm"]
+    guest = Path(info["guest"]).read_bytes()
+    client = teevm.TeevmClient.custom(
+        info["url"],
+        teevm_id,
+        info["ledger"],
+        root,
+        identity,
+    )
+
+    start_balance = client.ledger_balance()
+    assert 0 < start_balance < 1_000 * 100_000_000
     prices = client.prices()
     assert prices.deploy_base == 70 * 100_000_000 // 100
     assert prices.prepare == 100_000_000 // 100
@@ -114,54 +125,24 @@ def _exercise(
     metadata = client.module_metadata(vk)
     assert metadata.kind == "immutable"
 
-    # Offline certificate check against the attestation key+certificate verified during setup.
-    assert len(attestation_key) == 1793
-    verified = teevm.verify_attestation_key(
-        attestation_key,
-        attestation_cert,
-        teevm_id,
-        root,
-        attestation_time_ns,
-    )
-    assert verified.public_key() == attestation_key
-
-    tampered_key = bytearray(attestation_key)
-    tampered_key[10] ^= 1
-    try:
-        teevm.verify_attestation_key(
-            bytes(tampered_key),
-            attestation_cert,
-            teevm_id,
-            root,
-            attestation_time_ns,
-        )
-        raise AssertionError("tampered attestation key verified")
-    except teevm.VerificationError:
-        pass
-
     signing_nonce = teevm.SigningNonce.parse(bytes([0x51]) * 32)
     schemes = teevm.SignatureScheme.all()
     keys = client.public_keys(vk, signing_nonce, schemes)
-    with pytest.raises(teevm.VerificationError):
-        wrong_pin_client.public_keys(vk, signing_nonce, schemes)
-
     assert teevm.verify_public_keys(
-        attestation_key,
         vk,
         signing_nonce,
-        teevm_id,
         keys.keys(),
         keys.attestation(),
+        canister_id=teevm_id,
     )
     bad_attestation = bytearray(keys.attestation())
     bad_attestation[6] ^= 1
     assert not teevm.verify_public_keys(
-        attestation_key,
         vk,
         signing_nonce,
-        teevm_id,
         keys.keys(),
         bytes(bad_attestation),
+        canister_id=teevm_id,
     )
 
     nonce = teevm.Nonce.parse(bytes([0x09]) * 32)
@@ -174,12 +155,11 @@ def _exercise(
     assert default_ran.committed() == expected
     assert set(default_ran.signatures().keys()) == {teevm.SignatureScheme.FN_DSA_1024_V0_4_0}
     assert teevm.verify_public_keys(
-        attestation_key,
         vk.as_bytes().hex(),
         bytes(32).hex(),
-        teevm_id,
         default_ran.public_keys(),
         default_ran.attestation(),
+        canister_id=teevm_id,
     )
 
     ran = client.run(
@@ -199,16 +179,28 @@ def _exercise(
         flipped[0] ^= 1
         assert not teevm.verify_stdout(scheme, public_key, ran.committed(), bytes(flipped))
 
-    _exercise_verify_proof(
-        attestation_key,
-        attestation_cert,
-        attestation_time_ns,
+    pinned = teevm.verify_pinned_proof(
         vk,
         signing_nonce,
-        ran,
-        teevm_id,
-        root,
+        ran.public_keys(),
+        ran.attestation(),
+        ran.committed(),
+        ran.signatures(),
+        canister_id=teevm_id,
     )
+    assert pinned.committed() == ran.committed()
+    tampered_committed = bytearray(ran.committed())
+    tampered_committed[0] ^= 1
+    with pytest.raises(teevm.VerificationError):
+        teevm.verify_pinned_proof(
+            vk,
+            signing_nonce,
+            ran.public_keys(),
+            ran.attestation(),
+            bytes(tampered_committed),
+            ran.signatures(),
+            canister_id=teevm_id,
+        )
 
     open_nonce = teevm.Nonce.parse(bytes([0x0a]) * 32)
     open_signing = teevm.SigningNonce.parse(bytes([0x52]) * 32)
@@ -226,15 +218,7 @@ def _exercise(
         opened.committed(),
         opened.signatures()[teevm.SignatureScheme.ED25519],
     )
-    assert teevm.verify_public_keys(
-        attestation_key,
-        vk,
-        open_signing,
-        teevm_id,
-        opened.public_keys(),
-        opened.attestation(),
-    )
-    try:
+    with pytest.raises(teevm.ArgumentError):
         client.run(
             vk,
             plaintext,
@@ -242,71 +226,11 @@ def _exercise(
             signing_nonce=open_signing,
             schemes=[teevm.SignatureScheme.ECDSA_SECP256K1],
         )
-        raise AssertionError("ECDSA run accepted a missing expected_stdout")
-    except teevm.ArgumentError:
-        pass
 
-    balance = client.ledger_balance()
-    assert 0 < balance < 1_000 * 100_000_000
+    end_balance = client.ledger_balance()
+    assert 0 < end_balance < start_balance
 
 
-def _exercise_verify_proof(
-    attestation_key: bytes,
-    attestation_cert: bytes,
-    attestation_time_ns: int,
-    vk: teevm.Vk,
-    signing_nonce: teevm.SigningNonce,
-    ran: teevm.VerifiedRun,
-    teevm_id: str,
-    root: teevm.RootKey,
-) -> None:
-    proof = {
-        "attestation_key": attestation_key,
-        "certificate": attestation_cert,
-        "canister_id": teevm_id,
-        "now_ns": attestation_time_ns,
-        "vk": vk,
-        "signing_nonce": signing_nonce,
-        "public_keys": ran.public_keys(),
-        "attestation": ran.attestation(),
-        "committed": ran.committed(),
-        "signatures": ran.signatures(),
-        "root_key": root,
-    }
-    verified = teevm.verify_proof(**proof)
-    assert verified.committed() == ran.committed()
-    assert verified.signatures() == ran.signatures()
-    assert verified.public_keys() == ran.public_keys()
-    assert verified.attestation() == ran.attestation()
-
-    pinned = teevm.verify_pinned_proof(
-        vk,
-        signing_nonce,
-        ran.public_keys(),
-        ran.attestation(),
-        ran.committed(),
-        ran.signatures(),
-        canister_id=teevm_id,
-        attestation_key=attestation_key,
-    )
-    assert pinned.committed() == ran.committed()
-
-    falcon = teevm.SignatureScheme.FN_DSA_1024_V0_4_0
-    tampered = {
-        "certificate": _flip(attestation_cert, -1),
-        "attestation": _flip(ran.attestation(), 6),
-        "signatures": {**ran.signatures(), falcon: _flip(ran.signatures()[falcon], 0)},
-        "committed": _flip(ran.committed(), 0),
-    }
-    for field, value in tampered.items():
-        try:
-            teevm.verify_proof(**{**proof, field: value})
-        except teevm.VerificationError:
-            continue
-        raise AssertionError(f"verify_proof accepted a tampered {field}")
-
-
-def _flip(data: bytes, index: int) -> bytes:
-    flipped = bytearray(data)
-    flipped[index] ^= 1
-    return bytes(flipped)
+if __name__ == "__main__":
+    if "--exercise-live" in sys.argv:
+        _exercise_live(json.loads(os.environ["TEEVM_POCKET_INFO"]))

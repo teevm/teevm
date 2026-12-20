@@ -58,18 +58,6 @@ resolve_script() {
     printf '%s\n' "$bindir"
 }
 
-is_hex3586() {
-    value=$1
-    case $value in
-        0x* | 0X*) value=${value#??} ;;
-    esac
-    [ "${#value}" -eq 3586 ] || return 1
-    case $value in
-        *[!0-9A-Fa-f]*) return 1 ;;
-    esac
-    return 0
-}
-
 is_hex266() {
     value=$1
     [ "${#value}" -eq 266 ] || return 1
@@ -189,11 +177,6 @@ collect_preopens() {
                         consider_path "$arg"
                     fi
                     ;;
-                --attestation-key)
-                    if ! is_hex3586 "$arg"; then
-                        consider_path "$arg"
-                    fi
-                    ;;
                 --identity)
                     case $arg in
                         anonymous) ;;
@@ -211,7 +194,7 @@ collect_preopens() {
         fi
         case $arg in
             --) ;;
-            --wasm | --input | --root-key | --attestation-key | --identity | --identity-password-file) prev=$arg ;;
+            --wasm | --input | --root-key | --identity | --identity-password-file) prev=$arg ;;
         esac
     done
 }
@@ -308,7 +291,7 @@ for arg in "$@"; do
             command=help
             saw_command=1
             ;;
-        --url | --canister-id | --ledger-id | --root-key | --attestation-key | --identity | --identity-password-file)
+        --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
             prev=$arg
             ;;
         -*)
@@ -355,7 +338,7 @@ if [ -n "$rewritten" ]; then
                     else
                         case $arg in
                             --) ;;
-                            --url | --canister-id | --ledger-id | --root-key | --attestation-key | --identity | --identity-password-file)
+                            --url | --canister-id | --ledger-id | --root-key | --identity | --identity-password-file)
                                 prev=$arg
                                 ;;
                             -*) ;;

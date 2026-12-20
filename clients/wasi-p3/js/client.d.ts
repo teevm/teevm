@@ -89,24 +89,8 @@ export interface RunOutput {
   attestation: Uint8Array;
 }
 
-/** Offline attestation-key check. */
-export interface VerifyAttestationRequest {
-  /** Candidate public key. */
-  publicKey: Uint8Array;
-  /** CBOR certificate. */
-  certificate: Uint8Array;
-  /** Canister principal. */
-  canisterId: string;
-  /** DER root key. Empty selects mainnet. */
-  rootKey: Uint8Array;
-  /** Unix time in nanoseconds. */
-  nowNs: bigint;
-}
-
-/** Offline public-keys attestation check. */
+/** Offline public-keys attestation check against this build's pinned attestation key. */
 export interface VerifyPublicKeysRequest {
-  /** Attestation verifying key. Empty selects the pinned mainnet attestation key. */
-  attestationKey: Uint8Array;
   /** 32-byte VK. */
   vk: Uint8Array;
   /** 32-byte signing nonce. */
@@ -129,38 +113,10 @@ export interface VerifyRunRequest {
   publicKeys: SchemeBytes[];
 }
 
-/** Offline check of a run under pinned attestation key(s): attestation, then stdout signatures. */
+/** Offline check of a run under this build's pinned attestation key: attestation, then stdout signatures. */
 export interface VerifyPinnedProofRequest {
   /** Canister principal. Absent or empty selects the mainnet teeVM canister id. */
   canisterId?: string;
-  /** Trusted 1793-byte Falcon-1024 attestation keys (supports key rotation). Absent selects the pinned default key. */
-  attestationKeys?: Uint8Array[];
-  /** 32-byte VK the scheme keys were derived for. */
-  vk: Uint8Array;
-  /** 32-byte signing nonce the scheme keys were derived for. */
-  signingNonce: Uint8Array;
-  /** Scheme public keys from `publicKeys()`. */
-  publicKeys: SchemeBytes[];
-  /** Falcon attestation from `publicKeys()`. */
-  attestation: Uint8Array;
-  /** Guest stdout from `run()`. */
-  committed: Uint8Array;
-  /** Signatures over `committed` from `run()`. One per scheme in `publicKeys`. */
-  signatures: SchemeBytes[];
-}
-
-/** Offline check of a whole run: certificate, attestation, then stdout signatures. */
-export interface VerifyProofRequest {
-  /** 1793-byte Falcon-1024 attestation key from `attestationKey()`. */
-  attestationKey: Uint8Array;
-  /** CBOR certificate from `attestationKey()`. */
-  certificate: Uint8Array;
-  /** Canister principal. */
-  canisterId: string;
-  /** DER root key. Empty selects mainnet. */
-  rootKey: Uint8Array;
-  /** Unix time in nanoseconds. */
-  nowNs: bigint;
   /** 32-byte VK the scheme keys were derived for. */
   vk: Uint8Array;
   /** 32-byte signing nonce the scheme keys were derived for. */
@@ -176,24 +132,18 @@ export interface VerifyProofRequest {
 }
 
 /**
- * Opens a mainnet session pinned to the mainnet attestation key. Returns the caller principal.
+ * Opens a mainnet session verified against this build's pinned attestation key. Returns the caller principal.
  * @throws Error when the identity is invalid.
  */
 export function open(identity: Identity): string;
 
 /**
- * Overrides the open session's pinned attestation keys (supports key rotation).
- * @throws Error when no session is open or a key is malformed.
- */
-export function setPinnedAttestationKeys(keys: Uint8Array[]): void;
-
-/**
- * Returns the pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
+ * Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
  */
 export function pinnedAttestationKey(): Uint8Array;
 
 /**
- * Fetches scheme public keys and checks the Falcon attestation.
+ * Fetches scheme public keys and checks the Falcon attestation against this build's pinned key.
  * Empty `schemes` selects Falcon-1024. Empty `signingNonce` is 32 zero bytes.
  * @throws Error when the attestation fails.
  */
@@ -238,13 +188,7 @@ export function run(
 ): Promise<RunOutput>;
 
 /**
- * Offline attestation-key check.
- * @returns The verified public key.
- */
-export function verifyAttestationKey(request: VerifyAttestationRequest): Uint8Array;
-
-/**
- * Offline public-keys attestation check.
+ * Offline public-keys attestation check against this build's pinned key.
  * @throws Error when the attestation does not verify.
  */
 export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
@@ -256,13 +200,7 @@ export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
 export function verifyRun(request: VerifyRunRequest): void;
 
 /**
- * Offline check of a whole run: certificate, attestation, then every stdout signature.
- * @throws Error naming the first check that fails.
- */
-export function verifyProof(request: VerifyProofRequest): void;
-
-/**
- * Offline check of a run under pinned attestation key(s): attestation, then every stdout signature.
+ * Offline check of a run under this build's pinned attestation key: attestation, then every stdout signature.
  * @throws Error naming the first check that fails.
  */
 export function verifyPinnedProof(request: VerifyPinnedProofRequest): void;

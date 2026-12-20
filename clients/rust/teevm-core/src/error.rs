@@ -106,14 +106,6 @@ pub enum ArgumentError {
         /// Length that was supplied.
         got: usize,
     },
-    /// `AttestationKey::from_bytes` received the wrong length.
-    #[error("attestation key must be {expected} bytes, got {got}")]
-    AttestationKeyLength {
-        /// Required length in bytes.
-        expected: usize,
-        /// Length that was supplied.
-        got: usize,
-    },
 }
 
 /// Offline check that failed after a reply arrived.

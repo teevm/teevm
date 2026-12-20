@@ -39,30 +39,16 @@ writeFileSync(
   check,
   `import { api } from ${JSON.stringify(`${dir}/teevm.js`)};\n` +
     `import { verify } from ${JSON.stringify(`${verifyDir}/teevm-verify.js`)};\n` +
-    `import type { Identity, RunOptions, VerifyPinnedProofRequest, VerifyProofRequest } from ${JSON.stringify(declarations)};\n` +
+    `import type { Identity, RunOptions, VerifyPinnedProofRequest } from ${JSON.stringify(declarations)};\n` +
     `import type * as Verify from ${JSON.stringify(verifyDeclarations)};\n` +
     `const identity: Identity = { tag: "anonymous" };\n` +
     `api.open(identity);\n` +
     `const pinnedKey: Uint8Array = api.pinnedAttestationKey();\n` +
-    `api.setPinnedAttestationKeys([pinnedKey]);\n` +
+    `void pinnedKey;\n` +
     `const options: RunOptions = {\n` +
     `  schemes: ["fn-dsa-1024-v0-4-0"],\n` +
     `};\n` +
     `void api.run(new Uint8Array(32), new Uint8Array(), options);\n` +
-    `const request: VerifyProofRequest = {\n` +
-    `  attestationKey: new Uint8Array(),\n` +
-    `  certificate: new Uint8Array(),\n` +
-    `  canisterId: "aaaaa-aa",\n` +
-    `  rootKey: new Uint8Array(),\n` +
-    `  nowNs: 0n,\n` +
-    `  vk: new Uint8Array(32),\n` +
-    `  signingNonce: new Uint8Array(32),\n` +
-    `  publicKeys: [{ scheme: "ed25519", bytes: new Uint8Array(32) }],\n` +
-    `  attestation: new Uint8Array(),\n` +
-    `  committed: new Uint8Array(),\n` +
-    `  signatures: [{ scheme: "ed25519", bytes: new Uint8Array(64) }],\n` +
-    `};\n` +
-    `api.verifyProof(request);\n` +
     `const pinnedRequest: VerifyPinnedProofRequest = {\n` +
     `  vk: new Uint8Array(32),\n` +
     `  signingNonce: new Uint8Array(32),\n` +

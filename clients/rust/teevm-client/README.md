@@ -6,11 +6,11 @@
 
 Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use `teevm-core` when you need a custom transport, a `wasm32` build, or only the offline checks.
 
-`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the pinned mainnet Falcon-1024 attestation key (`AttestationKey::pinned()`). `public_keys` and `run` verify directly against the pinned key without calling `attestation_key()` at runtime, rejecting unexpected key swaps. Call `with_pinned_attestation_keys(...)` for key rotation.
+`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`). `public_keys` and `run` verify directly against that constant without calling `attestation_key()` at runtime, rejecting unexpected key swaps.
 
 ## Trust assumptions
 
-`ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against the pinned Falcon-1024 attestation key(s) (verified once at deploy/export or test-setup time via `verify_attestation_key`). Stdout signatures then verify under those attested scheme keys.
+`ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against the build-time constant `PINNED_ATTESTATION_KEY` (verified once at deploy/export or test-setup time). Stdout signatures then verify under those attested scheme keys. If a different attestation key is needed (a new mainnet key, a custom canister, a different hedge secret, or PocketIC), compile a separate build with that key baked in.
 
 `prices` and `module_metadata` are uncertified queries. Treat those replies as hints.
 
@@ -58,14 +58,13 @@ let ran = client.run(vk, &private_input).await?;
 
 ## Offline verification
 
-`public_keys` and `run` already verify their replies against the pinned attestation key(s). Repeat those checks offline with `verify_pinned_proof` (using the pinned mainnet key by default, or an explicit rotation key list), or call `verify_public_keys` and `verify_stdout` separately with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock); add `ic-cert` only if you also verify a separately captured IC state-tree certificate with `verify_attestation_key` or `verify_proof`.
+`public_keys` and `run` already verify their replies against `PINNED_ATTESTATION_KEY`. Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock).
 
 ```rust
-use teevm_client::{PinnedRun, verify_pinned_proof, verify_public_keys, verify_stdout};
+use teevm_client::{PinnedRun, SignatureScheme, verify_pinned_proof, verify_public_keys, verify_stdout};
 
 let checked = verify_pinned_proof(&PinnedRun {
-    canister_id: None,      // defaults to MAINNET_TEEVM
-    attestation_keys: None, // defaults to PINNED_ATTESTATION_KEY
+    canister_id: None, // defaults to MAINNET_TEEVM
     vk,
     signing_nonce,
     public_keys: ran.public_keys(),
@@ -76,7 +75,6 @@ let checked = verify_pinned_proof(&PinnedRun {
 let _ = checked.committed();
 
 assert!(verify_public_keys(
-    &teevm_client::PINNED_ATTESTATION_KEY,
     &vk,
     &signing_nonce,
     teevm.as_slice(),
@@ -92,6 +90,6 @@ assert!(verify_stdout(
 ));
 ```
 
-## PocketIC
+## PocketIC and custom builds
 
-PocketIC tests enable the `test-overrides` feature, verify the freshly installed canister's IC attestation certificate once during setup, and pass that pinned `AttestationKey` to `TeevmClient::custom` with the live URL, canister ids, and PocketIC root key. Production builds omit `custom`.
+PocketIC tests and custom or hedge deployments enable `--features test-overrides`, verify the canister's IC attestation certificate once during setup (`teevm_core::verify_attestation_key`), and compile a separate build with `TEEVM_ATTESTATION_KEY=<verified-hex>` so `PINNED_ATTESTATION_KEY` embeds that key. `TeevmClient::custom` connects to the live URL, canister ids, and network root key and verifies against that build-time constant. Production builds omit `custom`.

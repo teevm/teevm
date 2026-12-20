@@ -111,8 +111,7 @@ fn main() {
     assert!(matches!(provisioned.unwrap().state, HedgeState::Ready));
     let root = pic.root_key().expect("nns root key");
     let parsed_root = RootKey::from_der(root.clone()).unwrap();
-    let (attestation_key, attestation_cert, attestation_time_ns) =
-        wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
+    let attestation_key = wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
 
     let url = pic.make_live(None);
     let info = serde_json::json!({
@@ -121,8 +120,6 @@ fn main() {
         "ledger": ledger.to_text(),
         "root_key": hex(&root),
         "attestation_key": hex(&attestation_key),
-        "attestation_certificate": hex(&attestation_cert),
-        "attestation_time_ns": attestation_time_ns.to_string(),
         "identity_seed": hex(&IDENTITY_SEED),
         "guest": artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm"),
     });
@@ -158,12 +155,7 @@ fn wait_provisioning_key(pic: &PocketIc, teevm: Principal, controller: Principal
     panic!("provisioning key was not drawn");
 }
 
-fn wait_and_verify_attestation(
-    pic: &PocketIc,
-    teevm: Principal,
-    user: Principal,
-    root: &RootKey,
-) -> (Vec<u8>, Vec<u8>, u128) {
+fn wait_and_verify_attestation(pic: &PocketIc, teevm: Principal, user: Principal, root: &RootKey) -> Vec<u8> {
     for _ in 0..100 {
         let (result,): (Result<AttestationKeyResponse, CanisterError>,) =
             query_candid_as(pic, teevm, user, "attestation_key", ()).unwrap();
@@ -179,7 +171,7 @@ fn wait_and_verify_attestation(
                     CERTIFICATE_MAX_AGE,
                 )
                 .expect("PocketIC attestation_key certificate must verify once during setup");
-                return (verified.public_key().to_vec(), verified.certificate().to_vec(), now_ns);
+                return verified.public_key().to_vec();
             }
             Err(CanisterError::NotReady) => pic.tick(),
             Err(error) => panic!("attestation_key: {error:?}"),

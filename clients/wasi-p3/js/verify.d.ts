@@ -23,13 +23,12 @@ export type {
 } from "./client.js";
 
 /**
- * Returns the pinned Falcon-1024 attestation verifying key (1793 bytes).
+ * Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes).
  */
 export function pinnedAttestationKey(): Uint8Array;
 
 /**
- * Checks the Falcon attestation of scheme public keys.
- * Empty `attestationKey` selects the pinned mainnet attestation key.
+ * Checks the Falcon attestation of scheme public keys against this build's pinned key.
  * Empty `canisterId` selects the mainnet teeVM canister id.
  * @throws Error when the attestation does not verify.
  */
@@ -42,7 +41,7 @@ export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
 export function verifyRun(request: VerifyRunRequest): void;
 
 /**
- * Checks a whole run offline under pinned attestation key(s): attestation,
+ * Checks a whole run offline under this build's pinned attestation key: attestation,
  * then every stdout signature. Needs no IC certificate, IC root key, or wall clock.
  * @throws Error naming the first check that fails.
  */

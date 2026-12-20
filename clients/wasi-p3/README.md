@@ -35,7 +35,7 @@ const prices = await api.prices();
 const pinnedKey = api.pinnedAttestationKey();
 ```
 
-`open` talks to mainnet and pins the mainnet Falcon-1024 attestation key (`api.pinnedAttestationKey()`), verifying `publicKeys` and `run` directly against the pin without calling `attestation_key()` at runtime and rejecting unexpected key swaps. Call `setPinnedAttestationKeys(keys)` to override or rotate the pin. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
+`open` talks to mainnet and verifies `publicKeys` and `run` directly against the build-time constant `api.pinnedAttestationKey()` without calling `attestation_key()` at runtime, rejecting unexpected key swaps. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
 
 ```js
 const vk = await api.deploy(wasm, false);
@@ -46,7 +46,7 @@ const ran = await api.run(vk, plaintext);
 
 `ledgerBalance` returns the caller's ledger balance in microcents.
 
-Offline checks do not need an open session: `verifyAttestationKey`, `verifyPublicKeys`, `verifyRun`, and `verifyProof`.
+Offline checks do not need an open session: `verifyPublicKeys`, `verifyRun`, and `verifyPinnedProof`.
 
 The exported TypeScript names and their meaning are in [`js/client.d.ts`](js/client.d.ts). The WIT contract is [`wit/world.wit`](wit/world.wit).
 
@@ -77,7 +77,7 @@ verify.verifyPinnedProof({
 });
 ```
 
-Omitting `canisterId` selects `tacke-5iaaa-aaaay-aae4q-cai`, and omitting `attestationKeys` selects the pinned mainnet Falcon-1024 attestation key (`verify.pinnedAttestationKey()`). Pass `attestationKeys: [newKey, oldKey]` for runtime override or key rotation. Full IC-certificate verification (`verifyProof`, `verifyAttestationKey`) stays available in the full `teevm:client` component and in Rust builds with `--features ic-cert`. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
+Omitting `canisterId` selects `tacke-5iaaa-aaaay-aae4q-cai`. Verification always uses the build-time constant `verify.pinnedAttestationKey()`. If a different attestation key is needed (a custom canister, a different hedge secret, or PocketIC), compile a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
 
 ## Use from the browser
 
@@ -93,4 +93,4 @@ The same `api` functions are available after the bundle loads. Node 26 JSPI is t
 
 The crate also exports `Session`, `Identity`, and the offline verify functions for other WASI 0.3 components. `Session::mainnet` opens a mainnet session. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
 
-PocketIC tests build a second component with `--features test-overrides`. That build restores `open(config)` with URL, canister id, ledger id, and root key.
+PocketIC tests and custom or hedge deployments build a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified key into `PINNED_ATTESTATION_KEY` and restores `open(config)` with URL, canister id, ledger id, and root key.

@@ -83,6 +83,17 @@ rm -rf "$jco_verify_dir"
 "$jco" transpile "$verify_wasm" -o "$jco_verify_dir" --name teevm-verify
 TEEVM_VERIFY_JCO_DIR="$PWD/$jco_verify_dir" "$node_bin" clients/wasi-p3/tests/verify-node.mjs
 
+# Build a second verify-only component with the deterministic test-vector key baked in.
+vector_key=$("$node_bin" -e 'console.log(JSON.parse(require("node:fs").readFileSync("clients/wasi-p3/tests/proof-vector.json","utf8")).attestationKey)')
+TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component,test-overrides --target wasm32-unknown-unknown --target-dir target/wasi-verify-test
+verify_test_wasm="target/wasi-verify-test/teevm_verify.wasm"
+"$jco" new target/wasi-verify-test/wasm32-unknown-unknown/release/teevm_wasi_p3.wasm -o "$verify_test_wasm"
+jco_verify_test_dir="clients/wasi-p3/dist-verify-test"
+rm -rf "$jco_verify_test_dir"
+"$jco" transpile "$verify_test_wasm" -o "$jco_verify_test_dir" --name teevm-verify
+TEEVM_VERIFY_JCO_DIR="$PWD/$jco_verify_test_dir" "$node_bin" clients/wasi-p3/tests/verify-node.mjs
+rm -rf "$jco_verify_test_dir"
+
 jco_dir="clients/wasi-p3/dist"
 rm -rf "$jco_dir"
 "$jco" transpile target/wasm32-wasip3/release/teevm_wasi_p3.wasm -o "$jco_dir" --name teevm

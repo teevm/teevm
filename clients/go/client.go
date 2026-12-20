@@ -11,24 +11,22 @@ import (
 
 // Client talks to teeVM and the credit ledger over IC HTTP.
 type Client struct {
-	http       icHTTP
-	wasm       *wasmModule
-	teevm      Principal
-	ledger     Principal
-	rootKey    RootKey
-	identity   Identity
-	caller     Principal
-	now        func() time.Time
-	maxAge     time.Duration
-	pinnedKeys [][]byte
+	http     icHTTP
+	wasm     *wasmModule
+	teevm    Principal
+	ledger   Principal
+	rootKey  RootKey
+	identity Identity
+	caller   Principal
+	now      func() time.Time
+	maxAge   time.Duration
 }
 
 // NewMainnet builds a client for mainnet canister ids, https://ic0.app, the mainnet root key,
-// and the pinned mainnet Falcon-1024 attestation key.
+// and the build-time pinned Falcon-1024 attestation key.
 //
 // PublicKeys and Run verify directly against PinnedAttestationKey() without calling
-// attestation_key() at runtime, rejecting any unexpected key swap. Call
-// WithPinnedAttestationKeys for key rotation.
+// attestation_key() at runtime, rejecting any unexpected key swap.
 func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	teevm, err := ParsePrincipal(MainnetTeevm)
 	if err != nil {
@@ -38,11 +36,7 @@ func NewMainnet(ctx context.Context, identity Identity) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, err := connect(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
-	if err != nil {
-		return nil, err
-	}
-	return client.WithPinnedAttestationKeys(PinnedAttestationKey()), nil
+	return connect(ctx, MainnetURL, teevm, ledger, MainnetRootKey(), identity)
 }
 
 func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey RootKey, identity Identity) (*Client, error) {
@@ -79,15 +73,14 @@ func connect(ctx context.Context, url string, teevm, ledger Principal, rootKey R
 	}
 	maxAge := CertificateMaxAge()
 	client := &Client{
-		wasm:       wasm,
-		teevm:      teevm,
-		ledger:     ledger,
-		rootKey:    rootKey,
-		identity:   identity,
-		caller:     caller,
-		now:        time.Now,
-		maxAge:     maxAge,
-		pinnedKeys: [][]byte{PinnedAttestationKey().Bytes()},
+		wasm:     wasm,
+		teevm:    teevm,
+		ledger:   ledger,
+		rootKey:  rootKey,
+		identity: identity,
+		caller:   caller,
+		now:      time.Now,
+		maxAge:   maxAge,
 	}
 	client.http = icHTTP{
 		url:      trimURL(url),
@@ -121,26 +114,6 @@ func (c *Client) WithCertificateMaxAge(maxAge time.Duration) (*Client, error) {
 	c.maxAge = maxAge
 	c.http.maxAgeNs = ns
 	return c, nil
-}
-
-// WithPinnedAttestationKeys configures PublicKeys and Run to verify directly against
-// keys. Supports key rotation. Passing zero keys fails closed.
-func (c *Client) WithPinnedAttestationKeys(keys ...AttestationKey) *Client {
-	pinned := make([][]byte, 0, len(keys))
-	for _, key := range keys {
-		pinned = append(pinned, key.Bytes())
-	}
-	c.pinnedKeys = pinned
-	return c
-}
-
-// PinnedAttestationKeys returns the client's pinned attestation keys.
-func (c *Client) PinnedAttestationKeys() []AttestationKey {
-	out := make([]AttestationKey, len(c.pinnedKeys))
-	for i, key := range c.pinnedKeys {
-		out[i] = AttestationKey{bytes: cloneBytes(key)}
-	}
-	return out
 }
 
 func maxAgeNanos(maxAge time.Duration) (uint64, error) {
@@ -283,7 +256,7 @@ func decodeMetadata(raw []byte) (ModuleMetadata, error) {
 	return meta, nil
 }
 
-// PublicKeys fetches scheme public keys and verifies the Falcon attestation against the pinned key(s).
+// PublicKeys fetches scheme public keys and verifies the Falcon attestation against PinnedAttestationKey().
 func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonce, schemes []SignatureScheme) (VerifiedPublicKeys, error) {
 	if err := c.paid(); err != nil {
 		return VerifiedPublicKeys{}, err
@@ -316,7 +289,7 @@ func (c *Client) PublicKeys(ctx context.Context, vk VK, signingNonce SigningNonc
 	if err != nil {
 		return VerifiedPublicKeys{}, err
 	}
-	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeysAny(c.pinnedKeys, vk, signingNonce, c.teevm, keys, attest) {
+	if len(keys) != len(uniqueSchemes(schemes)) || !VerifyPublicKeys(vk, signingNonce, c.teevm, keys, attest) {
 		return VerifiedPublicKeys{}, &Error{Kind: KindVerification, Message: "public_keys attestation did not verify"}
 	}
 	for _, scheme := range schemes {

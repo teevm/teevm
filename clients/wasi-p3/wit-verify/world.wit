@@ -24,10 +24,8 @@ interface types {
         bytes: list<u8>,
     }
 
-    /// Offline `public-keys` attestation check.
+    /// Offline `public-keys` attestation check against this build's pinned attestation key.
     record verify-public-keys-request {
-        /// Attestation verifying key. Empty selects the pinned mainnet attestation key.
-        attestation-key: list<u8>,
         /// 32-byte VK.
         vk: list<u8>,
         /// 32-byte signing nonce.
@@ -50,14 +48,11 @@ interface types {
         public-keys: list<scheme-bytes>,
     }
 
-    /// Offline check of a run under pinned attestation key(s): attestation, then stdout signatures.
-    /// Needs no IC certificate, IC root key, or wall clock.
+    /// Offline check of a run under this build's pinned attestation key: attestation, then stdout signatures.
+    /// Needs no IC certificate, IC root key, runtime key override, or wall clock.
     record verify-pinned-proof-request {
         /// teeVM canister principal. Absent or empty selects the mainnet canister id.
         canister-id: option<string>,
-        /// Trusted 1793-byte Falcon-1024 attestation keys (supports key rotation).
-        /// Absent selects the pinned default attestation key. An empty list fails closed.
-        attestation-keys: option<list<list<u8>>>,
         /// 32-byte VK the scheme keys were derived for.
         vk: list<u8>,
         /// 32-byte signing nonce the scheme keys were derived for.
@@ -77,16 +72,16 @@ interface types {
 interface verify {
     use types.{verify-pinned-proof-request, verify-public-keys-request, verify-run-request};
 
-    /// Returns the pinned Falcon-1024 attestation verifying key (1793 bytes).
+    /// Returns this build's pinned Falcon-1024 attestation verifying key (1793 bytes).
     pinned-attestation-key: func() -> list<u8>;
 
-    /// Checks the Falcon attestation of scheme public keys.
+    /// Checks the Falcon attestation of scheme public keys against this build's pinned attestation key.
     verify-public-keys: func(request: verify-public-keys-request) -> result<_, string>;
 
     /// Checks stdout signatures under scheme public keys.
     verify-run: func(request: verify-run-request) -> result<_, string>;
 
-    /// Checks a whole run under pinned attestation key(s): attestation, then stdout signatures.
+    /// Checks a whole run under this build's pinned attestation key: attestation, then stdout signatures.
     verify-pinned-proof: func(request: verify-pinned-proof-request) -> result<_, string>;
 }
 

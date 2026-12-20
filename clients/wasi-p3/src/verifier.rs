@@ -22,7 +22,6 @@ impl Guest for Verifier {
 
     fn verify_public_keys(request: types::VerifyPublicKeysRequest) -> Result<(), String> {
         crate::verify_keys(
-            &request.attestation_key,
             &request.vk,
             &request.signing_nonce,
             &request.canister_id,
@@ -42,13 +41,8 @@ impl Guest for Verifier {
     }
 
     fn verify_pinned_proof(request: types::VerifyPinnedProofRequest) -> Result<(), String> {
-        let key_slices: Option<Vec<&[u8]>> = request
-            .attestation_keys
-            .as_ref()
-            .map(|keys| keys.iter().map(Vec::as_slice).collect());
         crate::verify_pinned_proof(&crate::PinnedProofRequest {
             canister_id: request.canister_id.as_deref(),
-            attestation_keys: key_slices.as_deref(),
             vk: &request.vk,
             signing_nonce: &request.signing_nonce,
             public_keys: &scheme_map(&request.public_keys)?,
