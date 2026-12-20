@@ -152,4 +152,6 @@ just test
 - [BUILD.md](BUILD.md) covers the release wasm build and the published module hash.
 - [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
   define the Candid canister interfaces.
-- [`clients/go`](clients/go/README.md) is the Go client.
+- [`clients/README.md`](clients/README.md) lists all teeVM clients (Rust, Python, Go, WASI 0.3 for
+  JS and TS, and the CLI) and covers deploying programs, sealed runs, and offline proof
+  verification.

@@ -4,21 +4,21 @@
 
 ## When to use this crate
 
-Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use `teevm-core` when you need a custom transport, a `wasm32` build, or only the offline checks.
+Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use [`teevm-core`](../teevm-core/README.md) when you need a custom transport, a `wasm32` build, or only the offline checks.
 
-`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister, the mainnet ledger, the mainnet IC root key, and the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`). `public_keys` and `run` verify directly against that constant without calling `attestation_key()` at runtime, rejecting unexpected key swaps.
+`TeevmClient::mainnet` talks to `https://ic0.app` with the mainnet teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`), the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`), the mainnet IC root key, and the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`). `public_keys` and `run` verify directly against that constant without calling `attestation_key()` at runtime, rejecting unexpected key swaps.
 
 ## Trust assumptions
 
-`ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against the build-time constant `PINNED_ATTESTATION_KEY` (verified once at deploy/export or test-setup time). Stdout signatures then verify under those attested scheme keys. If a different attestation key is needed (a new mainnet key, a custom canister, a different hedge secret, or PocketIC), compile a separate build with that key baked in.
+Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`).
 
-`prices` and `module_metadata` are uncertified queries. Treat those replies as hints.
+`ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against `PINNED_ATTESTATION_KEY` (verified once at deploy, export, or test-setup time). Stdout signatures then verify under those attested scheme keys. If a different attestation key is needed (a new mainnet key, a custom canister, a different hedge secret, or PocketIC), compile a separate build with that key baked in.
 
-Confidentiality of the private input also needs a confidential ICP subnet. Controllers can read canister memory after an upgrade. The repository [`DESIGN.md`](../../../DESIGN.md#trust-model) states the full trust model.
+`prices` and `module_metadata` are uncertified queries. Treat those replies as hints. Controllers can read canister memory after an upgrade. The repository [`DESIGN.md`](../../../DESIGN.md#trust-model) states the full trust model.
 
 ## Identities
 
-Paid calls need a non-anonymous principal. Load a PKCS#8 PEM, an Ed25519 seed, or a secp256k1 secret. `icp identity new` writes secp256k1 PKCS#8 PEM.
+Paid calls need a non-anonymous principal with a credit account on the ledger. `ledger_balance` returns that balance in microcents. Load a PKCS#8 PEM, an Ed25519 seed, or a secp256k1 secret. `icp identity new` writes secp256k1 PKCS#8 PEM.
 
 ```rust
 use teevm_client::{TeevmClient, identity_ed25519, identity_from_pem, identity_secp256k1};
@@ -33,60 +33,109 @@ let client = TeevmClient::mainnet(from_pem)?;
 
 `identity_ed25519` and `identity_secp256k1` wipe the secret bytes after they build the identity.
 
-## Deploy
+## Immutable programs
 
-`TeevmClient::deploy` takes uncompressed Wasm and deploys an immutable module.
+`TeevmClient::deploy` takes uncompressed Wasm and deploys an immutable module whose VK is `BLAKE3` of those bytes. Use `deploy_gzip` to gzip the wire payload while keeping the same VK.
+
+`TeevmClient::run` draws OS randomness for the prepare nonce, uses `SigningNonce::zeros()` (32 zero bytes), and requests `SignatureScheme::Fn_Dsa_1024_V0_4_0` (Falcon-1024). It loads attested public keys, prepares, seals the plaintext to the caller principal (`client.caller()`), runs the guest, and checks each signature.
+
+To verify the returned run proof offline against the pinned mainnet attestation key, compute `expected_vk` locally with `module_hash(&wasm)` rather than trusting an unverified VK, pass it to `verify_pinned_proof` with `canister_id: None` (selecting `MAINNET_TEEVM`) and `SigningNonce::zeros()`, and check `checked.committed()` against your expected output. Private `stdin` is never revealed or included in the proof, so any public inputs a verifier must check must be committed to stdout by the guest and checked in `checked.committed()`.
 
 ```rust
+use teevm_client::{PinnedRun, SigningNonce, Vk, module_hash, verify_pinned_proof};
+
 let wasm = std::fs::read("guest.wasm")?;
 let vk = client.deploy(&wasm).await?;
-```
-
-Use `deploy_gzip` to gzip the wire payload. Use `deploy_built` with `updatable_first` or `updatable_replace` for an updatable module.
-
-The caller needs a credit account on the ledger. `ledger_balance` returns that balance in microcents.
-
-## Sealed run
-
-`TeevmClient::run` draws OS randomness, loads attested public keys, prepares, seals the plaintext to the caller, runs the guest, and checks each signature. The default scheme is Falcon-1024. The default signing nonce is 32 zero bytes.
-
-```rust
 let ran = client.run(vk, &private_input).await?;
-```
 
-`run_with` takes `RunOptions` for `nonce`, `signing_nonce`, `schemes`, and `expected_stdout`. Seal to the principal of this client's identity. That principal is the immediate caller of `run`.
-
-## Offline verification
-
-`public_keys` and `run` already verify their replies against `PINNED_ATTESTATION_KEY`. Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock).
-
-```rust
-use teevm_client::{PinnedRun, SignatureScheme, verify_pinned_proof, verify_public_keys, verify_stdout};
-
+let expected_vk = Vk::new(module_hash(&wasm));
 let checked = verify_pinned_proof(&PinnedRun {
-    canister_id: None, // defaults to MAINNET_TEEVM
-    vk,
-    signing_nonce,
+    canister_id: None,
+    vk: expected_vk,
+    signing_nonce: SigningNonce::zeros(),
     public_keys: ran.public_keys(),
     attestation: ran.attestation(),
     committed: ran.committed(),
     signatures: ran.signatures(),
 })?;
-let _ = checked.committed();
+assert_eq!(checked.committed(), expected_output.as_slice());
+```
+
+`run_with` takes `RunOptions` for `nonce`, `signing_nonce`, `schemes`, and `expected_stdout`. ECDSA secp256k1 requires `expected_stdout` to be `Some` of a 32-byte non-zero digest. Seal to the principal of this client's identity, because that principal is the immediate caller of `run`.
+
+## Updatable programs
+
+An updatable module binds its VK to `BLAKE3(scheme_id || developer_public_key)`. Build version 1 with `updatable_first` over `signed_message(1, &hash_v1, None)`. Build an update with `updatable_replace` over `signed_message(2, &hash_v2, Some(&hash_v1))`, where `hash_v1` is `module_hash` of the stored Wasm. Deploy each request with `TeevmClient::deploy_built`.
+
+Version `0` is rejected, a version lower than the stored version is rejected, an equal version replaces the Wasm, and version `u32::MAX` freezes the module. An exact repeat of the stored signed deploy is accepted, including after a freeze.
+
+Run the updatable VK with `client.run`, then verify the returned proof offline with `verify_pinned_proof` using `expected_vk` derived from the trusted developer verifying key via `updatable_vk`, and check `checked.committed()` against expected outputs and any guest-committed public inputs.
+
+```rust
+use teevm_client::{
+    PinnedRun, SignatureScheme, SigningNonce, Vk, module_hash, signed_message,
+    updatable_first, updatable_replace, updatable_vk, verify_pinned_proof,
+};
+
+let wasm_v1 = std::fs::read("guest-v1.wasm")?;
+let hash_v1 = module_hash(&wasm_v1);
+let first_sig = developer_sign(&signed_message(1, &hash_v1, None));
+let first = updatable_first(&wasm_v1, 1, SignatureScheme::Ed25519, &public_key, &first_sig, false)?;
+let vk = client.deploy_built(&first).await?;
+
+let wasm_v2 = std::fs::read("guest-v2.wasm")?;
+let hash_v2 = module_hash(&wasm_v2);
+let replace_sig = developer_sign(&signed_message(2, &hash_v2, Some(&hash_v1)));
+let replace = updatable_replace(
+    &wasm_v2,
+    2,
+    SignatureScheme::Ed25519,
+    &public_key,
+    &replace_sig,
+    hash_v1,
+    false,
+)?;
+let vk = client.deploy_built(&replace).await?;
+
+let ran = client.run(vk, &private_input).await?;
+
+let expected_vk = Vk::new(updatable_vk(SignatureScheme::Ed25519, &public_key));
+let checked = verify_pinned_proof(&PinnedRun {
+    canister_id: None,
+    vk: expected_vk,
+    signing_nonce: SigningNonce::zeros(),
+    public_keys: ran.public_keys(),
+    attestation: ran.attestation(),
+    committed: ran.committed(),
+    signatures: ran.signatures(),
+})?;
+assert_eq!(checked.committed(), expected_output.as_slice());
+```
+
+`run` takes only the VK, and stdout signatures do not include the Wasm hash. A client cannot pin `run` to one build of an updatable module, and `module_metadata` is an uncertified query. Deploy an immutable program when the code must stay fixed.
+
+## Offline verification
+
+`public_keys` and `run` already verify their replies against `PINNED_ATTESTATION_KEY`. Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network, no IC certificate, no IC root key, and no wall clock. If you only verify proofs offline, depend on [`teevm-core`](../teevm-core/README.md) with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock).
+
+To run the attestation and stdout signature checks separately:
+
+```rust
+use teevm_client::{SignatureScheme, mainnet_teevm, verify_public_keys, verify_stdout};
 
 assert!(verify_public_keys(
-    &vk,
+    &expected_vk,
     &signing_nonce,
-    teevm.as_slice(),
+    mainnet_teevm().as_slice(),
     keys.keys(),
     keys.attestation(),
 ));
 
 assert!(verify_stdout(
-    SignatureScheme::Ed25519,
-    &ran.public_keys()[&SignatureScheme::Ed25519],
+    SignatureScheme::Fn_Dsa_1024_V0_4_0,
+    &ran.public_keys()[&SignatureScheme::Fn_Dsa_1024_V0_4_0],
     ran.committed(),
-    &ran.signatures()[&SignatureScheme::Ed25519],
+    &ran.signatures()[&SignatureScheme::Fn_Dsa_1024_V0_4_0],
 ));
 ```
 
