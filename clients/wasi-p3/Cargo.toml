@@ -9,35 +9,64 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["component"]
-component = []
-test-overrides = []
+default = ["prove", "component"]
+prove = [
+    "teevm-core/prove",
+    "dep:candid",
+    "dep:ciborium",
+    "dep:ed25519-dalek",
+    "dep:k256",
+    "dep:serde",
+    "dep:sha2",
+    "dep:zeroize",
+    "dep:bytes",
+    "dep:getrandom",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:ic-cbor",
+    "dep:ic-certification",
+    "dep:ic-transport-types",
+    "dep:rand_core",
+    "dep:serde_bytes",
+    "dep:wasip3",
+    "wit-bindgen?/async",
+]
+component = ["dep:wit-bindgen"]
+test-overrides = ["prove"]
 
 [dependencies]
-candid = "0.10.41"
-ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
-k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
-sha2 = "0.11.3"
-ciborium = "0.2.2"
-serde = { version = "1.0.229", features = ["derive"] }
-teevm-core = { path = "../rust/teevm-core" }
-zeroize = { version = "1.9.2", features = ["alloc"] }
+candid = { version = "0.10.41", optional = true }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"], optional = true }
+sha2 = { version = "0.11.3", optional = true }
+ciborium = { version = "0.2.2", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+teevm-core = { path = "../rust/teevm-core", default-features = false }
+zeroize = { version = "1.9.2", features = ["alloc"], optional = true }
 
 [target.'cfg(all(target_os = "wasi", target_env = "p3"))'.dependencies]
-bytes = "1"
-getrandom = "0.4"
-http = "1"
-http-body-util = "0.1"
-ic-cbor = "=4.0.2"
-ic-certification = { version = "=4.0.2", default-features = false }
-ic-transport-types = "0.51.0"
-rand_core = { version = "0.10.1", default-features = false }
-serde_bytes = "0.11.19"
-wasip3 = { version = "0.12.0", features = ["http-compat"] }
-wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "async"] }
+bytes = { version = "1", optional = true }
+getrandom = { version = "0.4", optional = true }
+http = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+ic-cbor = { version = "=4.0.2", optional = true }
+ic-certification = { version = "=4.0.2", default-features = false, optional = true }
+ic-transport-types = { version = "0.51.0", optional = true }
+rand_core = { version = "0.10.1", default-features = false, optional = true }
+serde_bytes = { version = "0.11.19", optional = true }
+wasip3 = { version = "0.12.0", features = ["http-compat"], optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"], optional = true }
 
 [dev-dependencies]
 candid = "0.10.41"
+ed25519-dalek = { version = "3.0.0", default-features = false }
+fn-dsa = "=0.4.0"
 ic-agent = { version = "0.51.0", default-features = false }
+ic-certification = { version = "=4.0.2", default-features = false }
 ic-transport-types = "0.51.0"
-k256 = { version = "0.14.0", default-features = false }
+ic-verify-bls-signature = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
+rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
+sha2 = "0.11.3"

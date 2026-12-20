@@ -33,12 +33,14 @@ impl From<teevm_core::ArgumentError> for Error {
     }
 }
 
+#[cfg(feature = "prove")]
 impl From<teevm_core::SealError> for Error {
     fn from(error: teevm_core::SealError) -> Self {
         Self::new(error.to_string())
     }
 }
 
+#[cfg(feature = "prove")]
 impl From<crate::identity::IdentityError> for Error {
     fn from(error: crate::identity::IdentityError) -> Self {
         Self::new(error.to_string())

@@ -1,3 +1,5 @@
+#![cfg(feature = "prove")]
+
 use ic_agent::Identity as _;
 use teevm_wasi_p3::Identity;
 

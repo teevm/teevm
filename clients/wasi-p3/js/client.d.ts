@@ -137,6 +137,32 @@ export interface VerifyRunRequest {
   publicKeys: SchemeBytes[];
 }
 
+/** Offline check of a whole run: certificate, attestation, then stdout signatures. */
+export interface VerifyProofRequest {
+  /** 1793-byte Falcon-1024 attestation key from `attestationKey()`. */
+  attestationKey: Uint8Array;
+  /** CBOR certificate from `attestationKey()`. */
+  certificate: Uint8Array;
+  /** Canister principal. */
+  canisterId: string;
+  /** DER root key. Empty selects mainnet. */
+  rootKey: Uint8Array;
+  /** Unix time in nanoseconds. */
+  nowNs: bigint;
+  /** 32-byte VK the scheme keys were derived for. */
+  vk: Uint8Array;
+  /** 32-byte signing nonce the scheme keys were derived for. */
+  signingNonce: Uint8Array;
+  /** Scheme public keys from `publicKeys()`. */
+  publicKeys: SchemeBytes[];
+  /** Falcon attestation from `publicKeys()`. */
+  attestation: Uint8Array;
+  /** Guest stdout from `run()`. */
+  committed: Uint8Array;
+  /** Signatures over `committed` from `run()`. One per scheme in `publicKeys`. */
+  signatures: SchemeBytes[];
+}
+
 /**
  * Opens a mainnet session. Returns the caller principal.
  * @throws Error when the identity is invalid.
@@ -211,3 +237,9 @@ export function verifyPublicKeys(request: VerifyPublicKeysRequest): void;
  * @throws Error when a signature does not verify.
  */
 export function verifyRun(request: VerifyRunRequest): void;
+
+/**
+ * Offline check of a whole run: certificate, attestation, then every stdout signature.
+ * @throws Error naming the first check that fails.
+ */
+export function verifyProof(request: VerifyProofRequest): void;
