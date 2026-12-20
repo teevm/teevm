@@ -1,31 +1,25 @@
 canisters:
   - name: teevm
-    recipe:
-      type: "@dfinity/rust@v3.4.0"
-      configuration:
-        candid: src/teevm/teevm.did
-        locked: true
-        shrink: true
-        compress: true
+    build:
+      steps:
+        - type: script
+          commands:
+            - scripts/build-canister-wasm.sh -p teevm
+            - scripts/finish-canister-wasm.sh "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/teevm.wasm" src/teevm/teevm.did "$ICP_WASM_OUTPUT_PATH"
     init_args: '(record { vetkd_key_name = "test_key_1" })'
   - name: ledger
-    recipe:
-      type: "@dfinity/rust@v3.4.0"
-      configuration:
-        package: teevm-ledger
-        candid: src/ledger/ledger.did
-        locked: true
-        shrink: true
-        compress: true
-  # The signer is its own Cargo workspace, so the rust recipe's `-p signer`
-  # from the repo root does not see it. finish-canister-wasm.sh is that recipe's
-  # candid metadata, shrink, and gzip.
+    build:
+      steps:
+        - type: script
+          commands:
+            - scripts/build-canister-wasm.sh -p teevm-ledger
+            - scripts/finish-canister-wasm.sh "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/teevm_ledger.wasm" src/ledger/ledger.did "$ICP_WASM_OUTPUT_PATH"
   - name: signer
     build:
       steps:
         - type: script
           commands:
-            - cargo build --release --locked --manifest-path src/signer/Cargo.toml --target wasm32-unknown-unknown --target-dir target
+            - scripts/build-canister-wasm.sh --manifest-path src/signer/Cargo.toml --target-dir target
             - scripts/finish-canister-wasm.sh target/wasm32-unknown-unknown/release/signer.wasm src/signer/signer.did "$ICP_WASM_OUTPUT_PATH"
 
 # Mainnet creation is scripts/deploy.sh, which runs
