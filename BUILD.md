@@ -2,7 +2,7 @@
 
 Two hashes matter. The raw hash is the SHA-256 of the release wasm from `cargo build`. The deployed hash is the SHA-256 of the module `icp deploy` installs: that wasm after `ic-wasm` metadata, `ic-wasm shrink --keep-name-section`, and `gzip --no-name`.
 
-`icp.yaml` builds `teevm`, `ledger`, and `signer` with `scripts/build-canister-wasm.sh` and `scripts/finish-canister-wasm.sh`. `scripts/build-canister-wasm.sh` passes `--remap-path-prefix` via `RUSTFLAGS` (preserving any existing `RUSTFLAGS`) for the rustc sysroot, `CARGO_HOME`, and this repository, mapping them to `/toolchain`, `/cargo`, and `/repo`. `scripts/finish-canister-wasm.sh` applies the same metadata, shrink, and gzip steps as `@dfinity/rust@v3.4.0`. It requires `ic-wasm` 1.0.0. `gzip --no-name` omits the timestamp.
+`icp.yaml` builds `teevm`, `ledger`, and `signer` with `scripts/build-canister-wasm.sh` and `scripts/finish-canister-wasm.sh`. `scripts/build-canister-wasm.sh` passes `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (preserving any existing `CARGO_ENCODED_RUSTFLAGS` or `RUSTFLAGS`) for the rustc sysroot, `CARGO_HOME`, and this repository, mapping them to `/toolchain`, `/cargo`, and `/repo`. `scripts/finish-canister-wasm.sh` applies the same metadata, shrink, and gzip steps as `@dfinity/rust@v3.4.0`. It requires `ic-wasm` 1.0.0. `gzip --no-name` omits the timestamp.
 
 The metadata is `cargo:version` (the output of `cargo --version`), `template:type` = `rust`, and public `candid:service` from the canister's `.did` file. `ic_cdk::export_candid!` also compiles doc comments on the exported candid types and methods into the raw module, so editing one of those comments changes the raw hash. On toolchain `1.100.0` that cargo line is `cargo 1.100.0 (3acc79c0c 2026-11-05)`.
 
