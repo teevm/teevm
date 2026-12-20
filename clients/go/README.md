@@ -35,7 +35,7 @@ if err != nil {
 defer client.Close(ctx)
 ```
 
-`Ed25519` and `Secp256k1` keep the secret until `NewMainnet` copies it into the Wasm guest and wipes the caller's copy.
+`NewMainnet` takes `Identity` by value, copies the secret into the Wasm guest, and wipes only its internal `client.identity` copy. The caller's `Identity` value remains unchanged.
 
 ## Immutable programs
 
