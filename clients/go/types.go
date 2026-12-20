@@ -1,6 +1,9 @@
 package teevm
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 const (
 	// MainnetURL is the Internet Computer mainnet HTTP endpoint.
@@ -226,9 +229,10 @@ func (v VerifiedPublicKeys) Attestation() []byte {
 // VerifiedRun is guest stdout with verified signatures. When ExpectedStdout was set, Committed
 // equals those bytes.
 type VerifiedRun struct {
-	committed  []byte
-	signatures map[SignatureScheme][]byte
-	publicKeys map[SignatureScheme][]byte
+	committed   []byte
+	signatures  map[SignatureScheme][]byte
+	publicKeys  map[SignatureScheme][]byte
+	attestation []byte
 }
 
 // Committed returns the guest stdout that the signatures cover.
@@ -246,6 +250,33 @@ func (v VerifiedRun) Signatures() map[SignatureScheme][]byte {
 // PublicKeys returns the attested scheme public keys used to check Signatures.
 func (v VerifiedRun) PublicKeys() map[SignatureScheme][]byte {
 	return cloneKeyMap(v.publicKeys)
+}
+
+// Attestation returns the Falcon-1024 attestation of PublicKeys.
+func (v VerifiedRun) Attestation() []byte {
+	out := make([]byte, len(v.attestation))
+	copy(out, v.attestation)
+	return out
+}
+
+// Proof is one run as an offline verifier receives it. AttestationKey and Certificate come
+// from the attestation_key reply, PublicKeys and Attestation from public_keys, and Committed
+// and Signatures from run.
+//
+// A zero RootKey selects MainnetRootKey. A zero MaxAge selects CertificateMaxAge.
+type Proof struct {
+	AttestationKey []byte
+	Certificate    []byte
+	Canister       Principal
+	RootKey        RootKey
+	Now            time.Time
+	MaxAge         time.Duration
+	VK             VK
+	SigningNonce   SigningNonce
+	PublicKeys     map[SignatureScheme][]byte
+	Attestation    []byte
+	Committed      []byte
+	Signatures     map[SignatureScheme][]byte
 }
 
 func cloneKeyMap(in map[SignatureScheme][]byte) map[SignatureScheme][]byte {

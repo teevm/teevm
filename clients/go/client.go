@@ -552,7 +552,7 @@ func (c *Client) RunWith(ctx context.Context, vk VK, plaintext []byte, options R
 			return VerifiedRun{}, &Error{Kind: KindVerification, Message: fmt.Sprintf("%s signature did not verify", scheme)}
 		}
 	}
-	return VerifiedRun{committed: committed, signatures: signatures, publicKeys: keys.keys}, nil
+	return VerifiedRun{committed: committed, signatures: signatures, publicKeys: keys.keys, attestation: keys.attestation}, nil
 }
 
 func decodeRun(raw []byte) ([]byte, map[SignatureScheme][]byte, error) {

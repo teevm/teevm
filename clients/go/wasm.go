@@ -63,6 +63,7 @@ const (
 	opEncodeReadPaths      int32 = 46
 	opVerifyQuery          int32 = 47
 	opCheckSecp256k1       int32 = 48
+	opVerifyProof          int32 = 49
 )
 
 type wasmModule struct {
