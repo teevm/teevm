@@ -58,21 +58,14 @@ let ran = client.run(vk, &private_input).await?;
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, verify against the pinned mainnet key (or a rotation key list) with `verify_pinned_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock); add `ic-cert` only if you also verify IC state-tree certificates.
+`public_keys` and `run` already verify their replies against the pinned attestation key(s). Repeat those checks offline with `verify_pinned_proof` (using the pinned mainnet key by default, or an explicit rotation key list), or call `verify_public_keys` and `verify_stdout` separately with no network. If you only verify proofs offline, depend on `teevm-core` with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock); add `ic-cert` only if you also verify a separately captured IC state-tree certificate with `verify_attestation_key` or `verify_proof`.
 
 ```rust
-use teevm_client::{
-    CERTIFICATE_MAX_AGE, Proof, verify_attestation_key, verify_proof, verify_public_keys,
-    verify_stdout,
-};
+use teevm_client::{PinnedRun, verify_pinned_proof, verify_public_keys, verify_stdout};
 
-let checked = verify_proof(&Proof {
-    attestation_key: attestation.public_key(),
-    certificate: attestation.certificate(),
-    canister_id: teevm,
-    root_key: Some(&root_key),
-    now_ns,
-    max_age_ns: None,
+let checked = verify_pinned_proof(&PinnedRun {
+    canister_id: None,      // defaults to MAINNET_TEEVM
+    attestation_keys: None, // defaults to PINNED_ATTESTATION_KEY
     vk,
     signing_nonce,
     public_keys: ran.public_keys(),
@@ -82,17 +75,8 @@ let checked = verify_proof(&Proof {
 })?;
 let _ = checked.committed();
 
-let verified = verify_attestation_key(
-    attestation.public_key(),
-    attestation.certificate(),
-    &teevm,
-    &root_key,
-    now_ns,
-    CERTIFICATE_MAX_AGE,
-)?;
-
 assert!(verify_public_keys(
-    verified.public_key(),
+    &teevm_client::PINNED_ATTESTATION_KEY,
     &vk,
     &signing_nonce,
     teevm.as_slice(),
@@ -110,4 +94,4 @@ assert!(verify_stdout(
 
 ## PocketIC
 
-PocketIC tests enable the `test-overrides` feature and call `TeevmClient::custom` with the live URL, canister ids, and PocketIC root key. Production builds omit `custom`.
+PocketIC tests enable the `test-overrides` feature, verify the freshly installed canister's IC attestation certificate once during setup, and pass that pinned `AttestationKey` to `TeevmClient::custom` with the live URL, canister ids, and PocketIC root key. Production builds omit `custom`.

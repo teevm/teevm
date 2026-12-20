@@ -66,7 +66,7 @@ Seal to the principal of this client's identity. That principal is the immediate
 
 ## Offline verification
 
-`attestation_key`, `public_keys`, and `run` already verify their replies. You can repeat all three checks in one call with `verify_proof`, or run `verify_attestation_key`, `verify_public_keys`, and `verify_stdout` separately with no network.
+`public_keys` and `run` already verify their replies against the pinned attestation key(s). Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network. When you hold a separately captured `(public_key, certificate)` pair (for example from `scripts/export-attestation-key.sh`), `verify_attestation_key` and `verify_proof` verify the IC state-tree certificate as well.
 
 To build a pinned verify-only extension without `teevm-client`, `ic-agent`, `tokio`, sealing, or IC certificate / BLS12-381 / CBOR dependencies, disable default features:
 
@@ -77,7 +77,7 @@ maturin develop --no-default-features
 That build exposes the ids, `AttestationKey`, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `SignatureScheme`, `verify_public_keys`, `verify_stdout`, and `verify_pinned_proof`, and omits `TeevmClient`, identities, deploy builders, and IC-certificate checks. Add `--features ic-cert` to include `RootKey`, `verify_attestation_key`, and `verify_proof`.
 
 ```python
-from teevm import verify_pinned_proof
+from teevm import SignatureScheme, verify_pinned_proof, verify_public_keys, verify_stdout
 
 checked = verify_pinned_proof(
     vk,
@@ -90,38 +90,12 @@ checked = verify_pinned_proof(
     # Pass attestation_key=... or attestation_keys=[new_key, old_key] for overrides/rotation.
 )
 assert checked.committed() == ran.committed()
-```
 
-```python
-from teevm import verify_attestation_key, verify_proof, verify_public_keys, verify_stdout
-
-checked = verify_proof(
-    attestation.public_key(),
-    attestation.certificate(),
-    teevm_id,
-    now_ns,
-    vk,
-    signing_nonce,
-    ran.public_keys(),
-    ran.attestation(),
-    ran.committed(),
-    ran.signatures(),
-    root_key=root_key,  # omit or pass None for mainnet
-)
-assert checked.committed() == ran.committed()
-
-verified = verify_attestation_key(
-    attestation.public_key(),
-    attestation.certificate(),
-    teevm_id,
-    root_key,
-    now_ns,
-)
 assert verify_public_keys(
-    verified.public_key(),
+    None,  # defaults to PINNED_ATTESTATION_KEY
     vk,
     signing_nonce,
-    teevm_id,
+    None,  # defaults to MAINNET_TEEVM
     keys.keys(),
     keys.attestation(),
 )

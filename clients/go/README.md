@@ -53,7 +53,7 @@ Seal to `Client.Caller`. That principal is the immediate caller of `run`.
 
 ## Offline verification
 
-Query replies are accepted only after the node signatures verify under subnet keys from a certified `read_state` tree. Update replies are accepted only after the IC certificate verifies, including the fail-closed delegation range check. `AttestationKey`, `PublicKeys`, and `Run` already verify their replies. Repeat all three checks in one call with `VerifyProof`, or call `VerifyAttestationKey`, `VerifyPublicKeys`, and `VerifyStdout` separately.
+Query replies are accepted only after the node signatures verify under subnet keys from a certified `read_state` tree. Update replies are accepted only after the IC certificate verifies, including the fail-closed delegation range check. `PublicKeys` and `Run` already verify their replies against the pinned attestation key(s). Repeat those checks offline with `VerifyPinnedProof`, `VerifyPublicKeys`, and `VerifyStdout`, or verify a separately captured IC certificate with `VerifyAttestationKey` or `VerifyProof`.
 
 If you only verify proofs, import `github.com/teevm/teevm/clients/go/verify`. That package embeds the pinned verify-only Wasm guest (`internal/teevm_verify.wasm`, built by `scripts/build-go-wasm.sh` without `prove` or `ic-cert`) and has no `net/http`, `crypto/tls`, `crypto/rand`, IC certificate / BLS12-381 / CBOR verification, wall-clock `time` dependency, IC transport, or sealing code.
 

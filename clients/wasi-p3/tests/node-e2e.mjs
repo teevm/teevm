@@ -19,7 +19,7 @@ const attestationCert = bytes(process.env.TEEVM_ATTESTATION_CERT);
 const attestationTimeNs = BigInt(process.env.TEEVM_ATTESTATION_TIME_NS);
 
 const schemes = ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0-4-0"];
-const caller = api.open({
+const caller = await api.open({
   url: process.env.TEEVM_URL,
   canisterId: process.env.TEEVM_CANISTER,
   ledgerId: process.env.TEEVM_LEDGER,
@@ -111,7 +111,11 @@ await api.verifyPinnedProof({
 });
 
 // Unexpected key swap is rejected when pinned to a different key.
-api.setPinnedAttestationKeys([api.pinnedAttestationKey()]);
+const mainnetPin = await api.pinnedAttestationKey();
+if (mainnetPin.length !== 1793) {
+  throw new Error(`unexpected pinned attestation key length ${mainnetPin.length}`);
+}
+await api.setPinnedAttestationKeys([mainnetPin]);
 let swapRejected = false;
 try {
   await api.publicKeys(vk, signingNonce, schemes);
@@ -121,7 +125,7 @@ try {
 if (!swapRejected) {
   throw new Error("pinned session accepted unexpected attestation key");
 }
-api.setPinnedAttestationKeys([attestationKey]);
+await api.setPinnedAttestationKeys([attestationKey]);
 
 const tampered = Uint8Array.from(ran.committed);
 tampered[0] ^= 1;
