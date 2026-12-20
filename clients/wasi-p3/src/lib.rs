@@ -8,9 +8,10 @@
 //! # Features
 //!
 //! - `prove` (default): `Identity`, the IC HTTP `Session`, and the async network calls.
+//! - `ic-cert`: IC certificate verification (`verify_attestation`, `verify_proof`). Enabled by `prove`.
 //! - `component` (default): exports `teevm:client/api@0.1.0` (world `client`) on `wasm32-wasip3`.
 //!   Without `prove` it exports `teevm:verify/verify@0.1.0` (world `verifier`) on any Wasm target:
-//!   the four synchronous offline checks and no host imports.
+//!   synchronous pinned-key offline checks with no IC certificate / BLS / CBOR dependencies and no host imports.
 //!   Build that world for `wasm32-unknown-unknown`. On `wasm32-wasip3` the standard library adds
 //!   `wasi:cli` and `wasi:clocks` imports, and jco bindings for those need JSPI.
 
@@ -45,7 +46,12 @@ pub use error::Error;
 pub use identity::{Identity, IdentityError};
 #[cfg(feature = "prove")]
 pub use offline::now_ns;
-pub use offline::{ProofRequest, parse_scheme, verify_attestation, verify_keys, verify_output, verify_proof};
+pub use offline::{
+    PinnedProofRequest, mainnet_attestation_key, parse_scheme, pinned_attestation_key, verify_keys, verify_keys_any,
+    verify_output, verify_pinned_proof,
+};
+#[cfg(feature = "ic-cert")]
+pub use offline::{ProofRequest, verify_attestation, verify_proof};
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
 pub use session::{AttestationKey, PublicKeys, RunOutput, Session};

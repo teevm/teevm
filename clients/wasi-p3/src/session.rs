@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::Principal;
-use teevm_core::{Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
+use teevm_core::{
+    AttestationKey as PinnedAttestationKey, AttestationPolicy, Nonce, Prices, RootKey, RunOptions, SignatureScheme,
+    SigningNonce, Vk,
+};
 
 use crate::error::Error;
 use crate::ic::IcHttp;
@@ -14,7 +17,7 @@ use crate::transport::{WasiClock, WasiTransport};
 /// Mainnet HTTP endpoint.
 pub const MAINNET_URL: &str = "https://ic0.app";
 /// Mainnet teeVM canister id.
-pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
+pub const MAINNET_TEEVM: &str = teevm_core::MAINNET_TEEVM;
 /// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
 
@@ -71,18 +74,25 @@ pub struct Session {
 }
 
 impl Session {
-    /// Opens a mainnet session.
+    /// Opens a mainnet session pinned to [`PinnedAttestationKey::pinned`].
+    ///
+    /// `public_keys` and `run` verify directly against the pinned key without a
+    /// cold-start `attestation_key` query, rejecting any unexpected key swap.
     pub fn mainnet(identity: Identity) -> Result<Self, Error> {
-        Self::connect(
+        Ok(Self::connect(
             MAINNET_URL.to_string(),
             MAINNET_TEEVM,
             MAINNET_LEDGER,
             identity,
             RootKey::mainnet(),
-        )
+        )?
+        .with_pinned_attestation_keys(vec![PinnedAttestationKey::pinned()]))
     }
 
     /// Opens a session for PocketIC or another network.
+    ///
+    /// Uses IC-certificate attestation verification by default so local test
+    /// canisters do not need a compile-time pin.
     #[cfg(feature = "test-overrides")]
     pub fn open(config: Config) -> Result<Self, Error> {
         let root_key = root_key(&config.root_key)?;
@@ -93,6 +103,28 @@ impl Session {
             config.identity,
             root_key,
         )
+    }
+
+    /// Verifies `public_keys` directly against `keys` without querying `attestation_key`.
+    pub fn with_pinned_attestation_keys(mut self, keys: Vec<PinnedAttestationKey>) -> Self {
+        self.set_pinned_attestation_keys(keys);
+        self
+    }
+
+    /// Replaces the session's pinned attestation keys in place.
+    pub fn set_pinned_attestation_keys(&mut self, keys: Vec<PinnedAttestationKey>) {
+        self.client.set_attestation_policy(AttestationPolicy::Pinned(keys));
+    }
+
+    /// Opts into fetching `attestation_key` and verifying its IC certificate.
+    pub fn with_ic_certificate_attestation(mut self) -> Self {
+        self.use_ic_certificate_attestation();
+        self
+    }
+
+    /// Switches this session to IC-certificate attestation verification in place.
+    pub fn use_ic_certificate_attestation(&mut self) {
+        self.client.set_attestation_policy(AttestationPolicy::IcCertificate);
     }
 
     fn connect(

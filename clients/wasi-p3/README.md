@@ -42,7 +42,7 @@ api.verifyAttestationKey({
 });
 ```
 
-`open` talks to mainnet. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
+`open` talks to mainnet and pins the mainnet Falcon-1024 attestation key by default (skipping the cold-start `attestation_key` query and rejecting unexpected key swaps). Call `setPinnedAttestationKeys(keys)` to override or rotate the pin, or `useIcCertificateAttestation()` to opt into IC-certificate fetching. `identity` is `{ tag: "anonymous" }`, `{ tag: "ed25519", val }`, or `{ tag: "secp256k1", val }`. Paid methods reject the anonymous principal.
 
 ```js
 const vk = await api.deploy(wasm, false);
@@ -59,7 +59,7 @@ The exported TypeScript names and their meaning are in [`js/client.d.ts`](js/cli
 
 ## Verify-only component
 
-If you only verify proofs, build without the `prove` feature for `wasm32-unknown-unknown`. That build drops `Session`, `wasip3`, `ic-transport-types`, `http`, `getrandom`, `candid`, `ciborium`, and async WIT exports. The wrapped component imports nothing from the host, is synchronous, and needs no JSPI or WASI shim, so it runs in any browser, Node, Bun, or Worker with no network permissions.
+If you only verify proofs, build without the `prove` feature for `wasm32-unknown-unknown`. That build drops `Session`, `wasip3`, `ic-transport-types`, `http`, `getrandom`, `candid`, `ciborium`, IC certificate verification (`ic-certificate-verification`, `ic-cbor`, BLS12-381), wall clocks, and async WIT exports. The wrapped component imports nothing from the host, is synchronous, and needs no JSPI or WASI shim, so it runs in any browser, Node, Bun, or Worker with no network permissions.
 
 ```bash
 cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component \
@@ -74,12 +74,7 @@ npx jco transpile ../../target/wasi-verify/teevm_verify.wasm -o dist-verify --na
 ```js
 import { verify } from "./dist-verify/teevm-verify.js";
 
-verify.verifyProof({
-  attestationKey,
-  certificate,
-  canisterId: "tacke-5iaaa-aaaay-aae4q-cai",
-  rootKey: new Uint8Array(),
-  nowNs: BigInt(Date.now()) * 1000000n,
+verify.verifyPinnedProof({
   vk,
   signingNonce,
   publicKeys,
@@ -89,7 +84,7 @@ verify.verifyProof({
 });
 ```
 
-An empty `rootKey` selects the mainnet IC root key. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
+Omitting `canisterId` selects `tacke-5iaaa-aaaay-aae4q-cai`, and omitting `attestationKeys` selects the pinned mainnet Falcon-1024 attestation key (`verify.pinnedAttestationKey()`). Pass `attestationKeys: [newKey, oldKey]` for runtime override or key rotation. Full IC-certificate verification (`verifyProof`, `verifyAttestationKey`) stays available in the full `teevm:client` component and in Rust builds with `--features ic-cert`. The verify-only WIT contract is [`wit-verify/world.wit`](wit-verify/world.wit) and its TypeScript declarations are in [`js/verify.d.ts`](js/verify.d.ts).
 
 ## Use from the browser
 

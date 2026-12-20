@@ -10,7 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["prove", "component"]
+ic-cert = ["teevm-core/ic-cert"]
 prove = [
+    "ic-cert",
     "teevm-core/prove",
     "dep:candid",
     "dep:ciborium",
@@ -32,7 +34,7 @@ prove = [
     "wit-bindgen?/async",
 ]
 component = ["dep:wit-bindgen"]
-test-overrides = ["prove"]
+test-overrides = ["prove", "teevm-core/test-overrides"]
 
 [dependencies]
 candid = { version = "0.10.41", optional = true }

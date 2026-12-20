@@ -113,13 +113,13 @@ export interface VerifyAttestationRequest {
 
 /** Offline public-keys attestation check. */
 export interface VerifyPublicKeysRequest {
-  /** Attestation verifying key. */
+  /** Attestation verifying key. Empty selects the pinned mainnet attestation key. */
   attestationKey: Uint8Array;
   /** 32-byte VK. */
   vk: Uint8Array;
   /** 32-byte signing nonce. */
   signingNonce: Uint8Array;
-  /** Canister principal. */
+  /** Canister principal. Empty selects the mainnet teeVM canister id. */
   canisterId: string;
   /** Keys to check. */
   keys: SchemeBytes[];
@@ -135,6 +135,26 @@ export interface VerifyRunRequest {
   signatures: SchemeBytes[];
   /** Public keys for those schemes. */
   publicKeys: SchemeBytes[];
+}
+
+/** Offline check of a run under pinned attestation key(s): attestation, then stdout signatures. */
+export interface VerifyPinnedProofRequest {
+  /** Canister principal. Absent or empty selects the mainnet teeVM canister id. */
+  canisterId?: string;
+  /** Trusted 1793-byte Falcon-1024 attestation keys (supports key rotation). Absent selects the pinned default key. */
+  attestationKeys?: Uint8Array[];
+  /** 32-byte VK the scheme keys were derived for. */
+  vk: Uint8Array;
+  /** 32-byte signing nonce the scheme keys were derived for. */
+  signingNonce: Uint8Array;
+  /** Scheme public keys from `publicKeys()`. */
+  publicKeys: SchemeBytes[];
+  /** Falcon attestation from `publicKeys()`. */
+  attestation: Uint8Array;
+  /** Guest stdout from `run()`. */
+  committed: Uint8Array;
+  /** Signatures over `committed` from `run()`. One per scheme in `publicKeys`. */
+  signatures: SchemeBytes[];
 }
 
 /** Offline check of a whole run: certificate, attestation, then stdout signatures. */
@@ -164,10 +184,27 @@ export interface VerifyProofRequest {
 }
 
 /**
- * Opens a mainnet session. Returns the caller principal.
+ * Opens a mainnet session pinned to the mainnet attestation key. Returns the caller principal.
  * @throws Error when the identity is invalid.
  */
 export function open(identity: Identity): string;
+
+/**
+ * Overrides the open session's pinned attestation keys (supports key rotation).
+ * @throws Error when no session is open or a key is malformed.
+ */
+export function setPinnedAttestationKeys(keys: Uint8Array[]): void;
+
+/**
+ * Switches the open session to IC-certificate attestation verification.
+ * @throws Error when no session is open.
+ */
+export function useIcCertificateAttestation(): void;
+
+/**
+ * Returns the pinned Falcon-1024 attestation verifying key (1793 bytes). Does not open a session.
+ */
+export function pinnedAttestationKey(): Uint8Array;
 
 /**
  * Fetches the attestation key and checks its IC certificate.
@@ -243,3 +280,9 @@ export function verifyRun(request: VerifyRunRequest): void;
  * @throws Error naming the first check that fails.
  */
 export function verifyProof(request: VerifyProofRequest): void;
+
+/**
+ * Offline check of a run under pinned attestation key(s): attestation, then every stdout signature.
+ * @throws Error naming the first check that fails.
+ */
+export function verifyPinnedProof(request: VerifyPinnedProofRequest): void;

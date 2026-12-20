@@ -94,6 +94,32 @@ const proof = {
   signatures: ran.signatures,
 };
 await api.verifyProof(proof);
+await api.verifyPinnedProof({
+  canisterId: process.env.TEEVM_CANISTER,
+  attestationKeys: [attestation.publicKey],
+  vk,
+  signingNonce,
+  publicKeys: ran.publicKeys,
+  attestation: ran.attestation,
+  committed: ran.committed,
+  signatures: ran.signatures,
+});
+
+// Online pinned session skips attestation_key() and rejects unexpected key swaps.
+api.setPinnedAttestationKeys([attestation.publicKey]);
+await api.publicKeys(vk, signingNonce, schemes);
+api.setPinnedAttestationKeys([api.pinnedAttestationKey()]);
+let swapRejected = false;
+try {
+  await api.publicKeys(vk, signingNonce, schemes);
+} catch (error) {
+  swapRejected = /attestation did not verify/.test(error?.payload ?? error?.message ?? String(error));
+}
+if (!swapRejected) {
+  throw new Error("pinned session accepted unexpected attestation key");
+}
+api.useIcCertificateAttestation();
+
 const tampered = Uint8Array.from(ran.committed);
 tampered[0] ^= 1;
 let rejected = false;

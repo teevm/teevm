@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 
-use teevm_core::{RunOptions, SignatureScheme};
-use teevm_wasi_p3::{Session, parse_scheme, verify_attestation, verify_keys, verify_output};
+use teevm_core::{ATTESTATION_KEY_LEN, AttestationKey, RunOptions, SignatureScheme};
+use teevm_wasi_p3::{
+    Session, parse_scheme, pinned_attestation_key, verify_attestation, verify_keys_any, verify_output,
+};
 use zeroize::Zeroizing;
 
 use crate::args::{Command, Flags, VerifyCommand, help, hex_bytes, parse};
@@ -116,7 +118,7 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
 fn open_session(flags: &Flags) -> Result<Session, String> {
     let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
     #[cfg(feature = "test-overrides")]
-    {
+    let mut session = {
         let url = flags.url.clone().ok_or("--url is required")?;
         let canister_id = flags.canister_id.clone().ok_or("--canister-id is required")?;
         let ledger_id = flags.ledger_id.clone().ok_or("--ledger-id is required")?;
@@ -131,13 +133,25 @@ fn open_session(flags: &Flags) -> Result<Session, String> {
             identity,
             root_key,
         })
-        .map_err(|error| error.to_string())
-    }
+        .map_err(|error| error.to_string())?
+    };
     #[cfg(not(feature = "test-overrides"))]
-    {
-        let _ = flags;
-        Session::mainnet(identity).map_err(|error| error.to_string())
+    let mut session = Session::mainnet(identity).map_err(|error| error.to_string())?;
+
+    if !flags.attestation_keys.is_empty() {
+        let keys = flags
+            .attestation_keys
+            .iter()
+            .map(|value| {
+                let bytes = attestation_key_bytes(value)?;
+                AttestationKey::from_bytes(bytes).map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.set_pinned_attestation_keys(keys);
+    } else if flags.ic_cert {
+        session.use_ic_certificate_attestation();
     }
+    Ok(session)
 }
 
 fn verify(command: VerifyCommand) -> Result<(), String> {
@@ -160,18 +174,27 @@ fn verify(command: VerifyCommand) -> Result<(), String> {
             println!("public-key {}", hex(&key));
         }
         VerifyCommand::PublicKeys {
-            attestation_key,
+            attestation_keys,
             vk,
             signing_nonce,
             canister_id,
             keys,
             attestation,
         } => {
-            verify_keys(
-                &hex_bytes(&attestation_key)?,
+            let parsed_keys: Vec<Vec<u8>> = if attestation_keys.is_empty() {
+                vec![pinned_attestation_key().to_vec()]
+            } else {
+                attestation_keys
+                    .iter()
+                    .map(|value| attestation_key_bytes(value))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            let key_slices: Vec<&[u8]> = parsed_keys.iter().map(Vec::as_slice).collect();
+            verify_keys_any(
+                &key_slices,
                 &hex_bytes(&vk)?,
                 &hex_bytes(&signing_nonce)?,
-                &canister_id,
+                canister_id.as_deref().unwrap_or(""),
                 &scheme_map(&keys)?,
                 &hex_bytes(&attestation)?,
             )
@@ -237,6 +260,32 @@ fn root_key_bytes(value: &str) -> Result<Vec<u8>, String> {
         hex_bytes(value)
     } else {
         std::fs::read(value).map_err(|error| format!("read root key {value}: {error}"))
+    }
+}
+
+fn attestation_key_bytes(value: &str) -> Result<Vec<u8>, String> {
+    let stripped = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    if stripped.len() == ATTESTATION_KEY_LEN * 2 && stripped.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        hex_bytes(stripped)
+    } else {
+        let content = std::fs::read(value).map_err(|error| format!("read attestation key {value}: {error}"))?;
+        if content.len() == ATTESTATION_KEY_LEN {
+            return Ok(content);
+        }
+        if let Ok(text) = std::str::from_utf8(&content) {
+            let trimmed = text.trim();
+            let trimmed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            if trimmed.len() == ATTESTATION_KEY_LEN * 2 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return hex_bytes(trimmed);
+            }
+        }
+        Ok(content)
     }
 }
 
