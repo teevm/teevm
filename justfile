@@ -1,5 +1,10 @@
 prefix := env_var_or_default("PREFIX", join(env_var("HOME"), ".local"))
 
+[private]
+default:
+    @{{just_executable()}} --list
+
+[group: 'build']
 build:
     rustup target add wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip3
     cargo build --release --locked --workspace
@@ -31,6 +36,7 @@ build:
         exit "$status"; \
     fi
 
+[group: 'test']
 test:
     bash scripts/test.sh
     bash clients/python/scripts/test.sh
@@ -38,6 +44,7 @@ test:
     bash scripts/check-verify-only-deps.sh all
     bash scripts/check-release-hygiene.sh all
 
+[group: 'build']
 install prefix=prefix:
     rustup target add wasm32-wasip3
     cargo build --release --locked -p teevm-cli --target wasm32-wasip3
@@ -47,5 +54,6 @@ install prefix=prefix:
     chmod 0755 "{{prefix}}/bin/teevm"
     ln -sf teevm "{{prefix}}/bin/tvm"
 
+[group: 'build']
 export-attestation-key *args:
     bash scripts/export-attestation-key.sh {{args}}
