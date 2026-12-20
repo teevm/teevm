@@ -8,8 +8,9 @@
 //! # Features
 //!
 //! - `prove` (default): `Identity`, the IC HTTP `Session`, and the async network calls.
-//! - `component` (default): exports `teevm:client/client` on `wasm32-wasip3`. Without `prove` it exports
-//!   `teevm:verify/verifier` on any Wasm target: the four synchronous offline checks and no host imports.
+//! - `component` (default): exports `teevm:client/api@0.1.0` (world `client`) on `wasm32-wasip3`.
+//!   Without `prove` it exports `teevm:verify/verify@0.1.0` (world `verifier`) on any Wasm target:
+//!   the four synchronous offline checks and no host imports.
 //!   Build that world for `wasm32-unknown-unknown`. On `wasm32-wasip3` the standard library adds
 //!   `wasi:cli` and `wasi:clocks` imports, and jco bindings for those need JSPI.
 

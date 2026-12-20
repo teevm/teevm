@@ -25,14 +25,14 @@ build:
         fi; \
         . clients/python/.venv/bin/activate; \
         pip install -q 'maturin==1.16.0'; \
-        cd clients/python && maturin build --release --locked && maturin build --release --locked --no-default-features; \
+        cd clients/python && maturin build --release --locked --out dist/full && maturin build --release --locked --no-default-features --out dist/verify; \
     fi
 
 test:
-    bash scripts/check-verify-only-deps.sh all
     bash scripts/test.sh
     bash clients/python/scripts/test.sh
     bash scripts/test-go.sh
+    bash scripts/check-verify-only-deps.sh all
 
 install prefix=prefix:
     rustup target add wasm32-wasip3
