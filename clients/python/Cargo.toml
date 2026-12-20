@@ -15,16 +15,18 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-candid = "0.10.41"
-ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
+candid = { version = "0.10.41", optional = true }
+ic-agent = { version = "0.51.0", default-features = false, features = ["pem"], optional = true }
 pyo3 = { version = "0.30.1", features = ["extension-module"] }
-teevm-client = { path = "../rust/teevm-client" }
-teevm-core = { path = "../rust/teevm-core" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
-zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+teevm-client = { path = "../rust/teevm-client", optional = true }
+teevm-core = { path = "../rust/teevm-core", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
 
 [features]
-test-overrides = ["teevm-client/test-overrides"]
+default = ["prove"]
+prove = ["teevm-core/prove", "dep:candid", "dep:ic-agent", "dep:teevm-client", "dep:tokio", "dep:zeroize"]
+test-overrides = ["prove", "teevm-client/test-overrides"]
 
 # pocket-ic 16.1.0 pins thiserror =2.0.18. ic-agent 0.51 needs thiserror 2.0.21.
 [patch.crates-io]

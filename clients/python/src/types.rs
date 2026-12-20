@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+#[cfg(feature = "prove")]
+use teevm_core::{BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices};
 use teevm_core::{
-    BuiltDeploy as CoreBuiltDeploy, ModuleMetadata as CoreModuleMetadata, Prices as CorePrices, RootKey as CoreRootKey,
-    SignatureScheme as CoreScheme, VerifiedAttestationKey as CoreVerifiedAttestationKey,
+    RootKey as CoreRootKey, SignatureScheme as CoreScheme, VerifiedAttestationKey as CoreVerifiedAttestationKey,
     VerifiedPublicKeys as CoreVerifiedPublicKeys, VerifiedRun as CoreVerifiedRun,
 };
 
 use crate::error::from_argument;
+#[cfg(feature = "prove")]
 use crate::ids::Vk;
 
 /// Signature scheme requested from `public_keys` and `run`.
@@ -120,18 +122,21 @@ impl RootKey {
         self.inner.clone()
     }
 
+    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreRootKey) -> Self {
         Self { inner }
     }
 }
 
 /// Paid-method prices in microcents.
+#[cfg(feature = "prove")]
 #[pyclass(name = "Prices", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct Prices {
     inner: CorePrices,
 }
 
+#[cfg(feature = "prove")]
 #[pymethods]
 impl Prices {
     /// Fixed `deploy` charge.
@@ -177,6 +182,7 @@ impl Prices {
     }
 }
 
+#[cfg(feature = "prove")]
 impl Prices {
     pub fn from_core(inner: CorePrices) -> Self {
         Self { inner }
@@ -184,12 +190,14 @@ impl Prices {
 }
 
 /// Uncertified `module_metadata` result.
+#[cfg(feature = "prove")]
 #[pyclass(name = "ModuleMetadata", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct ModuleMetadata {
     inner: CoreModuleMetadata,
 }
 
+#[cfg(feature = "prove")]
 #[pymethods]
 impl ModuleMetadata {
     /// `immutable` or `updatable`.
@@ -251,6 +259,7 @@ impl ModuleMetadata {
     }
 }
 
+#[cfg(feature = "prove")]
 impl ModuleMetadata {
     pub fn from_core(inner: CoreModuleMetadata) -> Self {
         Self { inner }
@@ -258,12 +267,14 @@ impl ModuleMetadata {
 }
 
 /// A deploy request whose VK, signature, and `previous_hash` shape have been checked.
+#[cfg(feature = "prove")]
 #[pyclass(name = "BuiltDeploy", module = "teevm", frozen)]
 #[derive(Clone)]
 pub struct BuiltDeploy {
     inner: CoreBuiltDeploy,
 }
 
+#[cfg(feature = "prove")]
 #[pymethods]
 impl BuiltDeploy {
     /// VK that this request must produce.
@@ -272,6 +283,7 @@ impl BuiltDeploy {
     }
 }
 
+#[cfg(feature = "prove")]
 impl BuiltDeploy {
     pub fn inner(&self) -> &CoreBuiltDeploy {
         &self.inner
@@ -308,6 +320,7 @@ impl VerifiedAttestationKey {
         Self { inner, certificate }
     }
 
+    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreVerifiedAttestationKey) -> Self {
         let certificate = inner.certificate().to_vec();
         Self { inner, certificate }
@@ -335,6 +348,7 @@ impl VerifiedPublicKeys {
 }
 
 impl VerifiedPublicKeys {
+    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreVerifiedPublicKeys) -> Self {
         Self { inner }
     }

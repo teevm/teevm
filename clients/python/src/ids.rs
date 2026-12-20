@@ -41,6 +41,7 @@ impl Vk {
         self.inner
     }
 
+    #[cfg(feature = "prove")]
     pub fn from_core(inner: CoreVk) -> Self {
         Self { inner }
     }

@@ -3,12 +3,12 @@ use std::future::Future;
 use candid::Principal;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
-use teevm_client::{TeevmClient as NativeClient, MAINNET_LEDGER, MAINNET_TEEVM, MAINNET_URL};
+use teevm_client::{MAINNET_LEDGER, MAINNET_TEEVM, MAINNET_URL, TeevmClient as NativeClient};
 use teevm_core::{ClientError, RunOptions, SignatureScheme as CoreScheme};
 
 use crate::error::from_client;
 use crate::identity::Identity;
-use crate::ids::{coerce_nonce, coerce_signing_nonce, coerce_vk, Vk};
+use crate::ids::{Vk, coerce_nonce, coerce_signing_nonce, coerce_vk};
 use crate::types::{
     BuiltDeploy, ModuleMetadata, Prices, RootKey, SignatureScheme, VerifiedAttestationKey, VerifiedPublicKeys,
     VerifiedRun,
@@ -224,5 +224,4 @@ fn principal(text: &str) -> PyResult<Principal> {
 }
 
 pub const MAINNET_URL_VALUE: &str = MAINNET_URL;
-pub const MAINNET_TEEVM_VALUE: &str = MAINNET_TEEVM;
 pub const MAINNET_LEDGER_VALUE: &str = MAINNET_LEDGER;

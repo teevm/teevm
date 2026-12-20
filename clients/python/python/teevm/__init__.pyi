@@ -1,6 +1,13 @@
-"""Python client for teeVM."""
+"""Python client for teeVM.
 
-from typing import Iterable, Mapping, Optional
+A build without default features is an offline verifier. It omits
+``TeevmClient``, ``Identity``, ``Prices``, ``ModuleMetadata``, ``BuiltDeploy``,
+the ``identity_*`` functions, the deploy builders, ``MAINNET_URL``,
+``MAINNET_LEDGER``, ``STDOUT_LIMIT``, ``MAX_WASM_BYTES``, and every exception
+except ``TeevmError``, ``ArgumentError``, and ``VerificationError``.
+"""
+
+from typing import Iterable, Optional
 
 CERTIFICATE_MAX_AGE: int
 """Five minutes, in nanoseconds. Default certificate age limit."""
@@ -378,7 +385,7 @@ def verify_public_keys(
     vk: Vk | bytes | str,
     signing_nonce: SigningNonce | bytes | str,
     canister_id: str,
-    keys: Mapping[SignatureScheme, bytes],
+    keys: dict[SignatureScheme, bytes],
     attestation: bytes,
 ) -> bool:
     """Verifies a ``public_keys`` attestation under the canister attestation key."""
@@ -390,3 +397,26 @@ def verify_stdout(
     signature: bytes,
 ) -> bool:
     """Verifies a stdout signature. The message is the raw stdout."""
+
+def verify_proof(
+    attestation_key: bytes,
+    certificate: bytes,
+    canister_id: str,
+    now_ns: int,
+    vk: Vk | bytes | str,
+    signing_nonce: SigningNonce | bytes | str,
+    public_keys: dict[SignatureScheme, bytes],
+    attestation: bytes,
+    committed: bytes,
+    signatures: dict[SignatureScheme, bytes],
+    *,
+    root_key: Optional[RootKey] = None,
+    max_age_ns: int = CERTIFICATE_MAX_AGE,
+) -> VerifiedRun:
+    """Checks a whole run offline: certificate, attestation, then every stdout signature.
+
+    ``root_key`` defaults to the mainnet IC root key. Every scheme in
+    ``public_keys`` needs a valid signature in ``signatures``, and
+    ``signatures`` must hold no other scheme. Raises ``VerificationError``
+    at the first check that fails.
+    """
