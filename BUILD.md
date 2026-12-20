@@ -8,8 +8,6 @@ The metadata is `cargo:version` (the output of `cargo --version`), `template:typ
 
 The toolchain is `1.100.0` from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target.
 
-`.cargo/config.toml` sets `build.rustc-wrapper` to `scripts/rustc-remap.sh`. The wrapper passes `--remap-path-prefix` for the rustc sysroot, `CARGO_HOME`, and this repository. Those three directories become `/toolchain`, `/cargo`, and `/repo`. The same source and toolchain then produce the same wasm bytes on another machine.
-
 From the repository root:
 
 ```bash
