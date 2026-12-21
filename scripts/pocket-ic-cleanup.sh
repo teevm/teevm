@@ -212,11 +212,31 @@ pocket_ic_cleanup() {
     return "$status"
 }
 
+_pocket_ic_on_signal() {
+    local sig="$1"
+    local code="$2"
+    if [[ -n "${TEEVM_POCKET_IC_ACTIVE_CHILD:-}" ]]; then
+        kill "-$sig" "$TEEVM_POCKET_IC_ACTIVE_CHILD" 2>/dev/null || true
+        wait "$TEEVM_POCKET_IC_ACTIVE_CHILD" 2>/dev/null || true
+        TEEVM_POCKET_IC_ACTIVE_CHILD=""
+    fi
+    exit "$code"
+}
+
+pocket_ic_run() {
+    "$@" &
+    TEEVM_POCKET_IC_ACTIVE_CHILD=$!
+    local status=0
+    wait "$TEEVM_POCKET_IC_ACTIVE_CHILD" || status=$?
+    TEEVM_POCKET_IC_ACTIVE_CHILD=""
+    return "$status"
+}
+
 pocket_ic_cleanup_enable() {
     pocket_ic_cleanup_init
     if [[ "${TEEVM_POCKET_IC_CLEANUP_OWNED:-0}" -eq 1 ]]; then
         trap pocket_ic_cleanup EXIT
-        trap 'exit 130' INT
-        trap 'exit 143' TERM
     fi
+    trap '_pocket_ic_on_signal INT 130' INT
+    trap '_pocket_ic_on_signal TERM 143' TERM
 }

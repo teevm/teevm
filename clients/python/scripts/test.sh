@@ -45,4 +45,4 @@ export TEEVM_PYTHON_POCKET="$root/clients/python/target/debug/teevm-python-pocke
 # shellcheck source=../../../scripts/pocket-ic-cleanup.sh
 source "$root/scripts/pocket-ic-cleanup.sh"
 pocket_ic_cleanup_enable
-pytest "$root/clients/python/tests"
+pocket_ic_run pytest "$root/clients/python/tests"

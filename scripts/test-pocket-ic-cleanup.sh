@@ -98,10 +98,21 @@ wait_for_file() {
 assert_dead() {
     local label="$1"
     local pid="$2"
-    if kill -0 "$pid" 2>/dev/null; then
-        echo "$label: process $pid is still running" >&2
-        exit 1
-    fi
+    local i=0
+    while [[ "$i" -lt 100 ]]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        local state
+        state=$(ps -p "$pid" -o state= 2>/dev/null | tr -d '[:space:]' || true)
+        case "$state" in
+            ""|Z*) return 0 ;;
+        esac
+        sleep 0.05
+        i=$((i + 1))
+    done
+    echo "$label: process $pid is still running" >&2
+    exit 1
 }
 
 # Start an unrelated pocket-ic process outside the cleanup helper.
@@ -147,9 +158,17 @@ pid_fail=$(cat "$pid_fail_file")
 assert_dead "failure case" "$pid_fail"
 [[ ! -e "$port_fail" ]] || { echo "failure case: port file left behind" >&2; exit 1; }
 
-# 3. SIGTERM to the script cleans up the detached server.
+# 3. SIGTERM sent only to the script PID interrupts the running workload and cleans up the server.
 port_term="$work/term.port"
 pid_term_file="$work/term.pid"
+workload_pid_file="$work/workload.pid"
+workload_bin="$work/workload.sh"
+cat > "$workload_bin" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$$" > "$1"
+exec sleep 30
+EOF
+chmod 0755 "$workload_bin"
 (
     unset TEEVM_POCKET_IC_PID_FILE TEEVM_POCKET_IC_REAL_BIN
     export POCKET_IC_BIN="$fake_bin"
@@ -158,12 +177,12 @@ pid_term_file="$work/term.pid"
     pid=$(spawn_detached "$POCKET_IC_BIN" --port-file "$port_term")
     printf '%s\n' "$pid" > "$pid_term_file"
     wait_for_file "$port_term"
-    sleep 5 </dev/null >/dev/null 2>&1 &
-    wait $!
+    pocket_ic_run "$workload_bin" "$workload_pid_file" </dev/null >/dev/null 2>&1
 ) &
 runner_pid=$!
 wait_for_file "$port_term"
 wait_for_file "$pid_term_file"
+wait_for_file "$workload_pid_file"
 kill -TERM "$runner_pid"
 set +e
 wait "$runner_pid"
@@ -171,7 +190,9 @@ term_rc=$?
 set -e
 [[ "$term_rc" -ne 0 ]] || { echo "signal case: expected non-zero exit" >&2; exit 1; }
 pid_term=$(cat "$pid_term_file")
-assert_dead "signal case" "$pid_term"
+workload_pid=$(cat "$workload_pid_file")
+assert_dead "signal case server" "$pid_term"
+assert_dead "signal case workload" "$workload_pid"
 
 # 4. SIGTERM-ignoring server + child in same process group gets SIGKILLed and port file removed.
 port_stubborn="$work/stubborn.port"

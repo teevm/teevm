@@ -119,4 +119,4 @@ esac
 bash scripts/test-install.sh
 source scripts/pocket-ic-cleanup.sh
 pocket_ic_cleanup_enable
-cargo test --locked -p teevm-wasi-e2e --test pocket -- --nocapture
+pocket_ic_run cargo test --locked -p teevm-wasi-e2e --test pocket -- --nocapture
