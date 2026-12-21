@@ -42,4 +42,7 @@ pytest "$root/clients/python/tests/test_unit.py"
     maturin develop --locked --features test-overrides
 )
 export TEEVM_PYTHON_POCKET="$root/clients/python/target/debug/teevm-python-pocket"
+# shellcheck source=../../../scripts/pocket-ic-cleanup.sh
+source "$root/scripts/pocket-ic-cleanup.sh"
+pocket_ic_cleanup_enable
 pytest "$root/clients/python/tests"

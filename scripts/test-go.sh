@@ -2,10 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+source scripts/pocket-ic-cleanup.sh
+
 cleanup_test_wasm() {
   rm -f clients/go/internal/teevm_core_test.wasm clients/go/verify/internal/teevm_verify_test.wasm
 }
-trap cleanup_test_wasm EXIT
+cleanup() {
+  local status=$?
+  cleanup_test_wasm
+  pocket_ic_cleanup
+  return "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
@@ -36,6 +46,7 @@ cp target/go-verify-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm cli
 )
 cleanup_test_wasm
 
+pocket_ic_cleanup_init
 (
   cd clients/go
   CGO_ENABLED=0 go test -tags pocketic -timeout 15m -count=1

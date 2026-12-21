@@ -117,4 +117,6 @@ case "$wasmtime_bin" in
     */*) export PATH="$(cd "$(dirname "$wasmtime_bin")" && pwd):$PATH" ;;
 esac
 bash scripts/test-install.sh
+source scripts/pocket-ic-cleanup.sh
+pocket_ic_cleanup_enable
 cargo test --locked -p teevm-wasi-e2e --test pocket -- --nocapture

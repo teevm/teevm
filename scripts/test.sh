@@ -81,6 +81,10 @@ if [[ -z "${ANVIL_BIN:-}" ]]; then
     export ANVIL_BIN="$PWD/$tools/anvil"
 fi
 
+source scripts/pocket-ic-cleanup.sh
+pocket_ic_cleanup_enable
+
+bash scripts/test-pocket-ic-cleanup.sh
 cargo test --locked --workspace "$@"
 cargo test --locked -p teevm-core --no-default-features "$@"
 cargo test --locked -p teevm-core --no-default-features --features verify "$@"

@@ -52,8 +52,16 @@ func TestPocketICDeployRunVerifyAndTamper(t *testing.T) {
 	}
 	defer func() {
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		done := make(chan error, 1)
+		go func() {
+			done <- cmd.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+		}
 	}()
 
 	stdoutReader := bufio.NewReader(stdout)
