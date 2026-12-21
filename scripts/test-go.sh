@@ -15,8 +15,8 @@ cleanup() {
   return "$status"
 }
 trap cleanup EXIT
-trap '_pocket_ic_on_signal INT 130' INT
-trap '_pocket_ic_on_signal TERM 143' TERM
+trap '_pocket_ic_on_signal 130' INT
+trap '_pocket_ic_on_signal 143' TERM
 
 cargo build --release --locked -p teevm --target wasm32-unknown-unknown
 cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown

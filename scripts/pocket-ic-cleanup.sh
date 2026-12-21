@@ -66,10 +66,21 @@ _pocket_ic_resolve_real_bin() {
     printf '%s\n' "$bin_path"
 }
 
+_pocket_ic_is_process_alive() {
+    local pid="$1"
+    kill -0 "$pid" 2>/dev/null || return 1
+    local state
+    state=$(ps -p "$pid" -o state= 2>/dev/null | tr -d '[:space:]' || true)
+    case "$state" in
+        ""|Z*) return 1 ;;
+    esac
+    return 0
+}
+
 _pocket_ic_is_tracked_pid() {
     local pid="$1"
     local port_file="$2"
-    kill -0 "$pid" 2>/dev/null || return 1
+    _pocket_ic_is_process_alive "$pid" || return 1
     local args
     args=$(ps -ww -p "$pid" -o args= 2>/dev/null || true)
     [[ -n "$args" ]] || return 1
@@ -213,12 +224,32 @@ pocket_ic_cleanup() {
 }
 
 _pocket_ic_on_signal() {
-    local sig="$1"
-    local code="$2"
-    if [[ -n "${TEEVM_POCKET_IC_ACTIVE_CHILD:-}" ]]; then
-        kill "-$sig" "$TEEVM_POCKET_IC_ACTIVE_CHILD" 2>/dev/null || true
-        wait "$TEEVM_POCKET_IC_ACTIVE_CHILD" 2>/dev/null || true
+    local code="$1"
+    trap '' INT TERM
+    local child="${TEEVM_POCKET_IC_ACTIVE_CHILD:-}"
+    if [[ -n "$child" ]]; then
         TEEVM_POCKET_IC_ACTIVE_CHILD=""
+        # Background jobs in non-interactive Bash inherit SIG_IGN for SIGINT (which
+        # Python preserves), so always send SIGTERM and escalate to SIGKILL after a
+        # bounded wait instead of blocking indefinitely in wait.
+        kill -TERM "$child" 2>/dev/null || true
+        local deadline="${TEEVM_POCKET_IC_CHILD_STOP_TIMEOUT_DECIS:-50}"
+        local tick=0
+        while [[ "$tick" -lt "$deadline" ]] && _pocket_ic_is_process_alive "$child"; do
+            sleep 0.1
+            tick=$((tick + 1))
+        done
+        if _pocket_ic_is_process_alive "$child"; then
+            kill -KILL "$child" 2>/dev/null || true
+            tick=0
+            while [[ "$tick" -lt 20 ]] && _pocket_ic_is_process_alive "$child"; do
+                sleep 0.05
+                tick=$((tick + 1))
+            done
+        fi
+        if ! _pocket_ic_is_process_alive "$child"; then
+            wait "$child" 2>/dev/null || true
+        fi
     fi
     exit "$code"
 }
@@ -237,6 +268,6 @@ pocket_ic_cleanup_enable() {
     if [[ "${TEEVM_POCKET_IC_CLEANUP_OWNED:-0}" -eq 1 ]]; then
         trap pocket_ic_cleanup EXIT
     fi
-    trap '_pocket_ic_on_signal INT 130' INT
-    trap '_pocket_ic_on_signal TERM 143' TERM
+    trap '_pocket_ic_on_signal 130' INT
+    trap '_pocket_ic_on_signal 143' TERM
 }

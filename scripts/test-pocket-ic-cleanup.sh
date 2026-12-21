@@ -158,7 +158,7 @@ pid_fail=$(cat "$pid_fail_file")
 assert_dead "failure case" "$pid_fail"
 [[ ! -e "$port_fail" ]] || { echo "failure case: port file left behind" >&2; exit 1; }
 
-# 3. SIGTERM sent only to the script PID interrupts the running workload and cleans up the server.
+# 3a. SIGTERM sent only to the script PID interrupts the running workload and cleans up the server.
 port_term="$work/term.port"
 pid_term_file="$work/term.pid"
 workload_pid_file="$work/workload.pid"
@@ -193,6 +193,137 @@ pid_term=$(cat "$pid_term_file")
 workload_pid=$(cat "$workload_pid_file")
 assert_dead "signal case server" "$pid_term"
 assert_dead "signal case workload" "$workload_pid"
+
+# 3b. SIGINT (Ctrl-C) stops a Python workload even though non-interactive background jobs
+# inherit SIG_IGN for SIGINT, and still cleans up the detached server.
+port_int="$work/int.port"
+pid_int_file="$work/int.pid"
+py_workload_pid_file="$work/py-workload.pid"
+int_runner="$work/int-runner.sh"
+cat > "$int_runner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+unset TEEVM_POCKET_IC_PID_FILE TEEVM_POCKET_IC_REAL_BIN
+export POCKET_IC_BIN="$1"
+port_int="$2"
+pid_int_file="$3"
+py_workload_pid_file="$4"
+source scripts/pocket-ic-cleanup.sh
+pocket_ic_cleanup_enable
+pid=$(python3 - "$POCKET_IC_BIN" "$port_int" <<'PY'
+import subprocess, sys
+proc = subprocess.Popen(
+    [sys.argv[1], "--port-file", sys.argv[2]],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+print(proc.pid)
+PY
+)
+printf '%s\n' "$pid" > "$pid_int_file"
+i=0
+while [[ ! -s "$port_int" && "$i" -lt 50 ]]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+pocket_ic_run python3 -c '
+import os, signal, sys, time
+assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN, "expected background child to inherit SIG_IGN for SIGINT"
+with open(sys.argv[1], "w") as f:
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+time.sleep(30)
+' "$py_workload_pid_file"
+EOF
+chmod 0755 "$int_runner"
+int_rc=$(python3 - "$int_runner" "$fake_bin" "$port_int" "$pid_int_file" "$py_workload_pid_file" <<'PY'
+import os, signal, subprocess, sys, time
+
+def restore_sigint():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+proc = subprocess.Popen(
+    [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]],
+    preexec_fn=restore_sigint,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if os.path.exists(sys.argv[5]) and os.path.getsize(sys.argv[5]) > 0:
+        break
+    if proc.poll() is not None:
+        err = proc.stderr.read().decode("utf-8", "replace")
+        sys.stderr.write(f"SIGINT case: runner exited early ({proc.returncode}): {err}\n")
+        sys.exit(1)
+    time.sleep(0.05)
+else:
+    proc.kill()
+    sys.stderr.write("timed out waiting for python workload\n")
+    sys.exit(1)
+
+proc.send_signal(signal.SIGINT)
+try:
+    rc = proc.wait(timeout=10.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    sys.stderr.write("SIGINT case: runner hung instead of stopping python workload\n")
+    sys.exit(1)
+print(rc)
+PY
+)
+[[ "$int_rc" -eq 130 ]] || { echo "SIGINT case: expected exit 130, got $int_rc" >&2; exit 1; }
+pid_int=$(cat "$pid_int_file")
+py_workload_pid=$(cat "$py_workload_pid_file")
+assert_dead "SIGINT case server" "$pid_int"
+assert_dead "SIGINT case python workload" "$py_workload_pid"
+[[ ! -e "$port_int" ]] || { echo "SIGINT case: port file left behind" >&2; exit 1; }
+
+# 3c. A workload ignoring both SIGINT and SIGTERM is SIGKILLed after the bounded wait,
+# and cleanup still terminates the detached server.
+port_stuck="$work/stuck.port"
+pid_stuck_file="$work/stuck.pid"
+stuck_workload_pid_file="$work/stuck-workload.pid"
+stuck_workload_bin="$work/stuck-workload.sh"
+cat > "$stuck_workload_bin" <<'EOF'
+#!/usr/bin/env bash
+trap '' TERM INT
+printf '%s\n' "$$" > "$1"
+while true; do
+    sleep 1 &
+    wait $! || true
+done
+EOF
+chmod 0755 "$stuck_workload_bin"
+(
+    unset TEEVM_POCKET_IC_PID_FILE TEEVM_POCKET_IC_REAL_BIN
+    export POCKET_IC_BIN="$fake_bin"
+    export TEEVM_POCKET_IC_CHILD_STOP_TIMEOUT_DECIS=5
+    source scripts/pocket-ic-cleanup.sh
+    pocket_ic_cleanup_enable
+    pid=$(spawn_detached "$POCKET_IC_BIN" --port-file "$port_stuck")
+    printf '%s\n' "$pid" > "$pid_stuck_file"
+    wait_for_file "$port_stuck"
+    pocket_ic_run "$stuck_workload_bin" "$stuck_workload_pid_file" </dev/null >/dev/null 2>&1
+) &
+stuck_runner_pid=$!
+wait_for_file "$port_stuck"
+wait_for_file "$pid_stuck_file"
+wait_for_file "$stuck_workload_pid_file"
+kill -TERM "$stuck_runner_pid"
+set +e
+wait "$stuck_runner_pid"
+stuck_rc=$?
+set -e
+[[ "$stuck_rc" -eq 143 ]] || { echo "stuck workload case: expected exit 143, got $stuck_rc" >&2; exit 1; }
+pid_stuck=$(cat "$pid_stuck_file")
+stuck_workload_pid=$(cat "$stuck_workload_pid_file")
+assert_dead "stuck workload case server" "$pid_stuck"
+assert_dead "stuck workload case workload" "$stuck_workload_pid"
+[[ ! -e "$port_stuck" ]] || { echo "stuck workload case: port file left behind" >&2; exit 1; }
 
 # 4. SIGTERM-ignoring server + child in same process group gets SIGKILLed and port file removed.
 port_stubborn="$work/stubborn.port"
