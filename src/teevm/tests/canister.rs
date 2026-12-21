@@ -5536,6 +5536,53 @@ fn a_trap_does_not_refill_the_program_canister() {
 }
 
 #[test]
+fn a_frozen_program_canister_reject_settles_unused_and_releases_guard() {
+    let teevm = TeeVm::install();
+    let wasm = print_guest("alive");
+    let vk = deployed_vk(&teevm, &wasm);
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    teevm
+        .pic
+        .update_canister_settings(
+            id,
+            Some(teevm.id),
+            CanisterSettings {
+                freezing_threshold: Some(Nat::from(100 * 365 * 24 * 60 * 60u64)),
+                ..CanisterSettings::default()
+            },
+        )
+        .expect("raise the program canister freezing threshold");
+    let request = teevm.sealed_request(&vk, &[0x22; 32], b"", SignatureScheme::Ed25519);
+    let credits = teevm.credits(teevm.user).unwrap();
+    let result = teevm.run(request);
+    assert_eq!(
+        result,
+        Err(Error::GuestFailed("the guest call was not performed".to_string()))
+    );
+    assert_eq!(teevm.credits(teevm.user), Some(credits));
+    teevm.assert_nothing_reserved(teevm.user);
+    teevm
+        .pic
+        .update_canister_settings(
+            id,
+            Some(teevm.id),
+            CanisterSettings {
+                freezing_threshold: Some(Nat::from(60u64)),
+                ..CanisterSettings::default()
+            },
+        )
+        .expect("restore the program canister freezing threshold");
+    assert_eq!(
+        teevm
+            .prove(&vk, &[0x23; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"alive"
+    );
+}
+
+#[test]
 fn a_deleted_program_canister_is_recreated_by_the_same_deploy() {
     let teevm = TeeVm::install();
     let wasm = print_guest("alive");

@@ -1408,13 +1408,15 @@ async fn run(request: RunRequest) -> RunResult {
     drop(private_input);
     drop(random_seed);
     let before_guard = execution_instructions();
-    let (_guard, suspended) = program_canister::guard_canister(canister).await;
+    let (guard, suspended) = program_canister::guard_canister(canister).await;
     let mut prior = execution_instructions();
     if suspended {
         prior = prior.saturating_add(before_guard);
     }
     let before = program_canister::cycle_balance(canister).await;
     let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
+    drop(stdin);
+    drop(seed);
     guest_call.setup = guest_call.setup.saturating_add(prior);
     if guest_call.result.is_ok()
         && let Some(before) = before
@@ -1422,6 +1424,7 @@ async fn run(request: RunRequest) -> RunResult {
         let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
         guest_call.setup = guest_call.setup.saturating_add(tail);
     }
+    drop(guard);
     let setup = guest_call.setup;
     let reply = match guest_call.result {
         Ok(reply) => reply,
