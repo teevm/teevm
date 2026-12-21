@@ -1,6 +1,6 @@
 # Guest program canisters
 
-This design runs deployed programs in dedicated canisters on teeVM's confidential subnet instead of interpreting them in Wasmi. Each program canister has one job. It runs its guest program when teeVM calls it. The Candid interface in `src/teevm/teevm.did` stays identical.
+Deployed programs run in dedicated canisters on teeVM's confidential subnet. Each program canister has one job: it runs its guest program when teeVM calls it. The Candid interface in `src/teevm/teevm.did` stays identical.
 
 ## What stays in teeVM
 
@@ -9,7 +9,7 @@ Clients call only teeVM. Everything outside guest execution stays in teeVM:
 - **Public API.** Every method, type, and error variant in `src/teevm/teevm.did` stays unchanged. Only `deploy` and `run` talk to program canisters.
 - **Keys and cryptography.** `S`, `DK'`, the attestation key, and per-VK `SS'` stay in teeVM. HPKE decryption, guest random seed derivation, `raw_rand`, stdout signing, and `public_keys` attestation stay in teeVM too. A program canister holds no keys and never calls vetKD.
 - **Billing.** teeVM alone calls `charge` and `settle` on the ledger. Program canisters are not authorized chargers.
-- **Registry and developer-signed updates.** `MODULES` keeps `STABLE_FORMAT_VERSION` at 1, so live teeVM stays upgrade-only with no migration or reinstall. Existing records without a canister stay readable. A canister-backed record stores the program canister principal instead of raw guest Wasm. Updatable canister records also store the 32-byte `BLAKE3` `code_hash` for `previous_hash` checks.
+- **Registry and developer-signed updates.** `MODULES` keeps `STABLE_FORMAT_VERSION` at 1, so live teeVM stays upgrade-only with no migration or reinstall. Existing records without a canister stay readable for `public_keys`, `module_metadata`, and `deploy`, and `run` rejects them without auto-migrating until they are redeployed. A canister-backed record stores the program canister principal instead of raw guest Wasm. Updatable canister records also store the 32-byte `BLAKE3` `code_hash` for `previous_hash` checks.
 
 ## Mechanism
 
@@ -32,7 +32,7 @@ An IC canister declares at most one Wasm memory and imports only `ic0` functions
 The transform makes eight edits to the guest module:
 
 - Replaces the guest export section so the canister exports only `canister_update exec` and `canister_inspect_message`.
-- Prepends `ic0` imports and replaces all 46 `wasi_snapshot_preview1` imports with shim calls matching `src/teevm/src/guest/wasi.rs`. Remaps guest function indices across `call`, `return_call`, `ref.func`, `elem` segments, and the original `start` reference.
+- Prepends `ic0` imports and replaces all 46 `wasi_snapshot_preview1` imports with shim calls. Remaps guest function indices across `call`, `return_call`, `ref.func`, `elem` segments, and the original `start` reference.
 - Strips `icp:` custom sections and removes any Wasm `start` section. If a guest had a `start` function, `exec` calls it before `_start`.
 - Keeps shim functions out of the guest function table so `call_indirect` cannot jump into shim or `ic0` code.
 - Rejects `table.grow` and caps declared table count and sizes so indirect tables stay fixed-size like Rust and C WASI outputs.
@@ -46,7 +46,7 @@ Wasm globals hold fixed shim state: `exit_code`, `exited`, `stdout_len`, `stdout
 
 ### Run and state reset
 
-For a canister-backed record, `run` replaces `exec_guest` with `Call::unbounded_wait` to `canister_update exec` on the program canister. Pre-existing records without a canister keep using `exec_guest` until redeployed as canisters. The request carries raw `random_seed` and `stdin`.
+`run` calls `canister_update exec` on the module's program canister with `Call::unbounded_wait`. The request carries raw `random_seed` and `stdin`. Pre-existing records without a program canister are rejected with `InvalidModule` before charging and are not auto-migrated; redeploying them attaches a program canister.
 
 `exec` is a `canister_update`, not a `canister_query`. An update gets the 40 billion instruction limit of `MAX_RUN_INSTRUCTIONS` and always runs in consensus. Even a replicated `canister_query` stops at 5 billion instructions.
 

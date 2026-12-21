@@ -37,7 +37,7 @@ pub struct ModuleV0 {
     /// The module's hedged signing seed `SS'` sealed under `DK'`.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
-    /// Program canister principal. Empty while this record still runs in `exec_guest`.
+    /// Program canister principal. Empty for legacy pre-canister records until redeployed.
     #[serde(default, with = "serde_bytes")]
     pub canister: Vec<u8>,
 }
@@ -61,7 +61,7 @@ pub struct UpdatableModule {
     /// The module's hedged signing seed `SS'` sealed under `DK'`. Derived once from the VK.
     #[serde(with = "serde_bytes")]
     pub sealed_signing_seed: Vec<u8>,
-    /// Program canister principal. Empty while this record still runs in `exec_guest`.
+    /// Program canister principal. Empty for legacy pre-canister records until redeployed.
     #[serde(default, with = "serde_bytes")]
     pub canister: Vec<u8>,
     /// BLAKE3 of the guest Wasm. Empty until `canister` is set and `wasm` is cleared.

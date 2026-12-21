@@ -1,6 +1,6 @@
 //! WASI shim and `exec` for a program canister.
 //!
-//! Behavior matches `wasi.rs`. The ChaCha20 key and byte counter live in globals.
+//! The ChaCha20 key and byte counter live in globals.
 //! `random_get` calls the `chacha20` crate compiled to Wasm. That code's stack
 //! sits on a guard page above `guest_pages` and is wiped before the call returns.
 //! Drop flags live in `i64` globals and are reset on every `exec`, so a Wasm `data.drop` is never
@@ -453,6 +453,21 @@ pub(super) fn wasi_index(name: &str) -> Option<u32> {
         .iter()
         .position(|entry| entry.name == name)
         .map(|index| index as u32)
+}
+
+pub(super) fn wasi_signature(name: &str) -> Option<(&'static [ValType], &'static [ValType])> {
+    wasi_table()
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| (entry.params, entry.results))
+}
+
+#[cfg(test)]
+pub(super) fn wasi_entries() -> Vec<(&'static str, &'static [ValType], &'static [ValType])> {
+    wasi_table()
+        .iter()
+        .map(|entry| (entry.name, entry.params, entry.results))
+        .collect()
 }
 
 #[derive(Clone, Copy)]

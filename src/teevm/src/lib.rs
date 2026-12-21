@@ -16,7 +16,6 @@ mod vetkd;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    fmt,
     io::Read,
     rc::Rc,
     time::Duration,
@@ -42,13 +41,13 @@ mod p384_critical_section {
     }
 }
 
-use candid::{CandidType, Deserialize, Principal};
+use candid::Principal;
 use flate2::bufread::MultiGzDecoder;
-use ic_cdk::call::{Call, CallFailed, CallRejected, RejectCode};
+use ic_cdk::call::{CallRejected, RejectCode};
 use ic_cdk::{init, post_upgrade, query, update};
 use ic_cdk_management_canister::raw_rand;
 use serde_bytes::ByteBuf;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
     api::{
@@ -58,7 +57,6 @@ use crate::{
         ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
         RunResponse, RunResult, SignatureScheme, Signed,
     },
-    guest::GuestInput,
     secrets::{DecryptionKey, RawDecryptionKey},
     store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
 };
@@ -1317,191 +1315,6 @@ const fn all_signatures_fit() -> bool {
 
 const _: () = assert!(all_signatures_fit());
 
-/// Argument of `exec_guest`. Not part of the public Candid service.
-///
-/// `stdin` is the decrypted private input. It crosses only this canister's self-call.
-#[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
-pub struct ExecGuestRequest {
-    pub vk: Vec<u8>,
-    pub stdin: Vec<u8>,
-    pub random_seed: [u8; 32],
-}
-
-impl fmt::Debug for ExecGuestRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ExecGuestRequest {{ vk: {:?}, stdin: [REDACTED], random_seed: [REDACTED] }}",
-            self.vk
-        )
-    }
-}
-
-impl Zeroize for ExecGuestRequest {
-    fn zeroize(&mut self) {
-        self.stdin.zeroize();
-        self.random_seed.zeroize();
-    }
-}
-
-impl Drop for ExecGuestRequest {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for ExecGuestRequest {}
-
-/// What `exec_guest` finished. A guest trap does not use this type. That path rejects the call.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct ExecGuestReply {
-    /// `performance_counter(0)` for the `exec_guest` message, read after the guest returns.
-    pub instructions: u64,
-    pub output: GuestOutput,
-}
-
-/// A guest message that returned. `Trap` is absent. `exec_guest` rejects the call instead.
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum GuestOutput {
-    Stdout(Vec<u8>),
-    Exit(i32),
-    OutputTooLarge,
-    /// The module did not start. `run` charges the whole reservation.
-    NotStarted(String),
-    ModuleNotFound,
-}
-
-/// Runs the deployed module for `request.vk`. Only this canister may call it.
-///
-/// The caller check is the first statement. A trap, panic, or instruction-limit reject of this
-/// message rejects the self-call, and `run` settles the reservation.
-#[update(hidden = true)]
-fn exec_guest() -> ExecGuestReply {
-    if ic_cdk::api::msg_caller() != ic_cdk::api::canister_self() {
-        let mut raw = ic_cdk::api::msg_arg_data();
-        raw.zeroize();
-        ic_cdk::trap("exec_guest accepts only a call from this canister");
-    }
-    let mut request = decode_exec_guest_args(ic_cdk::api::msg_arg_data())
-        .unwrap_or_else(|_| ic_cdk::trap("failed to decode exec_guest arguments"));
-    let Some(vk) = parse_vk(&request.vk) else {
-        return ExecGuestReply {
-            instructions: execution_instructions(),
-            output: GuestOutput::NotStarted(format!("vk must be 32 bytes, got {}", request.vk.len())),
-        };
-    };
-    let wasm = match store::get_module(&vk) {
-        Some(DeployedModule::V0(module)) => module.wasm,
-        Some(DeployedModule::Updatable(module)) => module.wasm,
-        None => {
-            return ExecGuestReply {
-                instructions: execution_instructions(),
-                output: GuestOutput::ModuleNotFound,
-            };
-        }
-    };
-    let stdin = Zeroizing::new(std::mem::take(&mut request.stdin));
-    let random_seed = Zeroizing::new(request.random_seed);
-    request.random_seed.zeroize();
-    let ran = guest::run(&wasm, GuestInput { stdin, random_seed });
-    let instructions = execution_instructions();
-    let output = match ran {
-        Err(reason) => GuestOutput::NotStarted(reason),
-        Ok(guest::Ran { stdout: Ok(stdout) }) => GuestOutput::Stdout(stdout),
-        Ok(guest::Ran {
-            stdout: Err(guest::GuestError::Exit(code)),
-        }) => GuestOutput::Exit(code),
-        Ok(guest::Ran {
-            stdout: Err(guest::GuestError::OutputTooLarge),
-        }) => GuestOutput::OutputTooLarge,
-        Ok(guest::Ran {
-            stdout: Err(guest::GuestError::Trap(reason)),
-        }) => ic_cdk::trap(reason),
-    };
-    ExecGuestReply { instructions, output }
-}
-
-fn parse_vk(bytes: &[u8]) -> Option<Vk> {
-    bytes.try_into().ok()
-}
-
-/// Bytes for the hidden self-call: 32-byte vk, 32-byte seed, then stdin.
-pub fn encode_exec_guest_args(vk: &[u8; 32], random_seed: &[u8; 32], stdin: &[u8]) -> Zeroizing<Vec<u8>> {
-    let len = 64usize.checked_add(stdin.len()).expect("exec_guest arguments fit");
-    let mut args = Zeroizing::new(Vec::with_capacity(len));
-    let capacity = args.capacity();
-    args.extend_from_slice(vk);
-    args.extend_from_slice(random_seed);
-    args.extend_from_slice(stdin);
-    debug_assert_eq!(args.len(), len);
-    debug_assert_eq!(args.capacity(), capacity);
-    args
-}
-
-fn decode_exec_guest_args(mut raw: Vec<u8>) -> Result<ExecGuestRequest, ()> {
-    if raw.len() < 64 {
-        raw.zeroize();
-        return Err(());
-    }
-    let mut vk = [0u8; 32];
-    let mut random_seed = [0u8; 32];
-    vk.copy_from_slice(&raw[..32]);
-    random_seed.copy_from_slice(&raw[32..64]);
-    let mut stdin = Vec::with_capacity(raw.len() - 64);
-    stdin.extend_from_slice(&raw[64..]);
-    raw.zeroize();
-    let request = ExecGuestRequest {
-        vk: vk.to_vec(),
-        stdin,
-        random_seed,
-    };
-    random_seed.zeroize();
-    Ok(request)
-}
-
-/// One self-call to `exec_guest`, waited on without a deadline.
-///
-/// An unbounded wait is the choice. The guest may run until the subnet instruction limit, and a
-/// deadline can answer `SysUnknown` while that message is still running. Any failure, including
-/// an unknown result, is returned once. The caller settles once and does not call again.
-async fn call_exec_guest(request: ExecGuestRequest) -> program_canister::GuestCall {
-    let vk: [u8; 32] = request.vk.as_slice().try_into().expect("exec_guest vk is 32 bytes");
-    let args = encode_exec_guest_args(&vk, &request.random_seed, &request.stdin);
-    drop(request);
-    let pending = Call::unbounded_wait(ic_cdk::api::canister_self(), "exec_guest").with_raw_args(&args);
-    let setup = execution_instructions();
-    let outcome = pending.await;
-    drop(args);
-    match outcome {
-        Ok(response) => program_canister::GuestCall {
-            setup,
-            never_ran: false,
-            result: response
-                .candid()
-                .map_err(|_| Error::GuestFailed("the guest call returned an unexpected reply".to_string())),
-        },
-        Err(CallFailed::CallRejected(rejected)) => program_canister::GuestCall {
-            setup,
-            never_ran: rejected.raw_reject_code() == RejectCode::SysTransient as u32,
-            result: Err(guest_rejection(&rejected)),
-        },
-        Err(error) => program_canister::GuestCall {
-            setup,
-            never_ran: false,
-            result: Err(guest_call_failed(error)),
-        },
-    }
-}
-
-fn guest_call_failed(error: CallFailed) -> Error {
-    match error {
-        CallFailed::CallRejected(rejected) => guest_rejection(&rejected),
-        CallFailed::InsufficientLiquidCycleBalance(_) | CallFailed::CallPerformFailed(_) => {
-            Error::GuestFailed("the guest call was not performed".to_string())
-        }
-    }
-}
-
 pub(crate) fn guest_rejection(rejected: &CallRejected) -> Error {
     if rejected.raw_reject_code() == RejectCode::SysUnknown as u32 {
         return Error::GuestFailed("the guest call's result is unknown".to_string());
@@ -1520,8 +1333,25 @@ pub(crate) fn guest_rejection(rejected: &CallRejected) -> Error {
     Error::GuestFailed(format!("the guest trapped: {message}"))
 }
 
+fn module_canister(module: &DeployedModule) -> Result<Principal, Error> {
+    let bytes = match module {
+        DeployedModule::V0(module) => &module.canister,
+        DeployedModule::Updatable(module) => &module.canister,
+    };
+    program_principal(bytes)
+        .ok_or_else(|| Error::InvalidModule("module has no program canister; redeploy it to run".to_string()))
+}
+
+fn module_sealed_signing_seed(module: DeployedModule) -> Vec<u8> {
+    match module {
+        DeployedModule::V0(module) => module.sealed_signing_seed,
+        DeployedModule::Updatable(module) => module.sealed_signing_seed,
+    }
+}
+
 /// Reserves the maximum run price, decrypts the caller's private input, executes the deployed Wasm
-/// module, signs raw stdout under `(vk, signing_nonce, scheme)`, and settles the reservation.
+/// module in its program canister, signs raw stdout under `(vk, signing_nonce, scheme)`, and
+/// settles the reservation.
 #[update]
 async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
@@ -1532,8 +1362,11 @@ async fn run(request: RunRequest) -> RunResult {
     let precommitted = parse_committed(request.committed.as_ref(), &request.schemes)?;
     require_decryption_key()?;
 
-    if !store::contains_module(&vk) {
-        return Err(Error::ModuleNotFound);
+    match store::get_module(&vk) {
+        Some(module) => {
+            module_canister(&module)?;
+        }
+        None => return Err(Error::ModuleNotFound),
     }
 
     let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
@@ -1556,9 +1389,14 @@ async fn run(request: RunRequest) -> RunResult {
     };
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
     drop(key);
-    let (sealed_signing_seed, program) = match store::get_module(&vk) {
-        Some(DeployedModule::V0(module)) => (module.sealed_signing_seed, program_principal(&module.canister)),
-        Some(DeployedModule::Updatable(module)) => (module.sealed_signing_seed, program_principal(&module.canister)),
+    let (sealed_signing_seed, canister) = match store::get_module(&vk) {
+        Some(module) => match module_canister(&module) {
+            Ok(canister) => (module_sealed_signing_seed(module), canister),
+            Err(error) => {
+                settle_spent(caller, cap).await;
+                return Err(error);
+            }
+        },
         None => {
             settle_spent(caller, cap).await;
             return Err(Error::ModuleNotFound);
@@ -1569,39 +1407,30 @@ async fn run(request: RunRequest) -> RunResult {
     let seed = Zeroizing::new(*random_seed);
     drop(private_input);
     drop(random_seed);
-    let guest_call = if let Some(canister) = program {
-        let before_guard = execution_instructions();
-        let (_guard, suspended) = program_canister::guard_canister(canister).await;
-        let mut prior = execution_instructions();
-        if suspended {
-            prior = prior.saturating_add(before_guard);
-        }
-        let before = program_canister::cycle_balance(canister).await;
-        let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
-        guest_call.setup = guest_call.setup.saturating_add(prior);
-        if guest_call.result.is_ok()
-            && let Some(before) = before
-        {
-            let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
-            guest_call.setup = guest_call.setup.saturating_add(tail);
-        }
-        guest_call
-    } else {
-        call_exec_guest(ExecGuestRequest {
-            vk: vk.to_vec(),
-            stdin: stdin.as_slice().to_vec(),
-            random_seed: *seed,
-        })
-        .await
-    };
+    let before_guard = execution_instructions();
+    let (guard, suspended) = program_canister::guard_canister(canister).await;
+    let mut prior = execution_instructions();
+    if suspended {
+        prior = prior.saturating_add(before_guard);
+    }
+    let before = program_canister::cycle_balance(canister).await;
+    let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
+    drop(stdin);
+    drop(seed);
+    guest_call.setup = guest_call.setup.saturating_add(prior);
+    if guest_call.result.is_ok()
+        && let Some(before) = before
+    {
+        let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
+        guest_call.setup = guest_call.setup.saturating_add(tail);
+    }
+    drop(guard);
     let setup = guest_call.setup;
     let reply = match guest_call.result {
         Ok(reply) => reply,
         Err(error) => {
             if guest_call.never_ran {
-                if let Some(canister) = program {
-                    program_canister::top_up_one_run(canister).await;
-                }
+                program_canister::top_up_one_run(canister).await;
                 settle_unused(caller, cap).await;
             } else {
                 settle_spent(caller, cap).await;
@@ -1611,12 +1440,8 @@ async fn run(request: RunRequest) -> RunResult {
     };
     let carried = setup.saturating_add(reply.instructions);
     let committed = match sealed_sign::commit_output(&request.schemes, precommitted, reply.output) {
-        sealed_sign::GuestOutcome::Committed(committed) => committed,
-        sealed_sign::GuestOutcome::NotStarted(error) => {
-            settle_spent(caller, cap).await;
-            return Err(error);
-        }
-        sealed_sign::GuestOutcome::Rejected(error) => {
+        Ok(committed) => committed,
+        Err(error) => {
             settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(carried)).await;
             return Err(error);
         }
@@ -1783,11 +1608,9 @@ fn program_principal(bytes: &[u8]) -> Option<Principal> {
 /// [`Committed::unseal_seed`] requires one, so an unseal written into `run` before the guest does
 /// not compile. [`public_keys`] returns only public halves and the canister attestation.
 mod sealed_sign {
-    #[cfg(test)]
-    use super::GuestInput;
     use super::{
-        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, PublicKeyResponse, RunResponse, SignatureScheme, Vk, guest,
-        signing,
+        BTreeMap, BTreeSet, ByteBuf, DecryptionKey, Error, PublicKeyResponse, RunResponse, SignatureScheme, Vk,
+        program_canister::GuestOutput, signing,
     };
     use zeroize::Zeroizing;
 
@@ -1797,19 +1620,19 @@ mod sealed_sign {
     }
 
     impl Committed {
-        /// Fails when the guest trapped, exited non-zero, wrote too much, emitted a non-32-byte
-        /// ECDSA output, emitted an ECDSA digest that is zero modulo the secp256k1 order, or did
-        /// not match a caller-supplied `committed` value. Does not unseal the module's signing seed.
-        fn from_ran(
-            ran: guest::Ran,
+        /// Fails when the guest exited non-zero, wrote too much, emitted a non-32-byte ECDSA
+        /// output, emitted an ECDSA digest that is zero modulo the secp256k1 order, or did not
+        /// match a caller-supplied `committed` value. Does not unseal the module's signing seed.
+        fn from_output(
+            output: GuestOutput,
             schemes: &BTreeSet<SignatureScheme>,
             precommitted: Option<&[u8]>,
         ) -> Result<Self, Error> {
-            let stdout = ran.stdout.map_err(|error| match error {
-                guest::GuestError::OutputTooLarge => Error::OutputTooLarge,
-                guest::GuestError::Exit(code) => Error::GuestFailed(format!("exited with status {code}")),
-                guest::GuestError::Trap(reason) => Error::GuestFailed(reason),
-            })?;
+            let stdout = match output {
+                GuestOutput::Stdout(stdout) => stdout,
+                GuestOutput::Exit(code) => return Err(Error::GuestFailed(format!("exited with status {code}"))),
+                GuestOutput::OutputTooLarge => return Err(Error::OutputTooLarge),
+            };
             if schemes.contains(&SignatureScheme::Ecdsa_Secp256k1) {
                 if precommitted.is_none() {
                     return Err(Error::InvalidOutput("ecdsa-secp256k1 requires committed".to_string()));
@@ -1909,81 +1732,20 @@ mod sealed_sign {
         })
     }
 
-    pub(super) enum GuestOutcome {
-        Committed(Committed),
-        NotStarted(Error),
-        Rejected(Error),
-    }
-
-    impl GuestOutcome {
-        #[cfg(test)]
-        pub(super) fn into_result(self) -> Result<Committed, Error> {
-            match self {
-                Self::Committed(committed) => Ok(committed),
-                Self::NotStarted(error) | Self::Rejected(error) => Err(error),
-            }
-        }
-    }
-
     #[derive(Clone, Copy)]
     pub(super) enum SigningRand<'a> {
         Absent,
         Tape(&'a [u8; 32]),
     }
 
-    #[cfg(test)]
-    pub(super) fn commit_guest(
-        wasm: &[u8],
-        schemes: &BTreeSet<SignatureScheme>,
-        precommitted: Option<&[u8]>,
-        input: GuestInput,
-    ) -> GuestOutcome {
-        let unsealed = super::UNSEAL_COUNT.with(std::cell::Cell::get);
-        let ran = guest::run(wasm, input);
-        assert_eq!(
-            super::UNSEAL_COUNT.with(std::cell::Cell::get),
-            unsealed,
-            "signing seed stays sealed while the guest runs"
-        );
-        commit_ran(ran, schemes, precommitted)
-    }
-
-    /// Builds a [`Committed`] from a finished `exec_guest` reply. Does not run the guest and does
-    /// not unseal the signing seed.
+    /// Builds a [`Committed`] from a finished program canister reply. Does not unseal the signing
+    /// seed.
     pub(super) fn commit_output(
         schemes: &BTreeSet<SignatureScheme>,
         precommitted: Option<&[u8]>,
-        output: super::GuestOutput,
-    ) -> GuestOutcome {
-        let ran = match output {
-            super::GuestOutput::ModuleNotFound => return GuestOutcome::NotStarted(Error::ModuleNotFound),
-            super::GuestOutput::NotStarted(reason) => {
-                return GuestOutcome::NotStarted(Error::InvalidModule(reason));
-            }
-            super::GuestOutput::Stdout(stdout) => guest::Ran { stdout: Ok(stdout) },
-            super::GuestOutput::Exit(code) => guest::Ran {
-                stdout: Err(guest::GuestError::Exit(code)),
-            },
-            super::GuestOutput::OutputTooLarge => guest::Ran {
-                stdout: Err(guest::GuestError::OutputTooLarge),
-            },
-        };
-        commit_ran(Ok(ran), schemes, precommitted)
-    }
-
-    fn commit_ran(
-        ran: Result<guest::Ran, String>,
-        schemes: &BTreeSet<SignatureScheme>,
-        precommitted: Option<&[u8]>,
-    ) -> GuestOutcome {
-        let ran = match ran {
-            Ok(ran) => ran,
-            Err(error) => return GuestOutcome::NotStarted(Error::InvalidModule(error)),
-        };
-        match Committed::from_ran(ran, schemes, precommitted) {
-            Ok(committed) => GuestOutcome::Committed(committed),
-            Err(error) => GuestOutcome::Rejected(error),
-        }
+        output: GuestOutput,
+    ) -> Result<Committed, Error> {
+        Committed::from_output(output, schemes, precommitted)
     }
 
     pub(super) fn sign_committed(
@@ -2057,74 +1819,6 @@ fn schemes_argument(schemes: &BTreeSet<SignatureScheme>) -> Result<(), Error> {
 ic_cdk::export_candid!();
 
 #[cfg(test)]
-mod freed_scan {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::{Cell, RefCell};
-
-    pub struct Alloc;
-
-    thread_local! {
-        static ARMED: Cell<bool> = const { Cell::new(false) };
-        static FOUND: Cell<bool> = const { Cell::new(false) };
-        static STDIN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-        static SEED: RefCell<[u8; 32]> = const { RefCell::new([0; 32]) };
-    }
-
-    pub fn arm(stdin: &[u8], seed: &[u8; 32]) {
-        ARMED.with(|flag| flag.set(false));
-        STDIN.with(|needle| {
-            let mut needle = needle.borrow_mut();
-            needle.clear();
-            needle.extend_from_slice(stdin);
-        });
-        SEED.with(|needle| *needle.borrow_mut() = *seed);
-        FOUND.with(|flag| flag.set(false));
-        ARMED.with(|flag| flag.set(true));
-    }
-
-    pub fn found() -> bool {
-        FOUND.with(|flag| flag.get())
-    }
-
-    pub fn disarm() -> bool {
-        ARMED.with(|flag| flag.set(false));
-        found()
-    }
-
-    fn holds_secret(bytes: &[u8]) -> bool {
-        let stdin = STDIN.with(|needle| {
-            let needle = needle.borrow();
-            !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle.as_slice())
-        });
-        let seed = SEED.with(|needle| {
-            let needle = needle.borrow();
-            bytes.windows(needle.len()).any(|window| window == needle.as_slice())
-        });
-        stdin || seed
-    }
-
-    unsafe impl GlobalAlloc for Alloc {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            if layout.size() > 0 && ARMED.with(|flag| flag.get()) {
-                let bytes = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
-                if holds_secret(bytes) {
-                    FOUND.with(|flag| flag.set(true));
-                }
-            }
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-}
-
-#[cfg(test)]
-#[global_allocator]
-static FREED_SCAN: freed_scan::Alloc = freed_scan::Alloc;
-
-#[cfg(test)]
 mod tests {
     use std::{cell::Cell, io::Write};
 
@@ -2133,8 +1827,8 @@ mod tests {
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
+    use crate::program_canister::GuestOutput;
     use ic_cdk::call::{CallRejected, RejectCode};
-    use zeroize::Zeroize;
 
     #[test]
     fn sys_transient_never_ran_ignores_the_reject_message() {
@@ -2154,80 +1848,37 @@ mod tests {
     }
 
     #[test]
-    fn exec_guest_request_debug_redacts_stdin_and_random_seed() {
-        let stdin = b"super-secret-stdin".to_vec();
-        let random_seed = [0xabu8; 32];
-        let request = ExecGuestRequest {
-            vk: vec![1, 2, 3, 4],
-            stdin: stdin.clone(),
-            random_seed,
-        };
-        let rendered = format!("{request:?}");
-        assert!(!rendered.contains(&format!("{stdin:?}")), "{rendered}");
-        assert!(!rendered.contains(&format!("{random_seed:?}")), "{rendered}");
-        assert!(!rendered.contains("super-secret-stdin"), "{rendered}");
-        assert_eq!(
-            rendered,
-            "ExecGuestRequest { vk: [1, 2, 3, 4], stdin: [REDACTED], random_seed: [REDACTED] }"
-        );
-    }
+    fn module_canister_rejects_empty_and_accepts_principal() {
+        let v0_empty = DeployedModule::V0(ModuleV0 {
+            wasm: vec![0, 1],
+            sealed_signing_seed: Vec::new(),
+            canister: Vec::new(),
+        });
+        assert!(matches!(module_canister(&v0_empty), Err(Error::InvalidModule(_))));
 
-    #[test]
-    fn exec_guest_request_zeroize_clears_stdin_and_random_seed() {
-        let mut request = ExecGuestRequest {
-            vk: vec![1, 2, 3, 4],
-            stdin: b"super-secret-stdin".to_vec(),
-            random_seed: [0xab; 32],
-        };
-        request.zeroize();
-        assert!(request.stdin.is_empty());
-        assert_eq!(request.random_seed, [0; 32]);
-        assert_eq!(request.vk, vec![1, 2, 3, 4]);
-    }
+        let updatable_empty = DeployedModule::Updatable(UpdatableModule {
+            version: 1,
+            signature_scheme: SignatureScheme::Ed25519,
+            public_key: Vec::new(),
+            signature: Vec::new(),
+            previous_hash: None,
+            wasm: vec![0, 1],
+            sealed_signing_seed: Vec::new(),
+            canister: Vec::new(),
+            code_hash: Vec::new(),
+        });
+        assert!(matches!(
+            module_canister(&updatable_empty),
+            Err(Error::InvalidModule(_))
+        ));
 
-    #[test]
-    fn exec_guest_args_roundtrip_and_reject_a_short_buffer() {
-        let vk = [7u8; 32];
-        let random_seed = [0xab; 32];
-        let stdin = b"super-secret-stdin";
-        let args = encode_exec_guest_args(&vk, &random_seed, stdin);
-        assert_eq!(args.len(), 64 + stdin.len());
-        let decoded = decode_exec_guest_args(args.to_vec()).unwrap();
-        assert_eq!(decoded.vk, vk);
-        assert_eq!(decoded.stdin, stdin);
-        assert_eq!(decoded.random_seed, random_seed);
-
-        assert!(decode_exec_guest_args(Vec::new()).is_err());
-        assert!(decode_exec_guest_args(vec![0; 63]).is_err());
-        let empty = decode_exec_guest_args(encode_exec_guest_args(&vk, &random_seed, b"").to_vec()).unwrap();
-        assert!(empty.stdin.is_empty());
-        assert_eq!(empty.vk, vk);
-        assert_eq!(empty.random_seed, random_seed);
-    }
-
-    #[test]
-    fn freed_exec_guest_args_do_not_keep_the_secret() {
-        let marker = b"scanner-sees-this-marker!!";
-        freed_scan::arm(marker, &[0x11; 32]);
-        drop(marker.to_vec());
-        assert!(freed_scan::found(), "the scanner missed a freed block");
-        let stdin = b"exec-guest-stdin-secret-9f3a";
-        let random_seed = [0x5a; 32];
-        freed_scan::arm(stdin, &random_seed);
-        let request = ExecGuestRequest {
-            vk: vec![7; 32],
-            stdin: stdin.to_vec(),
-            random_seed,
-        };
-        let vk: [u8; 32] = request.vk.as_slice().try_into().unwrap();
-        let args = encode_exec_guest_args(&vk, &request.random_seed, &request.stdin);
-        let decoded = decode_exec_guest_args(args.to_vec()).unwrap();
-        drop(args);
-        assert_eq!(decoded.stdin, stdin);
-        assert_eq!(decoded.random_seed, random_seed);
-        drop(decoded);
-        drop(request);
-        assert!(!freed_scan::disarm(), "a freed block still held the guest secret");
+        let canister = Principal::from_slice(&[7; 10]);
+        let v0_with_canister = DeployedModule::V0(ModuleV0 {
+            wasm: Vec::new(),
+            sealed_signing_seed: Vec::new(),
+            canister: canister.as_slice().to_vec(),
+        });
+        assert_eq!(module_canister(&v0_with_canister), Ok(canister));
     }
 
     fn ready<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -2281,44 +1932,8 @@ mod tests {
             &response.attestation,
         ));
         let public_key = response.keys[&scheme].clone();
-        let trap =
-            wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
-        let exit = wat::parse_str(
-            r#"(module
-                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-                (memory (export "memory") 1)
-                (func (export "_start") (call $exit (i32.const 3))))"#,
-        )
-        .unwrap();
-        let ok = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#).unwrap();
-        let writes = guest::STDOUT_LIMIT / 1024 + 1;
-        let flood = wat::parse_str(format!(
-            r#"(module
-                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (local $i i32)
-                    (loop
-                        (i32.store (i32.const 0) (i32.const 64))
-                        (i32.store (i32.const 4) (i32.const 1024))
-                        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br_if 0 (i32.lt_u (local.get $i) (i32.const {writes}))))
-                    (call $exit (i32.const 0))))"#
-        ))
-        .unwrap();
-        let drive = |wasm: &[u8], sealed: &[u8]| {
-            let committed = super::sealed_sign::commit_guest(
-                wasm,
-                &schemes,
-                None,
-                guest::GuestInput {
-                    stdin: Zeroizing::new(Vec::new()),
-                    random_seed: Zeroizing::new([0; 32]),
-                },
-            )
-            .into_result()?;
+        let drive = |output: GuestOutput, sealed: &[u8]| {
+            let committed = super::sealed_sign::commit_output(&schemes, None, output)?;
             super::sealed_sign::sign_committed(
                 committed,
                 &schemes,
@@ -2331,14 +1946,9 @@ mod tests {
         };
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let invalid = drive(b"not wasm", &sealed_seed);
-        assert!(matches!(invalid, Err(Error::InvalidModule(_))), "{invalid:?}");
-
-        let trapped = drive(&trap, &sealed_seed);
-        assert!(matches!(trapped, Err(Error::GuestFailed(_))), "{trapped:?}");
-        let exited = drive(&exit, &sealed_seed);
+        let exited = drive(GuestOutput::Exit(3), &sealed_seed);
         assert_eq!(exited, Err(Error::GuestFailed("exited with status 3".to_string())));
-        let too_big = drive(&flood, &sealed_seed);
+        let too_big = drive(GuestOutput::OutputTooLarge, &sealed_seed);
         assert_eq!(too_big, Err(Error::OutputTooLarge));
         assert_eq!(
             super::UNSEAL_COUNT.with(Cell::get),
@@ -2346,11 +1956,11 @@ mod tests {
             "a guest that does not commit never unseals the signing seed"
         );
 
-        let bad_seed = drive(&ok, b"corrupt sealed seed");
+        let bad_seed = drive(GuestOutput::Stdout(Vec::new()), b"corrupt sealed seed");
         assert!(matches!(bad_seed, Err(Error::KeyDerivationFailed(_))), "{bad_seed:?}");
 
         super::UNSEAL_COUNT.with(|count| count.set(0));
-        let response = drive(&ok, &sealed_seed).unwrap();
+        let response = drive(GuestOutput::Stdout(Vec::new()), &sealed_seed).unwrap();
         assert_eq!(response.committed.as_slice(), b"");
         assert_eq!(super::UNSEAL_COUNT.with(Cell::get), 1);
         assert_eq!(response.signatures.len(), 1);
@@ -2392,37 +2002,9 @@ mod tests {
         ));
         let public_keys = public_keys_response.keys;
 
-        let cat = wat::parse_str(
-            r#"(module
-                (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (local $n i32)
-                    (loop $copy
-                        (i32.store (i32.const 0) (i32.const 64))
-                        (i32.store (i32.const 4) (i32.const 1024))
-                        (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
-                        (local.set $n (i32.load (i32.const 8)))
-                        (if (local.get $n)
-                            (then
-                                (i32.store (i32.const 4) (local.get $n))
-                                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-                                (br $copy))))))"#,
-        )
-        .unwrap();
-
         let drive = |payload: &[u8], schemes: &BTreeSet<SignatureScheme>, precommitted: Option<&[u8]>| {
-            let committed = super::sealed_sign::commit_guest(
-                &cat,
-                schemes,
-                precommitted,
-                guest::GuestInput {
-                    stdin: Zeroizing::new(payload.to_vec()),
-                    random_seed: Zeroizing::new([0; 32]),
-                },
-            )
-            .into_result()?;
+            let committed =
+                super::sealed_sign::commit_output(schemes, precommitted, GuestOutput::Stdout(payload.to_vec()))?;
             super::sealed_sign::sign_committed(
                 committed,
                 schemes,
@@ -2572,31 +2154,11 @@ mod tests {
         let signing_nonce = [0x24; 32];
         let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
         let stdout = [b'.'; 32];
-        let wasm = wat::parse_str(&format!(
-            r#"(module
-                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (data (i32.const 64) "{dots}")
-                (func (export "_start")
-                    (i32.store (i32.const 0) (i32.const 64))
-                    (i32.store (i32.const 4) (i32.const 32))
-                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#,
-            dots = ".".repeat(32),
-        ))
-        .unwrap();
         let sign = |scheme: SignatureScheme, tape: Option<&[u8; 32]>| {
             let schemes = BTreeSet::from([scheme]);
-            let committed = super::sealed_sign::commit_guest(
-                &wasm,
-                &schemes,
-                Some(&stdout),
-                guest::GuestInput {
-                    stdin: Zeroizing::new(Vec::new()),
-                    random_seed: Zeroizing::new([0; 32]),
-                },
-            )
-            .into_result()
-            .unwrap();
+            let committed =
+                super::sealed_sign::commit_output(&schemes, Some(&stdout), GuestOutput::Stdout(stdout.to_vec()))
+                    .unwrap();
             let rand = match tape {
                 Some(bytes) => super::sealed_sign::SigningRand::Tape(bytes),
                 None => super::sealed_sign::SigningRand::Absent,
@@ -2660,15 +2222,6 @@ mod tests {
         let committed = include_str!("../teevm.did");
         service_equal(CandidSource::Text(committed), CandidSource::Text(&__export_service()))
             .expect("teevm.did is out of date; regenerate it with candid-extractor");
-    }
-
-    #[test]
-    fn exec_guest_is_not_in_the_public_interface() {
-        let service = __export_service();
-        assert!(
-            !service.contains("exec_guest"),
-            "exec_guest is internal and stays out of teevm.did: {service}"
-        );
     }
 
     #[test]
