@@ -81,7 +81,11 @@ if [[ -z "${ANVIL_BIN:-}" ]]; then
     export ANVIL_BIN="$PWD/$tools/anvil"
 fi
 
-cargo test --locked --workspace "$@"
+source scripts/pocket-ic-cleanup.sh
+pocket_ic_cleanup_enable
+
+bash scripts/test-pocket-ic-cleanup.sh
+pocket_ic_run cargo test --locked --workspace "$@"
 cargo test --locked -p teevm-core --no-default-features "$@"
 cargo test --locked -p teevm-core --no-default-features --features verify "$@"
 cargo test --locked -p teevm-core --no-default-features --features verify,ic-cert "$@"
@@ -92,6 +96,6 @@ TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-core --no-defau
 TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-core --features test-overrides "$@"
 TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-wasi-p3 --no-default-features --features test-overrides "$@"
 TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-wasi-p3 --features test-overrides "$@"
-cargo test --locked -p teevm-client --features test-overrides "$@"
-cargo test --locked --manifest-path src/signer/Cargo.toml --target-dir target "$@"
-bash scripts/test-wasi.sh
+pocket_ic_run cargo test --locked -p teevm-client --features test-overrides "$@"
+pocket_ic_run cargo test --locked --manifest-path src/signer/Cargo.toml --target-dir target "$@"
+pocket_ic_run bash scripts/test-wasi.sh
