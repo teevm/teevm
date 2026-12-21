@@ -19,11 +19,6 @@ ic-vetkeys = "0.9.0"
 teevm-hedge = { path = "../hedge" }
 teevm-ledger-api = { path = "../ledger-api" }
 
-# Guest execution. `portable-dispatch` and `indirect-dispatch` together are Wasmi's
-# switch-loop, the dispatcher Wasmi 1.0 used. `prefer-btree-collections` keeps Wasmi
-# on btree maps.
-wasmi = { version = "2.0.4", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
-
 # Encoding
 blake3 = { version = "1.8.9", default-features = false }
 ciborium = "0.2.2"
@@ -43,7 +38,6 @@ hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "ml
 # `std` enables getrandom 0.4, which does not build for wasm32-unknown-unknown.
 # Signing uses RFC 6979 and an explicit RNG.
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
-rand_core = { version = "0.6.4", default-features = false }
 sha2 = "0.11.3"
 zeroize = "1.9.2"
 wasm-encoder = { version = "0.239.0", features = ["wasmparser"] }
@@ -73,5 +67,7 @@ p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"]
 pocket-ic = "16.1.0"
 rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
 rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
+rand_core = { version = "0.6.4", default-features = false }
 serde_json = "1.0.154"
+wasmi = { version = "2.0.4", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
 wat = "1.263.0"

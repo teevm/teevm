@@ -7,7 +7,7 @@
   client ───────────────────────────────────▶ ┌──────────── teeVM canister ────────────┐
                                               │  API layer        lib.rs, api.rs        │
                                               │  Billing          billing.rs            │
-                                              │  Guest runtime    Wasmi + WASI preview 1│
+                                              │  Guest runtime    Program canisters     │
                                               │  Key material     secrets.rs, signing.rs│
                                               │  Stable storage   modules + sealed seed │
                                               └──────┬───────────────────────┬──────────┘
@@ -39,9 +39,11 @@ canister.
   per principal, accepts charges from teeVM and controller-authorized charger canisters, tracks open
   reservations per `(charger, account)`, credits verified Ethereum USDC and USDT deposits, and lets
   controllers grant credits or withdraw deposited tokens.
-- **Guest runtime.** Wasmi interprets the deployed WASI preview 1 module inside an isolated
-  self-call (`exec_guest`). The host provides stdin, stdout, fixed `argv`, zero-frozen clocks, and
-  deterministic seeded randomness so every replica computes identical output.
+- **Guest runtime.** Each deployed WASI preview 1 module is transformed with a WASI shim and
+  installed in a dedicated program canister on teeVM's confidential subnet (see
+  `docs/guest-program-canisters.md`). The shim provides stdin, stdout, fixed `argv`, zero-frozen
+  clocks, and deterministic seeded randomness so every replica computes identical output, while
+  holding no keys.
 - **Key material.** Every canister key combines an ICP vetKD secret with the operator's 32-byte
   hedge secret `S`.
 - **Stable storage.** Persists deployed modules, their sealed signing seeds, `S`, and the canister
@@ -71,11 +73,11 @@ vetKD master key (subnet)
   `S` and a stored attestation key, so after an upgrade it serves the certified key before `DK₀`
   finishes fetching. Reinstalling with the same `S` reproduces all keys, while rotating `S`
   requires a reinstall and produces new keys.
-- **Canister decryption key `DK'`.** Held only on the heap. It derives input HPKE keys on demand,
-  seals each module's signing seed and the attestation secret key for stable memory, and seeds guest
-  randomness. Unsealing a module's signing seed only after guest execution commits keeps plaintext
-  signing secrets off the heap while the guest runs, which limits exposure to partial memory reads
-  but does not defend against a guest escape.
+- **Canister decryption key `DK'`.** Held only on the heap of teeVM, never in program canisters. It
+  derives input HPKE keys on demand, seals each module's signing seed and the attestation secret
+  key for stable memory, and seeds guest randomness. Unsealing a module's signing seed only after
+  guest execution commits also keeps plaintext signing secrets off teeVM's heap while the guest
+  runs.
 - **Module signing keys.** `deploy` derives one hedged signing seed `SS'` per module VK via vetKD and
   stores it sealed under `DK'`. `public_keys` and `run` unseal `SS'` locally and mix a caller's
   32-byte `signing_nonce` and scheme identifier to derive each scheme key pair. Any caller can use
@@ -122,16 +124,17 @@ attestation key, settles the reservation down to actual instructions used, and r
 the encryption key so clients can seal input before deployment.
 
 **`run(vk, nonce, encrypted_input, schemes, signing_nonce, committed?)`.** Validates arguments and
-module presence, then reserves the maximum run price on the ledger. After the reservation succeeds,
-`run` decrypts the private input for the immediate caller and invokes `exec_guest` on itself to run
-the module. If decryption fails, `run` settles to the instructions used and returns
-`DecryptionFailed`. If `exec_guest` is rejected (from a trap, panic, or the subnet instruction
-limit), `run` settles the full reservation and returns `GuestFailed`. When `exec_guest` returns,
+checks that the module exists with a deployed program canister, then reserves the maximum run price
+on the ledger. After the reservation succeeds, `run` decrypts the private input for the immediate
+caller and calls `exec` on the module's program canister. If decryption fails, `run` settles to the
+instructions used and returns `DecryptionFailed`. If the program canister call is rejected (from a
+trap or the subnet instruction limit), `run` settles the full reservation and returns `GuestFailed`
+(or settles `used = 0` on a `SysTransient` reject where the guest never ran). When `exec` returns,
 `run` checks exit status, stdout length, and `committed` before touching `SS'`. For requests
 including a hedged scheme (`Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0`), `run` draws one consensus
 `raw_rand`. `run` then unseals `SS'`, derives the requested `(signing_nonce, scheme)` keys locally,
 signs raw stdout, drops all secrets, settles the reservation to the summed instruction count across
-the `run` executions and `exec_guest`, and returns `{ committed, signatures }`.
+teeVM and the program canister `exec` call, and returns `{ committed, signatures }`.
 
 ## Signatures
 

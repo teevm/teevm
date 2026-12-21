@@ -14,9 +14,9 @@ use ic_cdk_management_canister::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::Vk;
 use crate::api::{Error, MAX_RUN_INSTRUCTIONS};
 use crate::guest::{self, transform_guest};
-use crate::{ExecGuestReply, GuestOutput, Vk};
 
 const FREEZING_THRESHOLD_SECS: u64 = 60;
 
@@ -54,9 +54,21 @@ pub(crate) struct Prepared {
     memory_bytes: u128,
 }
 
+pub(crate) struct GuestReply {
+    pub instructions: u64,
+    pub output: GuestOutput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GuestOutput {
+    Stdout(Vec<u8>),
+    Exit(i32),
+    OutputTooLarge,
+}
+
 pub(crate) struct GuestCall {
     pub setup: u64,
-    pub result: Result<ExecGuestReply, Error>,
+    pub result: Result<GuestReply, Error>,
     pub never_ran: bool,
 }
 
@@ -131,7 +143,7 @@ pub(crate) async fn call_exec(canister: PrincipalId, random_seed: &[u8; 32], std
         Ok(response) => match parse_reply(&response.into_bytes()) {
             Ok((instructions, output)) => GuestCall {
                 setup,
-                result: Ok(ExecGuestReply { instructions, output }),
+                result: Ok(GuestReply { instructions, output }),
                 never_ran: false,
             },
             Err(error) => GuestCall {

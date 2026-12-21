@@ -54,7 +54,7 @@ use teevm::{
         ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
         RunResponse, RunResult, SignatureScheme, Signed,
     },
-    encode_exec_guest_args, envelope, hedge, module_hash,
+    envelope, hedge, module_hash,
     program::{self, FROZEN_VERSION},
     signing,
 };
@@ -1903,19 +1903,20 @@ fn a_normal_run_settles_the_instructions_it_used_and_releases_the_reservation() 
 }
 
 #[test]
-fn exec_guest_refuses_any_caller_other_than_this_canister() {
+fn exec_guest_is_not_exported() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let arg = encode_exec_guest_args(&vk, &[9; 32], b"secret input").to_vec();
+    let mut arg = Vec::with_capacity(64 + b"secret input".len());
+    arg.extend_from_slice(&vk);
+    arg.extend_from_slice(&[9; 32]);
+    arg.extend_from_slice(b"secret input");
     for sender in [teevm.user, teevm.controller, Principal::anonymous()] {
         let rejected = teevm
             .pic
             .update_call(teevm.id, sender, "exec_guest", arg.clone())
             .unwrap_err();
         assert!(
-            rejected
-                .reject_message
-                .contains("exec_guest accepts only a call from this canister"),
+            rejected.reject_message.contains("has no update method 'exec_guest'"),
             "{sender} {rejected:?}"
         );
     }
@@ -6198,7 +6199,9 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
     let alice_hash = module_hash(&alice_wasm);
     let alice_vk = deploy_legacy(&teevm, &alice, &alice_wasm, 1);
     let bob_vk = deploy_legacy(&teevm, &bob, &bob_wasm, 1);
-    let plain = teevm.deploy(&print_guest("plain")).unwrap();
+    let plain_wasm = print_guest("plain");
+    let plain = teevm.deploy(&plain_wasm).unwrap();
+    let plain_vk = vk_of(&plain);
     let alice_keys = teevm.public_keys(&alice_vk, &[SignatureScheme::Ed25519]).unwrap();
     assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
 
@@ -6217,23 +6220,52 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
             .len(),
         1
     );
+    assert!(program_canister_ids(&teevm).is_empty());
+
+    let prepare_sealed = |vk: &[u8; 32], nonce: &[u8; 32]| {
+        let prepared = teevm.prepare(vk, nonce).unwrap();
+        let ciphertext = envelope::seal(
+            &prepared.encryption_key,
+            vk,
+            nonce,
+            teevm.user.as_slice(),
+            b"",
+            &mut ChaCha20Rng::from_seed([0x42; 32]),
+        )
+        .unwrap();
+        RunRequest {
+            vk: bytes(vk),
+            nonce: bytes(nonce),
+            encrypted_input: ByteBuf::from(ciphertext),
+            schemes: BTreeSet::from([SignatureScheme::Ed25519]),
+            signing_nonce: bytes(&SIGNING_NONCE),
+            committed: None,
+        }
+    };
+
+    let alice_run = prepare_sealed(&alice_vk, &[1; 32]);
+    let bob_run = prepare_sealed(&bob_vk, &[2; 32]);
+    let plain_run = prepare_sealed(&plain_vk, &[6; 32]);
+    let before_rejected_runs = teevm.credits(teevm.user).unwrap();
+    for request in [alice_run.clone(), alice_run, bob_run.clone(), plain_run] {
+        match teevm.run(request) {
+            Err(Error::InvalidModule(message)) => assert!(message.contains("program canister"), "{message}"),
+            other => panic!("expected InvalidModule for pre-canister record, got {other:?}"),
+        }
+    }
     assert_eq!(
-        teevm
-            .prove(&alice_vk, &[1; 32], b"", SignatureScheme::Ed25519)
-            .unwrap()
-            .committed
-            .as_slice(),
-        b"keep"
+        teevm.credits(teevm.user),
+        Some(before_rejected_runs),
+        "rejecting a pre-canister module must not charge the caller"
     );
-    assert_eq!(
-        teevm
-            .prove(&bob_vk, &[2; 32], b"", SignatureScheme::Ed25519)
-            .unwrap()
-            .committed
-            .as_slice(),
-        b"also"
+    teevm.assert_nothing_reserved(teevm.user);
+    assert_logged(&teevm, "run loading", false);
+    assert!(
+        program_canister_ids(&teevm).is_empty(),
+        "rejected runs must not auto-migrate pre-canister records"
     );
-    assert_eq!(module_metadata(&teevm, &vk_of(&plain)), Ok(ModuleMetadata::Immutable));
+
+    assert_eq!(module_metadata(&teevm, &plain_vk), Ok(ModuleMetadata::Immutable));
     let legacy = legacy_signature(&alice, 1, &alice_hash);
     assert_eq!(
         module_metadata(&teevm, &alice_vk),
@@ -6263,6 +6295,7 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
         Some(balance - i128::from(PRICES.deploy(alice_wasm.len()))),
         "an idempotent deploy of a pre-canister record is charged"
     );
+    assert_eq!(program_canister_ids(&teevm).len(), 1);
     assert_eq!(
         teevm
             .prove(&alice_vk, &[5; 32], b"", SignatureScheme::Ed25519)
@@ -6270,6 +6303,17 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
             .committed
             .as_slice(),
         b"keep"
+    );
+
+    assert_eq!(vk_of(&teevm.deploy(&plain_wasm).unwrap()), plain_vk);
+    assert_eq!(program_canister_ids(&teevm).len(), 2);
+    assert_eq!(
+        teevm
+            .prove(&plain_vk, &[7; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"plain"
     );
 
     let next = print_guest("next");
@@ -6292,14 +6336,10 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
             signature: developer_signature(&alice, 1, &module_hash(&next), Some(&alice_hash)),
         })
     );
-    assert_eq!(
-        teevm
-            .prove(&bob_vk, &[4; 32], b"", SignatureScheme::Ed25519)
-            .unwrap()
-            .committed
-            .as_slice(),
-        b"also"
-    );
+    let balance_before_bob = teevm.credits(teevm.user).unwrap();
+    assert!(matches!(teevm.run(bob_run), Err(Error::InvalidModule(_))));
+    assert_eq!(teevm.credits(teevm.user), Some(balance_before_bob));
+    assert_eq!(program_canister_ids(&teevm).len(), 2);
 }
 
 #[test]

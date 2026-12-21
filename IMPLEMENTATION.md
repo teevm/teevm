@@ -140,11 +140,11 @@ the same stdout (with identical ECDSA and Ed25519 signatures, and freshly hedged
 
 **Zeroization and P-384 tables.** `seed`, `PrivateKey`, and the decrypted plaintext `Vec` zeroize on
 drop, and `run` drops its `DK'` handle and plaintext copy before any await (an await checkpoints
-the Wasm heap). `hpke` 0.15.2 does not wipe its internal scratch buffers during `open`, and Wasmi
-does not zero guest linear memory on store drop. `p384`'s `precomputed-tables` feature and the
-single-threaded `critical_section` shim are wasm32-only. Native unit tests take the no-table path
-while PocketIC exercises the table path. The P-384 basepoint table builds lazily once per Wasm
-instance (~107M instructions on the first `prepare`, ~28M thereafter on PocketIC).
+the Wasm heap). `hpke` 0.15.2 does not wipe its internal scratch buffers during `open`. `p384`'s
+`precomputed-tables` feature and the single-threaded `critical_section` shim are wasm32-only.
+Native unit tests take the no-table path while PocketIC exercises the table path. The P-384
+basepoint table builds lazily once per Wasm instance (~107M instructions on the first `prepare`,
+~28M thereafter on PocketIC).
 
 **At-rest sealing.** Module signing seeds (`SS'`, 32 bytes -> 48-byte ciphertext) and the
 canister-wide Falcon-1024 attestation secret key (2305 bytes) are sealed with AES-256-GCM-SIV under
@@ -170,7 +170,7 @@ dropping the tape before the `settle` await.
 
 **ECDSA details.** `sign_prehash` avoids double-hashing Bitcoin BIP-143 sighashes. Raw-digest ECDSA
 admits existential forgery on `z = 0`, so `parse_committed` (before the charge) and
-`Committed::from_ran` (before unsealing `SS'`) reject both the 32-zero-byte digest and the 32-byte
+`Committed::from_output` (before unsealing `SS'`) reject both the 32-zero-byte digest and the 32-byte
 big-endian encoding of the secp256k1 group order `n`. `k256` 0.14 `SigningKey::sign_prehash` runs
 RFC 6979 with empty additional data and ignores `aux_rand`.
 
@@ -228,33 +228,36 @@ To verify offline:
 
 ## Guest runtime and instruction accounting
 
-**WASI validation and host.** Modules must import only functions from the 46-function
-`wasi_snapshot_preview1` table with exact signatures and export `_start: [] -> []` and `memory`.
-Wasmi runs with `portable-dispatch` and `indirect-dispatch` (Wasmi 1.0 switch-loop),
-`prefer-btree-collections`, `deterministic` (NaN canonicalization), lazy translation, fuel disabled,
-multi-memory and custom page sizes disabled, and memory64 and SIMD excluded. Guests are capped at
-64 MiB linear memory, 1 instance, 1 memory, and 1 MiB stdout (leaving room under the 2 MiB IC reply
-limit for all four signatures, checked by a compile-time assertion). Host behavior: `argv` is
-`["guest"]`, environment is empty, stderr is discarded, all four preview 1 clocks return 0 with 1 ns
-resolution, `fd_prestat_get` returns `EBADF` (which stops wasi-libc preopen scanning), stdio
-supports one `fd_close`, `fd_seek` and `fd_tell` return `ESPIPE`, and unsupported WASI calls return
-`ENOSYS`.
+**WASI validation and program canister shim.** Modules are validated with `wasmparser` before
+transformation: they must import only functions from the 46-function `wasi_snapshot_preview1` table
+with exact signatures, export `_start: [] -> []` and `memory`, and stay within standard core Wasm
+(multi-memory, custom page sizes, memory64, components, threads, GC, exceptions, and SIMD are
+excluded). Guests are transformed into dedicated program canisters (see
+`docs/guest-program-canisters.md`) capped at 64 MiB linear memory, 1 memory, and 1 MiB stdout
+(leaving room under the 2 MiB IC reply limit for all four signatures, checked by a compile-time
+assertion). Shim behavior: `argv` is `["guest"]`, environment is empty, stderr is discarded, all
+four preview 1 clocks return 0 with 1 ns resolution, `fd_prestat_get` returns `EBADF` (which stops
+wasi-libc preopen scanning), stdio supports one `fd_close`, `fd_seek` and `fd_tell` return
+`ESPIPE`, and unsupported WASI calls return `ENOSYS`.
 
 **`random_get`.** Seeded with `ZeroizingChaCha20` from
 `BLAKE3-KDF("teevm/v0/guest-random", DK' ‖ VK ‖ u64le(len(stdin)) ‖ stdin)`. Excluding the prepare
 nonce keeps reruns deterministic across nonces, while binding `VK` and `stdin` stops a caller from
 replaying another caller's stream under different input.
 
-**`exec_guest` self-call isolation.** After `charge` and decryption, `run` calls the hidden update
-`exec_guest` (omitted from `teevm.did`, trapping unless `msg_caller() == canister_self()`) with an
-unbounded wait. An unbounded wait avoids deadline-triggered `SysUnknown` rejects while a legal guest
-runs up to the 40 billion instruction subnet limit. The plaintext input crosses only teeVM's own
-message queue on the SEV subnet. A guest trap traps inside `exec_guest` and rejects the self-call.
-Any self-call reject settles the full reservation and returns `GuestFailed`. On a reply, `run` sums
-`performance_counter(0)` across three slices: post-`charge` decrypt and dispatch setup,
-`exec_guest`'s returned counter, and post-reply signing (plus the slice before `raw_rand` when
-hedged). Signing in `run` and derivation plus attestation signing in `public_keys` each stay under
-about 1 billion instructions. A trap before `settle` leaves the reservation in place.
+**Program canister execution and instruction accounting.** Every runnable module executes in its
+own program canister holding no keys; legacy stored modules without a program canister are rejected
+with `InvalidModule` before charging and are not auto-migrated. After `charge` and decryption,
+`run` calls `canister_update exec` on the module's program canister (trapping unless
+`ic0.msg_caller` is teeVM) with an unbounded wait. An unbounded wait avoids deadline-triggered
+`SysUnknown` rejects while a legal guest runs up to the 40 billion instruction subnet limit. The
+plaintext input crosses only same-subnet inter-canister queues on the confidential subnet. A guest
+trap rejects the call, and teeVM settles the full reservation and returns `GuestFailed` (or settles
+`used = 0` on a `SysTransient` reject where the guest never ran). On a reply, `run` sums
+`performance_counter(0)` across teeVM's setup, the program canister's returned counter, and
+post-reply signing (plus the slice before `raw_rand` when hedged). Signing in `run` and derivation
+plus attestation signing in `public_keys` each stay under about 1 billion instructions. A trap
+before `settle` leaves the reservation in place.
 
 ## Billing, ledger, and Ethereum purchases
 
@@ -279,7 +282,7 @@ exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes, ~$0.
 | `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
 | `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key |
 | `public_keys` | authenticated caller, 32-byte `vk` and `signing_nonce`, non-empty defined `schemes`, readiness (`DK₀`, `S`, and attestation key), deployed module, `i64` reservation fit | `raw_rand`, local key derivation from `SS'`, Falcon-1024 attestation signing, and settlement |
-| `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module, `i64` reservation fit | HPKE open, `exec_guest` self-call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
+| `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module with a program canister, `i64` reservation fit | HPKE open, program canister `exec` call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
 
 **Ledger chargers and settlement.** `icp deploy` wires `PUBLIC_CANISTER_ID:ledger` and
 `PUBLIC_CANISTER_ID:teevm` as canister environment variables. Paid methods call ledger `charge`
@@ -356,9 +359,10 @@ without calling mainnet, run `./scripts/export-attestation-key.sh --from-capture
 **teeVM stable memory** (`ic-stable-structures` memory manager):
 
 - **Memory 0 (`MODULES`):** `StableBTreeMap<[u8; 32], DeployedModule>` in externally tagged CBOR
-  with byte strings: `{"V0": {"wasm", "sealed_signing_seed"}}` for immutable modules and
-  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "wasm", "sealed_signing_seed"}}`
+  with byte strings: `{"V0": {"wasm", "sealed_signing_seed", "canister"}}` for immutable modules and
+  `{"Updatable": {"version", "signature_scheme", "public_key", "signature", "previous_hash"?, "wasm", "sealed_signing_seed", "canister", "code_hash"}}`
   for developer-signed updatable modules. `previous_hash` is absent on a first deploy and decodes as null.
+  Canister-backed records store `canister` (and `code_hash` for updatable modules) with empty `wasm`.
 - **Memory 1 (`CONFIG`):** CBOR `Cell<Config>` holding `vetkd_key_name` and `stable_format_version`.
 - **Memory 3 (`HEDGE`):** bounded 33-byte `Cell<StoredHedgeRecord>` (`0` for unset, or `1 || S`).
 - **Memory 4 (`ATTESTATION_KEY`):** CBOR `Cell<AttestationKeyRecord>` (`Unset` or
