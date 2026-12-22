@@ -1,6 +1,10 @@
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
 
+#[cfg(feature = "canister")]
+pub mod canister;
+#[cfg(feature = "falcon")]
+pub mod falcon;
 mod kdf;
 mod provision;
 mod rng;

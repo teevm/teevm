@@ -4,10 +4,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use ed25519_dalek::Signer as _;
-use fn_dsa::{
-    DOMAIN_NONE, DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024,
-    SigningKey as _, SigningKey1024, VerifyingKey as _, VerifyingKey1024, sign_key_size, signature_size, vrfy_key_size,
-};
+use fn_dsa::{DOMAIN_NONE, VerifyingKey as _, VerifyingKey1024};
 use ic_vetkeys::VetKey;
 use k256::{
     NonZeroScalar,
@@ -19,9 +16,8 @@ use k256::{
     schnorr,
 };
 use sha2::{Digest, Sha256};
+use teevm_hedge::falcon::{self, FalconError};
 use zeroize::Zeroizing;
-
-use teevm_hedge::ZeroizingChaCha20;
 
 use crate::{api::SignatureScheme, store::Vk};
 
@@ -31,7 +27,8 @@ pub const SIGNING_AUX_DOMAIN: &str = "teevm/v0/signing-aux";
 /// Two signatures of one GPV hash point leak the secret (ePrint 2007/432). fn-dsa turns the 40
 /// bytes it reads from this RNG into `SHAKE256(hashed signing key ‖ mu ‖ seed40)`, so the salt
 /// and the Gaussian sampler move together.
-pub const FN_DSA_IMPL_TAG: &str = "fn-dsa-0.4.0";
+pub const FN_DSA_IMPL_TAG: &str = falcon::IMPL_TAG;
+const FALCON_SEED_PREFIX: &str = "teevm/v0";
 pub const FALCON_SIGNING_SEED_CONTEXT: &str = "teevm/v0/fn-dsa-0.4.0/signing-seed";
 /// `fn-dsa-1024-v0-4-0` domain for run stdout and for an updatable deploy or update.
 ///
@@ -44,7 +41,6 @@ pub const FN_DSA_PROGRAM_CONTEXT: &[u8] = DOMAIN_NONE.0;
 /// attestation key. Distinct from [`DOMAIN_NONE`], so a stdout or program signature cannot
 /// verify as an attestation, and an attestation cannot verify as stdout or a program signature.
 pub const FN_DSA_PUBLIC_KEYS_CONTEXT: &[u8] = b"teevm/v0/public-keys";
-const FN_DSA_PUBLIC_KEYS_DOMAIN: DomainContext<'static> = DomainContext(FN_DSA_PUBLIC_KEYS_CONTEXT);
 const SECP256K1_SCALAR_CONTEXT: &str = "teevm/v0/secp256k1-scalar";
 const VETKEY_SEED_DOMAIN: &str = "teevm/v0/signing-seed";
 /// Domain for taking the raw canister attestation seed `AS₀` from the existing canister
@@ -141,17 +137,6 @@ pub fn signing_aux(raw_rand: &[u8; 32], scheme: SignatureScheme) -> Zeroizing<[u
     Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
-fn fn_dsa_rng_seed(secret_key: &[u8], message: &[u8], aux_rand: &[u8; 32], domain: &[u8]) -> Zeroizing<[u8; 32]> {
-    let digest: [u8; 32] = blake3::Hasher::new_derive_key(FALCON_SIGNING_SEED_CONTEXT)
-        .update(secret_key)
-        .update(message)
-        .update(aux_rand)
-        .update(domain)
-        .finalize()
-        .into();
-    Zeroizing::new(digest)
-}
-
 pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => {
@@ -179,11 +164,11 @@ pub fn derive(scheme: SignatureScheme, seed: &[u8; 32]) -> SigningKeyPair {
             }
         }
         SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-            let mut secret_key = Zeroizing::new(vec![0u8; sign_key_size(FN_DSA_LOGN_1024)]);
-            let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-            let mut rng = ZeroizingChaCha20::from_seed(seed);
-            KeyPairGenerator1024::default().keygen(FN_DSA_LOGN_1024, &mut rng, &mut secret_key, &mut public_key);
-            SigningKeyPair { public_key, secret_key }
+            let pair = falcon::keygen(seed);
+            SigningKeyPair {
+                public_key: pair.public_key,
+                secret_key: pair.secret_key,
+            }
         }
     }
 }
@@ -204,7 +189,7 @@ pub const fn public_key_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 => 33,
         SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => 32,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 1793,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => falcon::PUBLIC_KEY_LEN,
     }
 }
 
@@ -253,7 +238,7 @@ pub fn verify_deploy(scheme: SignatureScheme, public_key: &[u8], message: &[u8],
 pub const fn signature_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::Ecdsa_Secp256k1 | SignatureScheme::Schnorr_Secp256k1 | SignatureScheme::Ed25519 => 64,
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => 1280,
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => falcon::SIGNATURE_LEN,
     }
 }
 
@@ -302,11 +287,7 @@ pub fn sign(
             let key = ed25519_dalek::SigningKey::from_bytes(seed);
             Ok(key.sign(message).to_bytes().to_vec())
         }
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => {
-            sign_fn_dsa_with(secret_key, &DOMAIN_NONE, message, aux_rand, |key, rng, signature| {
-                key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, signature)
-            })
-        }
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => sign_fn_dsa(secret_key, FN_DSA_SIGNING_CONTEXT, message, aux_rand),
     }
 }
 
@@ -379,19 +360,13 @@ pub fn sign_public_keys_attestation(
     message: &[u8],
     aux_rand: &[u8; 32],
 ) -> Result<Vec<u8>, SignError> {
-    sign_fn_dsa_with(
-        secret_key,
-        &FN_DSA_PUBLIC_KEYS_DOMAIN,
-        message,
-        aux_rand,
-        |key, rng, signature| key.sign(rng, &FN_DSA_PUBLIC_KEYS_DOMAIN, &HASH_ID_RAW, message, signature),
-    )
+    sign_fn_dsa(secret_key, FN_DSA_PUBLIC_KEYS_CONTEXT, message, aux_rand)
 }
 
 /// Verifies a `public_keys` attestation signature over an already-encoded `message` under
 /// [`FN_DSA_PUBLIC_KEYS_CONTEXT`] (`teevm/v0/public-keys`).
 pub fn verify_public_keys_attestation_message(attestation_key: &[u8], message: &[u8], attestation: &[u8]) -> bool {
-    verify_fn_dsa_with_domain(attestation_key, &FN_DSA_PUBLIC_KEYS_DOMAIN, message, attestation)
+    falcon::verify(attestation_key, FN_DSA_PUBLIC_KEYS_CONTEXT, message, attestation)
 }
 
 /// Verifies a `public_keys` attestation signature for `(vk, signing_nonce, canister_id, keys)`
@@ -437,33 +412,15 @@ pub fn verify_program(public_key: &[u8], message: &[u8], signature: &[u8]) -> bo
     verify(SignatureScheme::Fn_Dsa_1024_V0_4_0, public_key, message, signature)
 }
 
-fn verify_fn_dsa_with_domain(public_key: &[u8], domain: &DomainContext<'_>, message: &[u8], signature: &[u8]) -> bool {
-    VerifyingKey1024::decode(public_key).is_some_and(|key| key.verify(signature, domain, &HASH_ID_RAW, message))
-}
-
-fn sign_fn_dsa_with(
-    secret_key: &[u8],
-    domain: &DomainContext<'_>,
-    message: &[u8],
-    aux_rand: &[u8; 32],
-    signer: impl FnOnce(&mut SigningKey1024, &mut ZeroizingChaCha20, &mut [u8]) -> Option<()>,
-) -> Result<Vec<u8>, SignError> {
+fn sign_fn_dsa(secret_key: &[u8], domain: &[u8], message: &[u8], aux_rand: &[u8; 32]) -> Result<Vec<u8>, SignError> {
     let id = SignatureScheme::Fn_Dsa_1024_V0_4_0.id();
-    let mut key = SigningKey1024::decode(secret_key)
-        .ok_or_else(|| SignError::SigningFailed(format!("stored {id} secret key is malformed")))?;
-    let rng_seed = fn_dsa_rng_seed(secret_key, message, aux_rand, domain.0);
-    let mut signature = vec![0u8; signature_size(FN_DSA_LOGN_1024)];
-    let mut rng = ZeroizingChaCha20::from_seed(&rng_seed);
-    signer(&mut key, &mut rng, &mut signature)
-        .ok_or_else(|| SignError::SigningFailed(format!("{id} signing failed")))?;
-    let mut public_key = vec![0u8; vrfy_key_size(FN_DSA_LOGN_1024)];
-    key.to_verifying_key(&mut public_key);
-    if !verify_fn_dsa_with_domain(&public_key, domain, message, &signature) {
-        return Err(SignError::SigningFailed(format!(
-            "{id} signature did not verify against its public key"
-        )));
-    }
-    Ok(signature)
+    falcon::sign(FALCON_SEED_PREFIX, secret_key, domain, message, aux_rand).map_err(|error| match error {
+        FalconError::MalformedSecretKey => SignError::SigningFailed(format!("stored {id} secret key is malformed")),
+        FalconError::SigningFailed => SignError::SigningFailed(format!("{id} signing failed")),
+        FalconError::VerificationFailed => {
+            SignError::SigningFailed(format!("{id} signature did not verify against its public key"))
+        }
+    })
 }
 
 pub const FINGERPRINT_RAW_RAND: [u8; 32] = [0x58; 32];
@@ -574,14 +531,16 @@ pub fn verify(scheme: SignatureScheme, public_key: &[u8], message: &[u8], signat
             };
             key.verify_strict(message, &signature).is_ok()
         }
-        SignatureScheme::Fn_Dsa_1024_V0_4_0 => verify_fn_dsa_with_domain(public_key, &DOMAIN_NONE, message, signature),
+        SignatureScheme::Fn_Dsa_1024_V0_4_0 => falcon::verify(public_key, FN_DSA_SIGNING_CONTEXT, message, signature),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use bitcoin::secp256k1::{self, Message, PublicKey as SecpPublicKey, ecdsa::Signature as SecpSignature};
-    use fn_dsa::DOMAIN_NONE;
+    use fn_dsa::{
+        DOMAIN_NONE, DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, SigningKey as _, SigningKey1024, sign_key_size,
+    };
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -1020,26 +979,62 @@ mod tests {
         }
 
         let pair = derive(SignatureScheme::Fn_Dsa_1024_V0_4_0, &SEED);
-        let stdout_seed = fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_SIGNING_CONTEXT);
-        assert_eq!(
-            *stdout_seed,
-            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_SIGNING_CONTEXT)
-        );
-        assert_ne!(
-            *stdout_seed,
-            *fn_dsa_rng_seed(&pair.secret_key, &message, &other_aux, FN_DSA_SIGNING_CONTEXT)
+        let stdout_seed = falcon::signing_seed(
+            FALCON_SEED_PREFIX,
+            &pair.secret_key,
+            FN_DSA_SIGNING_CONTEXT,
+            &message,
+            &FIXED_AUX,
         );
         assert_eq!(
             *stdout_seed,
-            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_PROGRAM_CONTEXT)
+            *falcon::signing_seed(
+                FALCON_SEED_PREFIX,
+                &pair.secret_key,
+                FN_DSA_SIGNING_CONTEXT,
+                &message,
+                &FIXED_AUX,
+            )
         );
         assert_ne!(
             *stdout_seed,
-            *fn_dsa_rng_seed(&pair.secret_key, &message, &FIXED_AUX, FN_DSA_PUBLIC_KEYS_CONTEXT)
+            *falcon::signing_seed(
+                FALCON_SEED_PREFIX,
+                &pair.secret_key,
+                FN_DSA_SIGNING_CONTEXT,
+                &message,
+                &other_aux,
+            )
+        );
+        assert_eq!(
+            *stdout_seed,
+            *falcon::signing_seed(
+                FALCON_SEED_PREFIX,
+                &pair.secret_key,
+                FN_DSA_PROGRAM_CONTEXT,
+                &message,
+                &FIXED_AUX,
+            )
         );
         assert_ne!(
             *stdout_seed,
-            *fn_dsa_rng_seed(&pair.secret_key, b"other", &FIXED_AUX, FN_DSA_SIGNING_CONTEXT)
+            *falcon::signing_seed(
+                FALCON_SEED_PREFIX,
+                &pair.secret_key,
+                FN_DSA_PUBLIC_KEYS_CONTEXT,
+                &message,
+                &FIXED_AUX,
+            )
+        );
+        assert_ne!(
+            *stdout_seed,
+            *falcon::signing_seed(
+                FALCON_SEED_PREFIX,
+                &pair.secret_key,
+                FN_DSA_SIGNING_CONTEXT,
+                b"other",
+                &FIXED_AUX,
+            )
         );
         let attestation = attest_fixed(&pair.secret_key, &message).unwrap();
         let stdout = sign_fixed(SignatureScheme::Fn_Dsa_1024_V0_4_0, &pair.secret_key, &message).unwrap();
@@ -1208,36 +1203,9 @@ mod tests {
             Err(SignError::SigningFailed(reason)) => assert!(reason.contains("did not verify"), "{reason}"),
             other => panic!("expected verify-after-sign failure, got {other:?}"),
         }
-
-        assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |_, _, _| None),
-            Err(SignError::SigningFailed(_))
-        ));
-        assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |_, _, _| Some(())),
-            Err(SignError::SigningFailed(_))
-        ));
-        assert!(matches!(
-            sign_fn_dsa_with(&pair.secret_key, &DOMAIN_NONE, message, &FIXED_AUX, |key, rng, sig| {
-                key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig)?;
-                sig[1] ^= 0x01;
-                Some(())
-            }),
-            Err(SignError::SigningFailed(_))
-        ));
         assert!(matches!(
             attest_fixed(&wrong_hvk, message),
             Err(SignError::SigningFailed(reason)) if reason.contains("did not verify")
-        ));
-        assert!(matches!(
-            sign_fn_dsa_with(
-                &pair.secret_key,
-                &FN_DSA_PUBLIC_KEYS_DOMAIN,
-                message,
-                &FIXED_AUX,
-                |key, rng, sig| { key.sign(rng, &DOMAIN_NONE, &HASH_ID_RAW, message, sig) }
-            ),
-            Err(SignError::SigningFailed(_))
         ));
 
         let malformed = vec![0u8; sign_key_size(FN_DSA_LOGN_1024)];
