@@ -14,7 +14,6 @@ members = [
     "clients/wasi-p3",
     "clients/cli",
     "clients/wasi-e2e",
-    "clients/go/corewasm",
 ]
 resolver = "3"
 

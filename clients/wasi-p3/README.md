@@ -78,7 +78,7 @@ On `main`, `api.deploy` (and Rust `Session::deploy`) deploys immutable modules o
 
 To deploy, update, run, and verify an updatable program:
 
-1. Deploy version 1 and any later version updates with [`teevm-client`](../rust/teevm-client/README.md), [`teevm-core`](../rust/teevm-core/README.md), the [Python client](../python/README.md), or the [Go client](../go/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`, or `UpdatableFirst` and `UpdatableReplace` with `DeployBuilt`).
+1. Deploy version 1 and any later version updates with [`teevm-client`](../rust/teevm-client/README.md) or [`teevm-core`](../rust/teevm-core/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`).
 2. Record the 32-byte updatable VK from that deploy, and derive `expectedUpdatableVk` independently as `BLAKE3(scheme_id || developer_public_key)` from the trusted developer verifying key and scheme id (for example UTF-8 `"ed25519"` concatenated with the 32-byte Ed25519 verifying key).
 3. Run that updatable VK from `teevm-wasi-p3` and verify the returned proof offline against `expectedUpdatableVk`, `new Uint8Array(32)`, the pinned mainnet attestation key, and `expectedOutput`:
 

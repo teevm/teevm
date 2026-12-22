@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Verifies that verify-only builds drop proving, transport, sealing, IC certificate,
-# CBOR, BLS12-381, and runtime dependencies.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -61,56 +59,16 @@ check_wasi() {
         -p teevm-wasi-p3 --no-default-features --features component --target wasm32-wasip3
 }
 
-check_go_wasm() {
-    local forbidden="${ic_cert_crates} ciborium ic-transport-types rand_chacha serde_cbor hpke ml-kem flate2"
-    check_cargo_tree "teevm-core-wasm (wasm32-unknown-unknown, --no-default-features)" "$runtime_edges" "$forbidden" \
-        -p teevm-core-wasm --no-default-features --target wasm32-unknown-unknown
-}
-
-check_python() {
-    local forbidden="${ic_cert_crates} teevm-client ic-agent tokio hpke ml-kem flate2 reqwest hyper"
-    check_cargo_tree "teevm-python (--no-default-features)" "$runtime_edges" "$forbidden" \
-        --manifest-path clients/python/Cargo.toml -p teevm-python --no-default-features
-}
-
-check_go() {
-    local deps
-    deps=$(cd clients/go && CGO_ENABLED=0 go list -deps ./verify)
-    local bad=""
-    for pkg in net/http crypto/tls crypto/rand github.com/teevm/teevm/clients/go; do
-        if printf '%s\n' "$deps" | grep -qx "$pkg"; then
-            bad="${bad} ${pkg}"
-        fi
-    done
-    if [[ -n "$bad" ]]; then
-        echo "error: clients/go/verify still depends on forbidden Go packages:${bad}" >&2
-        exit 1
-    fi
-    local direct
-    direct=$(cd clients/go && CGO_ENABLED=0 go list -f '{{join .Imports "\n"}}' ./verify)
-    if printf '%s\n' "$direct" | grep -qx "time"; then
-        echo "error: clients/go/verify directly imports wall-clock package time" >&2
-        exit 1
-    fi
-    echo "ok: clients/go/verify (no net/http, crypto/tls, crypto/rand, parent client, or direct time import)"
-}
-
 target="${1:-all}"
 case "$target" in
     core) check_core ;;
     wasi) check_wasi ;;
-    go-wasm) check_go_wasm ;;
-    python) check_python ;;
-    go) check_go ;;
     all)
         check_core
         check_wasi
-        check_go_wasm
-        check_python
-        check_go
         ;;
     *)
-        echo "usage: $0 [core|wasi|go-wasm|python|go|all]" >&2
+        echo "usage: $0 [core|wasi|all]" >&2
         exit 2
         ;;
 esac
