@@ -18,29 +18,12 @@ build:
     cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3
     cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown --target-dir target/wasi-verify
     cargo build --release --locked -p teevm-cli --target wasm32-wasip3
-    bash scripts/build-go-wasm.sh
-    cd clients/go && CGO_ENABLED=0 go build ./...
-    cargo build --release --locked --manifest-path clients/go/e2e/Cargo.toml
     cargo build --release --locked -p falcon-fingerprint
     cargo build --release --locked -p hedge-provision
-    cargo build --release --locked --manifest-path clients/python/Cargo.toml -p teevm-python-pocket
-    status=0; \
-    bash clients/python/scripts/ensure-venv.sh || status=$?; \
-    if [ "$status" -eq 0 ]; then \
-        . clients/python/.venv/bin/activate; \
-        pip install -q 'maturin==1.16.0'; \
-        cd clients/python && maturin build --release --locked --out dist/full && maturin build --release --locked --no-default-features --out dist/verify; \
-    elif [ "$status" -eq 2 ]; then \
-        echo "note: skipping Python wheel build (Python >= 3.10 not found; set PYTHON to a Python 3.10+ interpreter)"; \
-    else \
-        exit "$status"; \
-    fi
 
 [group: 'test']
 test:
     bash scripts/test.sh
-    bash clients/python/scripts/test.sh
-    bash scripts/test-go.sh
     bash scripts/check-verify-only-deps.sh all
     bash scripts/check-release-hygiene.sh all
 

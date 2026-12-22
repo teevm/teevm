@@ -132,14 +132,14 @@ teevm --help
 tvm --help
 ```
 
-`just build` and `just test` also need Go, Python 3 with `venv`, and Node with WebAssembly JSPI.
+`just test` also needs Node with WebAssembly JSPI.
 
 ```bash
 just build
 just test
 ```
 
-`just build` compiles the workspace, canisters, guests, and clients. `just test` runs `scripts/test.sh`, the Python client tests, and the Go client tests.
+`just build` compiles the workspace, canisters, guests, and clients. `just test` runs `scripts/test.sh`, `scripts/check-verify-only-deps.sh all`, and `scripts/check-release-hygiene.sh all`.
 
 [`clients/cli/README.md`](clients/cli/README.md) documents the flags and commands.
 
@@ -152,6 +152,5 @@ just test
 - [BUILD.md](BUILD.md) covers the release wasm build and the published module hash.
 - [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
   define the Candid canister interfaces.
-- [`clients/README.md`](clients/README.md) lists all teeVM clients (Rust, Python, Go, WASI 0.3 for
-  JS and TS, and the CLI) and covers deploying programs, sealed runs, and offline proof
-  verification.
+- [`clients/README.md`](clients/README.md) lists all teeVM clients (Rust, WASI 0.3 for JS and TS,
+  and the CLI) and covers deploying programs, sealed runs, and offline proof verification.

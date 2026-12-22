@@ -1,14 +1,8 @@
 /target
-clients/go/internal/
-clients/go/verify/internal/
-clients/go/e2e/target/
 clients/wasi-p3/node_modules
 clients/wasi-p3/dist
 clients/wasi-p3/dist-test
 clients/wasi-p3/dist-verify
-clients/python/target
-clients/python/.venv
-clients/python/dist
 src/signer/target
 # Local icp-cli cache. Mainnet canister IDs in .icp/data/ are tracked.
 .icp/cache/

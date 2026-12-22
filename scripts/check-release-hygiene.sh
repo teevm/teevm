@@ -30,25 +30,7 @@ check_wasi() {
     check_no_test_overrides "teevm-cli (wasm32-wasip3)" -p teevm-cli --target wasm32-wasip3
 }
 
-check_go_wasm() {
-    check_no_test_overrides "teevm-core-wasm (default, wasm32-unknown-unknown)" \
-        -p teevm-core-wasm --target wasm32-unknown-unknown
-    check_no_test_overrides "teevm-core-wasm (verify-only, wasm32-unknown-unknown)" \
-        -p teevm-core-wasm --no-default-features --target wasm32-unknown-unknown
-}
-
-check_python() {
-    check_no_test_overrides "teevm-python (default)" \
-        --manifest-path clients/python/Cargo.toml -p teevm-python
-    check_no_test_overrides "teevm-python (verify-only)" \
-        --manifest-path clients/python/Cargo.toml -p teevm-python --no-default-features
-}
-
 check_scripts() {
-    if grep -Eq 'test-overrides|TEEVM_ATTESTATION_KEY' scripts/build-go-wasm.sh; then
-        echo "error: scripts/build-go-wasm.sh references test-overrides or TEEVM_ATTESTATION_KEY" >&2
-        exit 1
-    fi
     local recipe body
     for recipe in build install; do
         body=$(awk -v r="$recipe" '$0 ~ ("^" r "([[:space:]]|:)") {flag=1; next} /^[^[:space:]]/ {flag=0} flag' justfile)
@@ -68,17 +50,13 @@ target="${1:-all}"
 case "$target" in
     core) check_core; check_scripts ;;
     wasi) check_wasi ;;
-    go-wasm) check_go_wasm ;;
-    python) check_python ;;
     all)
         check_core
         check_wasi
-        check_go_wasm
-        check_python
         check_scripts
         ;;
     *)
-        echo "usage: $0 [core|wasi|go-wasm|python|all]" >&2
+        echo "usage: $0 [core|wasi|all]" >&2
         exit 2
         ;;
 esac

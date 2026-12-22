@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      # `@master` requires `toolchain`. 1.100.1 matches rust-toolchain.toml.
+      # `@master` requires `toolchain`.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
@@ -135,7 +135,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # scripts/test.sh builds the historical ledger base revision via git worktree.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -146,83 +145,4 @@ jobs:
           node-version: "26"
       - name: Run scripts/test.sh
         run: bash scripts/test.sh
-
-  python-client:
-    name: Python client
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown, wasm32-wasip1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Python headers
-        run: sudo apt-get update && sudo apt-get install -y python3-dev
-      - name: Check Python Rust formatting, clippy, and verify-only deps
-        run: |
-          cargo fmt --all --manifest-path clients/python/Cargo.toml -- --check
-          cargo clippy --locked --manifest-path clients/python/Cargo.toml -p teevm-python -- -D warnings
-          cargo clippy --locked --manifest-path clients/python/Cargo.toml -p teevm-python --no-default-features -- -D warnings
-          cargo clippy --locked --manifest-path clients/python/Cargo.toml -p teevm-python --features test-overrides -- -D warnings
-          bash scripts/check-verify-only-deps.sh python
-          bash scripts/check-release-hygiene.sh python
-      - name: Run Python client tests
-        run: bash clients/python/scripts/test.sh
-
-  go-client:
-    name: Go client
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown, wasm32-wasip1
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27.5"
-      - name: Build canisters and guest
-        run: |
-          cargo build --release --locked -p teevm --target wasm32-unknown-unknown
-          cargo build --release --locked -p teevm-ledger --target wasm32-unknown-unknown
-          cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
-      - name: Clippy wasm guest and check verify-only deps
-        run: |
-          cargo clippy --locked -p teevm-core-wasm --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked -p teevm-core-wasm --no-default-features --target wasm32-unknown-unknown -- -D warnings
-          bash scripts/check-verify-only-deps.sh go-wasm
-          bash scripts/check-release-hygiene.sh go-wasm
-      - name: Build Go wasm guest
-        run: bash scripts/build-go-wasm.sh
-      - name: Check Go verify-only deps
-        run: bash scripts/check-verify-only-deps.sh go
-      - name: gofmt
-        run: |
-          cd clients/go
-          test -z "$(gofmt -l .)"
-      - name: Unit tests
-        run: |
-          (cd clients/go && CGO_ENABLED=0 go test -count=1 ./...)
-          vector_key="$(python3 -c 'import json; print(json.load(open("clients/go/testdata/proof-vector.json"))["attestationKey"])')"
-          TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-test
-          cp target/go-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/internal/teevm_core_test.wasm
-          TEEVM_ATTESTATION_KEY="$vector_key" cargo build --release --locked -p teevm-core-wasm --no-default-features --features test-overrides --target wasm32-unknown-unknown --target-dir target/go-verify-test
-          cp target/go-verify-test/wasm32-unknown-unknown/release/teevm_core_wasm.wasm clients/go/verify/internal/teevm_verify_test.wasm
-          (cd clients/go && CGO_ENABLED=0 go test -tags teevm_test_wasm -count=1 ./...)
-          rm -f clients/go/internal/teevm_core_test.wasm clients/go/verify/internal/teevm_verify_test.wasm
-      - name: PocketIC e2e
-        run: |
-          cargo build --release --locked --manifest-path clients/go/e2e/Cargo.toml
-          cargo clippy --locked --manifest-path clients/go/e2e/Cargo.toml --all-targets -- -D warnings
-          export TEEVM_WASM="$PWD/target/wasm32-unknown-unknown/release/teevm.wasm"
-          export TEEVM_LEDGER_WASM="$PWD/target/wasm32-unknown-unknown/release/teevm_ledger.wasm"
-          export SHA256_PREIMAGE_WASM="$PWD/target/wasm32-wasip1/release/sha256-preimage.wasm"
-          export TEEVM_GO_E2E="$PWD/clients/go/e2e/target/release/teevm-go-e2e"
-          cd clients/go
-          CGO_ENABLED=0 go test -tags pocketic -timeout 15m -count=1
 

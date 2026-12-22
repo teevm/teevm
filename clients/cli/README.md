@@ -90,7 +90,7 @@ On `main`, `teevm deploy` deploys immutable modules only and does not build or s
 
 To deploy, update, run, and verify an updatable program:
 
-1. Deploy version 1 and any later version updates using [`teevm-client`](../rust/teevm-client/README.md), [`teevm-core`](../rust/teevm-core/README.md), the [Python client](../python/README.md), or the [Go client](../go/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`, or `UpdatableFirst` and `UpdatableReplace` with `DeployBuilt`). Record the 32-byte updatable VK, which equals `BLAKE3(scheme_id || developer_public_key)`.
+1. Deploy version 1 and any later version updates using [`teevm-client`](../rust/teevm-client/README.md) or [`teevm-core`](../rust/teevm-core/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`). Record the 32-byte updatable VK, which equals `BLAKE3(scheme_id || developer_public_key)`.
 2. Run the updatable program with `teevm run`:
 
 ```bash
