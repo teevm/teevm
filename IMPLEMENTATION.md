@@ -67,7 +67,7 @@ beyond the subnet TEEs.
 ### Fetch lifecycle and upgrade guards
 
 Because `init` cannot make inter-canister calls, `init` and `post_upgrade` schedule a zero-delay
-timer to fetch `DK₀`.
+timer to fetch `DK₀` (and, while `S` is unset, a timer to draw the ephemeral provisioning key).
 `deploy` (immutable and first updatable) and `prepare` can also trigger a `DK₀` fetch once `S` is
 set. Failed fetches share an exponential backoff (1s, 2s, 4s, up to 64s) between timers and ingress
 calls so vetKD retries cannot be spammed. `public_keys`, `run`, and `attestation_key` never start a
@@ -87,10 +87,9 @@ and that null means the stored signature is
 viewers and subnet admins can read.
 
 - **Ephemeral provisioning key.** Drawn from 32 bytes of `raw_rand` as an `MLKEM1024-P384` seed
-  (`PrivateKey::from_bytes`, then `Kem::sk_to_pk`). Drawn on demand by `provisioning_key`, it stays
-  on the heap and is dropped on a successful `provision` or on upgrade. Once `S` is set, a
-  controller can still call `provisioning_key` to draw one heap-only key pair to verify a backup of
-  `S` via
+  (`PrivateKey::from_bytes`, then `Kem::sk_to_pk`). It stays on the heap and is dropped on a
+  successful `provision` or on upgrade. Once `S` is set, timers stop drawing keys. A controller can
+  still call `provisioning_key` to draw one heap-only key pair to verify a backup of `S` via
   `provision`, which compares the decrypted candidate against stored `S` in constant time
   (`subtle::ConstantTimeEq`) and zeroizes the candidate. Call `provisioning_key` as a certified
   update, never `--query`, and verify the subnet certificate before sealing `S`. Prefer

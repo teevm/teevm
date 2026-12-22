@@ -2285,6 +2285,41 @@ fn a_reinstall_with_the_same_s_reproduces_every_key() {
 }
 
 #[test]
+fn provisioning_key_is_drawn_by_timer_on_install_and_upgrade_while_unset() {
+    let teevm = TeeVm::install_unprovisioned();
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(HedgeStatus {
+            state: HedgeState::WaitingForProvisioningKey,
+            check_value: None,
+        })
+    );
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(awaiting_secret()),
+        "install timer draws the provisioning key without a controller call"
+    );
+    let before_upgrade = teevm.provisioning_key().unwrap().into_vec();
+
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(awaiting_secret()),
+        "post_upgrade timer redraws the provisioning key while S is unset"
+    );
+    let after_upgrade = teevm.provisioning_key().unwrap().into_vec();
+    assert_ne!(after_upgrade, before_upgrade);
+}
+
+#[test]
 fn the_provisioning_key_is_on_the_heap_until_s_is_set() {
     let teevm = TeeVm::install_unprovisioned();
     let before_upgrade = teevm.wait_for_provisioning_key();

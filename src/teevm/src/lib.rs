@@ -421,6 +421,16 @@ fn schedule_decryption_key_fetch(delay: Duration) {
     });
 }
 
+/// Draws the provisioning key pair right after install, or after an upgrade while S is unset.
+fn schedule_provisioning_key_fetch() {
+    ic_cdk_timers::set_timer(Duration::ZERO, async {
+        match hedge::canister::prefetch_provisioning_key(&store::HedgeSlot).await {
+            Ok(()) | Err(hedge::canister::HedgeError::NotReady) => {}
+            Err(error) => ic_cdk::println!("teevm: drawing the provisioning key failed: {error:?}"),
+        }
+    });
+}
+
 #[init]
 fn init(args: InitArgs) {
     if args.vetkd_key_name.is_empty() {
@@ -431,6 +441,7 @@ fn init(args: InitArgs) {
         stable_format_version: store::STABLE_FORMAT_VERSION,
     });
     schedule_decryption_key_fetch(Duration::ZERO);
+    schedule_provisioning_key_fetch();
 }
 
 fn validate_upgrade_config(config: &Config, args: Option<&InitArgs>) -> Result<(), String> {
@@ -462,6 +473,9 @@ fn post_upgrade(args: Option<InitArgs>) {
         certify_attestation_key(&stored.public_key);
     }
     schedule_decryption_key_fetch(Duration::ZERO);
+    if !hedge::canister::is_ready(&store::HedgeSlot) {
+        schedule_provisioning_key_fetch();
+    }
 }
 
 /// Derives the module's hedged signing seed `SS'` once via vetKD and seals it under `DK'`.

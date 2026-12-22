@@ -149,6 +149,25 @@ pub fn load(slot: &impl HedgeSlot) -> Option<HedgeSecret> {
     }
 }
 
+async fn prefetch_with<F, Fut>(slot: &impl HedgeSlot, draw_seed: F) -> Result<(), HedgeError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Zeroizing<[u8; 32]>, String>>,
+{
+    if is_ready(slot) {
+        return Ok(());
+    }
+    draw_provisioning_key(draw_seed).await?;
+    if is_ready(slot) {
+        PROVISIONING.with_borrow_mut(ProvisioningKey::clear);
+    }
+    Ok(())
+}
+
+pub async fn prefetch_provisioning_key(slot: &impl HedgeSlot) -> Result<(), HedgeError> {
+    prefetch_with(slot, raw_rand_32).await
+}
+
 pub async fn provisioning_key() -> Result<Vec<u8>, HedgeError> {
     require_controller()?;
     draw_provisioning_key(raw_rand_32).await
@@ -363,6 +382,41 @@ mod tests {
 
         let pk = ready(draw_provisioning_key(|| async { Ok(Zeroizing::new([0x21; 32])) })).unwrap();
         assert_eq!(pk.len(), PROVISION_PUBLIC_KEY_LEN);
+    }
+
+    #[test]
+    fn prefetch_draws_only_while_unset() {
+        reset_provisioning();
+        let slot = MemorySlot::new();
+
+        assert_eq!(
+            view_status(&slot),
+            HedgeStatus {
+                state: HedgeState::WaitingForProvisioningKey,
+                check_value: None,
+            }
+        );
+        assert_eq!(
+            ready(prefetch_with(&slot, || async { Ok(Zeroizing::new([0x21; 32])) })),
+            Ok(())
+        );
+        assert_eq!(
+            view_status(&slot),
+            HedgeStatus {
+                state: HedgeState::AwaitingSecret,
+                check_value: None,
+            }
+        );
+        let pk = ready(draw_provisioning_key(|| async { Ok(Zeroizing::new([0x99; 32])) })).unwrap();
+        let sealed = seal(&pk, &CANISTER_ID, &S, 0x33);
+        assert!(provision_with_canister_id(&slot, &CANISTER_ID, &sealed).is_ok());
+        assert!(PROVISIONING.with_borrow(ProvisioningKey::is_missing));
+
+        assert_eq!(
+            ready(prefetch_with(&slot, || async { Ok(Zeroizing::new([0x22; 32])) })),
+            Ok(())
+        );
+        assert!(PROVISIONING.with_borrow(ProvisioningKey::is_missing));
     }
 
     #[test]
