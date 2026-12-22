@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-#[cfg(all(feature = "prove", feature = "test-overrides"))]
+#[cfg(all(feature = "prove", feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 use teevm_core::RootKey;
 use teevm_core::{
     MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, PinnedRun, Principal, SignatureScheme, SigningNonce, VerifiedRun,
@@ -125,7 +125,7 @@ pub fn now_ns() -> u64 {
     }
 }
 
-#[cfg(all(feature = "prove", feature = "test-overrides"))]
+#[cfg(all(feature = "prove", feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
 pub(crate) fn root_key(bytes: &[u8]) -> Result<RootKey, Error> {
     if bytes.is_empty() {
         Ok(RootKey::mainnet())
