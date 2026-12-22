@@ -484,7 +484,7 @@ impl TeeVm {
             .0
     }
 
-    /// The provisioning public key, once a timer after install or upgrade has drawn it.
+    /// The provisioning public key, drawn on demand by `provisioning_key`.
     fn wait_for_provisioning_key(&self) -> Vec<u8> {
         for _ in 0..100 {
             match self.provisioning_key() {
@@ -2282,6 +2282,41 @@ fn a_reinstall_with_the_same_s_reproduces_every_key() {
     for (scheme, (left, right)) in SignatureScheme::ALL.into_iter().zip(public_keys.iter().zip(&first.1)) {
         assert_ne!(left, right, "{scheme:?}");
     }
+}
+
+#[test]
+fn hedge_status_waits_for_provisioning_key_until_a_controller_draws_it() {
+    let teevm = TeeVm::install_unprovisioned();
+    let waiting = HedgeStatus {
+        state: HedgeState::WaitingForProvisioningKey,
+        check_value: None,
+    };
+    assert_eq!(teevm.hedge_status(), Ok(waiting.clone()));
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(waiting.clone()),
+        "install does not draw a provisioning key until a controller calls provisioning_key"
+    );
+    let before_upgrade = teevm.provisioning_key().unwrap().into_vec();
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+
+    teevm
+        .upgrade_to(canister_wasm(), encode_one(init_args()).unwrap())
+        .unwrap();
+    for _ in 0..20 {
+        teevm.pic.tick();
+    }
+    assert_eq!(
+        teevm.hedge_status(),
+        Ok(waiting),
+        "post_upgrade does not draw a provisioning key until a controller calls provisioning_key"
+    );
+    let after_upgrade = teevm.provisioning_key().unwrap().into_vec();
+    assert_eq!(teevm.hedge_status(), Ok(awaiting_secret()));
+    assert_ne!(after_upgrade, before_upgrade);
 }
 
 #[test]
