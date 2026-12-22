@@ -51,14 +51,14 @@ use zeroize::Zeroizing;
 
 use crate::{
     api::{
-        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error, HedgeState,
-        HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
-        ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
-        ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
-        RunResponse, RunResult, SignatureScheme, Signed,
+        AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error,
+        HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult,
+        PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, ProvisionResult,
+        ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse,
+        RunResult, SignatureScheme, Signed,
     },
     secrets::{DecryptionKey, RawDecryptionKey},
-    store::{Config, DeployedModule, HedgeRecord, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
+    store::{Config, DeployedModule, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
 };
 
 /// The module VK: BLAKE3 of the raw Wasm bytes.
@@ -116,9 +116,6 @@ thread_local! {
     static DECRYPTION_KEY_FETCH_FAILURES: Cell<u32> = const { Cell::new(0) };
     /// Earliest IC timestamp (ns) when a retry may start after a failed decryption-key vetKD fetch.
     static DECRYPTION_KEY_NEXT_FETCH_AT_NS: Cell<u64> = const { Cell::new(0) };
-    /// Heap only: the key pair is never written to stable memory.
-    static PROVISIONING_KEY: RefCell<teevm_hedge::ProvisioningKey> =
-        const { RefCell::new(teevm_hedge::ProvisioningKey::missing()) };
     /// Synthetic clock for native unit tests where `ic0::time` is unavailable.
     #[cfg(not(target_family = "wasm"))]
     static TEST_TIME_NS: Cell<u64> = const { Cell::new(0) };
@@ -179,15 +176,6 @@ impl Drop for FetchGuard {
     }
 }
 
-/// Resets an interrupted provisioning-key draw so a later call can retry.
-fn cancel_provisioning_draw() {
-    PROVISIONING_KEY.with_borrow_mut(teevm_hedge::ProvisioningKey::cancel);
-}
-
-fn hedge_already_set_error() -> Error {
-    Error::InvalidArgument("hedge secret already set".to_string())
-}
-
 /// What a call that derives or opens keys needs: `DK'`.
 struct ReadyKeys {
     decryption_key: Rc<DecryptionKey>,
@@ -196,12 +184,8 @@ struct ReadyKeys {
 /// `DK'` when both `DK₀` and S are already held. Never calls vetKD, `raw_rand`, or
 /// `vetkd_public_key`.
 fn held_decryption_key() -> Result<Rc<DecryptionKey>, Error> {
-    let record = store::hedge_record();
-    let hedge = match &record {
-        HedgeRecord::Provisioned(secret) => secret,
-        HedgeRecord::Unset => return Err(Error::NotReady),
-    };
-    hedge_decryption_key(hedge).ok_or(Error::NotReady)
+    let hedge = hedge::canister::load(&store::HedgeSlot).ok_or(Error::NotReady)?;
+    hedge_decryption_key(hedge.as_bytes()).ok_or(Error::NotReady)
 }
 
 fn require_decryption_key() -> Result<(), Error> {
@@ -212,7 +196,7 @@ fn require_decryption_key() -> Result<(), Error> {
 /// Used by `deploy` and `prepare`; `public_keys` and `run` use [`held_decryption_key`] instead,
 /// and `attestation_key` is a query over certified data that never fetches vetKD.
 async fn ready_keys() -> Result<ReadyKeys, Error> {
-    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+    if !hedge::canister::is_ready(&store::HedgeSlot) {
         return Err(Error::NotReady);
     }
     if claim_decryption_key_fetch(current_time_ns())
@@ -292,15 +276,15 @@ async fn fetch_decryption_key() -> Result<(), Error> {
     let raw_attestation_seed = store::attestation_key()
         .is_none()
         .then(|| signing::raw_attestation_seed_from_vetkey(&vetkey));
-    let next = match &store::hedge_record() {
-        HedgeRecord::Provisioned(secret) => {
-            let key = Rc::new(raw.hedge(secret));
+    let next = match hedge::canister::load(&store::HedgeSlot) {
+        Some(secret) => {
+            let key = Rc::new(raw.hedge(secret.as_bytes()));
             if let Some(raw_seed) = raw_attestation_seed {
-                derive_and_store_attestation_key(&key, &raw_seed, secret);
+                derive_and_store_attestation_key(&key, &raw_seed, secret.as_bytes());
             }
             DecryptionKeyState::Ready(key)
         }
-        HedgeRecord::Unset => DecryptionKeyState::Raw {
+        None => DecryptionKeyState::Raw {
             decryption_key: raw,
             attestation_seed: raw_attestation_seed,
         },
@@ -437,19 +421,6 @@ fn schedule_decryption_key_fetch(delay: Duration) {
     });
 }
 
-/// Draws the provisioning key pair right after install, or after an upgrade while S is unset.
-fn schedule_provisioning_key_fetch() {
-    ic_cdk_timers::set_timer(Duration::ZERO, async {
-        if !matches!(store::hedge_record(), HedgeRecord::Unset) {
-            return;
-        }
-        match provisioning_public_key().await {
-            Ok(_) | Err(Error::NotReady) => {}
-            Err(error) => ic_cdk::println!("teevm: drawing the provisioning key failed: {error:?}"),
-        }
-    });
-}
-
 #[init]
 fn init(args: InitArgs) {
     if args.vetkd_key_name.is_empty() {
@@ -460,7 +431,6 @@ fn init(args: InitArgs) {
         stable_format_version: store::STABLE_FORMAT_VERSION,
     });
     schedule_decryption_key_fetch(Duration::ZERO);
-    schedule_provisioning_key_fetch();
 }
 
 fn validate_upgrade_config(config: &Config, args: Option<&InitArgs>) -> Result<(), String> {
@@ -492,9 +462,6 @@ fn post_upgrade(args: Option<InitArgs>) {
         certify_attestation_key(&stored.public_key);
     }
     schedule_decryption_key_fetch(Duration::ZERO);
-    if matches!(store::hedge_record(), HedgeRecord::Unset) {
-        schedule_provisioning_key_fetch();
-    }
 }
 
 /// Derives the module's hedged signing seed `SS'` once via vetKD and seals it under `DK'`.
@@ -505,12 +472,8 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
     let vetkey = vetkd::derive_vetkey(&key_name, vetkd::SIGNING_KEY_CONTEXT, path.as_bytes())
         .await
         .map_err(Error::KeyDerivationFailed)?;
-    let record = store::hedge_record();
-    let hedge = match &record {
-        HedgeRecord::Provisioned(secret) => secret,
-        HedgeRecord::Unset => return Err(Error::NotReady),
-    };
-    let seed = signing::seed_from_vetkey(&vetkey, hedge);
+    let hedge = hedge::canister::load(&store::HedgeSlot).ok_or(Error::NotReady)?;
+    let seed = signing::seed_from_vetkey(&vetkey, hedge.as_bytes());
     Ok(decryption_key.seal(&path, &*seed))
 }
 
@@ -519,7 +482,7 @@ async fn derive_sealed_signing_seed(decryption_key: &DecryptionKey, vk: &Vk) -> 
 /// and the attestation key is stored.
 #[query]
 fn attestation_key() -> AttestationKeyResult {
-    if matches!(store::hedge_record(), HedgeRecord::Unset) {
+    if !hedge::canister::is_ready(&store::HedgeSlot) {
         return Err(Error::NotReady);
     }
     let stored = store::attestation_key().ok_or(Error::NotReady)?;
@@ -531,37 +494,36 @@ fn attestation_key() -> AttestationKeyResult {
     })
 }
 
-/// The hedge methods are the operator's: controllers only, never the anonymous principal.
-fn require_controller(action: &str) -> Result<(), Error> {
-    let caller = ic_cdk::api::msg_caller();
-    if caller == Principal::anonymous() || !ic_cdk::api::is_controller(&caller) {
-        return Err(Error::Unauthorized(format!("only a controller can {action}")));
+fn map_hedge_error(action: &str, error: hedge::canister::HedgeError) -> Error {
+    match error {
+        hedge::canister::HedgeError::NotReady => Error::NotReady,
+        hedge::canister::HedgeError::Unauthorized => Error::Unauthorized(format!("only a controller can {action}")),
+        hedge::canister::HedgeError::DecryptionFailed => Error::DecryptionFailed,
+        hedge::canister::HedgeError::InvalidArgument(message) => Error::InvalidArgument(message),
     }
-    Ok(())
+}
+
+fn map_provisioning_key_error(error: hedge::canister::HedgeError) -> Error {
+    match error {
+        hedge::canister::HedgeError::InvalidArgument(message) => Error::KeyDerivationFailed(message),
+        other => map_hedge_error("read the provisioning key", other),
+    }
+}
+
+fn hedge_if_provisioned() {
+    if let Some(secret) = hedge::canister::load(&store::HedgeSlot) {
+        hedge_decryption_key(secret.as_bytes());
+    }
 }
 
 /// The key to seal S to. Controller-only and uncharged. The client verifies the certificate on
 /// this update's reply before it seals S.
 #[update]
 async fn provisioning_key() -> ProvisioningKeyResult {
-    require_controller("read the provisioning key")?;
-    provisioning_public_key().await.map(ByteBuf::from)
-}
-
-async fn provisioning_public_key() -> Result<Vec<u8>, Error> {
-    let draw = PROVISIONING_KEY.with_borrow_mut(teevm_hedge::ProvisioningKey::begin);
-    match draw {
-        teevm_hedge::Draw::Ready(public_key) => Ok(public_key),
-        teevm_hedge::Draw::Busy => Err(Error::NotReady),
-        teevm_hedge::Draw::Begin => generate_provisioning_key().await,
-    }
-}
-
-async fn generate_provisioning_key() -> Result<Vec<u8>, Error> {
-    let _guard = teevm_hedge::CancelOnDrop::new(cancel_provisioning_draw);
-    let seed = teevm_hedge::raw_rand_32().await.map_err(Error::KeyDerivationFailed)?;
-    let public_key = PROVISIONING_KEY.with_borrow_mut(|key| key.finish(&seed));
-    Ok(public_key)
+    hedge::canister::provisioning_key()
+        .await
+        .map(ByteBuf::from)
+        .map_err(map_provisioning_key_error)
 }
 
 /// Sets S from `sealed`, S sealed to the provisioning key for this canister. Controller-only and
@@ -569,81 +531,16 @@ async fn generate_provisioning_key() -> Result<Vec<u8>, Error> {
 /// and a different S is refused.
 #[update]
 fn provision(sealed: ByteBuf) -> ProvisionResult {
-    require_controller("provision the hedge secret")?;
-    accept_hedge_secret(ic_cdk::api::canister_self().as_slice(), &sealed)
-}
-
-fn open_failure(error: teevm_hedge::OpenFailure) -> Error {
-    match error {
-        teevm_hedge::OpenFailure::NotReady => Error::NotReady,
-        teevm_hedge::OpenFailure::Open(teevm_hedge::OpenProvisionError::WrongLength { got }) => {
-            wrong_sealed_length(got)
-        }
-        teevm_hedge::OpenFailure::Open(teevm_hedge::OpenProvisionError::DecryptionFailed) => Error::DecryptionFailed,
-    }
-}
-
-fn accept_hedge_secret(canister_id: &[u8], sealed: &[u8]) -> ProvisionResult {
-    if sealed.len() != hedge::PROVISION_CIPHERTEXT_LEN {
-        return Err(wrong_sealed_length(sealed.len()));
-    }
-    let secret = PROVISIONING_KEY.with_borrow(|key| key.open(canister_id, sealed).map_err(open_failure))?;
-    let record = store::hedge_record();
-    let stored = match &record {
-        HedgeRecord::Provisioned(bytes) => Some(bytes),
-        HedgeRecord::Unset => None,
-    };
-    match teevm_hedge::accept(stored, secret.as_bytes()) {
-        Ok(teevm_hedge::Accept::Store) => {
-            store::set_hedge_secret(*secret.as_bytes());
-            PROVISIONING_KEY.with_borrow_mut(teevm_hedge::ProvisioningKey::clear);
-            hedge_decryption_key(secret.as_bytes());
-            Ok(ready_hedge_status(secret.as_bytes()))
-        }
-        Ok(teevm_hedge::Accept::Already(stored)) => {
-            PROVISIONING_KEY.with_borrow_mut(teevm_hedge::ProvisioningKey::clear);
-            Ok(ready_hedge_status(stored))
-        }
-        Err(teevm_hedge::DifferentSecret) => Err(hedge_already_set_error()),
-    }
-}
-
-fn wrong_sealed_length(got: usize) -> Error {
-    Error::InvalidArgument(format!(
-        "the sealed hedge secret must be {} bytes, got {got}",
-        hedge::PROVISION_CIPHERTEXT_LEN
-    ))
-}
-
-fn ready_hedge_status(secret: &[u8; 32]) -> HedgeStatus {
-    HedgeStatus {
-        state: HedgeState::Ready,
-        check_value: Some(ByteBuf::from(hedge::check_value(secret).to_vec())),
-    }
+    let status = hedge::canister::provision(&store::HedgeSlot, &sealed)
+        .map_err(|error| map_hedge_error("provision the hedge secret", error))?;
+    hedge_if_provisioned();
+    Ok(status)
 }
 
 /// Controller-only and uncharged.
 #[update]
 fn hedge_status() -> HedgeStatusResult {
-    require_controller("read the hedge status")?;
-    current_hedge_status()
-}
-
-fn current_hedge_status() -> HedgeStatusResult {
-    match &store::hedge_record() {
-        HedgeRecord::Provisioned(secret) => Ok(ready_hedge_status(secret)),
-        HedgeRecord::Unset => {
-            let drawn = PROVISIONING_KEY.with_borrow(teevm_hedge::ProvisioningKey::is_drawn);
-            Ok(HedgeStatus {
-                state: if drawn {
-                    HedgeState::AwaitingSecret
-                } else {
-                    HedgeState::WaitingForProvisioningKey
-                },
-                check_value: None,
-            })
-        }
-    }
+    hedge::canister::hedge_status(&store::HedgeSlot).map_err(|error| map_hedge_error("read the hedge status", error))
 }
 
 fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
@@ -1823,7 +1720,7 @@ mod tests {
     use std::{cell::Cell, io::Write};
 
     use flate2::{Compression, GzBuilder, write::GzEncoder};
-    use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
+    use hedge::canister::{HedgeError, HedgeSlot as _};
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
@@ -2500,7 +2397,7 @@ mod tests {
         assert_eq!(store::attestation_key(), None, "not derived before S");
         assert_eq!(TEST_CERTIFIED_DATA.with_borrow(|slot| *slot), None);
 
-        store::set_hedge_secret(S);
+        store::HedgeSlot.write(&hedge::RecordBytes::provisioned(&S));
         let ready_dk = held_decryption_key().unwrap();
         assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Ready(_))));
 
@@ -2621,18 +2518,6 @@ mod tests {
         key.seal("v0/aa/ed25519", b"probe")
     }
 
-    fn seal_secret(public_key: &[u8], canister_id: &[u8], secret: &[u8], rng_seed: u8) -> Vec<u8> {
-        let mut rng = ChaCha20Rng::from_seed([rng_seed; 32]);
-        hedge::seal_provision(public_key, canister_id, secret, &mut rng).unwrap()
-    }
-
-    fn unset_status(state: HedgeState) -> HedgeStatusResult {
-        Ok(HedgeStatus {
-            state,
-            check_value: None,
-        })
-    }
-
     #[test]
     fn keys_are_ready_only_with_both_the_vetkd_key_and_s() {
         assert_eq!(ready(ready_keys()).err(), Some(Error::NotReady), "neither");
@@ -2646,7 +2531,7 @@ mod tests {
             "DK0 without S (held)"
         );
 
-        store::set_hedge_secret(S);
+        store::HedgeSlot.write(&hedge::RecordBytes::provisioned(&S));
         DECRYPTION_KEY.with_borrow_mut(|state| *state = DecryptionKeyState::Missing);
         assert_eq!(
             held_decryption_key().err(),
@@ -2780,7 +2665,7 @@ mod tests {
         DECRYPTION_KEY_FETCH_SCHEDULED.with(|scheduled| scheduled.set(false));
         DECRYPTION_KEY_FETCH_FAILURES.with(|failures| failures.set(0));
         DECRYPTION_KEY_NEXT_FETCH_AT_NS.with(|next_at| next_at.set(0));
-        store::set_hedge_secret(S);
+        store::HedgeSlot.write(&hedge::RecordBytes::provisioned(&S));
 
         let mut now = 10 * SEC;
         for expected_delay_secs in [1u64, 2, 4, 8, 16, 32, 64, 64] {
@@ -2800,107 +2685,55 @@ mod tests {
     }
 
     #[test]
-    fn provision_sets_s_once_and_hedges_the_fetched_key() {
-        PROVISIONING_KEY.with_borrow_mut(|key| {
-            key.clear();
-            assert!(matches!(key.begin(), teevm_hedge::Draw::Begin));
-        });
-        assert_eq!(ready(provisioning_public_key()), Err(Error::NotReady));
+    fn hedge_errors_map_to_teevm_errors() {
         assert_eq!(
-            current_hedge_status(),
-            unset_status(HedgeState::WaitingForProvisioningKey)
+            map_hedge_error("provision the hedge secret", HedgeError::NotReady),
+            Error::NotReady
         );
         assert_eq!(
-            accept_hedge_secret(&CANISTER_ID, &[0; hedge::PROVISION_CIPHERTEXT_LEN]),
-            Err(Error::NotReady)
+            map_hedge_error("provision the hedge secret", HedgeError::Unauthorized),
+            Error::Unauthorized("only a controller can provision the hedge secret".to_string())
         );
         assert_eq!(
-            accept_hedge_secret(&CANISTER_ID, &[0; 1712]),
-            Err(Error::InvalidArgument(
-                "the sealed hedge secret must be 1713 bytes, got 1712".to_string()
-            ))
+            map_hedge_error("provision the hedge secret", HedgeError::DecryptionFailed),
+            Error::DecryptionFailed
         );
+        assert_eq!(
+            map_hedge_error(
+                "provision the hedge secret",
+                HedgeError::InvalidArgument("hedge secret already set".to_string()),
+            ),
+            Error::InvalidArgument("hedge secret already set".to_string())
+        );
+        assert_eq!(map_provisioning_key_error(HedgeError::NotReady), Error::NotReady);
+        assert_eq!(
+            map_provisioning_key_error(HedgeError::Unauthorized),
+            Error::Unauthorized("only a controller can read the provisioning key".to_string())
+        );
+        assert_eq!(
+            map_provisioning_key_error(HedgeError::DecryptionFailed),
+            Error::DecryptionFailed
+        );
+        assert_eq!(
+            map_provisioning_key_error(HedgeError::InvalidArgument("raw_rand failed".to_string())),
+            Error::KeyDerivationFailed("raw_rand failed".to_string())
+        );
+    }
 
-        let public_key = PROVISIONING_KEY.with_borrow_mut(|key| {
-            key.clear();
-            assert!(matches!(key.begin(), teevm_hedge::Draw::Begin));
-            key.finish(&[0x21; 32])
-        });
+    #[test]
+    fn hedge_if_provisioned_hedges_the_fetched_key_once_s_is_stored() {
         DECRYPTION_KEY.with_borrow_mut(|state| *state = raw_state());
-        assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
-        assert_eq!(ready(provisioning_public_key()), Ok(public_key.clone()));
+        hedge_if_provisioned();
+        assert!(DECRYPTION_KEY.with_borrow(|state| matches!(state, DecryptionKeyState::Raw { .. })));
 
-        let sealed = seal_secret(&public_key, &CANISTER_ID, &S, 0x33);
-        let mut tampered = sealed.clone();
-        tampered[hedge::PROVISION_CIPHERTEXT_LEN - 1] ^= 1;
-        for (bytes, error) in [
-            (tampered, Error::DecryptionFailed),
-            (
-                seal_secret(&public_key, &CANISTER_ID[..9], &S, 0x33),
-                Error::DecryptionFailed,
-            ),
-            (
-                seal_secret(&public_key, &CANISTER_ID, &S[..31], 0x33),
-                wrong_sealed_length(1712),
-            ),
-        ] {
-            assert_eq!(accept_hedge_secret(&CANISTER_ID, &bytes), Err(error));
-            assert_eq!(store::hedge_record(), HedgeRecord::Unset);
-            assert_eq!(current_hedge_status(), unset_status(HedgeState::AwaitingSecret));
-        }
-
-        assert_eq!(accept_hedge_secret(&CANISTER_ID, &sealed), Ok(ready_hedge_status(&S)));
-        assert_eq!(store::hedge_record(), HedgeRecord::Provisioned(S));
-        assert!(
-            PROVISIONING_KEY.with_borrow(teevm_hedge::ProvisioningKey::is_missing),
-            "the provisioning key pair is dropped"
-        );
+        store::HedgeSlot.write(&hedge::RecordBytes::provisioned(&S));
+        hedge_if_provisioned();
         let hedged = DECRYPTION_KEY.with_borrow(|state| match state {
             DecryptionKeyState::Ready(decryption_key) => seal_probe(decryption_key),
             _ => panic!("the fetched DK0 is hedged when S lands"),
         });
         assert_eq!(hedged, seal_probe(&raw_key().hedge(&S)));
-        assert_eq!(current_hedge_status(), Ok(ready_hedge_status(&S)));
-        assert_eq!(
-            accept_hedge_secret(&CANISTER_ID, &sealed),
-            Err(Error::NotReady),
-            "after S is set, provision waits for a freshly drawn provisioning key"
-        );
-
-        let next_public_key = PROVISIONING_KEY.with_borrow_mut(|key| {
-            key.clear();
-            assert!(matches!(key.begin(), teevm_hedge::Draw::Begin));
-            key.finish(&[0x22; 32])
-        });
-        assert_ne!(next_public_key, public_key);
-        assert_eq!(ready(provisioning_public_key()), Ok(next_public_key.clone()));
-        assert_eq!(
-            accept_hedge_secret(&CANISTER_ID, &sealed),
-            Err(Error::DecryptionFailed),
-            "ciphertext sealed to the dropped key does not open"
-        );
-        assert_eq!(
-            accept_hedge_secret(&CANISTER_ID, &seal_secret(&next_public_key, &CANISTER_ID, &S, 0x34)),
-            Ok(ready_hedge_status(&S)),
-            "the same S sealed fresh to a new key returns Ok with the check value"
-        );
-        assert!(
-            PROVISIONING_KEY.with_borrow(teevm_hedge::ProvisioningKey::is_missing),
-            "the key pair that opened S is dropped when provision succeeds"
-        );
-        let mismatch_public_key = PROVISIONING_KEY.with_borrow_mut(|key| {
-            key.clear();
-            assert!(matches!(key.begin(), teevm_hedge::Draw::Begin));
-            key.finish(&[0x23; 32])
-        });
-        assert_eq!(
-            accept_hedge_secret(
-                &CANISTER_ID,
-                &seal_secret(&mismatch_public_key, &CANISTER_ID, &[0x12; 32], 0x35)
-            ),
-            Err(hedge_already_set_error())
-        );
-        assert_eq!(store::hedge_record(), HedgeRecord::Provisioned(S));
+        assert!(store::attestation_key().is_some());
     }
 
     #[test]
