@@ -76,22 +76,10 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-/// Credits `account` for `deposits`, which together buy `credited` microcents, and records each one
-/// so it is never credited again. Records nothing if the credit fails or is below the minimum.
-pub fn credit_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
-    settle_deposits(account, deposits, credited, false)
-}
-
+/// Credits `account` for `deposits`, which together buy `credited` microcents, refunds the
+/// pointless-claim fee, and records each deposit so it is never credited again. Records nothing if
+/// the credit fails or is below the minimum.
 pub fn credit_claimed_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
-    settle_deposits(account, deposits, credited, true)
-}
-
-fn settle_deposits(
-    account: Principal,
-    deposits: &[DepositKey],
-    credited: u128,
-    refund_claim_fee: bool,
-) -> PurchaseResult {
     if credited == 0 {
         return Err(Error::NothingToClaim);
     }
@@ -103,11 +91,7 @@ fn settle_deposits(
             "a credit of {credited} microcents does not fit in a 64-bit balance"
         ))
     })?;
-    let balance = if refund_claim_fee {
-        crate::credit_and_refund_claim_fee(account, amount)?
-    } else {
-        crate::credit(account, amount)?
-    };
+    let balance = crate::credit_and_refund_claim_fee(account, amount)?;
     CREDITED_DEPOSITS.with_borrow_mut(|stored| {
         for deposit in deposits {
             stored.insert(*deposit, ());
@@ -200,8 +184,11 @@ mod tests {
         assert_ne!(keys[0], keys[2]);
 
         let alice = Principal::self_authenticating([9]);
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
-        credit_deposits(alice, &keys[..2], minimum).unwrap();
+        crate::credit(alice, fee).unwrap();
+        crate::charge_pointless_claim(alice).unwrap();
+        credit_claimed_deposits(alice, &keys[..2], minimum).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
     }
 
@@ -209,18 +196,24 @@ mod tests {
     fn a_claim_credits_at_least_the_minimum_purchase_or_nothing() {
         let carol = Principal::self_authenticating([11]);
         let keys = [deposit_key(&[5; 32], 0), deposit_key(&[5; 32], 1)];
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
         assert_eq!(MINIMUM_PURCHASE, 10 * DOLLAR);
+        crate::credit(carol, fee).unwrap();
+        crate::charge_pointless_claim(carol).unwrap();
 
         assert_eq!(
-            credit_deposits(carol, &keys, minimum - 1),
+            credit_claimed_deposits(carol, &keys, minimum - 1),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&keys[0]), "a refused claim records nothing");
-        assert_eq!(credit_deposits(carol, &keys[..0], 0), Err(Error::NothingToClaim));
-        assert_eq!(crate::stored_balance(carol), None);
+        assert_eq!(
+            credit_claimed_deposits(carol, &keys[..0], 0),
+            Err(Error::NothingToClaim)
+        );
+        assert_eq!(crate::stored_balance(carol), Some(Int::from(0)));
 
-        let purchase = credit_deposits(carol, &keys, minimum).unwrap();
+        let purchase = credit_claimed_deposits(carol, &keys, minimum).unwrap();
         assert_eq!(purchase.credited, minimum);
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
     }
@@ -281,17 +274,20 @@ mod tests {
     fn purchases_that_do_not_fit_in_an_i64_are_refused() {
         let bob = Principal::self_authenticating([10]);
         let key = deposit_key(&[8; 32], 0);
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
+        crate::credit(bob, fee).unwrap();
+        crate::charge_pointless_claim(bob).unwrap();
 
         assert!(matches!(
-            credit_deposits(bob, &[key], i64::MAX as u128 + 1),
+            credit_claimed_deposits(bob, &[key], i64::MAX as u128 + 1),
             Err(Error::InvalidArgument(_))
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE)).unwrap();
+        credit_claimed_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE)).unwrap();
         assert!(
             matches!(
-                credit_deposits(bob, &[key], i64::MAX as u128),
+                credit_claimed_deposits(bob, &[key], i64::MAX as u128),
                 Err(Error::InvalidArgument(_))
             ),
             "the balance after the credit must fit too"
