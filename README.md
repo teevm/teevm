@@ -132,7 +132,7 @@ teevm --help
 tvm --help
 ```
 
-`just test` also needs Node with WebAssembly JSPI.
+`just test` also needs Python 3 and Node with WebAssembly JSPI.
 
 ```bash
 just build
