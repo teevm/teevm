@@ -1,45 +1,19 @@
 use std::cell::RefCell;
 
-use candid::{CandidType, Principal};
 use ic_stable_structures::memory_manager::{MemoryId, MemoryManager, VirtualMemory};
 use ic_stable_structures::{DefaultMemoryImpl, Memory as _};
-use serde::Deserialize;
-use serde_bytes::ByteBuf;
-use teevm_hedge::{
-    Accept, Draw, OpenFailure, OpenProvisionError, PROVISION_CIPHERTEXT_LEN, PROVISIONED_TAG, ProvisioningKey,
-    RecordBytes, SECRET_LEN,
-};
+use teevm_hedge::canister::{self, HedgeSlot};
+use teevm_hedge::{HedgeSecret, PROVISIONED_TAG, RecordBytes, SECRET_LEN};
+use zeroize::Zeroizing;
 
+pub use teevm_hedge::canister::{HedgeError, HedgeState, HedgeStatus};
 pub use teevm_hedge::{check_value, seal_provision};
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
 
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HedgeState {
-    WaitingForProvisioningKey,
-    AwaitingSecret,
-    Ready,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct HedgeStatus {
-    pub state: HedgeState,
-    pub check_value: Option<ByteBuf>,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum HedgeError {
-    NotReady,
-    Unauthorized,
-    DecryptionFailed,
-    InvalidArgument(String),
-}
-
 thread_local! {
     static MEMORY_MANAGER: RefCell<MemoryManager<DefaultMemoryImpl>> =
         RefCell::new(MemoryManager::init(DefaultMemoryImpl::default()));
-
-    static PROVISIONING: RefCell<ProvisioningKey> = const { RefCell::new(ProvisioningKey::missing()) };
 }
 
 pub(crate) fn memory(id: u8) -> Memory {
@@ -52,134 +26,56 @@ fn ensure_page(memory: &Memory) {
     }
 }
 
-fn cancel_draw() {
-    PROVISIONING.with_borrow_mut(ProvisioningKey::cancel);
-}
+struct StableHedgeSlot;
 
-fn wrong_length(got: usize) -> HedgeError {
-    HedgeError::InvalidArgument(format!(
-        "the sealed hedge secret must be {PROVISION_CIPHERTEXT_LEN} bytes, got {got}"
-    ))
-}
-
-fn ready_status(secret: &[u8; SECRET_LEN]) -> HedgeStatus {
-    HedgeStatus {
-        state: HedgeState::Ready,
-        check_value: Some(ByteBuf::from(check_value(secret).to_vec())),
+impl HedgeSlot for StableHedgeSlot {
+    fn read(&self) -> RecordBytes {
+        let memory = memory(0);
+        if memory.size() == 0 {
+            return RecordBytes::unset();
+        }
+        let mut tag = [0u8; 1];
+        memory.read(0, &mut tag);
+        if tag[0] != PROVISIONED_TAG {
+            return RecordBytes::unset();
+        }
+        let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+        memory.read(1, secret.as_mut());
+        RecordBytes::provisioned(&secret)
     }
-}
 
-fn set_hedge_secret(secret: &[u8; SECRET_LEN]) {
-    let record = RecordBytes::provisioned(secret);
-    let memory = memory(0);
-    ensure_page(&memory);
-    memory.write(0, record.as_slice());
+    fn write(&self, record: &RecordBytes) {
+        let memory = memory(0);
+        ensure_page(&memory);
+        memory.write(0, record.as_slice());
+    }
 }
 
 pub fn is_ready() -> bool {
-    let memory = memory(0);
-    if memory.size() == 0 {
-        return false;
-    }
-    let mut tag = [0u8; 1];
-    memory.read(0, &mut tag);
-    tag[0] == PROVISIONED_TAG
+    canister::is_ready(&StableHedgeSlot)
 }
 
-pub fn load() -> Option<teevm_hedge::HedgeSecret> {
-    let memory = memory(0);
-    if memory.size() == 0 {
-        return None;
-    }
-    let mut tag = [0u8; 1];
-    memory.read(0, &mut tag);
-    if tag[0] != PROVISIONED_TAG {
-        return None;
-    }
-    let mut secret = zeroize::Zeroizing::new([0u8; SECRET_LEN]);
-    memory.read(1, secret.as_mut());
-    Some(teevm_hedge::HedgeSecret::from_zeroizing(secret))
-}
-
-fn require_controller() -> Result<(), HedgeError> {
-    let caller = ic_cdk::api::msg_caller();
-    if caller == Principal::anonymous() || !ic_cdk::api::is_controller(&caller) {
-        Err(HedgeError::Unauthorized)
-    } else {
-        Ok(())
-    }
-}
-
-fn open_error(error: OpenFailure) -> HedgeError {
-    match error {
-        OpenFailure::NotReady => HedgeError::NotReady,
-        OpenFailure::Open(OpenProvisionError::WrongLength { got }) => wrong_length(got),
-        OpenFailure::Open(OpenProvisionError::DecryptionFailed) => HedgeError::DecryptionFailed,
-    }
+pub fn load() -> Option<HedgeSecret> {
+    canister::load(&StableHedgeSlot)
 }
 
 pub async fn provisioning_key() -> Result<Vec<u8>, HedgeError> {
-    require_controller()?;
-    let draw = PROVISIONING.with_borrow_mut(ProvisioningKey::begin);
-    match draw {
-        Draw::Ready(public_key) => Ok(public_key),
-        Draw::Busy => Err(HedgeError::NotReady),
-        Draw::Begin => {
-            let _guard = teevm_hedge::CancelOnDrop::new(cancel_draw);
-            let seed = teevm_hedge::raw_rand_32().await.map_err(HedgeError::InvalidArgument)?;
-            let public_key = PROVISIONING.with_borrow_mut(|key| key.finish(&seed));
-            Ok(public_key)
-        }
-    }
+    canister::provisioning_key().await
 }
 
 pub fn provision(sealed: &[u8]) -> Result<HedgeStatus, HedgeError> {
-    require_controller()?;
-    if sealed.len() != PROVISION_CIPHERTEXT_LEN {
-        return Err(wrong_length(sealed.len()));
-    }
-    let canister_id = ic_cdk::api::canister_self();
-    let secret = PROVISIONING.with_borrow(|key| key.open(canister_id.as_slice(), sealed).map_err(open_error))?;
-    let stored = load();
-    match teevm_hedge::accept(
-        stored.as_ref().map(teevm_hedge::HedgeSecret::as_bytes),
-        secret.as_bytes(),
-    ) {
-        Ok(Accept::Store) => set_hedge_secret(secret.as_bytes()),
-        Ok(Accept::Already(_)) => {}
-        Err(teevm_hedge::DifferentSecret) => {
-            return Err(HedgeError::InvalidArgument("hedge secret already set".to_string()));
-        }
-    }
-    PROVISIONING.with_borrow_mut(ProvisioningKey::clear);
-    Ok(ready_status(secret.as_bytes()))
+    canister::provision(&StableHedgeSlot, sealed)
 }
 
 pub fn status() -> Result<HedgeStatus, HedgeError> {
-    require_controller()?;
-    Ok(view_status())
-}
-
-fn view_status() -> HedgeStatus {
-    if let Some(secret) = load() {
-        return ready_status(secret.as_bytes());
-    }
-    let drawn = PROVISIONING.with_borrow(ProvisioningKey::is_drawn);
-    HedgeStatus {
-        state: if drawn {
-            HedgeState::AwaitingSecret
-        } else {
-            HedgeState::WaitingForProvisioningKey
-        },
-        check_value: None,
-    }
+    canister::hedge_status(&StableHedgeSlot)
 }
 
 #[cfg(test)]
 mod tests {
     use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
     use sha2::{Digest, Sha256};
-    use teevm_hedge::EphemeralProvisioningKey;
+    use teevm_hedge::{Accept, EphemeralProvisioningKey, OpenProvisionError, PROVISION_CIPHERTEXT_LEN};
 
     use super::*;
 
@@ -244,7 +140,7 @@ mod tests {
     #[test]
     fn secret_roundtrips_from_stable_memory() {
         assert!(load().is_none());
-        set_hedge_secret(&S);
+        StableHedgeSlot.write(&RecordBytes::provisioned(&S));
         assert_eq!(load().unwrap().as_bytes(), &S);
         assert!(is_ready());
     }

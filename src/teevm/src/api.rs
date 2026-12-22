@@ -233,22 +233,7 @@ pub struct RunResponse {
 
 pub type RunResult = Result<RunResponse, Error>;
 
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HedgeState {
-    /// The provisioning key is still being drawn; retry shortly.
-    WaitingForProvisioningKey,
-    /// `provisioning_key` returns the key to seal S to.
-    AwaitingSecret,
-    /// S is set. Rotating it requires a reinstall.
-    Ready,
-}
-
-#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct HedgeStatus {
-    pub state: HedgeState,
-    /// `BLAKE3-KDF("teevm/v0/hedge-check", S)`, set when `state` is `Ready`.
-    pub check_value: Option<ByteBuf>,
-}
+pub use teevm_hedge::canister::{HedgeState, HedgeStatus};
 
 /// The 1665-byte MLKEM1024-P384 public key to seal S to.
 pub type ProvisioningKeyResult = Result<ByteBuf, Error>;

@@ -2971,7 +2971,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "candid",
- "fn-dsa",
  "fn-dsa-vrfy",
  "hex",
  "ic-cdk",
@@ -2984,7 +2983,6 @@ dependencies = [
  "k256",
  "pocket-ic",
  "rand_chacha 0.10.0",
- "rand_core 0.6.4",
  "serde",
  "serde_bytes",
  "sha2 0.11.3",
@@ -3190,9 +3188,12 @@ name = "teevm-hedge"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "candid",
  "chacha20",
+ "fn-dsa",
  "hex",
  "hpke",
+ "ic-cdk",
  "ic-cdk-management-canister 0.3.0",
  "ic-dummy-getrandom-for-wasm",
  "ic-vetkeys",
@@ -3200,6 +3201,8 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.10.1",
  "rand_core 0.6.4",
+ "serde",
+ "serde_bytes",
  "sha2 0.11.3",
  "subtle",
  "zeroize",
