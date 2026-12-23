@@ -88,7 +88,7 @@ impl DecryptionKey {
     /// Decrypts private input sealed to [`Self::input_encryption_key`] for `caller`.
     ///
     /// The HPKE private key is derived, used, and dropped here. `PrivateKey::drop` zeroizes its
-    /// seed and expanded keys. `hpke` 0.15.2 does not wipe its own internal buffers during open;
+    /// seed and expanded keys. `hpke` 0.15.3 does not wipe its own internal buffers during open;
     /// `Zeroizing` wipes the returned plaintext `Vec` on drop.
     pub fn open_input(&self, vk: &Vk, nonce: &[u8; 32], caller: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let private_key = self.input_private_key(vk, nonce);

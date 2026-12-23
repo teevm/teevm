@@ -10,6 +10,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-candid = "=0.10.41"
-ic-cdk = "=0.20.3"
-serde = { version = "=1.0.228", features = ["derive"] }
+candid = "=0.10.42"
+ic-cdk = "=0.20.4"
+serde = { version = "=1.0.230", features = ["derive"] }

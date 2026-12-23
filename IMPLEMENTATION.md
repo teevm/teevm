@@ -122,7 +122,7 @@ viewers and subnet admins can read.
 ## Encryption and at-rest sealing
 
 **Private input HPKE.** Single-shot HPKE (RFC 9180) base mode using `MLKEM1024-P384` (KEM id
-`0x0051`), HKDF-SHA256, and ChaCha20-Poly1305, pinned to `hpke =0.15.2`. The private key seed is
+`0x0051`), HKDF-SHA256, and ChaCha20-Poly1305, pinned to `hpke =0.15.3`. The private key seed is
 `BLAKE3-KDF("teevm/v0/prepare", DK' ‖ VK ‖ nonce)` passed straight to `PrivateKey::from_bytes`,
 bypassing `DeriveKeyPair` so library changes to `DeriveKeyPair` cannot move keys. The wire format is
 the 1665-byte encapsulated key (1568-byte ML-KEM-1024 ciphertext followed by a 97-byte uncompressed
@@ -141,7 +141,7 @@ the same stdout (with identical ECDSA and Ed25519 signatures, and freshly hedged
 
 **Zeroization and P-384 tables.** `seed`, `PrivateKey`, and the decrypted plaintext `Vec` zeroize on
 drop, and `run` drops its `DK'` handle and plaintext copy before any await (an await checkpoints
-the Wasm heap). `hpke` 0.15.2 does not wipe its internal scratch buffers during `open`. `p384`'s
+the Wasm heap). `hpke` 0.15.3 does not wipe its internal scratch buffers during `open`. `p384`'s
 `precomputed-tables` feature and the single-threaded `critical_section` shim are wasm32-only.
 Native unit tests take the no-table path while PocketIC exercises the table path. The P-384
 basepoint table builds lazily once per Wasm instance (~107M instructions on the first `prepare`,
@@ -394,7 +394,7 @@ updatable build.
 - **vetKD cycle cost.** Each `vetkd_derive_key` costs roughly 26 billion cycles on `key_1` and 10
   billion on `test_key_1`. teeVM calls it once per install or upgrade for the canister vetKey, plus
   once per newly deployed VK.
-- **Draft PQ dependencies.** `hpke =0.15.2` implements draft hybrid KEM specs
+- **Draft PQ dependencies.** `hpke =0.15.3` implements draft hybrid KEM specs
   (`draft-irtf-cfrg-hybrid-kems`, `draft-ietf-hpke-pq`) and is unaudited. `fn-dsa = "=0.4.0"` is an
   unaudited pre-1.0 FN-DSA draft whose constant-time properties are best-effort under Wasm.
 - **IC message limits.** 2 MiB ingress cap (bounding compressed deploys and private inputs), 10 MiB

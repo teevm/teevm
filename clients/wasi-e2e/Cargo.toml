@@ -9,10 +9,10 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
-candid = "0.10.41"
+candid = "0.10.42"
 pocket-ic = "16.1.0"
-rand_chacha = "0.10.0"
-serde = { version = "1.0.229", features = ["derive"] }
+rand_chacha = "0.10.1"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 sha2 = "0.11.3"
 teevm-core = { path = "../rust/teevm-core" }

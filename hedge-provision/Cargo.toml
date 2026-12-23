@@ -8,12 +8,12 @@ publish = false
 
 [dependencies]
 teevm-hedge = { path = "../src/hedge" }
-candid = "0.10.41"
-getrandom = "0.4.3"
+candid = "0.10.42"
+getrandom = "0.4.4"
 hex = "0.4.3"
-rand_chacha = "0.10.0"
+rand_chacha = "0.10.1"
 zeroize = "1.9.2"
 
 [dev-dependencies]
-candid_parser = "0.4.2"
+candid_parser = "0.4.4"
 sha2 = "0.11.3"
