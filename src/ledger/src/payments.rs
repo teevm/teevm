@@ -13,6 +13,66 @@ use crate::{Memory, memory};
 
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
+const NEW_ACCOUNT_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(7);
+
+/// Global GCRA spacing per HTTPS outcall for brand-new (unopened) account claims.
+pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
+/// Global burst capacity in HTTPS outcalls for brand-new account claims.
+pub const NEW_ACCOUNT_OUTCALL_BURST: u64 = 30;
+const NEW_ACCOUNT_BURST_WINDOW_NS: u64 = NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
+
+const _: () = assert!(NEW_ACCOUNT_OUTCALL_BURST >= 2 + crate::ethereum::MAX_CLAIM_TRANSACTIONS as u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NewAccountRateLimit {
+    tat_ns: u64,
+}
+
+impl Storable for NewAccountRateLimit {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.tat_ns.to_be_bytes().to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.tat_ns.to_be_bytes().to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        NewAccountRateLimit {
+            tat_ns: u64::from_be_bytes(
+                bytes
+                    .as_ref()
+                    .try_into()
+                    .expect("a stored new-account rate limit is 8 bytes"),
+            ),
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 8,
+        is_fixed_size: true,
+    };
+}
+
+impl NewAccountRateLimit {
+    fn try_acquire(&mut self, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+        let increment_ns = outcalls.saturating_mul(NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
+        let base = self.tat_ns.max(now_ns);
+        let next_tat = u128::from(base) + u128::from(increment_ns);
+        let limit = u128::from(now_ns) + u128::from(NEW_ACCOUNT_BURST_WINDOW_NS);
+        if next_tat > limit {
+            return Err(Error::PaymentFailed(
+                "too many new-account claims; try again later".to_string(),
+            ));
+        }
+        self.tat_ns = u64::try_from(next_tat).unwrap_or(u64::MAX);
+        Ok(increment_ns)
+    }
+
+    fn refund(&mut self, increment_ns: u64) {
+        self.tat_ns = self.tat_ns.saturating_sub(increment_ns);
+    }
+}
 
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 struct StoredConfig(PaymentConfig);
@@ -50,6 +110,10 @@ thread_local! {
     /// Every deposit credited so far. A deposit is credited at most once.
     static CREDITED_DEPOSITS: RefCell<StableBTreeMap<DepositKey, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CREDITED_DEPOSITS_MEMORY)));
+
+    /// Global rate limiter for claims from principals without an existing account.
+    static NEW_ACCOUNT_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> =
+        RefCell::new(Cell::init(memory(NEW_ACCOUNT_RATE_LIMIT_MEMORY), NewAccountRateLimit::default()));
 }
 
 pub fn config() -> PaymentConfig {
@@ -76,10 +140,33 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-/// Credits `account` for `deposits`, which together buy `credited` microcents, refunds the
-/// pointless-claim fee, and records each deposit so it is never credited again. Records nothing if
-/// the credit fails or is below the minimum.
-pub fn credit_claimed_deposits(account: Principal, deposits: &[DepositKey], credited: u128) -> PurchaseResult {
+pub fn acquire_new_account_claim_slot(now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+    NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+        let mut state = *stored.get();
+        let reserved = state.try_acquire(now_ns, outcalls)?;
+        stored.set(state);
+        Ok(reserved)
+    })
+}
+
+pub fn refund_new_account_claim_slot(reserved_ns: u64) {
+    NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+        let mut state = *stored.get();
+        state.refund(reserved_ns);
+        stored.set(state);
+    });
+}
+
+/// Credits `account` for `deposits`, which together buy `credited` microcents, optionally refunds
+/// the pointless-claim fee for an existing account, and records each deposit so it is never
+/// credited again. Records nothing and opens no account if the credit fails or is below the
+/// minimum.
+pub fn credit_claimed_deposits(
+    account: Principal,
+    deposits: &[DepositKey],
+    credited: u128,
+    refund_claim_fee: bool,
+) -> PurchaseResult {
     if credited == 0 {
         return Err(Error::NothingToClaim);
     }
@@ -91,7 +178,11 @@ pub fn credit_claimed_deposits(account: Principal, deposits: &[DepositKey], cred
             "a credit of {credited} microcents does not fit in a 64-bit balance"
         ))
     })?;
-    let balance = crate::credit_and_refund_claim_fee(account, amount)?;
+    let balance = if refund_claim_fee {
+        crate::credit_and_refund_claim_fee(account, amount)?
+    } else {
+        crate::credit(account, amount)?
+    };
     CREDITED_DEPOSITS.with_borrow_mut(|stored| {
         for deposit in deposits {
             stored.insert(*deposit, ());
@@ -188,7 +279,7 @@ mod tests {
         let minimum = u128::from(MINIMUM_PURCHASE);
         crate::credit(alice, fee).unwrap();
         crate::charge_pointless_claim(alice).unwrap();
-        credit_claimed_deposits(alice, &keys[..2], minimum).unwrap();
+        credit_claimed_deposits(alice, &keys[..2], minimum, true).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
     }
 
@@ -203,17 +294,17 @@ mod tests {
         crate::charge_pointless_claim(carol).unwrap();
 
         assert_eq!(
-            credit_claimed_deposits(carol, &keys, minimum - 1),
+            credit_claimed_deposits(carol, &keys, minimum - 1, true),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&keys[0]), "a refused claim records nothing");
         assert_eq!(
-            credit_claimed_deposits(carol, &keys[..0], 0),
+            credit_claimed_deposits(carol, &keys[..0], 0, true),
             Err(Error::NothingToClaim)
         );
         assert_eq!(crate::stored_balance(carol), Some(Int::from(0)));
 
-        let purchase = credit_claimed_deposits(carol, &keys, minimum).unwrap();
+        let purchase = credit_claimed_deposits(carol, &keys, minimum, true).unwrap();
         assert_eq!(purchase.credited, minimum);
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
     }
@@ -279,15 +370,15 @@ mod tests {
         crate::charge_pointless_claim(bob).unwrap();
 
         assert!(matches!(
-            credit_claimed_deposits(bob, &[key], i64::MAX as u128 + 1),
+            credit_claimed_deposits(bob, &[key], i64::MAX as u128 + 1, true),
             Err(Error::InvalidArgument(_))
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_claimed_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE)).unwrap();
+        credit_claimed_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), true).unwrap();
         assert!(
             matches!(
-                credit_claimed_deposits(bob, &[key], i64::MAX as u128),
+                credit_claimed_deposits(bob, &[key], i64::MAX as u128, true),
                 Err(Error::InvalidArgument(_))
             ),
             "the balance after the credit must fit too"
@@ -306,14 +397,17 @@ mod tests {
         crate::charge_pointless_claim(account).unwrap();
 
         assert_eq!(
-            credit_claimed_deposits(account, &[key], minimum - 1),
+            credit_claimed_deposits(account, &[key], minimum - 1, true),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&key));
         assert_eq!(crate::stored_balance(account), Some(Int::from(-fee)));
-        assert_eq!(credit_claimed_deposits(account, &[key], 0), Err(Error::NothingToClaim));
+        assert_eq!(
+            credit_claimed_deposits(account, &[key], 0, true),
+            Err(Error::NothingToClaim)
+        );
 
-        let purchase = credit_claimed_deposits(account, &[key], minimum).unwrap();
+        let purchase = credit_claimed_deposits(account, &[key], minimum, true).unwrap();
         assert_eq!(purchase.credited, Nat::from(MINIMUM_PURCHASE));
         assert_eq!(purchase.balance, Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()));
         assert!(is_credited(&key));
@@ -321,9 +415,90 @@ mod tests {
             credit_claimed_deposits(
                 Principal::self_authenticating([13]),
                 &[deposit_key(&[3; 32], 0)],
-                minimum
+                minimum,
+                true,
             ),
             Err(Error::NoAccount)
         );
+    }
+
+    #[test]
+    fn a_self_serve_claim_opens_a_new_account_only_at_or_above_minimum() {
+        let newcomer = Principal::self_authenticating([14]);
+        let key = deposit_key(&[2; 32], 0);
+        let key_second = deposit_key(&[2; 32], 1);
+        let minimum = u128::from(MINIMUM_PURCHASE);
+
+        assert_eq!(crate::stored_balance(newcomer), None);
+        assert_eq!(
+            credit_claimed_deposits(newcomer, &[key], 0, false),
+            Err(Error::NothingToClaim)
+        );
+        assert_eq!(
+            credit_claimed_deposits(newcomer, &[key], minimum - 1, false),
+            Err(Error::PurchaseTooSmall((minimum - 1).into()))
+        );
+        assert_eq!(crate::stored_balance(newcomer), None);
+        assert!(!is_credited(&key));
+
+        let purchase = credit_claimed_deposits(newcomer, &[key], minimum, false).unwrap();
+        assert_eq!(purchase.credited, Nat::from(MINIMUM_PURCHASE));
+        assert_eq!(purchase.balance, Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()));
+        assert_eq!(
+            crate::stored_balance(newcomer),
+            Some(Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()))
+        );
+        assert!(is_credited(&key));
+
+        let concurrent = credit_claimed_deposits(newcomer, &[key_second], minimum, false).unwrap();
+        assert_eq!(concurrent.credited, Nat::from(MINIMUM_PURCHASE));
+        assert_eq!(
+            concurrent.balance,
+            Int::from(2 * i64::try_from(MINIMUM_PURCHASE).unwrap())
+        );
+        assert!(is_credited(&key_second));
+    }
+
+    #[test]
+    fn new_account_rate_limit_roundtrips_and_enforces_burst_refill_and_refund() {
+        for value in [0, 1, 1_700_000_000_000_000_000, u64::MAX] {
+            let state = NewAccountRateLimit { tat_ns: value };
+            let bytes = state.to_bytes().into_owned();
+            assert_eq!(bytes, value.to_be_bytes());
+            assert_eq!(NewAccountRateLimit::from_bytes(Cow::Owned(bytes)), state);
+        }
+
+        let mut limiter = NewAccountRateLimit::default();
+        let t0 = 1_000_000_000_000u64;
+        for _ in 0..10 {
+            let reserved = limiter.try_acquire(t0, 3).unwrap();
+            assert_eq!(reserved, 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
+        }
+        assert!(matches!(limiter.try_acquire(t0, 3), Err(Error::PaymentFailed(_))));
+
+        let almost_ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1;
+        assert!(matches!(
+            limiter.try_acquire(almost_ready, 3),
+            Err(Error::PaymentFailed(_))
+        ));
+
+        let ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
+        let reserved = limiter.try_acquire(ready, 3).unwrap();
+        assert!(matches!(limiter.try_acquire(ready, 3), Err(Error::PaymentFailed(_))));
+
+        limiter.refund(reserved);
+        limiter.try_acquire(ready, 3).unwrap();
+
+        let later = ready + NEW_ACCOUNT_BURST_WINDOW_NS * 2;
+        limiter.try_acquire(later, 22).unwrap();
+        assert!(matches!(limiter.try_acquire(later, 9), Err(Error::PaymentFailed(_))));
+        limiter.try_acquire(later, 8).unwrap();
+
+        let mut near_max = NewAccountRateLimit { tat_ns: u64::MAX - 1 };
+        assert!(matches!(
+            near_max.try_acquire(u64::MAX - 1, 3),
+            Ok(reserved) if reserved == 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS
+        ));
+        assert_eq!(near_max.tat_ns, u64::MAX);
     }
 }

@@ -377,33 +377,51 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+enum ClaimCharge {
+    ExistingAccount,
+    NewAccount { reserved_ns: u64 },
+}
+
+fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
+    if tx_hashes.is_empty() {
+        return Err(Error::NothingToClaim);
+    }
+    if tx_hashes.len() > MAX_CLAIM_TRANSACTIONS {
+        return Err(Error::InvalidArgument(format!(
+            "a claim may name at most {MAX_CLAIM_TRANSACTIONS} transactions"
+        )));
+    }
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(tx_hashes.len());
+    for text in tx_hashes {
+        let hash = parse_tx_hash(text)?;
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    Ok(hashes)
+}
+
 /// Credits the caller for finalized USDC and USDT transfers to its deposit address in `tx_hashes`
-/// once each if their total reaches the minimum purchase. Debits `POINTLESS_CLAIM_FEE` from an
-/// existing account before outcalls and refunds it when any transfer is credited.
+/// once each if their total reaches the minimum purchase. Validates `tx_hashes` before any debit,
+/// rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account before
+/// outcalls and refunds it when any transfer is credited; gates brand-new accounts with the global
+/// new-account rate limit instead and opens the account only on a qualifying credit.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
-    crate::charge_pointless_claim(buyer)?;
-    let mut hashes: Vec<[u8; 32]> = Vec::new();
-    for text in &tx_hashes {
-        let hash = parse_tx_hash(text)?;
-        if hashes.contains(&hash) {
-            continue;
-        }
-        if hashes.len() == MAX_CLAIM_TRANSACTIONS {
-            return Err(Error::InvalidArgument(format!(
-                "a claim may name at most {MAX_CLAIM_TRANSACTIONS} distinct transactions"
-            )));
-        }
-        hashes.push(hash);
-    }
-    if hashes.is_empty() {
-        return Err(Error::NothingToClaim);
-    }
+    let hashes = parse_claim_tx_hashes(&tx_hashes)?;
     let stablecoins = [
         parse_address(&config.usdc_contract)?,
         parse_address(&config.usdt_contract)?,
     ];
+    let claim_charge = if crate::has_account(buyer) {
+        crate::charge_pointless_claim(buyer)?;
+        ClaimCharge::ExistingAccount
+    } else {
+        let outcalls = 2 + hashes.len() as u64;
+        let reserved_ns = payments::acquire_new_account_claim_slot(ic_cdk::api::time(), outcalls)?;
+        ClaimCharge::NewAccount { reserved_ns }
+    };
     let address = deposit_address(&config, buyer).await?;
     check_chain(&config).await?;
     let finalized = finalized_height(&config).await?;
@@ -451,7 +469,14 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             deposits.push(key);
         }
     }
-    payments::credit_claimed_deposits(buyer, &deposits, credited)
+    let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount);
+    let result = payments::credit_claimed_deposits(buyer, &deposits, credited, refund_claim_fee);
+    if result.is_ok()
+        && let ClaimCharge::NewAccount { reserved_ns } = claim_charge
+    {
+        payments::refund_new_account_claim_slot(reserved_ns);
+    }
+    result
 }
 
 async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
@@ -657,5 +682,29 @@ mod tests {
         let hidden = redact_endpoint(&format!("host/{dotted}/tail and ab%2Ecd%7Eef12"), &dotted_url);
         assert!(!hidden.contains(dotted), "{hidden}");
         assert!(!hidden.contains("ab%2Ecd%7Eef12"), "{hidden}");
+    }
+
+    #[test]
+    fn claim_tx_hashes_are_validated_and_deduplicated() {
+        assert_eq!(parse_claim_tx_hashes(&[]), Err(Error::NothingToClaim));
+        assert!(matches!(
+            parse_claim_tx_hashes(&["0x12".to_string()]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_claim_tx_hashes(&["ab".repeat(32)]),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let hash_a = format!("0x{}", "aa".repeat(32));
+        let hash_b = format!("0x{}", "bb".repeat(32));
+        let parsed = parse_claim_tx_hashes(&[hash_a.clone(), hash_b.clone(), hash_a.clone()]).unwrap();
+        assert_eq!(parsed, vec![[0xaa; 32], [0xbb; 32]]);
+
+        let too_many: Vec<String> = (0..=MAX_CLAIM_TRANSACTIONS).map(|_| hash_a.clone()).collect();
+        assert!(matches!(
+            parse_claim_tx_hashes(&too_many),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

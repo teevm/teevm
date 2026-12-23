@@ -254,13 +254,14 @@ async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
 }
 
-/// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address, once
-/// their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once. If Ethereum payments are not configured, the call returns `NotAccepted` before
-/// any debit, for a new or existing account. An existing account pays `POINTLESS_CLAIM_FEE` for a
-/// call that credits nothing, even when the balance is zero or negative. A caller with no account
-/// is refused with `NoAccount` before any debit or outcall, and no account is created. A credit
-/// adds the fee back. Anonymous callers are refused and not charged.
+/// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address,
+/// once their blocks are finalized, if together they reach the minimum purchase. Each transfer is
+/// credited once. Anonymous callers are refused with `Unauthorized`, unconfigured payments return
+/// `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected before any debit,
+/// rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE` before outcalls
+/// (even when the balance is zero or negative), and a credit adds the fee back. A caller with no
+/// account may self-serve its first claim under a global new-account rate limit, opening the
+/// account only when a claim credits at least the minimum purchase.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -360,7 +361,11 @@ fn credited_balance(account: Principal, amount: i64) -> Result<i64, Error> {
         .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))
 }
 
-fn credit(account: Principal, amount: i64) -> BalanceResult {
+pub(crate) fn has_account(account: Principal) -> bool {
+    BALANCES.with_borrow(|balances| balances.contains_key(&account))
+}
+
+pub(crate) fn credit(account: Principal, amount: i64) -> BalanceResult {
     let next = credited_balance(account, amount)?;
     BALANCES.with_borrow_mut(|balances| balances.insert(account, Balance(next)));
     Ok(Int::from(next))
