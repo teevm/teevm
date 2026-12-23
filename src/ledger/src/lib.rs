@@ -260,8 +260,8 @@ async fn deposit_address() -> DepositAddressResult {
 /// `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected before any debit,
 /// rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE` before outcalls
 /// (even when the balance is zero or negative), and a credit adds the fee back. A caller with no
-/// account may self-serve its first claim under a global new-account rate limit, opening the
-/// account only when a claim credits at least the minimum purchase.
+/// account may self-serve its first claim under a per-principal cooldown and global new-account
+/// rate limit, opening the account only when a claim credits at least the minimum purchase.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await

@@ -125,9 +125,9 @@ service : {
   // unconfigured payments return NotAccepted, and empty, malformed, or oversized lists are
   // rejected before any debit, rate-limit check, or outcall. An existing account pays
   // POINTLESS_CLAIM_FEE before outcalls (even when the balance is zero or negative), and a credit
-  // adds the fee back. A caller with no account may self-serve its first claim under a global
-  // new-account rate limit, opening the account only when a claim credits at least the minimum
-  // purchase.
+  // adds the fee back. A caller with no account may self-serve its first claim under a
+  // per-principal cooldown and global new-account rate limit, opening the account only when a claim
+  // credits at least the minimum purchase.
   claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.

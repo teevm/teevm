@@ -20,8 +20,45 @@ pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
 /// Global burst capacity in HTTPS outcalls for brand-new account claims.
 pub const NEW_ACCOUNT_OUTCALL_BURST: u64 = 30;
 const NEW_ACCOUNT_BURST_WINDOW_NS: u64 = NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
+/// Per-principal cooldown for brand-new (unopened) account claims.
+pub const NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS: u64 = 60_000_000_000;
+const MAX_TRACKED_NEW_PRINCIPALS: usize = 128;
 
 const _: () = assert!(NEW_ACCOUNT_OUTCALL_BURST >= 2 + crate::ethereum::MAX_CLAIM_TRANSACTIONS as u64);
+
+#[derive(Default)]
+struct NewAccountPrincipalCooldowns {
+    entries: Vec<(Principal, u64)>,
+}
+
+impl NewAccountPrincipalCooldowns {
+    fn check(&self, account: Principal, now_ns: u64) -> Result<(), Error> {
+        if self
+            .entries
+            .iter()
+            .any(|&(principal, until_ns)| principal == account && now_ns < until_ns)
+        {
+            return Err(Error::PaymentFailed(
+                "new-account claim cooldown active; try again later".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, account: Principal, now_ns: u64) {
+        self.entries
+            .retain(|&(principal, until_ns)| principal != account && now_ns < until_ns);
+        if self.entries.len() == MAX_TRACKED_NEW_PRINCIPALS {
+            self.entries.remove(0);
+        }
+        let until_ns = now_ns.saturating_add(NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS);
+        self.entries.push((account, until_ns));
+    }
+
+    fn clear(&mut self, account: Principal) {
+        self.entries.retain(|&(principal, _)| principal != account);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NewAccountRateLimit {
@@ -114,6 +151,10 @@ thread_local! {
     /// Global rate limiter for claims from principals without an existing account.
     static NEW_ACCOUNT_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> =
         RefCell::new(Cell::init(memory(NEW_ACCOUNT_RATE_LIMIT_MEMORY), NewAccountRateLimit::default()));
+
+    /// Bounded per-principal cooldown cache for principals without an existing account.
+    static NEW_ACCOUNT_PRINCIPAL_COOLDOWNS: RefCell<NewAccountPrincipalCooldowns> =
+        RefCell::new(NewAccountPrincipalCooldowns::default());
 }
 
 pub fn config() -> PaymentConfig {
@@ -140,16 +181,20 @@ pub fn is_credited(key: &DepositKey) -> bool {
     CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
 }
 
-pub fn acquire_new_account_claim_slot(now_ns: u64, outcalls: u64) -> Result<u64, Error> {
-    NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+    NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow(|cooldowns| cooldowns.check(account, now_ns))?;
+    let reserved = NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
         let mut state = *stored.get();
         let reserved = state.try_acquire(now_ns, outcalls)?;
         stored.set(state);
         Ok(reserved)
-    })
+    })?;
+    NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow_mut(|cooldowns| cooldowns.record(account, now_ns));
+    Ok(reserved)
 }
 
-pub fn refund_new_account_claim_slot(reserved_ns: u64) {
+pub fn refund_new_account_claim_slot(account: Principal, reserved_ns: u64) {
+    NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow_mut(|cooldowns| cooldowns.clear(account));
     NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
         let mut state = *stored.get();
         state.refund(reserved_ns);
@@ -500,5 +545,32 @@ mod tests {
             Ok(reserved) if reserved == 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS
         ));
         assert_eq!(near_max.tat_ns, u64::MAX);
+    }
+
+    #[test]
+    fn new_account_principal_cooldown_blocks_repeats_clears_and_stays_bounded() {
+        let mut cooldowns = NewAccountPrincipalCooldowns::default();
+        let alice = Principal::self_authenticating([20]);
+        let bob = Principal::self_authenticating([21]);
+        let t0 = 1_000_000_000_000u64;
+
+        cooldowns.check(alice, t0).unwrap();
+        cooldowns.record(alice, t0);
+        assert!(matches!(
+            cooldowns.check(alice, t0 + NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS - 1),
+            Err(Error::PaymentFailed(_))
+        ));
+        cooldowns.check(bob, t0).unwrap();
+        cooldowns.check(alice, t0 + NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS).unwrap();
+
+        cooldowns.record(alice, t0);
+        cooldowns.clear(alice);
+        cooldowns.check(alice, t0).unwrap();
+
+        for i in 0..(MAX_TRACKED_NEW_PRINCIPALS + 10) {
+            let principal = Principal::self_authenticating((i as u32).to_be_bytes());
+            cooldowns.record(principal, t0);
+        }
+        assert_eq!(cooldowns.entries.len(), MAX_TRACKED_NEW_PRINCIPALS);
     }
 }
