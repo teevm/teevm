@@ -4,7 +4,8 @@ version = "0.1.0"
 description = "Shared hedge secret, vetKD fetch, and BLAKE3-KDF for the teeVM canisters"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
 
 [features]
 falcon = ["dep:fn-dsa"]
