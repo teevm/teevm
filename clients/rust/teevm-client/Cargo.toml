@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Native teeVM client backed by ic-agent"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
 
 [dependencies]
 candid = "0.10.41"
@@ -11,7 +13,7 @@ getrandom = "0.3"
 ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
 k256 = { version = "0.14.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
-teevm-core = { path = "../teevm-core" }
+teevm-core = { version = "0.1.0", path = "../teevm-core" }
 thiserror = "2"
 url = "2"
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
@@ -23,7 +25,7 @@ test-overrides = ["teevm-core/test-overrides"]
 candid = "0.10.41"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fn-dsa = "=0.4.0"
-pocket-ic = "16.1.0"
+pocket-ic = { path = "../../../third_party/pocket-ic" }
 rand_chacha = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
