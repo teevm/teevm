@@ -27,7 +27,9 @@ fn wasm_features() -> WasmFeatures {
             | WasmFeatures::EXCEPTIONS
             | WasmFeatures::LEGACY_EXCEPTIONS
             | WasmFeatures::SIMD
-            | WasmFeatures::RELAXED_SIMD,
+            | WasmFeatures::RELAXED_SIMD
+            | WasmFeatures::WIDE_ARITHMETIC
+            | WasmFeatures::COMPACT_IMPORTS,
     )
 }
 
@@ -86,7 +88,7 @@ pub fn validate(wasm: &[u8]) -> Result<(), String> {
                 }
             }
             Payload::ImportSection(section) => {
-                for import in section {
+                for import in section.into_imports() {
                     let import = import.map_err(|e| format!("invalid Wasm: {e}"))?;
                     let (namespace, name) = (import.module, import.name);
                     if namespace != WASI_MODULE {
@@ -228,6 +230,12 @@ mod tests {
         assert!(
             reject(
                 r#"(module (memory (export "memory") 1) (func (export "_start") (drop (v128.const i32x4 0 0 0 0))))"#
+            )
+            .starts_with("invalid Wasm")
+        );
+        assert!(
+            reject(
+                r#"(module (memory (export "memory") 1) (func (export "_start") (drop (i64.add128 (i64.const 0) (i64.const 0) (i64.const 0) (i64.const 0))) (drop)))"#
             )
             .starts_with("invalid Wasm")
         );

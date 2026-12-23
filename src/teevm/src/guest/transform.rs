@@ -181,7 +181,7 @@ fn parse(wasm: &[u8]) -> Result<Guest<'_>, String> {
                 }
             }
             Payload::ImportSection(section) => {
-                for import in section {
+                for import in section.into_imports() {
                     let import = import.map_err(|err| format!("invalid import: {err}"))?;
                     let TypeRef::Func(ty) = import.ty else {
                         return Err(format!("import `{}::{}` is not a function", import.module, import.name));
@@ -655,7 +655,7 @@ fn emit_guarded_memory(function: &mut Function, pages: u32, scratch: u32, op: &O
         }
         other => {
             let (memarg, size, kind) = memory_access(&other)?;
-            if memarg.memory != 0 {
+            if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
                 return Err("a guest memory instruction must use memory 0".to_string());
             }
             let offset = i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
@@ -755,7 +755,8 @@ fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, S
     let arg = |memarg: wasmparser::MemArg| MemArg {
         offset,
         align: u32::from(memarg.align),
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     };
     let insn = match op.clone() {
         Operator::I32Load { memarg } => Instruction::I32Load(arg(memarg)),

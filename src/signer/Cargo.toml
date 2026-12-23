@@ -42,3 +42,7 @@ k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"] }
 pocket-ic = "16.1.0"
 rand_chacha_010 = { package = "rand_chacha", version = "=0.10.1" }
 sha2 = "=0.11.3"
+
+# pocket-ic 16.1.0 pins thiserror =2.0.18; match the root patch so runtime thiserror resolves to latest.
+[patch.crates-io]
+pocket-ic = { path = "../../third_party/pocket-ic" }

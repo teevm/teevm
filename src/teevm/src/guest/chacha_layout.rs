@@ -48,7 +48,7 @@ fn parse(wasm: &[u8]) -> Result<Module<'_>, String> {
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.map_err(|err| format!("guest-chacha wasm is invalid: {err}"))? {
             Payload::ImportSection(section) => {
-                for import in section {
+                for import in section.into_imports() {
                     import.map_err(|err| format!("guest-chacha import is invalid: {err}"))?;
                     module.imports += 1;
                 }
@@ -1129,7 +1129,12 @@ fn memarg<'a>(op: &'a Operator<'a>) -> Result<&'a MemArg, String> {
         | Operator::I32Store16 { memarg }
         | Operator::I64Store8 { memarg }
         | Operator::I64Store16 { memarg }
-        | Operator::I64Store32 { memarg } => Ok(memarg),
+        | Operator::I64Store32 { memarg } => {
+            if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
+                return Err("guest-chacha must use memory 0".to_string());
+            }
+            Ok(memarg)
+        }
         _ => Err("guest-chacha memory immediate".to_string()),
     }
 }
