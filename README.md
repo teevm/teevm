@@ -118,8 +118,14 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
    `--network ic thdmq-qqaaa-aaaay-aae4a-cai`.
 
 3. **Send USDC or USDT on Ethereum mainnet** to the returned `0x...` address:
-   - Each claim must total at least **$10.00** (for example, `10 USDC`, `10 USDT`, or a mix of both
-     across up to 20 transactions; 1 base unit = $0.000001 = 100 microcents).
+   - The ledger's minimum claim is **$10.00** (`MINIMUM_PURCHASE`, across up to 20 transactions;
+     1 base unit = `$0.000001` = `100` microcents).
+   - To deploy and run a guest in this walkthrough without a second deposit, send **at least
+     $12–$15** (for example, `15 USDC` or `15 USDT`): `deploy` spends at least `$0.70` (`$0.70` base
+     plus `$1.00` per MB of uncompressed Wasm), `prepare` spends `$0.01`, `public_keys` reserves
+     `$10.00` up front (settling to actual instructions), and `run` requires **`$10.10`** available
+     up front as its reservation before settling back to actual instruction cost. Funding only the
+     `$10.00` minimum leaves too little balance after `deploy` for `run` to reserve `$10.10`.
    - **Wait for Ethereum finality** (roughly 15 minutes / 2 epochs after inclusion) before claiming.
      Unfinalized transfers are not credited.
 
@@ -132,11 +138,11 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec 
    Your first qualifying claim (`>= $10`) opens and funds your account automatically without a
    controller grant. Below-minimum (`PurchaseTooSmall`) or unfinalized (`NothingToClaim`) claims do
    not create an account and do not mark transfers as credited, so you can wait for finality or top
-   up and claim again. New-account claims share a global rate limit; once an account exists, valid
-   `claim_deposits` calls that credit nothing keep a `$0.25` pointless-claim fee (refunded in the
-   same write when any transfer credits).
+   up and claim again. New-account claims enforce a 60-second per-principal cooldown and a global
+   rate limit; once an account exists, valid `claim_deposits` calls that credit nothing keep a
+   `$0.25` pointless-claim fee (refunded in the same write when any transfer credits).
 
-5. **Check your balance** (in microcents; `1_000_000_000` = `$10.00`):
+5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_500_000_000` = `$15.00`):
 
 ```bash
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principal \"$(icp identity principal)\")"

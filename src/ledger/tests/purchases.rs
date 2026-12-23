@@ -845,7 +845,13 @@ fn a_new_account_can_self_serve_first_claim_without_a_controller_grant() {
     let bogus = format!("0x{}", "cd".repeat(32));
     assert_eq!(ledger.claim(alice, &[&bogus]), Err(Error::NothingToClaim));
     assert_eq!(ledger.credits(alice), None);
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(alice), None);
 
+    ledger.pic.advance_time(Duration::from_secs(60));
     let usdc_6 = anvil.send_tokens(USDC, &deposit, 6_000_000);
     anvil.finalize();
     assert_eq!(
@@ -854,6 +860,7 @@ fn a_new_account_can_self_serve_first_claim_without_a_controller_grant() {
     );
     assert_eq!(ledger.credits(alice), None);
 
+    ledger.pic.advance_time(Duration::from_secs(60));
     let usdt_4_50 = anvil.send_tokens(USDT, &deposit, 4_500_000);
     anvil.finalize();
     let expected = 1_050_000_000u64;
@@ -892,7 +899,15 @@ fn new_account_claim_rate_limit_blocks_throwaway_spam_and_survives_upgrade() {
     ledger.open_at_zero(existing);
     let bogus = format!("0x{}", "ef".repeat(32));
 
-    for tag in 100u8..110 {
+    let noisy = principal(99);
+    assert_eq!(ledger.claim(noisy, &[&bogus]), Err(Error::NothingToClaim));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(noisy, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(noisy), None);
+
+    for tag in 100u8..109 {
         let throwaway = principal(tag);
         assert_eq!(ledger.claim(throwaway, &[&bogus]), Err(Error::NothingToClaim));
         assert_eq!(ledger.credits(throwaway), None);

@@ -419,7 +419,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
         ClaimCharge::ExistingAccount
     } else {
         let outcalls = 2 + hashes.len() as u64;
-        let reserved_ns = payments::acquire_new_account_claim_slot(ic_cdk::api::time(), outcalls)?;
+        let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
         ClaimCharge::NewAccount { reserved_ns }
     };
     let address = deposit_address(&config, buyer).await?;
@@ -474,7 +474,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     if result.is_ok()
         && let ClaimCharge::NewAccount { reserved_ns } = claim_charge
     {
-        payments::refund_new_account_claim_slot(reserved_ns);
+        payments::refund_new_account_claim_slot(buyer, reserved_ns);
     }
     result
 }

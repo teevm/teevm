@@ -304,12 +304,13 @@ debit, rate-limit check, or outcall. For an existing account, `claim_deposits` d
 outcalls, keeping the fee if nothing is credited (including when the balance is zero or negative)
 and refunding it in the same write if any transfer is credited. A brand-new non-anonymous principal
 (absent from `BALANCES`) may self-serve its first claim without a prior controller grant: instead of
-debiting `POINTLESS_CLAIM_FEE`, the ledger acquires `2 + distinct_hashes` outcall units from a
-global GCRA rate limiter (Memory 7; 30-outcall burst, 20 s per outcall) synchronously before any
-await, rejecting excess traffic with `PaymentFailed` before making outcalls. A qualifying new-account
-claim (`>= MINIMUM_PURCHASE`) opens and funds the account and refunds its rate-limit reservation; a
-failed, empty, or below-minimum claim leaves no account in `BALANCES` and keeps the rate-limit
-charge. Claims check `eth_chainId`, read `eth_getBlockByNumber("finalized")` before fetching
+debiting `POINTLESS_CLAIM_FEE`, the ledger checks a bounded per-principal cooldown (60 s, up to 128
+tracked principals) and then acquires `2 + distinct_hashes` outcall units from a global GCRA rate
+limiter (Memory 7; 30-outcall burst, 20 s per outcall) synchronously before any await, rejecting
+excess traffic with `PaymentFailed` before making outcalls. A qualifying new-account claim
+(`>= MINIMUM_PURCHASE`) opens and funds the account, clears its per-principal cooldown, and refunds
+its global rate-limit reservation; a failed, empty, or below-minimum claim leaves no account in
+`BALANCES` and keeps both the cooldown and global rate-limit charge. Claims check `eth_chainId`, read `eth_getBlockByNumber("finalized")` before fetching
 `eth_getTransactionReceipt` (preventing reorg races), and record `(tx_hash, log_index)` in one
 non-awaiting step. `transform_rpc` strips headers, keeps only required JSON fields, and sorts keys
 for replica consensus. `rpc_url` is returned only to controllers, and error paths strip paths,

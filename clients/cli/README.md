@@ -54,7 +54,8 @@ To open and fund a new account self-serve on mainnet before running paid CLI com
 icp identity new alice
 icp identity default alice
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
-# Send at least $10 of USDC or USDT on Ethereum mainnet to that address and wait for finality (~15 min)
+# Send USDC or USDT on Ethereum mainnet to that address and wait for finality (~15 min).
+# Minimum claim is $10; send at least $12-$15 to cover deploy plus the $10.10 run reservation.
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
 teevm --identity alice ledger-balance
 ```
