@@ -48,6 +48,20 @@ WASI 0.3 `wasi:filesystem` does not expose a POSIX file mode parameter on `open-
 
 Network commands talk to mainnet (`https://ic0.app`, teeVM canister `tacke-5iaaa-aaaay-aae4q-cai`, ledger canister `thdmq-qqaaa-aaaay-aae4a-cai`). `--identity` is an `icp` identity name, a PEM path, or an identity directory. Omit it to use the active `icp` identity. The default identity on a fresh `icp` install is anonymous. Paid commands need a non-anonymous identity with a credit account on the ledger.
 
+To open and fund a new account self-serve on mainnet before running paid CLI commands:
+
+```bash
+icp identity new alice
+icp identity default alice
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
+# Send USDC or USDT on Ethereum mainnet to that address and wait for finality (~15 min).
+# Minimum claim is $10; send at least $12-$15 to cover deploy plus the $10.10 run reservation.
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
+teevm --identity alice ledger-balance
+```
+
+See [Mainnet onboarding](../../README.md#mainnet-onboarding) for the full flow.
+
 `--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519 (and SEC1 `EC PRIVATE KEY` PEM for secp256k1). `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
 
 ## Immutable programs

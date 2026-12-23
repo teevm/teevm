@@ -121,11 +121,13 @@ service : {
   revoke_charger : (principal) -> (ChargerSetResult);
   // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
   // caller's deposit address, once their blocks are finalized, if together they reach the minimum
-  // purchase. Each transfer is credited once. If Ethereum payments are not configured, the call
-  // returns NotAccepted before any debit, for a new or existing account. An existing account pays
-  // POINTLESS_CLAIM_FEE for a call that credits nothing, even when the balance is zero or negative.
-  // A caller with no account is refused with NoAccount before any debit or outcall, and no account
-  // is created. A credit adds the fee back. Anonymous callers are refused and not charged.
+  // purchase. Each transfer is credited once. Anonymous callers are refused with Unauthorized,
+  // unconfigured payments return NotAccepted, and empty, malformed, or oversized lists are
+  // rejected before any debit, rate-limit check, or outcall. An existing account pays
+  // POINTLESS_CLAIM_FEE before outcalls (even when the balance is zero or negative), and a credit
+  // adds the fee back. A caller with no account may self-serve its first claim under a
+  // per-principal cooldown and global new-account rate limit, opening the account only when a claim
+  // credits at least the minimum purchase.
   claim_deposits : (vec text) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
