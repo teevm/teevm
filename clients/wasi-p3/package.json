@@ -9,6 +9,16 @@
   },
   "type": "module",
   "description": "WASI 0.3 teeVM client bindings for browser and Node",
+  "exports": {
+    ".": {
+      "types": "./dist/teevm.d.ts",
+      "import": "./dist/teevm.js"
+    },
+    "./verify": {
+      "types": "./dist-verify/teevm-verify.d.ts",
+      "import": "./dist-verify/teevm-verify.js"
+    }
+  },
   "files": [
     "dist",
     "dist-verify",
@@ -16,6 +26,10 @@
     "wit",
     "wit-verify"
   ],
+  "scripts": {
+    "build": "cargo build --release --locked -p teevm-wasi-p3 --target wasm32-wasip3 && cargo build --release --locked -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown --target-dir ../../target/wasi-verify && jco new ../../target/wasi-verify/wasm32-unknown-unknown/release/teevm_wasi_p3.wasm -o ../../target/wasi-verify/teevm_verify.wasm && rm -rf dist dist-verify && jco transpile ../../target/wasm32-wasip3/release/teevm_wasi_p3.wasm -o dist --name teevm && jco transpile ../../target/wasi-verify/teevm_verify.wasm -o dist-verify --name teevm-verify",
+    "prepack": "node -e 'import(\"node:fs\").then(fs => { for (const f of [\"dist/teevm.js\", \"dist/teevm.d.ts\", \"dist-verify/teevm-verify.js\", \"dist-verify/teevm-verify.d.ts\"]) if (!fs.existsSync(f)) { console.error(\"missing built artifact: \" + f + \" (run npm run build first)\"); process.exit(1); } for (const d of [\"dist\", \"dist-verify\"]) if (!fs.readdirSync(d).some(n => n.endsWith(\".wasm\"))) { console.error(\"missing transpiled wasm in \" + d + \" (run npm run build first)\"); process.exit(1); } })'"
+  },
   "engines": {
     "node": ">=26"
   },
