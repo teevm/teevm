@@ -151,7 +151,13 @@ fn path_nonce(path: &str) -> Nonce {
 mod tests {
     use std::ops::Neg;
 
-    use hpke::{Deserializable, HpkeError, kem::MlKem1024P384};
+    use candid::Principal;
+    use hpke::{
+        Deserializable, HpkeError, OpModeS, Serializable,
+        aead::ChaCha20Poly1305,
+        kdf::HkdfSha256,
+        kem::{MlKem1024P384, X25519HkdfSha256},
+    };
     use p384::{
         AffinePoint,
         elliptic_curve::sec1::{FromSec1Point, ToSec1Point},
@@ -391,5 +397,67 @@ mod tests {
             hex::encode(dk.guest_random_seed(&[2; 32], b"secret")),
             "f8286669220896c9094f8a9d574934d01961c32659d520483de9ba77d96c516a"
         );
+    }
+
+    fn seal_without_caller<K: hpke::Kem>(
+        encryption_key: &[u8],
+        vk: &[u8; 32],
+        nonce: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let public_key = K::PublicKey::from_bytes(encryption_key).unwrap();
+        let info = [b"teevm/v0/private-input".as_slice(), vk, nonce].concat();
+        let (encapped, ciphertext) = hpke::single_shot_seal_with_rng::<ChaCha20Poly1305, HkdfSha256, K>(
+            &OpModeS::Base,
+            &public_key,
+            &info,
+            plaintext,
+            &[],
+            &mut ChaCha20Rng::from_seed(*nonce),
+        )
+        .unwrap();
+        [encapped.to_bytes().as_slice(), ciphertext.as_slice()].concat()
+    }
+
+    #[test]
+    fn caller_binding_pre_caller_info_and_old_x25519_ciphertexts_are_rejected() {
+        let dk = key(1);
+        let (vk, nonce) = ([0x91; 32], [0x72; 32]);
+        let secret = b"correct horse battery staple";
+        let alice = Principal::self_authenticating([0x91]);
+        let bob = Principal::self_authenticating([0x92]);
+        let encryption_key = dk.input_encryption_key(&vk, &nonce);
+
+        let sealed = envelope::seal(
+            &encryption_key,
+            &vk,
+            &nonce,
+            alice.as_slice(),
+            secret,
+            &mut ChaCha20Rng::from_seed(nonce),
+        )
+        .unwrap();
+        assert_eq!(
+            dk.open_input(&vk, &nonce, alice.as_slice(), &sealed)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(secret.as_slice())
+        );
+        assert!(dk.open_input(&vk, &nonce, bob.as_slice(), &sealed).is_none());
+        assert_eq!(
+            dk.open_input(&vk, &nonce, alice.as_slice(), &sealed)
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(secret.as_slice()),
+            "a rejected caller does not invalidate the original caller's ciphertext"
+        );
+
+        let pre_caller = seal_without_caller::<MlKem1024P384>(&encryption_key, &vk, &nonce, secret);
+        assert!(dk.open_input(&vk, &nonce, alice.as_slice(), &pre_caller).is_none());
+
+        let (_, x25519_pk) = X25519HkdfSha256::derive_keypair(&[0x55; 32]);
+        let old_format = seal_without_caller::<X25519HkdfSha256>(&x25519_pk.to_bytes(), &vk, &nonce, secret);
+        assert_eq!(old_format.len(), 32 + secret.len() + 16);
+        assert!(dk.open_input(&vk, &nonce, alice.as_slice(), &old_format).is_none());
     }
 }

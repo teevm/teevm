@@ -1,10 +1,14 @@
 //! Guest programs: WASI preview 1 validation and program canister transformation.
 
 mod chacha_link;
+#[cfg(test)]
+mod ic0_host;
 mod shim;
 mod transform;
 
 pub(crate) use transform::transform_guest;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use transform::transform_guest_for_host;
 
 use wasm_encoder::ValType as EncValType;
 use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures};

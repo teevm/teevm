@@ -102,4 +102,43 @@ mod tests {
         assert_ne!(signed_message(4, &code, Some(&[0x23; 32])), message);
         assert_eq!(FROZEN_VERSION, 0xffff_ffff);
     }
+
+    #[test]
+    fn every_scheme_can_sign_and_verify_an_updatable_deploy() {
+        for (index, scheme) in SignatureScheme::ALL.into_iter().enumerate() {
+            let seed = [0x80 + u8::try_from(index).unwrap(); 32];
+            let pair = crate::signing::derive(scheme, &seed);
+            assert_eq!(validate_public_key(scheme, &pair.public_key), Ok(()), "{scheme:?}");
+
+            let mut prefixed = scheme.id().as_bytes().to_vec();
+            prefixed.extend_from_slice(&pair.public_key);
+            let vk = updatable_vk(scheme, &pair.public_key);
+            assert_eq!(vk, *blake3::hash(&prefixed).as_bytes(), "{scheme:?}");
+
+            let code_v1 = [0x10 + u8::try_from(index).unwrap(); 32];
+            let code_v2 = [0x20 + u8::try_from(index).unwrap(); 32];
+
+            let msg_v1 = signed_message(1, &code_v1, None);
+            let sig_v1 = crate::signing::sign_deploy(scheme, &pair.secret_key, &msg_v1, &[0; 32]).unwrap();
+            assert!(
+                crate::signing::verify_deploy(scheme, &pair.public_key, &msg_v1, &sig_v1),
+                "{scheme:?} v1"
+            );
+
+            let msg_v2 = signed_message(2, &code_v2, Some(&code_v1));
+            let sig_v2 = crate::signing::sign_deploy(scheme, &pair.secret_key, &msg_v2, &[0; 32]).unwrap();
+            assert!(
+                crate::signing::verify_deploy(scheme, &pair.public_key, &msg_v2, &sig_v2),
+                "{scheme:?} v2"
+            );
+            assert!(
+                !crate::signing::verify_deploy(scheme, &pair.public_key, &msg_v2, &sig_v1),
+                "{scheme:?} v1 sig must not verify v2"
+            );
+            assert!(
+                !crate::signing::verify_deploy(scheme, &pair.public_key, &signed_message(2, &code_v2, None), &sig_v2,),
+                "{scheme:?} missing previous_hash must not verify"
+            );
+        }
+    }
 }

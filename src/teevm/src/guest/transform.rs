@@ -33,6 +33,11 @@ pub(crate) fn transform_guest(wasm: &[u8], principal: &[u8]) -> Result<ProgramIm
     transform(wasm, principal, false)
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn transform_guest_for_host(wasm: &[u8], principal: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(transform(wasm, principal, true)?.wasm)
+}
+
 struct Guest<'a> {
     types: Vec<wasmparser::FuncType>,
     imports: Vec<(&'a str, u32)>,
@@ -1367,200 +1372,29 @@ fn show(err: reencode::Error<String>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use rand_core::RngCore;
     use teevm_hedge::ZeroizingChaCha20;
     use wasmparser::{ElementItems, Operator, Parser, Payload};
-    use wasmtime::{Caller, Engine, Extern, Func, Linker, Memory, Module, Store};
 
+    use super::super::ic0_host::{Session, stdout};
     use super::*;
-
-    struct Host {
-        caller: Vec<u8>,
-        arg: Vec<u8>,
-        reply: Vec<u8>,
-        stable: Vec<u8>,
-    }
-
-    fn wasm_memory(caller: &mut Caller<'_, Host>) -> Memory {
-        match caller.get_export("memory") {
-            Some(Extern::Memory(memory)) => memory,
-            _ => panic!("the transformed module exports no memory"),
-        }
-    }
-
-    fn read_mem(caller: &mut Caller<'_, Host>, src: usize, size: usize) -> Vec<u8> {
-        let mut buf = vec![0; size];
-        wasm_memory(caller)
-            .read(caller, src, &mut buf)
-            .expect("wasm memory read");
-        buf
-    }
-
-    fn write_mem(caller: &mut Caller<'_, Host>, dst: usize, bytes: &[u8]) {
-        let memory = wasm_memory(caller);
-        memory.write(caller, dst, bytes).expect("wasm memory write");
-    }
-
-    fn write_u128(caller: &mut Caller<'_, Host>, dst: usize, value: u128) {
-        write_mem(caller, dst, &value.to_le_bytes());
-    }
-
-    fn link_ic0(linker: &mut Linker<Host>) {
-        linker
-            .func_wrap("ic0", "msg_caller_size", |caller: Caller<Host>| {
-                caller.data().caller.len() as i32
-            })
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "msg_caller_copy",
-                |mut caller: Caller<Host>, dst: i32, offset: i32, size: i32| {
-                    let start = offset as usize;
-                    let end = start + size as usize;
-                    let bytes = caller.data().caller[start..end].to_vec();
-                    write_mem(&mut caller, dst as usize, &bytes);
-                },
-            )
-            .unwrap();
-        linker
-            .func_wrap("ic0", "msg_arg_data_size", |caller: Caller<Host>| {
-                caller.data().arg.len() as i32
-            })
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "msg_arg_data_copy",
-                |mut caller: Caller<Host>, dst: i32, offset: i32, size: i32| {
-                    let start = offset as usize;
-                    let end = start + size as usize;
-                    let bytes = caller.data().arg[start..end].to_vec();
-                    write_mem(&mut caller, dst as usize, &bytes);
-                },
-            )
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "msg_reply_data_append",
-                |mut caller: Caller<Host>, src: i32, size: i32| {
-                    let bytes = read_mem(&mut caller, src as usize, size as usize);
-                    caller.data_mut().reply.extend(bytes);
-                },
-            )
-            .unwrap();
-        linker.func_wrap("ic0", "msg_reply", |_: Caller<Host>| ()).unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "msg_cycles_available128",
-                |mut caller: Caller<Host>, dst: i32| write_u128(&mut caller, dst as usize, 0),
-            )
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "msg_cycles_accept128",
-                |_: Caller<Host>, _: i64, _: i64, _: i32| (),
-            )
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "canister_cycle_balance128",
-                |mut caller: Caller<Host>, dst: i32| write_u128(&mut caller, dst as usize, 1),
-            )
-            .unwrap();
-        linker
-            .func_wrap("ic0", "performance_counter", |_: Caller<Host>, _: i32| 7_i64)
-            .unwrap();
-        linker
-            .func_wrap("ic0", "stable64_size", |caller: Caller<Host>| {
-                (caller.data().stable.len() / 65_536) as i64
-            })
-            .unwrap();
-        linker
-            .func_wrap("ic0", "stable64_grow", |mut caller: Caller<Host>, pages: i64| {
-                let old = (caller.data().stable.len() / 65_536) as i64;
-                caller.data_mut().stable.resize((old + pages) as usize * 65_536, 0);
-                old
-            })
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "stable64_read",
-                |mut caller: Caller<Host>, dst: i64, offset: i64, size: i64| {
-                    let start = offset as usize;
-                    let bytes = caller.data().stable[start..start + size as usize].to_vec();
-                    write_mem(&mut caller, dst as usize, &bytes);
-                },
-            )
-            .unwrap();
-        linker
-            .func_wrap(
-                "ic0",
-                "stable64_write",
-                |mut caller: Caller<Host>, offset: i64, src: i64, size: i64| {
-                    let bytes = read_mem(&mut caller, src as usize, size as usize);
-                    let start = offset as usize;
-                    caller.data_mut().stable[start..start + bytes.len()].copy_from_slice(&bytes);
-                },
-            )
-            .unwrap();
-    }
-
-    struct Session {
-        store: Store<Host>,
-        memory: Memory,
-        exec: Func,
-    }
+    use crate::api::{Error, SignatureScheme};
+    use crate::program_canister::{GuestOutput, parse_reply};
+    use crate::secrets::DecryptionKey;
 
     fn open(text: &str) -> Result<Session, String> {
         let image = transform(&wat(text), b"aaaaa-aa", true)?;
-        let engine = Engine::default();
-        let module = Module::new(&engine, &image.wasm).map_err(|err| err.to_string())?;
-        let mut store = Store::new(
-            &engine,
-            Host {
-                caller: b"aaaaa-aa".to_vec(),
-                arg: vec![0; 32],
-                reply: Vec::new(),
-                stable: Vec::new(),
-            },
-        );
-        let mut linker = Linker::new(&engine);
-        link_ic0(&mut linker);
-        let instance = linker.instantiate(&mut store, &module).map_err(|err| err.to_string())?;
-        let memory = instance.get_memory(&mut store, "memory").ok_or("missing memory")?;
-        let exec = instance
-            .get_func(&mut store, "canister_update exec")
-            .ok_or("missing exec")?;
-        Ok(Session { store, memory, exec })
+        Session::open(&image.wasm, b"aaaaa-aa")
     }
 
     fn call(session: &mut Session, seed: &[u8; 32], stdin: &[u8]) -> Result<Vec<u8>, String> {
-        let host = session.store.data_mut();
-        host.arg = seed.to_vec();
-        host.arg.extend_from_slice(stdin);
-        host.reply.clear();
-        session
-            .exec
-            .call(&mut session.store, &[], &mut [])
-            .map_err(|err| err.to_string())?;
-        Ok(session.store.data().reply.clone())
+        session.call(seed, stdin)
     }
 
     fn exec_guest(text: &str) -> Result<Vec<u8>, String> {
         call(&mut open(text)?, &[0; 32], &[])
-    }
-
-    fn stdout(reply: &[u8]) -> &[u8] {
-        assert!(reply.len() >= 9, "reply {reply:?}");
-        assert_eq!(reply[0], 0, "reply {reply:?}");
-        assert_eq!(u64::from_le_bytes(reply[reply.len() - 8..].try_into().unwrap()), 7);
-        &reply[1..reply.len() - 8]
     }
 
     fn wat(text: &str) -> Vec<u8> {
@@ -1970,5 +1804,164 @@ mod tests {
         assert_eq!(&session.store.data().stable[..8], &[0; 8]);
         let second = call(&mut session, &[0; 32], &[]).expect("second");
         assert_eq!(stdout(&second), &[3, 0, 0, 0x11, 0]);
+    }
+
+    #[test]
+    fn guest_clocks_read_zero_and_do_not_import_ic_time() {
+        let clocks = r#"(module
+            (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func $read (param $id i32) (param $out i32)
+                (if (call $time (local.get $id) (i64.const 1) (local.get $out)) (then unreachable)))
+            (func (export "_start")
+                (call $read (i32.const 0) (i32.const 64))
+                (call $read (i32.const 1) (i32.const 72))
+                (call $read (i32.const 0) (i32.const 80))
+                (call $read (i32.const 1) (i32.const 88))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 32))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
+        let image = transform(&wat(clocks), b"aaaaa-aa", true).expect("transform");
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            if let Ok(Payload::ImportSection(reader)) = payload {
+                for import in reader.into_imports() {
+                    let import = import.expect("import");
+                    assert_ne!(import.name, "time", "transformed guest must not import ic0::time");
+                }
+            }
+        }
+
+        let mut session = Session::open(&image.wasm, b"aaaaa-aa").expect("open");
+        for seed in [[13; 32], [14; 32]] {
+            let reply = call(&mut session, &seed, b"").expect("clocks");
+            assert_eq!(stdout(&reply), &[0; 32]);
+        }
+    }
+
+    #[test]
+    fn proc_exit_zero_from_start_succeeds_without_running_entry_twice() {
+        let exit_zero = r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func $_start
+                (i32.store8 (i32.const 64) (i32.const 65))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 1))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $exit (i32.const 0)))
+            (export "_start" (func $_start))
+            (start $_start))"#;
+
+        let reply = exec_guest(exit_zero).expect("proc_exit(0)");
+        assert_eq!(stdout(&reply), b"A");
+        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Stdout(b"A".to_vec()))));
+
+        let exit_nonzero = exit_zero.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))");
+        let reply = exec_guest(&exit_nonzero).expect("proc_exit(7)");
+        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Exit(7))));
+    }
+
+    #[test]
+    fn oversized_stdout_is_output_too_large_while_limit_succeeds() {
+        let writer = |chunks: u32| {
+            format!(
+                r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (local $i i32)
+                    (loop
+                        (i32.store (i32.const 0) (i32.const 64))
+                        (i32.store (i32.const 4) (i32.const 1024))
+                        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if 0 (i32.lt_u (local.get $i) (i32.const {chunks}))))
+                    (call $exit (i32.const 0))))"#
+            )
+        };
+
+        let at_limit = exec_guest(&writer(1024)).expect("1 MiB stdout");
+        assert_eq!(stdout(&at_limit).len(), crate::guest::STDOUT_LIMIT);
+        assert_eq!(
+            parse_reply(&at_limit),
+            Ok((7, GuestOutput::Stdout(vec![0u8; crate::guest::STDOUT_LIMIT])))
+        );
+
+        let over_limit = exec_guest(&writer(1025)).expect("oversized stdout");
+        assert_eq!(over_limit.len(), 9);
+        assert_eq!(over_limit[0], 2);
+        let (_, output) = parse_reply(&over_limit).expect("parse oversized reply");
+        assert_eq!(output, GuestOutput::OutputTooLarge);
+        let schemes = BTreeSet::from([SignatureScheme::Ed25519]);
+        assert_eq!(
+            crate::sealed_sign::commit_output(&schemes, None, output).err(),
+            Some(Error::OutputTooLarge)
+        );
+    }
+
+    #[test]
+    fn reusing_a_nonce_with_other_input_draws_other_randomness() {
+        let xor_pad = r#"(module
+            (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $n i32) (local $i i32)
+                (i32.store (i32.const 0) (i32.const 1024))
+                (i32.store (i32.const 4) (i32.const 256))
+                (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (local.set $n (i32.load (i32.const 8)))
+                (drop (call $random_get (i32.const 2048) (local.get $n)))
+                (block $done
+                    (loop $xor
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (i32.store8 (i32.add (i32.const 1024) (local.get $i))
+                            (i32.xor (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
+                                     (i32.load8_u (i32.add (i32.const 2048) (local.get $i)))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $xor)))
+                (i32.store (i32.const 4) (local.get $n))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
+        let secret = b"correct horse battery staple";
+        let vk = crate::module_hash(&wat(xor_pad));
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        let mut session = open(xor_pad).expect("open");
+        let mut padded = |private_input: &[u8]| {
+            let seed = dk.guest_random_seed(&vk, private_input);
+            let reply = call(&mut session, &seed, private_input).expect("xor_pad");
+            stdout(&reply).to_vec()
+        };
+
+        let victim = padded(secret);
+        assert_ne!(victim.as_slice(), secret);
+        assert_eq!(padded(secret), victim, "the same inputs must draw the same bytes");
+
+        let attacker_pad = padded(&vec![0; secret.len()]);
+        let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
+        assert_ne!(recovered.as_slice(), secret);
+    }
+
+    #[test]
+    fn argv_prints_guest_nul() {
+        let argv = r#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "args_get" (func $get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+                (if (call $get (i32.const 8) (i32.const 64)) (then unreachable))
+                (i32.store (i32.const 16) (i32.const 64))
+                (i32.store (i32.const 20) (i32.load (i32.const 4)))
+                (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))))"#;
+
+        let reply = exec_guest(argv).expect("argv");
+        assert_eq!(stdout(&reply), b"guest\0");
     }
 }
