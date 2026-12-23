@@ -9,8 +9,8 @@ use wasm_encoder::{
     MemorySection, MemoryType, Module, RefType, TableSection, TableType, TypeSection, ValType,
 };
 use wasmparser::{
-    DataKind, Element, ElementItems, ElementKind, Encoding, ExternalKind, FunctionBody, Operator, Parser, Payload,
-    TypeRef, ValidPayload, Validator, WasmFeatures,
+    DataKind, Element, ElementItems, ElementKind, Encoding, ExternalKind, FunctionBody, Imports, Operator, Parser,
+    Payload, TypeRef, ValidPayload, Validator, WasmFeatures,
 };
 
 use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, MutableGlobal};
@@ -181,8 +181,10 @@ fn parse(wasm: &[u8]) -> Result<Guest<'_>, String> {
                 }
             }
             Payload::ImportSection(section) => {
-                for import in section.into_imports() {
-                    let import = import.map_err(|err| format!("invalid import: {err}"))?;
+                for group in section {
+                    let Imports::Single(_, import) = group.map_err(|err| format!("invalid import: {err}"))? else {
+                        return Err("compact imports are not supported".to_string());
+                    };
                     let TypeRef::Func(ty) = import.ty else {
                         return Err(format!("import `{}::{}` is not a function", import.module, import.name));
                     };

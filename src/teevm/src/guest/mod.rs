@@ -7,7 +7,7 @@ mod transform;
 pub(crate) use transform::transform_guest;
 
 use wasm_encoder::ValType as EncValType;
-use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures};
+use wasmparser::{Encoding, ExternalKind, Imports, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures};
 
 pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
@@ -60,13 +60,16 @@ fn matches_signature(ty: &wasmparser::FuncType, params: &[EncValType], results: 
 
 /// Accepts only valid WASI preview 1 command modules that the program canister shim can link.
 pub fn validate(wasm: &[u8]) -> Result<(), String> {
-    let mut validator = Validator::new_with_features(wasm_features());
+    let features = wasm_features();
+    let mut parser = Parser::new(0);
+    parser.set_features(features);
+    let mut validator = Validator::new_with_features(features);
     let mut types = Vec::new();
     let mut func_types = Vec::new();
     let mut has_start = false;
     let mut has_memory = false;
 
-    for payload in Parser::new(0).parse_all(wasm) {
+    for payload in parser.parse_all(wasm) {
         let payload = payload.map_err(|e| format!("invalid Wasm: {e}"))?;
         let valid = validator.payload(&payload).map_err(|e| format!("invalid Wasm: {e}"))?;
         if let ValidPayload::Func(to_validate, body) = valid {
@@ -88,8 +91,10 @@ pub fn validate(wasm: &[u8]) -> Result<(), String> {
                 }
             }
             Payload::ImportSection(section) => {
-                for import in section.into_imports() {
-                    let import = import.map_err(|e| format!("invalid Wasm: {e}"))?;
+                for group in section {
+                    let Imports::Single(_, import) = group.map_err(|e| format!("invalid Wasm: {e}"))? else {
+                        return Err("invalid Wasm: compact imports are not supported".to_string());
+                    };
                     let (namespace, name) = (import.module, import.name);
                     if namespace != WASI_MODULE {
                         return Err(format!("import `{namespace}::{name}` is not from `{WASI_MODULE}`"));
@@ -150,6 +155,11 @@ pub fn validate(wasm: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use wasm_encoder::{
+        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection, MemoryType,
+        Module, RawSection, TypeSection,
+    };
+
     use super::*;
 
     fn cat(exit: i32) -> Vec<u8> {
@@ -320,5 +330,80 @@ mod tests {
 
         assert_eq!(validate(&wasm), Ok(()));
         assert!(transform_guest(&wasm, b"aaaaa-aa").is_ok());
+    }
+
+    fn compact_import_module(discriminator: u8) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], [EncValType::I32]);
+        types.ty().function([], []);
+
+        let mut import_bytes = vec![1u8];
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut import_bytes, WASI_MODULE);
+        import_bytes.push(0x00);
+        import_bytes.push(discriminator);
+        match discriminator {
+            0x7F => {
+                import_bytes.push(1);
+                push_str(&mut import_bytes, "sched_yield");
+                import_bytes.extend_from_slice(&[0x00, 0x00]);
+            }
+            0x7E => {
+                import_bytes.extend_from_slice(&[0x00, 0x00]);
+                import_bytes.push(1);
+                push_str(&mut import_bytes, "sched_yield");
+            }
+            _ => unreachable!(),
+        }
+
+        let mut functions = FunctionSection::new();
+        functions.function(1);
+
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 1);
+
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::End);
+        code.function(&func);
+
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&RawSection {
+            id: 2,
+            data: &import_bytes,
+        });
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    }
+
+    #[test]
+    fn rejects_compact_import_encodings() {
+        for discriminator in [0x7F, 0x7E] {
+            let wasm = compact_import_module(discriminator);
+            Validator::new_with_features(WasmFeatures::all())
+                .validate_all(&wasm)
+                .expect("fixture must be valid under compact-imports");
+            let err = validate(&wasm).expect_err("validate must reject compact imports");
+            assert!(err.starts_with("invalid Wasm"), "{err}");
+            let err = transform_guest(&wasm, b"aaaaa-aa").expect_err("transform must reject compact imports");
+            assert!(err.contains("compact imports"), "{err}");
+        }
     }
 }
