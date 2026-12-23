@@ -296,11 +296,20 @@ controller, or teeVM.
 
 **Ethereum purchases and withdrawals.** Deposit addresses come from the ledger's threshold ECDSA key
 at derivation path `["eth-deposit", principal]`. Each USDC or USDT base unit buys 100 microcents
-($0.000001), with a $10 `MINIMUM_PURCHASE` and up to 20 distinct transaction hashes per
-`claim_deposits`. Claims debit `POINTLESS_CLAIM_FEE` ($0.25, 25,000,000 microcents) from an existing
-account before calling `ecdsa_public_key` or HTTPS outcalls, keeping the fee if nothing is credited
-(including when the balance is zero or negative) and refunding it in the same write if any transfer
-is credited. Claims check `eth_chainId`, read `eth_getBlockByNumber("finalized")` before fetching
+($0.000001), with a $10 `MINIMUM_PURCHASE` and up to 20 transaction hashes per `claim_deposits`.
+`claim_deposits` rejects anonymous callers (`Unauthorized`), unconfigured payments (`NotAccepted`),
+and empty (`NothingToClaim`), malformed, or oversized (`InvalidArgument`) `tx_hashes` before any
+debit, rate-limit check, or outcall. For an existing account, `claim_deposits` debits
+`POINTLESS_CLAIM_FEE` ($0.25, 25,000,000 microcents) before calling `ecdsa_public_key` or HTTPS
+outcalls, keeping the fee if nothing is credited (including when the balance is zero or negative)
+and refunding it in the same write if any transfer is credited. A brand-new non-anonymous principal
+(absent from `BALANCES`) may self-serve its first claim without a prior controller grant: instead of
+debiting `POINTLESS_CLAIM_FEE`, the ledger acquires `2 + distinct_hashes` outcall units from a
+global GCRA rate limiter (Memory 7; 30-outcall burst, 20 s per outcall) synchronously before any
+await, rejecting excess traffic with `PaymentFailed` before making outcalls. A qualifying new-account
+claim (`>= MINIMUM_PURCHASE`) opens and funds the account and refunds its rate-limit reservation; a
+failed, empty, or below-minimum claim leaves no account in `BALANCES` and keeps the rate-limit
+charge. Claims check `eth_chainId`, read `eth_getBlockByNumber("finalized")` before fetching
 `eth_getTransactionReceipt` (preventing reorg races), and record `(tx_hash, log_index)` in one
 non-awaiting step. `transform_rpc` strips headers, keeps only required JSON fields, and sorts keys
 for replica consensus. `rpc_url` is returned only to controllers, and error paths strip paths,
@@ -370,7 +379,8 @@ without calling mainnet, run `./scripts/export-attestation-key.sh --from-capture
 
 **Ledger stable memory:** Memory 0 holds balances, Memory 1 payment config, Memory 2 credited
 deposit keys `(tx_hash || u32be(log_index))`, Memories 3 and 4 are retired (pre-charger records),
-Memory 5 authorized chargers, and Memory 6 `Reserved(charger, account)`.
+Memory 5 authorized chargers, Memory 6 `Reserved(charger, account)`, and Memory 7 the 8-byte
+big-endian GCRA arrival time for the global new-account `claim_deposits` rate limiter.
 
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
 `public_key` must decode under `signature_scheme`. With `previous_hash` null, the developer signs

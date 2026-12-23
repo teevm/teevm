@@ -16,7 +16,7 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
-use common::{ledger_wasm, principal};
+use common::{ledger_base_wasm, ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
@@ -96,6 +96,10 @@ struct Ledger {
 
 impl Ledger {
     fn install(pic: PocketIc) -> Self {
+        Self::install_wasm(pic, ledger_wasm())
+    }
+
+    fn install_wasm(pic: PocketIc, wasm: Vec<u8>) -> Self {
         let controller = principal(0xC0);
         let teevm = principal(0x7E);
         let settings = CanisterSettings {
@@ -108,7 +112,7 @@ impl Ledger {
         let subnet = pic.topology().get_app_subnets()[0];
         let id = pic.create_canister_on_subnet(Some(controller), Some(settings), subnet);
         pic.add_cycles(id, 1_000_000_000_000_000);
-        pic.install_canister(id, ledger_wasm(), encode_args(()).unwrap(), Some(controller));
+        pic.install_canister(id, wasm, encode_args(()).unwrap(), Some(controller));
         Self {
             pic,
             id,
@@ -540,10 +544,17 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     ledger.open_at_zero(alice);
     ledger.open_at_zero(bob);
 
-    assert_eq!(ledger.claim(alice, &[]), Err(Error::NothingToClaim), "an empty list");
-    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
-    assert!(matches!(ledger.claim(alice, &["0x12"]), Err(Error::InvalidArgument(_))));
-    assert_eq!(ledger.credits(alice), Some(Int::from(-2 * fee())));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[]),
+        Err(Error::NothingToClaim),
+        "an empty list"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(0)));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, &["0x12"]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.credits(alice), Some(Int::from(0)));
     let usdc_6 = anvil.send_tokens(USDC, &deposit, 6_000_000);
     anvil.finalize();
     assert_eq!(
@@ -553,7 +564,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     );
     assert_eq!(
         ledger.credits(alice),
-        Some(Int::from(-3 * fee())),
+        Some(Int::from(-fee())),
         "a refused claim credits nothing and keeps the pointless-claim fee"
     );
 
@@ -570,7 +581,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
         "those transfers paid alice's address"
     );
     assert_eq!(ledger.credits(bob), Some(Int::from(-fee())));
-    let alice_before = -3 * fee();
+    let alice_before = -fee();
     let mixed: u64 = 1_050_000_100;
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_before)));
     assert_eq!(
@@ -612,7 +623,10 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
     let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
     assert!(
-        matches!(ledger.claim(alice, &too_many), Err(Error::InvalidArgument(_))),
+        matches!(
+            ledger.claim_seeing_no_outcall(alice, &too_many),
+            Err(Error::InvalidArgument(_))
+        ),
         "a claim names at most 20 transactions"
     );
 
@@ -626,7 +640,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
             },),
         )
     };
-    let alice_before_charge = alice_after_repeat + 20 * DOLLAR as i64 - fee();
+    let alice_before_charge = alice_after_repeat + 20 * DOLLAR as i64;
     assert!(alice_before_charge > 0);
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_before_charge)));
     assert_eq!(charge(alice_before_charge as u64), Ok(Int::from(0)));
@@ -805,4 +819,169 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         ..request(alice, Stablecoin::Usdc, 1, 2)
     }));
     assert!(refused(request(Principal::anonymous(), Stablecoin::Usdc, 1, 0)));
+}
+
+#[test]
+fn a_new_account_can_self_serve_first_claim_without_a_controller_grant() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(21);
+    assert_eq!(ledger.credits(alice), None);
+    let deposit = ledger.deposit_address(alice);
+    assert_eq!(ledger.credits(alice), None);
+
+    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
+    let too_many: Vec<&str> = too_many.iter().map(String::as_str).collect();
+    assert_eq!(ledger.claim_seeing_no_outcall(alice, &[]), Err(Error::NothingToClaim));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, &["0x12"]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, &too_many),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.credits(alice), None);
+
+    let bogus = format!("0x{}", "cd".repeat(32));
+    assert_eq!(ledger.claim(alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(alice), None);
+
+    let usdc_6 = anvil.send_tokens(USDC, &deposit, 6_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_6]),
+        Err(Error::PurchaseTooSmall(Nat::from(6 * DOLLAR)))
+    );
+    assert_eq!(ledger.credits(alice), None);
+
+    let usdt_4_50 = anvil.send_tokens(USDT, &deposit, 4_500_000);
+    anvil.finalize();
+    let expected = 1_050_000_000u64;
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_6, &usdt_4_50]),
+        purchase(expected, expected as i64)
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(expected)));
+
+    let own_balance = query_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, alice, "balance_of", (alice,))
+        .unwrap()
+        .0;
+    assert_eq!(own_balance, Ok(Int::from(expected)));
+
+    let charged: BalanceResult = ledger.call(
+        ledger.teevm,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(expected - DOLLAR)));
+
+    assert_eq!(ledger.claim(alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from((expected - DOLLAR) as i64 - fee()))
+    );
+}
+
+#[test]
+fn new_account_claim_rate_limit_blocks_throwaway_spam_and_survives_upgrade() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let existing = principal(30);
+    ledger.open_at_zero(existing);
+    let bogus = format!("0x{}", "ef".repeat(32));
+
+    for tag in 100u8..110 {
+        let throwaway = principal(tag);
+        assert_eq!(ledger.claim(throwaway, &[&bogus]), Err(Error::NothingToClaim));
+        assert_eq!(ledger.credits(throwaway), None);
+    }
+
+    let blocked = principal(110);
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(blocked, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(blocked), None);
+
+    assert_eq!(ledger.claim(existing, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(existing), Some(Int::from(-fee())));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    let after_upgrade = principal(111);
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(after_upgrade, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(after_upgrade), None);
+
+    ledger.pic.advance_time(Duration::from_secs(60));
+    let deposit_111 = ledger.deposit_address(after_upgrade);
+    let tx_111 = anvil.send_tokens(USDC, &deposit_111, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(after_upgrade, &[&tx_111]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(ledger.credits(after_upgrade), Some(Int::from(10 * DOLLAR)));
+
+    let next_user = principal(112);
+    let deposit_112 = ledger.deposit_address(next_user);
+    let tx_112 = anvil.send_tokens(USDC, &deposit_112, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(next_user, &[&tx_112]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(ledger.credits(next_user), Some(Int::from(10 * DOLLAR)));
+}
+
+#[test]
+fn an_upgrade_from_8719e40_preserves_balances_and_enables_self_serve_claims() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_base_wasm());
+    let alice = principal(40);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(DOLLAR)));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    ledger.configure(ethereum_payments(&anvil.url));
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(DOLLAR)));
+    let bob = principal(41);
+    assert_eq!(ledger.credits(bob), None);
+    let deposit = ledger.deposit_address(bob);
+    let tx = anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(ledger.claim(bob, &[&tx]), purchase(10 * DOLLAR, 10 * DOLLAR as i64));
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR)));
 }

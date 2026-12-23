@@ -88,11 +88,78 @@ the guest emitted that digest, proving knowledge of a preimage without revealing
 ## Credits
 
 Every paid call (`deploy`, `prepare`, `public_keys`, and `run`) is charged to the caller's
-authenticated principal in USD credits held by a companion ledger canister. A ledger controller
-opens an account by granting credits. Once an account exists, you can also buy credits by sending
-USDC or USDT on Ethereum to your address from `deposit_address` and claiming finalized transactions
-with `claim_deposits`. `deploy` and `prepare` charge fixed fees, while `public_keys` and `run` bill
-for the instructions executed. Call the `prices` query to read the current rates.
+authenticated principal in USD credits held by a companion ledger canister
+(`thdmq-qqaaa-aaaay-aae4a-cai` on mainnet). Any non-anonymous principal can self-serve open and
+fund an account by sending USDC or USDT on Ethereum mainnet ($10 minimum) to its address from
+`deposit_address` and claiming finalized transaction hashes with `claim_deposits`. Ledger
+controllers can also grant credits directly. `deploy` and `prepare` charge fixed fees, while
+`public_keys` and `run` bill for the instructions executed. Call the `prices` query to read the
+current rates.
+
+## Mainnet onboarding
+
+To fund a new principal on mainnet and run a guest program:
+
+1. **Create a non-anonymous ICP identity** (anonymous callers cannot hold credits or claim deposits):
+
+```bash
+icp identity new alice
+icp identity default alice
+icp identity principal
+```
+
+2. **Get your Ethereum deposit address** from the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`):
+
+```bash
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
+```
+
+   From a checkout of this repository, `-e production ledger` is equivalent to
+   `--network ic thdmq-qqaaa-aaaay-aae4a-cai`.
+
+3. **Send USDC or USDT on Ethereum mainnet** to the returned `0x...` address:
+   - Each claim must total at least **$10.00** (for example, `10 USDC`, `10 USDT`, or a mix of both
+     across up to 20 transactions; 1 base unit = $0.000001 = 100 microcents).
+   - **Wait for Ethereum finality** (roughly 15 minutes / 2 epochs after inclusion) before claiming.
+     Unfinalized transfers are not credited.
+
+4. **Claim your deposit(s)** with the `0x`-prefixed Ethereum transaction hash(es):
+
+```bash
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
+```
+
+   Your first qualifying claim (`>= $10`) opens and funds your account automatically without a
+   controller grant. Below-minimum (`PurchaseTooSmall`) or unfinalized (`NothingToClaim`) claims do
+   not create an account and do not mark transfers as credited, so you can wait for finality or top
+   up and claim again. New-account claims share a global rate limit; once an account exists, valid
+   `claim_deposits` calls that credit nothing keep a `$0.25` pointless-claim fee (refunded in the
+   same write when any transfer credits).
+
+5. **Check your balance** (in microcents; `1_000_000_000` = `$10.00`):
+
+```bash
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principal \"$(icp identity principal)\")"
+```
+
+   Or with the installed `teevm` CLI:
+
+```bash
+teevm --identity alice ledger-balance
+```
+
+6. **Build, deploy, and run a guest on teeVM** (`tacke-5iaaa-aaaay-aae4q-cai` on mainnet; install
+   the CLI first with `just install`):
+
+```bash
+cargo build --release --locked -p sha256-preimage --target wasm32-wasip1
+teevm --identity alice deploy --wasm target/wasm32-wasip1/release/sha256_preimage.wasm
+printf 'my-secret-preimage' | teevm --identity alice run --vk <vk-hex>
+```
+
+   `deploy` prints `vk <hex>`. Pass that hex VK to `teevm run`, which seals stdin, executes the
+   guest, verifies the Falcon-1024 attestation and stdout signature against the pinned mainnet
+   attestation key, and prints `committed`, `signature`, `public-key`, and `attestation`.
 
 ## What you are trusting
 

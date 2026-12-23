@@ -646,7 +646,13 @@ fn balances_survive_upgrade() {
     .0;
     assert_eq!(configured, Ok(()));
     ledger.grant(ledger.controller, alice, 1).unwrap();
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, Vec::new()),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(ledger.balance(alice), Some(Int::from(1)));
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert!(matches!(ledger.claim(alice, vec![hash]), Err(Error::PaymentFailed(_))));
     let debt = Int::from(1 - fee());
 
     ledger
@@ -708,13 +714,19 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
     assert_eq!(configured, Ok(()));
 
     assert_eq!(ledger.balance(alice), None);
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NoAccount));
-    let hash = format!("0x{}", "ab".repeat(32));
     assert_eq!(
-        ledger.claim_seeing_no_outcall(alice, vec![hash]),
-        Err(Error::NoAccount),
-        "a caller with no account is refused before any outcall"
+        ledger.claim_seeing_no_outcall(alice, Vec::new()),
+        Err(Error::NothingToClaim)
     );
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, vec!["0x12".to_string()]),
+        Err(Error::InvalidArgument(_))
+    ));
+    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, too_many.clone()),
+        Err(Error::InvalidArgument(_))
+    ));
     assert_eq!(ledger.balance(alice), None);
     assert!(matches!(
         ledger.claim(Principal::anonymous(), Vec::new()),
@@ -728,9 +740,31 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
         Ok(Int::from(POINTLESS_CLAIM_FEE))
     );
     assert_eq!(ledger.charge(teevm, bob, POINTLESS_CLAIM_FEE), Ok(Int::from(0)));
-    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(bob, Vec::new()),
+        Err(Error::NothingToClaim)
+    );
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(bob, vec!["0x12".to_string()]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(bob, too_many),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        ledger.balance(bob),
+        Some(Int::from(0)),
+        "invalid or empty tx_hashes are rejected before debiting"
+    );
+
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert!(matches!(
+        ledger.claim(bob, vec![hash.clone()]),
+        Err(Error::PaymentFailed(_))
+    ));
     assert_eq!(ledger.balance(bob), Some(Int::from(-fee())), "a zero balance pays");
-    assert_eq!(ledger.claim(bob, Vec::new()), Err(Error::NothingToClaim));
+    assert!(matches!(ledger.claim(bob, vec![hash]), Err(Error::PaymentFailed(_))));
     assert_eq!(
         ledger.balance(bob),
         Some(Int::from(-2 * fee())),
@@ -775,7 +809,8 @@ fn a_claim_is_not_blocked_and_a_charge_does_not_follow_it_below_zero() {
     .0;
     assert_eq!(configured, Ok(()));
     assert_eq!(ledger.grant(ledger.controller, alice, 1), Ok(Int::from(1)));
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert!(matches!(ledger.claim(alice, vec![hash]), Err(Error::PaymentFailed(_))));
     let after_fee = 1 - fee();
     assert_eq!(ledger.balance(alice), Some(Int::from(after_fee)));
     assert!(matches!(
@@ -813,7 +848,8 @@ fn an_upgrade_keeps_the_balance_and_does_not_block_a_claim() {
         .unwrap();
 
     assert_eq!(ledger.balance(alice), Some(Int::from(1)));
-    assert_eq!(ledger.claim(alice, Vec::new()), Err(Error::NothingToClaim));
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert!(matches!(ledger.claim(alice, vec![hash]), Err(Error::PaymentFailed(_))));
     assert_eq!(ledger.balance(alice), Some(Int::from(1 - fee())));
 }
 
