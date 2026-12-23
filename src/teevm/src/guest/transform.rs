@@ -1369,8 +1369,8 @@ fn show(err: reencode::Error<String>) -> String {
 mod tests {
     use rand_core::RngCore;
     use teevm_hedge::ZeroizingChaCha20;
-    use wasmi::{Caller, Engine, Extern, Func, Linker, Memory, Module, Store};
     use wasmparser::{ElementItems, Operator, Parser, Payload};
+    use wasmtime::{Caller, Engine, Extern, Func, Linker, Memory, Module, Store};
 
     use super::*;
 
@@ -1381,14 +1381,14 @@ mod tests {
         stable: Vec<u8>,
     }
 
-    fn wasm_memory(caller: &Caller<'_, Host>) -> Memory {
+    fn wasm_memory(caller: &mut Caller<'_, Host>) -> Memory {
         match caller.get_export("memory") {
             Some(Extern::Memory(memory)) => memory,
             _ => panic!("the transformed module exports no memory"),
         }
     }
 
-    fn read_mem(caller: &Caller<'_, Host>, src: usize, size: usize) -> Vec<u8> {
+    fn read_mem(caller: &mut Caller<'_, Host>, src: usize, size: usize) -> Vec<u8> {
         let mut buf = vec![0; size];
         wasm_memory(caller)
             .read(caller, src, &mut buf)
@@ -1445,7 +1445,7 @@ mod tests {
                 "ic0",
                 "msg_reply_data_append",
                 |mut caller: Caller<Host>, src: i32, size: i32| {
-                    let bytes = read_mem(&caller, src as usize, size as usize);
+                    let bytes = read_mem(&mut caller, src as usize, size as usize);
                     caller.data_mut().reply.extend(bytes);
                 },
             )
@@ -1503,7 +1503,7 @@ mod tests {
                 "ic0",
                 "stable64_write",
                 |mut caller: Caller<Host>, offset: i64, src: i64, size: i64| {
-                    let bytes = read_mem(&caller, src as usize, size as usize);
+                    let bytes = read_mem(&mut caller, src as usize, size as usize);
                     let start = offset as usize;
                     caller.data_mut().stable[start..start + bytes.len()].copy_from_slice(&bytes);
                 },
@@ -1532,12 +1532,10 @@ mod tests {
         );
         let mut linker = Linker::new(&engine);
         link_ic0(&mut linker);
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
-            .map_err(|err| err.to_string())?;
-        let memory = instance.get_memory(&store, "memory").ok_or("missing memory")?;
+        let instance = linker.instantiate(&mut store, &module).map_err(|err| err.to_string())?;
+        let memory = instance.get_memory(&mut store, "memory").ok_or("missing memory")?;
         let exec = instance
-            .get_func(&store, "canister_update exec")
+            .get_func(&mut store, "canister_update exec")
             .ok_or("missing exec")?;
         Ok(Session { store, memory, exec })
     }
