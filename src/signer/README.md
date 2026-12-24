@@ -1,6 +1,6 @@
 # signer
 
-Signer is an ICP canister that returns a public key and a signature for one caller, one identifier, and one 32-byte digest. It does not store signing keys. The production canister is `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`. That canister has no module yet. `scripts/deploy.sh` refuses to deploy it.
+Signer is an ICP canister that returns a public key and a signature for one caller, one identifier, and one 32-byte digest. It does not store signing keys. The production canister is `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, running `v0.2.0` (`330036e0`, module hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`). `scripts/deploy.sh` allows upgrade-only deploys (`--mode upgrade signer`) and refuses reinstall.
 
 The Candid service is `signer.did`.
 
@@ -56,13 +56,21 @@ The signer is that derivation origin. It serves `GET /.well-known/ii-alternative
 
 Only list origins you control. Each listed origin can ask Internet Identity for delegations of the principals derived for `https://7rqb7-fqaaa-aaaay-aafsa-cai.icp.net`.
 
-## Install later
+## Mainnet state and upgrades
 
-Do not install this module until security review. `scripts/deploy.sh` refuses a signer target, and the production environment in `icp.yaml` does not list it. The canister id is `7rqb7-fqaaa-aaaay-aafsa-cai`. The controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Leave that controller in place until the reviewed install.
+Canister `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` is installed and running `v0.2.0` (`330036e0`, module hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`). `hedge_status` is `Ready`, `prices` returns `25000000` microcents for each paid method, `derivation_origin` returns `https://7rqb7-fqaaa-aaaay-aafsa-cai.icp.net`, and the mainnet credit ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) has authorized `7rqb7-fqaaa-aaaay-aafsa-cai` as a charger.
 
-After review, install once, with the credit ledger id and the alternative-origin list. A controller then provisions S before any FN-DSA call. Then set the freezing threshold to `315360000` seconds before any blackhole step in `SECURITY.md`. A reinstall wipes stable memory, including S, and can change the init arguments. An upgrade keeps stable memory, including S, the credit ledger id, and the origin list.
+The sole controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Raising the freezing threshold from `2592000` seconds to `315360000` seconds and blackholing (see `SECURITY.md`) are still pending.
 
-Build without `SCHNORR_KEY_NAME` or `VETKD_KEY_NAME` so both names stay `key_1`.
+Mainnet deploys are upgrade-only. Never reinstall `signer`: a reinstall wipes stable memory, including S, and permanently changes every FN-DSA key. An upgrade keeps stable memory, including S, the credit ledger id, and the alternative-origin list (`post_upgrade` reloads them with no init arguments).
+
+Before upgrading, build without `SCHNORR_KEY_NAME` or `VETKD_KEY_NAME` so both names stay `key_1`, keep a canister snapshot, and run an explicit `--mode upgrade`:
+
+```text
+./scripts/deploy.sh --mode upgrade signer
+```
+
+`scripts/deploy.sh` leaves `signer` out of default (no-target) deploys, requires `signer` to be recorded in `.icp/data/mappings/production.ids.json`, inspects live canister status to confirm a module is installed, requires `--mode upgrade`, and always refuses `--mode reinstall`.
 
 ## Tests
 

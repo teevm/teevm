@@ -22,13 +22,16 @@ canisters:
             - scripts/build-canister-wasm.sh --manifest-path src/signer/Cargo.toml --target-dir target
             - scripts/finish-canister-wasm.sh target/wasm32-unknown-unknown/release/signer.wasm src/signer/signer.did "$ICP_WASM_OUTPUT_PATH"
 
-# Mainnet creation is scripts/deploy.sh, which runs
-# `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`
-# for teeVM and the ledger. This file has no subnet field. --subnet applies only
-# when a canister is created; an existing canister stays on its subnet.
+# Mainnet deploys go through scripts/deploy.sh, which runs
+# `icp deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`.
+# Default targets are teevm and ledger; signer is explicit and upgrade-only
+# (`scripts/deploy.sh --mode upgrade signer`), with no init_args because
+# post_upgrade reloads its ledger id and alternative origins from stable memory.
+# This file has no subnet field. --subnet applies only when a canister is
+# created; an existing canister stays on its subnet.
 environments:
   - name: production
     network: ic
-    canisters: [teevm, ledger]
+    canisters: [teevm, ledger, signer]
     init_args:
       teevm: '(record { vetkd_key_name = "key_1" })'

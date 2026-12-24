@@ -212,17 +212,18 @@ call. Success passes `used` equal to the reserved price. Failure passes `used` o
 the reservation back. A failed `settle` leaves the reservation in place. A trap after `charge`
 returns and before `settle` runs strands that reservation; nothing else clears it.
 
-The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` has no code installed and is not blackholed, so
-`charge` and `settle` are not frozen. `Error` still has exactly these seven variants:
+The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is live on mainnet (`v0.2.0`, `330036e0`, module
+hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`) with `InitArgs`, `charge`,
+and `settle` in production; blackholing is still pending. `Error` has these seven variants:
 `Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
-and `PurchaseTooSmall`. A signer decodes replies with its own copy of those types. Adding a
+and `PurchaseTooSmall`. The signer decodes replies with its own copy of those types. Adding a
 variant makes the decode fail. A new error needs a new method or a new type, not a new variant on
 this enum.
 
-The mainnet ledger is still the pre-charger module (hash `b1691897…`). It stored no reservations,
-so this upgrade does not migrate memory 6. Stop teeVM and let in-flight runs finish before this
-upgrade. Later ledger upgrades keep the charger set and the reservations. Those records live in
-stable memories 5 and 6, and the ledger has no upgrade hook that rewrites them.
+The mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) runs the charger-enabled module and has
+authorized `7rqb7-fqaaa-aaaay-aafsa-cai` as a charger. Ledger upgrades keep the charger set and
+open reservations in stable memories 5 and 6, and the ledger has no upgrade hook that rewrites
+them. Stop teeVM and let in-flight runs finish before upgrading the ledger.
 
 teeVM keeps an in-flight run's cap in its heap while it waits for the ledger. Upgrading teeVM
 during that call drops the cap, so `settle` is not sent. Stop teeVM before upgrading it.

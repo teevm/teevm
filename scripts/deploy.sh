@@ -1,35 +1,27 @@
 #!/usr/bin/env bash
-# Deploys teeVM and the ledger to mainnet. With no canister names, that is both.
-# Canisters already recorded in .icp/data/mappings/production.ids.json are upgraded
-# in place when compatible. A canister that is not recorded yet is created on the
-# public confidential subnet. --subnet applies only at creation, so a canister that
-# already exists stays where it is.
+# Deploys teeVM, ledger, or signer to mainnet. With no canister names, deploys
+# teevm and ledger only; signer is always explicit and upgrade-only.
 #
-# Reinstalling the ledger is always refused: it would wipe balances and history.
-# Before deploying teeVM, this script inspects the deployed canister's candid:service
-# metadata. A pre-hedge or pre-nonce teeVM (missing `provision` or `signing_nonce`)
-# cannot be upgraded in place; upgrade is refused and `--mode reinstall teevm` is
-# required (followed by provisioning S and redeploying modules). Reinstalling a
-# teeVM canister that already uses the current format is refused to preserve stable
-# memory.
+# Reinstalling ledger or signer is always refused: ledger holds balances and
+# history, and signer holds S in stable memory (a reinstall wipes S and changes
+# every FN-DSA key). Signer requires being recorded in
+# .icp/data/mappings/production.ids.json, an already-installed live module, and
+# --mode upgrade.
 #
-# Stop teeVM and wait until it is stopped, so no run is in flight. Then upgrade the
-# ledger, then upgrade or reinstall teeVM:
+# Stop teeVM and wait until it is stopped before upgrading ledger or teeVM:
 #   icp canister stop -e production teevm
 #   ./scripts/deploy.sh ledger && ./scripts/deploy.sh teevm
 #
-# After a fresh install or reinstall that rotates the attestation key (or changes
-# canister ids), provision S, verify and export the new pinned attestation key, and
-# rebuild the clients:
-#   just export-attestation-key --write
-#   just build
+# To upgrade signer (keep a snapshot first):
+#   ./scripts/deploy.sh --mode upgrade signer
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# icp.yaml cannot record a subnet. Without --subnet, icp deploy picks one.
 subnet=re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae
 
 mode=
+saw_reinstall=0
+project_root=.
 icp_args=()
 targets=()
 expect_value=
@@ -38,8 +30,19 @@ end_of_options=0
 for arg in "$@"; do
     if [[ -n "$expect_value" ]]; then
         case "$expect_value" in
-            mode) mode=$arg ;;
-            icp) icp_args+=("$arg") ;;
+            mode)
+                mode=$arg
+                if [[ "$mode" == "reinstall" ]]; then
+                    saw_reinstall=1
+                fi
+                ;;
+            icp)
+                icp_args+=("$arg")
+                ;;
+            project_root)
+                icp_args+=("$arg")
+                project_root=$arg
+                ;;
         esac
         expect_value=
         continue
@@ -63,15 +66,35 @@ for arg in "$@"; do
             ;;
         --mode=*)
             mode=${arg#--mode=}
+            if [[ "$mode" == "reinstall" ]]; then
+                saw_reinstall=1
+            fi
+            ;;
+        -m=*)
+            mode=${arg#-m=}
+            if [[ "$mode" == "reinstall" ]]; then
+                saw_reinstall=1
+            fi
             ;;
         -m?*)
             mode=${arg#-m}
+            if [[ "$mode" == "reinstall" ]]; then
+                saw_reinstall=1
+            fi
             ;;
-        --identity|--identity-password-file|--project-root)
+        --project-root)
+            icp_args+=("$arg")
+            expect_value=project_root
+            ;;
+        --project-root=*)
+            icp_args+=("$arg")
+            project_root=${arg#--project-root=}
+            ;;
+        --identity|--identity-password-file)
             icp_args+=("$arg")
             expect_value=icp
             ;;
-        --identity=*|--identity-password-file=*|--project-root=*)
+        --identity=*|--identity-password-file=*)
             icp_args+=("$arg")
             ;;
         --cycles|--args|--args-file|--args-format|-n|--network|--subnet-type|--log-level)
@@ -87,6 +110,7 @@ done
 
 targets_teevm=0
 targets_ledger=0
+targets_signer=0
 targets_other=0
 if (( ${#targets[@]} == 0 )); then
     targets_teevm=1
@@ -96,41 +120,103 @@ else
         case "$target" in
             teevm) targets_teevm=1 ;;
             ledger) targets_ledger=1 ;;
-            signer)
-                printf 'refusing to deploy signer\n' >&2
-                exit 1
-                ;;
+            signer) targets_signer=1 ;;
             *) targets_other=1 ;;
         esac
     done
 fi
 
-if [[ "$mode" == "reinstall" ]] && (( targets_ledger || targets_other || !targets_teevm )); then
-    printf 'refusing --mode reinstall\nreinstall is only permitted for teevm alone when migrating from a pre-hedge or pre-nonce format; ledger must never be reinstalled\n' >&2
+if [[ "$mode" == "reinstall" || "$saw_reinstall" -eq 1 ]] && (( targets_ledger || targets_signer || targets_other || !targets_teevm )); then
+    printf 'refusing --mode reinstall\nreinstall is only permitted for teevm alone when migrating from a pre-hedge or pre-nonce format; ledger and signer must never be reinstalled\n' >&2
     exit 1
 fi
 
-teevm_recorded=0
-if [[ -f .icp/data/mappings/production.ids.json ]]; then
-    if python3 -c '
+ids_file="${project_root}/.icp/data/mappings/production.ids.json"
+
+is_recorded() {
+    local canister="$1"
+    [[ -f "$ids_file" ]] || return 1
+    python3 -c '
 import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    data = json.load(f)
-sys.exit(0 if isinstance(data.get("teevm"), str) and data["teevm"].strip() else 1)
-' .icp/data/mappings/production.ids.json; then
-        teevm_recorded=1
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+val = data.get(sys.argv[2]) if isinstance(data, dict) else None
+sys.exit(0 if isinstance(val, str) and val.strip() else 1)
+' "$ids_file" "$canister"
+}
+
+err_file=
+cleanup_err_file() {
+    if [[ -n "$err_file" ]]; then
+        rm -f "$err_file"
+    fi
+}
+trap cleanup_err_file EXIT
+
+ensure_err_file() {
+    if [[ -z "$err_file" ]]; then
+        err_file=$(mktemp "${TMPDIR:-/tmp}/teevm-deploy-check.XXXXXX")
+    fi
+}
+
+if (( targets_signer )); then
+    if ! is_recorded signer; then
+        printf 'refusing to deploy signer\nsigner is not recorded in %s; refusing to create or install signer\n' "$ids_file" >&2
+        exit 1
+    fi
+    if [[ "$mode" != "upgrade" ]]; then
+        printf 'refusing to deploy signer\nsigner is upgrade-only so stable memory and S cannot be wiped; pass --mode upgrade:\n  %s --mode upgrade signer\n' "$0" >&2
+        exit 1
+    fi
+
+    ensure_err_file
+    if ! status_json=$(icp canister status -e production "${icp_args[@]+"${icp_args[@]}"}" signer --json 2>"$err_file"); then
+        status_err=$(cat "$err_file")
+        printf 'could not inspect deployed signer before deploy; refusing to deploy blindly\n%s\n' "$status_err" >&2
+        exit 1
+    fi
+
+    set +e
+    printf '%s' "$status_json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict) or "module_hash" not in data:
+    sys.exit(2)
+mh = data["module_hash"]
+if mh is None or mh == "" or mh == []:
+    sys.exit(1)
+if isinstance(mh, str):
+    sys.exit(0 if mh.strip() else 1)
+if isinstance(mh, list):
+    sys.exit(0 if len(mh) > 0 else 1)
+sys.exit(2)
+'
+    signer_status_rc=$?
+    set -e
+
+    if (( signer_status_rc == 1 )); then
+        printf 'refusing to deploy signer\nsigner has no installed module; only in-place upgrades of the installed signer are permitted\n' >&2
+        exit 1
+    elif (( signer_status_rc != 0 )); then
+        printf 'could not inspect deployed signer before deploy; unexpected canister status payload\n' >&2
+        exit 1
     fi
 fi
 
 if (( targets_teevm )); then
-    if (( !teevm_recorded )); then
+    if ! is_recorded teevm; then
         if [[ "$mode" == "reinstall" ]]; then
-            printf 'refusing --mode reinstall\nteevm is not recorded in .icp/data/mappings/production.ids.json yet; omit --mode reinstall for a fresh install\n' >&2
+            printf 'refusing --mode reinstall\nteevm is not recorded in %s yet; omit --mode reinstall for a fresh install\n' "$ids_file" >&2
             exit 1
         fi
     else
-        err_file=$(mktemp "${TMPDIR:-/tmp}/teevm-deploy-check.XXXXXX")
-        trap 'rm -f "$err_file"' EXIT
+        ensure_err_file
 
         if candid=$(icp canister metadata -e production "${icp_args[@]+"${icp_args[@]}"}" teevm candid:service 2>"$err_file") && [[ -n "$candid" ]]; then
             stripped=$(printf '%s\n' "$candid" | sed 's|//.*||')
@@ -183,10 +269,13 @@ sys.exit(0 if mh is None or mh == "" or mh == [] else 1)
                 exit 1
             fi
         fi
-
-        rm -f "$err_file"
-        trap - EXIT
     fi
 fi
 
+cleanup_err_file
+trap - EXIT
+
+if (( ${#targets[@]} == 0 )); then
+    exec icp deploy -e production --subnet "$subnet" "$@" teevm ledger
+fi
 exec icp deploy -e production --subnet "$subnet" "$@"
