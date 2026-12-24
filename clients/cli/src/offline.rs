@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use teevm_core::{
-    FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, GuestInfo, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, SignatureScheme,
-    Vk, check_guest, decode_wasm_module, falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto,
-    module_hash, public_key_decodes, updatable_sign_falcon, updatable_vk,
+    BuiltDeploy, FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, GuestInfo, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES,
+    SIGNER_MAX_IDENTIFIER_LEN, SignatureScheme, Vk, check_guest, decode_wasm_module, encoded_signed_deploy_len,
+    falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto, module_hash, prepare_wire_wasm,
+    public_key_decodes, updatable_sign_falcon, updatable_vk,
 };
 use zeroize::Zeroizing;
 
-use crate::args::{PreviousModule, SignDeployKey, hex_bytes};
+use crate::args::{PreviousModule, SignDeployKey, SignDeploySource, SignerIdentifier, hex_bytes};
 
 const FALCON_SCHEME_JSON: &str = "Fn_Dsa_1024_V0_4_0";
 
@@ -86,10 +87,33 @@ struct LoadedDeveloperKey {
     vk: Vk,
 }
 
-/// Output metadata from `teevm sign-deploy`.
+/// Output metadata from `teevm sign`.
 pub struct SignDeployOutput {
     pub vk: String,
     pub out_path: PathBuf,
+}
+
+/// Locally validated inputs for a remote-signer `sign` call.
+pub struct PreparedRemoteDeploy {
+    pub wasm_bytes: Vec<u8>,
+    pub identifier: Vec<u8>,
+    pub previous_hash: Option<[u8; 32]>,
+    pub out_path: PathBuf,
+}
+
+/// Decodes a CLI remote signer identifier and checks the 128-byte length cap.
+pub fn identifier_bytes(identifier: &SignerIdentifier) -> Result<Vec<u8>, String> {
+    let bytes = match identifier {
+        SignerIdentifier::Text(text) => text.as_bytes().to_vec(),
+        SignerIdentifier::Hex(text) => hex_bytes(text)?,
+    };
+    if bytes.len() > SIGNER_MAX_IDENTIFIER_LEN {
+        return Err(format!(
+            "identifier must be at most {SIGNER_MAX_IDENTIFIER_LEN} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Generates a Falcon-1024 developer key pair and writes it to `out` atomically without
@@ -172,37 +196,18 @@ pub fn sign_deploy(
     out: Option<&Path>,
     allow_oversized: bool,
 ) -> Result<SignDeployOutput, String> {
-    let out_path = match out {
-        Some(path) => path.to_path_buf(),
-        None => {
-            let mut default = wasm.as_os_str().to_os_string();
-            default.push(".deploy.bin");
-            PathBuf::from(default)
-        }
-    };
-    reject_unsafe_deploy_output(&out_path, wasm, signed)?;
+    let out_path = deploy_output_path(wasm, out);
+    reject_unsafe_deploy_output(&out_path, wasm, signed, &[])?;
 
     let wasm_bytes = std::fs::read(wasm).map_err(|error| format!("read {}: {error}", wasm.display()))?;
     let built = match signed {
         None => immutable_auto(&wasm_bytes).map_err(|error| format!("{}: {error}", wasm.display()))?,
         Some(spec) => {
-            let key = load_developer_key(Path::new(&spec.key))?;
-            let previous_hash = match spec.previous.as_ref() {
-                None => None,
-                Some(PreviousModule::Wasm(prev_path)) => {
-                    let prev_path = Path::new(prev_path);
-                    let prev_bytes =
-                        std::fs::read(prev_path).map_err(|error| format!("read {}: {error}", prev_path.display()))?;
-                    let prev_decompressed =
-                        decode_wasm_module(&prev_bytes).map_err(|error| format!("{}: {error}", prev_path.display()))?;
-                    Some(module_hash(&prev_decompressed))
-                }
-                Some(PreviousModule::Hash(prev_hex)) => {
-                    let parsed =
-                        Vk::parse_id(prev_hex.as_str()).map_err(|error| format!("invalid --previous-hash: {error}"))?;
-                    Some(*parsed.as_bytes())
-                }
+            let SignDeploySource::KeyFile(key_path) = &spec.source else {
+                return Err("remote signer deploys require network signing".to_string());
             };
+            let key = load_developer_key(Path::new(key_path))?;
+            let previous_hash = resolve_previous_hash(spec.previous.as_ref())?;
             let built = updatable_sign_falcon(&wasm_bytes, spec.version, &key.secret_key, previous_hash, &mut OsRng)
                 .map_err(|error| format!("{}: {error}", wasm.display()))?;
             if built.vk() != key.vk {
@@ -215,6 +220,57 @@ pub fn sign_deploy(
         }
     };
 
+    write_built_deploy(&built, &out_path, allow_oversized)
+}
+
+/// Validates output safety, Wasm, version, identifier, previous hash, and full encoded deploy size
+/// before paying the remote signer.
+pub fn prepare_remote_sign_deploy(
+    wasm: &Path,
+    identifier: &SignerIdentifier,
+    version: u32,
+    previous: Option<&PreviousModule>,
+    out: Option<&Path>,
+    allow_oversized: bool,
+    protected_inputs: &[(&str, &Path)],
+) -> Result<PreparedRemoteDeploy, String> {
+    if version < 1 {
+        return Err(format!("version must be at least 1, got {version}"));
+    }
+    let identifier_raw = identifier_bytes(identifier)?;
+    let out_path = deploy_output_path(wasm, out);
+    let spec = SignDeployKey {
+        source: SignDeploySource::RemoteSigner(identifier.clone()),
+        version,
+        previous: previous.cloned(),
+    };
+    reject_unsafe_deploy_output(&out_path, wasm, Some(&spec), protected_inputs)?;
+    let wasm_bytes = std::fs::read(wasm).map_err(|error| format!("read {}: {error}", wasm.display()))?;
+    let (_decompressed, wire) =
+        prepare_wire_wasm(&wasm_bytes).map_err(|error| format!("{}: {error}", wasm.display()))?;
+    let previous_hash = resolve_previous_hash(previous)?;
+    let encoded_len = encoded_signed_deploy_len(&wire, version, SignatureScheme::Fn_Dsa_1024_V0_4_0, previous_hash)
+        .map_err(|error| format!("encode DeployRequest: {error}"))?;
+    if encoded_len > MAX_INGRESS_ARG_BYTES && !allow_oversized {
+        return Err(format!(
+            "Candid deploy request is {} bytes, exceeding the {} byte ICP ingress argument budget ({} byte ICP ingress limit with 4 KiB reserved for the call envelope); pass --allow-oversized to sign and write it anyway",
+            encoded_len, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES,
+        ));
+    }
+    Ok(PreparedRemoteDeploy {
+        wasm_bytes,
+        identifier: identifier_raw,
+        previous_hash,
+        out_path,
+    })
+}
+
+/// Candid-encodes `built`, enforces the ICP ingress size limit unless `allow_oversized`, and writes `out_path`.
+pub fn write_built_deploy(
+    built: &BuiltDeploy,
+    out_path: &Path,
+    allow_oversized: bool,
+) -> Result<SignDeployOutput, String> {
     let candid_bytes = built
         .encode_candid()
         .map_err(|error| format!("encode DeployRequest: {error}"))?;
@@ -227,11 +283,41 @@ pub fn sign_deploy(
         ));
     }
 
-    write_deploy_file(&out_path, &candid_bytes)?;
+    write_deploy_file(out_path, &candid_bytes)?;
     Ok(SignDeployOutput {
         vk: hex(built.vk().as_bytes()),
-        out_path,
+        out_path: out_path.to_path_buf(),
     })
+}
+
+fn deploy_output_path(wasm: &Path, out: Option<&Path>) -> PathBuf {
+    match out {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let mut default = wasm.as_os_str().to_os_string();
+            default.push(".deploy.bin");
+            PathBuf::from(default)
+        }
+    }
+}
+
+fn resolve_previous_hash(previous: Option<&PreviousModule>) -> Result<Option<[u8; 32]>, String> {
+    match previous {
+        None => Ok(None),
+        Some(PreviousModule::Wasm(prev_path)) => {
+            let prev_path = Path::new(prev_path);
+            let prev_bytes =
+                std::fs::read(prev_path).map_err(|error| format!("read {}: {error}", prev_path.display()))?;
+            let prev_decompressed =
+                decode_wasm_module(&prev_bytes).map_err(|error| format!("{}: {error}", prev_path.display()))?;
+            Ok(Some(module_hash(&prev_decompressed)))
+        }
+        Some(PreviousModule::Hash(prev_hex)) => {
+            let parsed =
+                Vk::parse_id(prev_hex.as_str()).map_err(|error| format!("invalid --previous-hash: {error}"))?;
+            Ok(Some(*parsed.as_bytes()))
+        }
+    }
 }
 
 fn load_developer_key(path: &Path) -> Result<LoadedDeveloperKey, String> {
@@ -289,7 +375,12 @@ fn parse_json_scheme(value: &str) -> Result<SignatureScheme, String> {
     }
 }
 
-fn reject_unsafe_deploy_output(out_path: &Path, wasm: &Path, signed: Option<&SignDeployKey>) -> Result<(), String> {
+fn reject_unsafe_deploy_output(
+    out_path: &Path,
+    wasm: &Path,
+    signed: Option<&SignDeployKey>,
+    protected_inputs: &[(&str, &Path)],
+) -> Result<(), String> {
     match std::fs::symlink_metadata(out_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -305,11 +396,14 @@ fn reject_unsafe_deploy_output(out_path: &Path, wasm: &Path, signed: Option<&Sig
 
     let mut inputs: Vec<(&str, &Path)> = vec![("--wasm", wasm)];
     if let Some(spec) = signed {
-        inputs.push(("--key", Path::new(&spec.key)));
+        if let SignDeploySource::KeyFile(key_path) = &spec.source {
+            inputs.push(("--key", Path::new(key_path)));
+        }
         if let Some(PreviousModule::Wasm(prev_path)) = spec.previous.as_ref() {
             inputs.push(("--previous-wasm", Path::new(prev_path)));
         }
     }
+    inputs.extend_from_slice(protected_inputs);
     for (flag, input) in inputs {
         if same_file_path(out_path, input) {
             return Err(format!(
@@ -619,7 +713,7 @@ mod tests {
         let v1 = sign_deploy(
             &tiny_path,
             Some(&SignDeployKey {
-                key: key_path.to_str().unwrap().to_string(),
+                source: SignDeploySource::KeyFile(key_path.to_str().unwrap().to_string()),
                 version: 1,
                 previous: None,
             }),
@@ -645,7 +739,7 @@ mod tests {
         let v2_from_wasm = sign_deploy(
             &v2_gz_path,
             Some(&SignDeployKey {
-                key: key_path.to_str().unwrap().to_string(),
+                source: SignDeploySource::KeyFile(key_path.to_str().unwrap().to_string()),
                 version: 2,
                 previous: Some(PreviousModule::Wasm(tiny_path.to_str().unwrap().to_string())),
             }),
@@ -675,7 +769,7 @@ mod tests {
         let v2_from_hash = sign_deploy(
             &v2_gz_path,
             Some(&SignDeployKey {
-                key: key_path.to_str().unwrap().to_string(),
+                source: SignDeploySource::KeyFile(key_path.to_str().unwrap().to_string()),
                 version: 2,
                 previous: Some(PreviousModule::Hash(hex(&prev_hash))),
             }),
@@ -781,7 +875,7 @@ mod tests {
         std::fs::write(&prev_path, b"\0asm\x01\0\0\0").unwrap();
 
         let spec = SignDeployKey {
-            key: key_path.to_str().unwrap().to_string(),
+            source: SignDeploySource::KeyFile(key_path.to_str().unwrap().to_string()),
             version: 2,
             previous: Some(PreviousModule::Wasm(prev_path.to_str().unwrap().to_string())),
         };
@@ -834,7 +928,6 @@ mod tests {
             assert!(!missing_target.exists());
         }
 
-        // Re-running sign-deploy on an existing regular output file updates it cleanly.
         let out = dir.join("app.deploy.bin");
         sign_deploy(&wasm_path, None, Some(&out), false).unwrap();
         let updated = sign_deploy(&wasm_path, Some(&spec), Some(&out), false).unwrap();
@@ -1178,6 +1271,151 @@ mod tests {
             ..GuestFixture::default()
         });
         assert!(run_err("huge-mem.wasm", &huge_memory).contains("64 MiB guest limit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_sign_deploy_preparation_validates_before_network() {
+        let dir = temp_dir("remote-prep");
+        let wasm_path = dir.join("app.wasm");
+        let prev_path = dir.join("prev.wasm");
+        std::fs::write(&wasm_path, b"\0asm\x01\0\0\0").unwrap();
+        std::fs::write(&prev_path, b"\0asm\x01\0\0\0\x00").unwrap();
+
+        let prepared = prepare_remote_sign_deploy(
+            &wasm_path,
+            &SignerIdentifier::Text("my-app".to_string()),
+            2,
+            Some(&PreviousModule::Wasm(prev_path.to_str().unwrap().to_string())),
+            None,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.wasm_bytes, b"\0asm\x01\0\0\0");
+        assert_eq!(prepared.identifier, b"my-app");
+        assert_eq!(prepared.out_path, dir.join("app.wasm.deploy.bin"));
+        assert_eq!(prepared.previous_hash, Some(module_hash(b"\0asm\x01\0\0\0\x00")));
+
+        assert_eq!(
+            identifier_bytes(&SignerIdentifier::Hex("0a0b".to_string())).unwrap(),
+            vec![0x0a, 0x0b]
+        );
+        assert!(identifier_bytes(&SignerIdentifier::Hex("zz".to_string())).is_err());
+        assert!(
+            identifier_bytes(&SignerIdentifier::Text("x".repeat(SIGNER_MAX_IDENTIFIER_LEN + 1)))
+                .unwrap_err()
+                .contains("at most 128 bytes")
+        );
+
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                Some(&wasm_path),
+                false,
+                &[],
+            )
+            .err()
+            .unwrap()
+            .contains("refusing to overwrite")
+        );
+
+        let identity_path = dir.join("identity.pem");
+        let password_path = dir.join("pw.txt");
+        std::fs::write(&identity_path, b"pem").unwrap();
+        std::fs::write(&password_path, b"pw").unwrap();
+        let protected = [
+            ("--identity", identity_path.as_path()),
+            ("--identity-password-file", password_path.as_path()),
+        ];
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                Some(&identity_path),
+                false,
+                &protected,
+            )
+            .err()
+            .unwrap()
+            .contains("refusing to overwrite --identity")
+        );
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                Some(&password_path),
+                false,
+                &protected,
+            )
+            .err()
+            .unwrap()
+            .contains("refusing to overwrite --identity-password-file")
+        );
+
+        let mut near_limit = Vec::with_capacity(MAX_INGRESS_ARG_BYTES - 1024);
+        near_limit.extend_from_slice(b"\0asm\x01\0\0\0");
+        let mut state = 0x1234_5678_9abc_def0u64;
+        while near_limit.len() < MAX_INGRESS_ARG_BYTES - 1024 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            near_limit.extend_from_slice(&state.to_le_bytes());
+        }
+        near_limit.truncate(MAX_INGRESS_ARG_BYTES - 1024);
+        let near_limit_path = dir.join("near-limit.wasm");
+        std::fs::write(&near_limit_path, &near_limit).unwrap();
+        let (_raw, wire) = prepare_wire_wasm(&near_limit).unwrap();
+        assert!(wire.len() <= MAX_INGRESS_ARG_BYTES);
+        assert!(
+            prepare_remote_sign_deploy(
+                &near_limit_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                None,
+                false,
+                &[],
+            )
+            .err()
+            .unwrap()
+            .contains("Candid deploy request")
+        );
+        assert!(
+            prepare_remote_sign_deploy(
+                &near_limit_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                None,
+                true,
+                &[],
+            )
+            .is_ok()
+        );
+
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                0,
+                None,
+                None,
+                false,
+                &[],
+            )
+            .err()
+            .unwrap()
+            .contains("at least 1")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -81,6 +81,8 @@ mod seal;
 mod sign;
 mod signature;
 #[cfg(feature = "prove")]
+mod signer;
+#[cfg(feature = "prove")]
 mod transport;
 mod types;
 mod verified;
@@ -98,8 +100,8 @@ pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
 pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
 pub use deploy::{
-    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, immutable, immutable_auto,
-    prepare_wire_wasm, updatable_first, updatable_replace,
+    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, encoded_signed_deploy_len, immutable,
+    immutable_auto, prepare_wire_wasm, updatable_first, updatable_replace,
 };
 #[cfg(feature = "prove")]
 pub use error::SealError;
@@ -112,8 +114,8 @@ pub use guest::{GuestCheckError, GuestInfo, check_guest};
 pub use ic_principal::Principal;
 pub use ids::{IdBytes, Nonce, SigningNonce, Vk};
 pub use pinned::{
-    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, PINNED_ATTESTATION_KEY,
-    mainnet_teevm,
+    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
+    MAINNET_TEEVM_PRINCIPAL, PINNED_ATTESTATION_KEY, mainnet_signer, mainnet_teevm,
 };
 pub use proof::{PinnedRun, verify_pinned_proof};
 #[cfg(feature = "prove")]
@@ -128,6 +130,8 @@ pub use signature::{
     ecdsa_prehash_is_zero, module_hash, public_key_decodes, public_key_len, public_keys_message, signature_len,
     signed_message, updatable_vk, verify_deploy, verify_public_keys, verify_stdout,
 };
+#[cfg(feature = "prove")]
+pub use signer::{FnDsaSignature, SIGNER_MAX_IDENTIFIER_LEN, SignerClient};
 #[cfg(feature = "prove")]
 pub use transport::{Transport, TransportError};
 pub use types::SignatureScheme;

@@ -27,46 +27,67 @@ struct IdentityEntry {
     format: Option<String>,
 }
 
+/// Loaded identity together with any on-disk secret files read to construct it.
+pub struct LoadedIdentity {
+    /// Loaded IC identity.
+    pub identity: Identity,
+    /// Resolved PEM file path when loaded from a PEM file.
+    pub pem_path: Option<PathBuf>,
+    /// Password file path when `--identity-password-file` was supplied.
+    pub password_path: Option<PathBuf>,
+}
+
 /// Loads an identity from a name, a PEM path, or an identity directory.
 pub fn load(name_or_path: Option<&str>, password_file: Option<&str>) -> Result<Identity, String> {
-    match name_or_path {
-        Some("anonymous") => Ok(Identity::anonymous()),
-        Some(value) if looks_like_path(value) => load_path(Path::new(value), password_file),
-        Some(name) => load_named(&identity_dir()?, name, password_file),
+    load_detailed(name_or_path, password_file).map(|loaded| loaded.identity)
+}
+
+/// Loads an identity and records the resolved PEM and password file paths used.
+pub fn load_detailed(name_or_path: Option<&str>, password_file: Option<&str>) -> Result<LoadedIdentity, String> {
+    let password_path = password_file.map(PathBuf::from);
+    let (identity, pem_path) = match name_or_path {
+        Some("anonymous") => (Identity::anonymous(), None),
+        Some(value) if looks_like_path(value) => load_path(Path::new(value), password_file)?,
+        Some(name) => load_named(&identity_dir()?, name, password_file)?,
         None => {
             let dir = identity_dir()?;
             let name = default_name(&dir)?;
             if name == "anonymous" {
-                Ok(Identity::anonymous())
+                (Identity::anonymous(), None)
             } else {
-                load_named(&dir, &name, password_file)
+                load_named(&dir, &name, password_file)?
             }
         }
-    }
+    };
+    Ok(LoadedIdentity {
+        identity,
+        pem_path,
+        password_path,
+    })
 }
 
 fn looks_like_path(value: &str) -> bool {
     value.contains('/') || value.contains('\\') || Path::new(value).exists()
 }
 
-fn load_path(path: &Path, password_file: Option<&str>) -> Result<Identity, String> {
+fn load_path(path: &Path, password_file: Option<&str>) -> Result<(Identity, Option<PathBuf>), String> {
     if path.is_dir() {
         let name = default_name(path)?;
         return load_named(path, &name, password_file);
     }
-    identity_from_pem_file(path, password_file)
+    Ok((identity_from_pem_file(path, password_file)?, Some(path.to_path_buf())))
 }
 
-fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<Identity, String> {
+fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<(Identity, Option<PathBuf>), String> {
     if name == "anonymous" {
-        return Ok(Identity::anonymous());
+        return Ok((Identity::anonymous(), None));
     }
     let list_path = dir.join("identity_list.json");
     if list_path.exists() {
         let list: IdentityList = read_json(&list_path)?;
         if let Some(entry) = list.identities.get(name) {
             if entry.kind == "anonymous" {
-                return Ok(Identity::anonymous());
+                return Ok((Identity::anonymous(), None));
             }
             if entry.kind != "pem" {
                 return Err(format!(
@@ -80,7 +101,8 @@ fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<Ide
             }
         }
     }
-    identity_from_pem_file(&dir.join("keys").join(format!("{name}.pem")), password_file)
+    let pem_path = dir.join("keys").join(format!("{name}.pem"));
+    Ok((identity_from_pem_file(&pem_path, password_file)?, Some(pem_path)))
 }
 
 fn identity_from_pem_file(path: &Path, password_file: Option<&str>) -> Result<Identity, String> {
@@ -331,8 +353,10 @@ mod tests {
 
         assert!(load(Some(pem_path.to_str().unwrap()), None).is_err());
         assert!(load(Some(pem_path.to_str().unwrap()), Some(bad_pw_path.to_str().unwrap())).is_err());
-        let loaded = load(Some(pem_path.to_str().unwrap()), Some(pw_path.to_str().unwrap())).unwrap();
-        assert_eq!(loaded.sender(), expected.sender());
+        let loaded = load_detailed(Some(pem_path.to_str().unwrap()), Some(pw_path.to_str().unwrap())).unwrap();
+        assert_eq!(loaded.identity.sender(), expected.sender());
+        assert_eq!(loaded.pem_path.as_deref(), Some(pem_path.as_path()));
+        assert_eq!(loaded.password_path.as_deref(), Some(pw_path.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

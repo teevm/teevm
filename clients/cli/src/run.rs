@@ -2,13 +2,19 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
-use teevm_core::{RunOptions, SignatureScheme};
-use teevm_wasi_p3::{Session, parse_scheme, verify_keys, verify_output};
+use teevm_core::{RunOptions, SignatureScheme, updatable_vk};
+use teevm_wasi_p3::{Identity, Session, SignerSession, parse_scheme, verify_keys, verify_output};
 use zeroize::Zeroizing;
 
-use crate::args::{Command, Flags, VerifyCommand, VkSource, help, hex_bytes, parse};
-use crate::identity::load;
-use crate::offline::{check_wasm_file, keygen, sign_deploy, vk_from_pubkey_file, vk_from_wasm_file};
+use crate::args::{
+    Command, Flags, PreviousModule, SignDeployKey, SignDeploySource, SignerCommand, SignerIdentifier, VerifyCommand,
+    VkSource, help, hex_bytes, parse,
+};
+use crate::identity::{load, load_detailed};
+use crate::offline::{
+    check_wasm_file, identifier_bytes, keygen, prepare_remote_sign_deploy, sign_deploy, vk_from_pubkey_file,
+    vk_from_wasm_file, write_built_deploy,
+};
 
 pub async fn main() -> Result<(), String> {
     let args = wasip3::cli::environment::get_arguments();
@@ -37,17 +43,39 @@ pub async fn main() -> Result<(), String> {
             signed,
             out,
             allow_oversized,
-        } => {
-            let result = sign_deploy(
-                Path::new(&wasm),
-                signed.as_ref(),
-                out.as_deref().map(Path::new),
-                allow_oversized,
-            )?;
-            println!("vk {}", result.vk);
-            println!("out {}", result.out_path.display());
-            Ok(())
-        }
+        } => match signed {
+            Some(SignDeployKey {
+                source: SignDeploySource::RemoteSigner(identifier),
+                version,
+                previous,
+            }) => {
+                let result = sign_deploy_remote(
+                    &invocation.flags,
+                    Path::new(&wasm),
+                    &identifier,
+                    version,
+                    previous.as_ref(),
+                    out.as_deref().map(Path::new),
+                    allow_oversized,
+                )
+                .await?;
+                println!("vk {}", result.vk);
+                println!("out {}", result.out_path.display());
+                Ok(())
+            }
+            signed => {
+                let result = sign_deploy(
+                    Path::new(&wasm),
+                    signed.as_ref(),
+                    out.as_deref().map(Path::new),
+                    allow_oversized,
+                )?;
+                println!("vk {}", result.vk);
+                println!("out {}", result.out_path.display());
+                Ok(())
+            }
+        },
+        Command::Signer(command) => signer_network(&invocation.flags, command).await,
         Command::Check { wasm } => {
             let info = check_wasm_file(Path::new(&wasm))?;
             println!("ok");
@@ -94,7 +122,7 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         }
         Command::LedgerBalance => {
             let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;
-            println!("ledger-balance {balance}");
+            println!("balance {balance}");
         }
         Command::Deploy { wasm, gzip } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;
@@ -148,9 +176,110 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         | Command::Keygen { .. }
         | Command::Vk { .. }
         | Command::SignDeploy { .. }
+        | Command::Signer(_)
         | Command::Check { .. } => unreachable!(),
     }
     Ok(())
+}
+
+async fn sign_deploy_remote(
+    flags: &Flags,
+    wasm: &Path,
+    identifier: &SignerIdentifier,
+    version: u32,
+    previous: Option<&PreviousModule>,
+    out: Option<&Path>,
+    allow_oversized: bool,
+) -> Result<crate::offline::SignDeployOutput, String> {
+    let loaded = load_detailed(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    let mut protected_inputs: Vec<(&str, &Path)> = Vec::new();
+    if let Some(pem_path) = loaded.pem_path.as_deref() {
+        protected_inputs.push(("--identity", pem_path));
+    }
+    if let Some(password_path) = loaded.password_path.as_deref() {
+        protected_inputs.push(("--identity-password-file", password_path));
+    }
+    let prepared = prepare_remote_sign_deploy(
+        wasm,
+        identifier,
+        version,
+        previous,
+        out,
+        allow_oversized,
+        &protected_inputs,
+    )?;
+    let session = open_signer_session_with_identity(flags, loaded.identity)?;
+    let built = session
+        .sign_program(
+            &prepared.wasm_bytes,
+            &prepared.identifier,
+            version,
+            prepared.previous_hash,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    write_built_deploy(&built, &prepared.out_path, allow_oversized)
+}
+
+async fn signer_network(flags: &Flags, command: SignerCommand) -> Result<(), String> {
+    match command {
+        SignerCommand::PublicKey { identifier } => {
+            let id = identifier_bytes(&identifier)?;
+            let session = open_signer_session(flags)?;
+            let public_key = session
+                .fn_dsa_public_key(&id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let vk = updatable_vk(SignatureScheme::Fn_Dsa_1024_V0_4_0, &public_key);
+            println!("public-key {}", hex(&public_key));
+            println!("vk {}", hex(&vk));
+        }
+        SignerCommand::Sign { identifier, digest } => {
+            let id = identifier_bytes(&identifier)?;
+            let digest_bytes = hex_bytes(&digest)?;
+            let digest: [u8; 32] = digest_bytes
+                .try_into()
+                .map_err(|_| "digest must be 32 bytes (64 hex characters)".to_string())?;
+            let session = open_signer_session(flags)?;
+            let signed = session
+                .sign_fn_dsa(&id, &digest)
+                .await
+                .map_err(|error| error.to_string())?;
+            println!("public-key {}", hex(&signed.public_key));
+            println!("signature {}", hex(&signed.signature));
+            println!("vk {}", hex(signed.vk().as_bytes()));
+        }
+    }
+    Ok(())
+}
+
+fn open_signer_session(flags: &Flags) -> Result<SignerSession, String> {
+    let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    open_signer_session_with_identity(flags, identity)
+}
+
+fn open_signer_session_with_identity(flags: &Flags, identity: Identity) -> Result<SignerSession, String> {
+    #[cfg(feature = "test-overrides")]
+    {
+        let url = flags.url.clone().ok_or("--url is required")?;
+        let signer_id = flags.signer_id.clone().ok_or("--signer-id is required")?;
+        let root_key = match flags.root_key.as_deref() {
+            Some(value) => root_key_bytes(value)?,
+            None => Vec::new(),
+        };
+        SignerSession::open(teevm_wasi_p3::SignerConfig {
+            url,
+            signer_id,
+            identity,
+            root_key,
+        })
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "test-overrides"))]
+    {
+        let _ = flags;
+        SignerSession::mainnet(identity).map_err(|error| error.to_string())
+    }
 }
 
 fn open_session(flags: &Flags) -> Result<Session, String> {

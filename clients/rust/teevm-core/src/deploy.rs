@@ -7,7 +7,9 @@ use serde_bytes::ByteBuf;
 
 use crate::error::{ArgumentError, ClientError};
 use crate::ids::Vk;
-use crate::signature::{module_hash, public_key_decodes, signed_message, updatable_vk, verify_deploy};
+use crate::signature::{
+    module_hash, public_key_decodes, public_key_len, signature_len, signed_message, updatable_vk, verify_deploy,
+};
 use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
 use crate::wasm::{GZIP_MAGIC, check_len, decode_wasm_module};
 
@@ -59,6 +61,30 @@ pub fn prepare_wire_wasm(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ArgumentErr
         decompressed.clone()
     };
     Ok((decompressed, wire))
+}
+
+/// Returns the exact Candid-encoded size in bytes of a signed updatable [`DeployRequest`]
+/// carrying `wire` as `wasm_module` under `scheme`.
+pub fn encoded_signed_deploy_len(
+    wire: &[u8],
+    version: u32,
+    scheme: SignatureScheme,
+    previous_hash: Option<[u8; 32]>,
+) -> Result<usize, ClientError> {
+    let request = DeployRequest {
+        wasm_module: ByteBuf::from(wire),
+        vk: bytes32(&[0u8; 32]),
+        signed: Some(Signed {
+            version,
+            signature_scheme: scheme,
+            public_key: ByteBuf::from(vec![0u8; public_key_len(scheme)]),
+            previous_hash: previous_hash.map(|hash| bytes32(&hash)),
+            signature: ByteBuf::from(vec![0u8; signature_len(scheme)]),
+        }),
+    };
+    encode_args((&request,))
+        .map(|encoded| encoded.len())
+        .map_err(|_| ClientError::Decode)
 }
 
 /// Immutable deploy from raw or gzip-compressed Wasm, checking [`crate::MAX_WASM_BYTES`] and
@@ -263,7 +289,7 @@ fn signed_deploy(
     signed_deploy_with_wire(wasm, wire, version, scheme, public_key, signature, previous_hash)
 }
 
-fn signed_deploy_with_wire(
+pub(crate) fn signed_deploy_with_wire(
     decompressed: &[u8],
     wire: Vec<u8>,
     version: u32,

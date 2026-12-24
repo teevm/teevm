@@ -114,6 +114,34 @@ assert_eq!(checked.committed(), expected_output.as_slice());
 
 `run` takes only the VK, and stdout signatures do not include the Wasm hash. A client cannot pin `run` to one build of an updatable module, and `module_metadata` is an uncertified query. Deploy an immutable program when the code must stay fixed.
 
+## Remote signer
+
+`SignerClient` talks to the mainnet remote signer canister (`MAINNET_SIGNER`, `7rqb7-fqaaa-aaaay-aafsa-cai`) over `https://ic0.app` with `RootKey::mainnet()`. Calls require a non-anonymous identity with a credit account on the ledger.
+
+- `SignerClient::fn_dsa_public_key(identifier)` fetches the 1793-byte Falcon-1024 verifying key derived for `(caller, identifier)` (identifier at most 128 bytes).
+- `SignerClient::sign_fn_dsa(identifier, digest)` signs a 32-byte digest under `DOMAIN_NONE` and `HASH_ID_RAW`, returning both the 1793-byte `public_key` and 1280-byte `signature` (`FnDsaSignature`) in one paid call and checking both locally via `verify_deploy`.
+- `SignerClient::sign_deploy_message(identifier, version, new_hash, previous_hash)` signs `signed_message(version, new_hash, previous_hash)` in one paid call.
+- `SignerClient::sign_program(wasm, identifier, version, previous_hash)` validates the Wasm module, signs its deploy message in a single paid `sign` call (without calling `fn_dsa_public_key`), and returns a verified `BuiltDeploy` ready for `TeevmClient::deploy_built`.
+
+```rust
+use teevm_client::{SignerClient, TeevmClient, module_hash};
+
+let signer = SignerClient::mainnet(identity.clone())?;
+let client = TeevmClient::mainnet(identity)?;
+
+let wasm_v1 = std::fs::read("guest-v1.wasm")?;
+let first = signer.sign_program(&wasm_v1, b"my-app", 1, None).await?;
+let vk = client.deploy_built(&first).await?;
+
+let wasm_v2 = std::fs::read("guest-v2.wasm")?;
+let replace = signer
+    .sign_program(&wasm_v2, b"my-app", 2, Some(module_hash(&wasm_v1)))
+    .await?;
+let vk = client.deploy_built(&replace).await?;
+```
+
+Under `--features test-overrides`, `SignerClient::custom(url, signer, root_key, identity)` targets a local or PocketIC signer canister.
+
 ## Offline verification
 
 `public_keys` and `run` already verify their replies against `PINNED_ATTESTATION_KEY`. Repeat those checks offline with `verify_pinned_proof`, `verify_public_keys`, and `verify_stdout` with no network, no IC certificate, no IC root key, and no wall clock. If you only verify proofs offline, depend on [`teevm-core`](../teevm-core/README.md) with `default-features = false, features = ["verify"]` (no `ic-cert`, BLS12-381, CBOR, or wall clock).

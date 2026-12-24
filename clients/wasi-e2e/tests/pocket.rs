@@ -6,7 +6,10 @@ use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder
 use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
-use teevm_core::{CERTIFICATE_MAX_AGE, DeployResult, Error as CanisterError, RootKey, verify_attestation_key};
+use teevm_core::{
+    CERTIFICATE_MAX_AGE, DeployRequest, DeployResult, Error as CanisterError, RootKey, SignatureScheme, module_hash,
+    signed_message, verify_attestation_key, verify_deploy,
+};
 use teevm_hedge::seal_provision;
 use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
 use teevm_wasi_p3::Identity;
@@ -153,6 +156,15 @@ fn wasi_cli_offline_deploy_against_pocketic() {
     let (pic, teevm, _ledger, user, _root, _attestation_key) = setup_pocket_ic();
     let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
     run_cli_offline_deploy_against_canister(&pic, teevm, user, &guest);
+}
+
+#[test]
+fn wasi_cli_remote_signer_against_pocketic() {
+    if std::env::var_os("TEEVM_WASI_E2E").is_none() {
+        eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
+        return;
+    }
+    run_cli_remote_signer_against_pocketic();
 }
 
 fn build_wasi_test_components(attestation_key_hex: &str) {
@@ -481,7 +493,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let imm_bin = work.join("imm.deploy.bin");
     let imm_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         imm_wasm.to_str().unwrap(),
         "--out",
@@ -492,7 +504,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v1_bin = work.join("v1.deploy.bin");
     let v1_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v1_wasm.to_str().unwrap(),
         "--key",
@@ -507,7 +519,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v2_bin = work.join("v2.deploy.bin");
     let v2_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v2_wasm.to_str().unwrap(),
         "--key",
@@ -524,7 +536,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v3_bin = work.join("v3.deploy.bin");
     let v3_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v3_wasm.to_str().unwrap(),
         "--key",
@@ -538,6 +550,330 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
     ]);
     assert_eq!(field(&v3_out, "vk"), dev_vk);
     deploy_raw(&v3_bin, &dev_vk);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+fn build_signer_wasm(manifest: &str, package: &str, env: &[(&str, &str)]) -> Vec<u8> {
+    let signer_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../src/signer");
+    let target = std::env::temp_dir().join("teevm-wasi-e2e-signer-pocket-wasm");
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(&signer_dir)
+        .args([
+            "build",
+            "--release",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--locked",
+            "--manifest-path",
+        ])
+        .arg(signer_dir.join(manifest))
+        .env("CARGO_TARGET_DIR", &target)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let status = command.status().expect("cargo build signer");
+    assert!(status.success(), "{package} wasm build failed");
+    let file = package.replace('-', "_");
+    std::fs::read(target.join(format!("wasm32-unknown-unknown/release/{file}.wasm"))).unwrap()
+}
+
+fn run_cli_remote_signer_against_pocketic() {
+    #[derive(CandidType)]
+    struct SignerInitArgs {
+        credits_ledger: Principal,
+        alternative_origins: Option<Vec<String>>,
+    }
+
+    #[derive(CandidType)]
+    struct ChargeRequest {
+        account: Principal,
+        amount: Nat,
+    }
+
+    #[derive(CandidType, Deserialize, Debug)]
+    enum SignerHedgeError {
+        NotReady,
+        Unauthorized,
+        InvalidArgument(String),
+        DecryptionFailed,
+    }
+
+    #[derive(CandidType, Deserialize, Debug)]
+    enum SignerLedgerError {
+        Unauthorized(String),
+        InvalidArgument(String),
+        NoAccount,
+        NotAccepted(String),
+        PaymentFailed(String),
+        NothingToClaim,
+        PurchaseTooSmall(Nat),
+    }
+
+    const CREDIT_PRICE: u64 = 25_000_000;
+
+    let mut pic = PocketIcBuilder::new()
+        .with_nns_subnet()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let subnet = pic.topology().get_app_subnets()[0];
+    let operator = principal(0xc9);
+
+    let credits_wasm = build_signer_wasm("tests/credits-ledger/Cargo.toml", "credits-ledger", &[]);
+    let credits = pic.create_canister_on_subnet(None, None, subnet);
+    pic.install_canister(credits, credits_wasm, vec![], None);
+
+    let signer_wasm = build_signer_wasm(
+        "Cargo.toml",
+        "signer",
+        &[("SCHNORR_KEY_NAME", "dfx_test_key"), ("VETKD_KEY_NAME", "test_key_1")],
+    );
+    let signer = pic
+        .create_canister_with_params(
+            Some(operator),
+            pocket_ic::CreateCanisterParams {
+                cycles: Some(20_000_000_000_000),
+                settings: Some(CanisterSettings {
+                    freezing_threshold: Some(Nat::from(0u8)),
+                    ..CanisterSettings::default()
+                }),
+                placement: Some(pocket_ic::CreateCanisterPlacement::SubnetId(subnet)),
+            },
+        )
+        .unwrap();
+    pic.install_canister(
+        signer,
+        signer_wasm,
+        encode_one(SignerInitArgs {
+            credits_ledger: credits,
+            alternative_origins: None,
+        })
+        .unwrap(),
+        Some(operator),
+    );
+
+    let prov_bytes = pic.update_call(signer, operator, "provisioning_key", vec![]).unwrap();
+    let provisioning: ByteBuf = decode_one::<Result<ByteBuf, SignerHedgeError>>(&prov_bytes)
+        .unwrap()
+        .unwrap();
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed([0x33; 32]);
+    let sealed = seal_provision(provisioning.as_slice(), signer.as_slice(), &[0x11; 32], &mut rng).unwrap();
+    let ready_bytes = pic
+        .update_call(
+            signer,
+            operator,
+            "provision",
+            encode_one(ByteBuf::from(sealed)).unwrap(),
+        )
+        .unwrap();
+    let ready: HedgeStatus = decode_one::<Result<HedgeStatus, SignerHedgeError>>(&ready_bytes)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ready.state, HedgeState::Ready));
+
+    let user = Identity::ed25519([0x51; 32]).sender();
+    let grant_bytes = pic
+        .update_call(
+            credits,
+            user,
+            "grant",
+            encode_one(ChargeRequest {
+                account: user,
+                amount: Nat::from(5 * CREDIT_PRICE),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    decode_one::<Result<candid::Int, SignerLedgerError>>(&grant_bytes)
+        .unwrap()
+        .unwrap();
+
+    let balance_of = |pic: &PocketIc| -> i64 {
+        let bytes = pic
+            .query_call(credits, user, "balance_of", encode_one(user).unwrap())
+            .unwrap();
+        let res = decode_one::<Result<candid::Int, SignerLedgerError>>(&bytes)
+            .unwrap()
+            .unwrap();
+        i64::try_from(res.0).unwrap()
+    };
+
+    let root = pic.root_key().expect("nns root key");
+    let url = pic.make_live(None);
+    let root_hex = hex(&root);
+    let signer_text = signer.to_text();
+
+    let wasmtime = required_path("TEEVM_WASMTIME");
+    let cli_wasm = required_path("TEEVM_CLI_WASM");
+    let work = std::env::temp_dir().join(format!("teevm-cli-remote-signer-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let identity_pem_bytes = ed25519_pem([0x51u8; 32]);
+    let identity_path = work.join("identity.pem");
+    std::fs::write(&identity_path, &identity_pem_bytes).unwrap();
+    let identity_arg = identity_path.display().to_string();
+
+    let run = |cli_args: &[&str]| -> String {
+        let output = Command::new(&wasmtime)
+            .args([
+                "run",
+                "-S",
+                "http=y",
+                "--dir",
+                work.to_str().unwrap(),
+                cli_wasm.to_str().unwrap(),
+                "--",
+                "--url",
+                url.as_str(),
+                "--signer-id",
+                &signer_text,
+                "--identity",
+                &identity_arg,
+                "--root-key",
+                &root_hex,
+            ])
+            .args(cli_args)
+            .output()
+            .unwrap_or_else(|error| panic!("run cli {cli_args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "cli {cli_args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let pk_out = run(&["signer", "public-key", "--identifier", "cli-app"]);
+    let pk_hex = field(&pk_out, "public-key");
+    let pk_vk = field(&pk_out, "vk");
+    assert_eq!(pk_hex.len(), 1793 * 2);
+    assert_eq!(pk_vk.len(), 64);
+
+    let v1_bytes = b"\0asm\x01\0\0\0cli-v1";
+    let v2_bytes = b"\0asm\x01\0\0\0cli-v2";
+    let v1_path = work.join("v1.wasm");
+    let v2_path = work.join("v2.wasm");
+    std::fs::write(&v1_path, v1_bytes).unwrap();
+    std::fs::write(&v2_path, v2_bytes).unwrap();
+
+    let before_rejected = balance_of(&pic);
+    let rejected_overwrite = Command::new(&wasmtime)
+        .args([
+            "run",
+            "-S",
+            "http=y",
+            "--dir",
+            work.to_str().unwrap(),
+            cli_wasm.to_str().unwrap(),
+            "--",
+            "--url",
+            url.as_str(),
+            "--signer-id",
+            &signer_text,
+            "--identity",
+            &identity_arg,
+            "--root-key",
+            &root_hex,
+            "sign",
+            "--wasm",
+            v1_path.to_str().unwrap(),
+            "--remote-signer",
+            "cli-app",
+            "--version",
+            "1",
+            "--out",
+            &identity_arg,
+        ])
+        .output()
+        .expect("run cli overwrite check");
+    assert!(!rejected_overwrite.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected_overwrite.stderr).contains("refusing to overwrite --identity"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected_overwrite.stderr)
+    );
+    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_pem_bytes.as_bytes());
+    assert_eq!(balance_of(&pic), before_rejected);
+
+    let before_v1 = balance_of(&pic);
+    let v1_bin = work.join("v1.deploy.bin");
+    let v1_out = run(&[
+        "sign",
+        "--wasm",
+        v1_path.to_str().unwrap(),
+        "--remote-signer",
+        "cli-app",
+        "--version",
+        "1",
+        "--out",
+        v1_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&v1_out, "vk"), pk_vk);
+    assert_eq!(before_v1 - balance_of(&pic), i64::try_from(CREDIT_PRICE).unwrap());
+    let (v1_req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&v1_bin).unwrap()).unwrap();
+    let v1_signed = v1_req.signed.as_ref().unwrap();
+    assert_eq!(hex(&v1_signed.public_key), pk_hex);
+    let digest_v1 = signed_message(1, &module_hash(v1_bytes), None);
+    assert!(verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &v1_signed.public_key,
+        &digest_v1,
+        &v1_signed.signature,
+    ));
+
+    let before_v2 = balance_of(&pic);
+    let v2_bin = work.join("v2.deploy.bin");
+    let v2_out = run(&[
+        "sign",
+        "--wasm",
+        v2_path.to_str().unwrap(),
+        "--remote-signer",
+        "cli-app",
+        "--version",
+        "2",
+        "--previous-wasm",
+        v1_path.to_str().unwrap(),
+        "--out",
+        v2_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(field(&v2_out, "vk"), pk_vk);
+    assert_eq!(before_v2 - balance_of(&pic), i64::try_from(CREDIT_PRICE).unwrap());
+    let (v2_req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&v2_bin).unwrap()).unwrap();
+    let v2_signed = v2_req.signed.as_ref().unwrap();
+    let digest_v2 = signed_message(2, &module_hash(v2_bytes), Some(&module_hash(v1_bytes)));
+    assert!(verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &v2_signed.public_key,
+        &digest_v2,
+        &v2_signed.signature,
+    ));
+
+    let sign_out = run(&[
+        "signer",
+        "sign",
+        "--identifier",
+        "cli-app",
+        "--digest",
+        &hex(&digest_v2),
+    ]);
+    assert_eq!(field(&sign_out, "public-key"), pk_hex);
+    assert_eq!(field(&sign_out, "vk"), pk_vk);
+    let sig_hex = field(&sign_out, "signature");
+    assert_eq!(sig_hex.len(), 1280 * 2);
+    let sig_bytes: Vec<u8> = (0..sig_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sig_hex[i..i + 2], 16).unwrap())
+        .collect();
+    assert!(verify_deploy(
+        SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        &v2_signed.public_key,
+        &digest_v2,
+        &sig_bytes,
+    ));
 
     let _ = std::fs::remove_dir_all(&work);
 }

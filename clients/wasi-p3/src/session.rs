@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::Principal;
-use teevm_core::{Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
+use teevm_core::{BuiltDeploy, FnDsaSignature, Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
 
 use crate::error::Error;
 use crate::ic::IcHttp;
@@ -17,6 +17,8 @@ pub const MAINNET_URL: &str = "https://ic0.app";
 pub const MAINNET_TEEVM: &str = teevm_core::MAINNET_TEEVM;
 /// Mainnet credit-ledger canister id.
 pub const MAINNET_LEDGER: &str = "thdmq-qqaaa-aaaay-aae4a-cai";
+/// Mainnet remote signer canister id.
+pub const MAINNET_SIGNER: &str = teevm_core::MAINNET_SIGNER;
 
 /// Session configuration for PocketIC or a custom canister. Production sessions use [`Session::mainnet`].
 #[cfg(feature = "test-overrides")]
@@ -173,4 +175,73 @@ fn scheme_set(schemes: &[SignatureScheme]) -> Result<BTreeSet<SignatureScheme>, 
         return Ok(SignatureScheme::default_set());
     }
     Ok(schemes.iter().copied().collect())
+}
+
+/// Remote signer session configuration for PocketIC or a custom canister.
+#[cfg(feature = "test-overrides")]
+#[derive(Clone)]
+pub struct SignerConfig {
+    /// IC HTTP URL.
+    pub url: String,
+    /// Remote signer canister id.
+    pub signer_id: String,
+    /// Caller identity.
+    pub identity: Identity,
+    /// DER root key.
+    pub root_key: Vec<u8>,
+}
+
+/// One open remote signer client session.
+pub struct SignerSession {
+    client: teevm_core::SignerClient<WasiTransport>,
+}
+
+impl SignerSession {
+    /// Opens a mainnet remote signer session (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+    pub fn mainnet(identity: Identity) -> Result<Self, Error> {
+        Self::connect(MAINNET_URL.to_string(), MAINNET_SIGNER, identity, RootKey::mainnet())
+    }
+
+    /// Opens a remote signer session for PocketIC or another network.
+    #[cfg(feature = "test-overrides")]
+    pub fn open(config: SignerConfig) -> Result<Self, Error> {
+        let root_key = root_key(&config.root_key)?;
+        Self::connect(config.url, &config.signer_id, config.identity, root_key)
+    }
+
+    fn connect(url: String, signer_id: &str, identity: Identity, root_key: RootKey) -> Result<Self, Error> {
+        let signer = Principal::from_text(signer_id).map_err(|error| Error::new(error.to_string()))?;
+        let http = IcHttp::new(url, identity, root_key);
+        let client = teevm_core::SignerClient::new(WasiTransport::new(http), signer);
+        Ok(Self { client })
+    }
+
+    /// Caller principal text.
+    pub fn caller(&self) -> String {
+        self.client.caller().to_text()
+    }
+
+    /// Fetches the 1793-byte Falcon-1024 verifying key for `(caller, identifier)`.
+    pub async fn fn_dsa_public_key(&self, identifier: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(self.client.fn_dsa_public_key(identifier).await?)
+    }
+
+    /// Signs a 32-byte `digest` under `(caller, identifier)` with Falcon-1024.
+    pub async fn sign_fn_dsa(&self, identifier: &[u8], digest: &[u8; 32]) -> Result<FnDsaSignature, Error> {
+        Ok(self.client.sign_fn_dsa(identifier, digest).await?)
+    }
+
+    /// Validates `wasm`, signs its updatable deploy message in one paid call, and returns a verified [`BuiltDeploy`].
+    pub async fn sign_program(
+        &self,
+        wasm: &[u8],
+        identifier: &[u8],
+        version: u32,
+        previous_hash: Option<[u8; 32]>,
+    ) -> Result<BuiltDeploy, Error> {
+        Ok(self
+            .client
+            .sign_program(wasm, identifier, version, previous_hash)
+            .await?)
+    }
 }
