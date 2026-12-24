@@ -468,7 +468,7 @@ fn nat_u128(value: &Nat) -> u128 {
     }
 }
 
-fn parse_reply(bytes: &[u8]) -> Result<(u64, GuestOutput), Error> {
+pub(crate) fn parse_reply(bytes: &[u8]) -> Result<(u64, GuestOutput), Error> {
     if bytes.len() < 9 {
         return Err(Error::GuestFailed(
             "the guest call returned an unexpected reply".to_string(),

@@ -66,6 +66,15 @@ pub fn module_hash(wasm: &[u8]) -> Vk {
     *blake3::hash(wasm).as_bytes()
 }
 
+/// Transforms a WASI preview 1 guest module with exported memory so host-side Wasmtime tests can
+/// run it through the exact program-canister shim without PocketIC.
+#[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
+pub fn transform_guest_for_host(wasm: &[u8], caller: &[u8]) -> Result<Vec<u8>, String> {
+    guest::validate(wasm)?;
+    guest::transform_guest_for_host(wasm, caller)
+}
+
 /// Gzip magic header (RFC 1952). Valid Wasm begins with `\0asm`, so this never collides.
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -1719,8 +1728,11 @@ ic_cdk::export_candid!();
 mod tests {
     use std::{cell::Cell, io::Write};
 
+    use candid::{CandidType, Deserialize, decode_one, encode_one};
     use flate2::{Compression, GzBuilder, write::GzEncoder};
+    use fn_dsa::{DOMAIN_NONE, DomainContext, HASH_ID_RAW, VerifyingKey as _, VerifyingKey1024};
     use hedge::canister::{HedgeError, HedgeSlot as _};
+    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::api::{Error, RunResponse, RunResult, SignatureScheme};
@@ -1782,7 +1794,7 @@ mod tests {
         use std::task::{Context, Poll, Waker};
 
         let waker = Waker::noop();
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(waker);
         let mut fut = std::pin::pin!(fut);
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(value) => value,
@@ -2904,5 +2916,559 @@ mod tests {
             decode_wasm_module(bomb, MAX_DECOMPRESSED_WASM_BYTES),
             Err(format!("decompressed Wasm exceeds {MAX_DECOMPRESSED_WASM_BYTES} bytes"))
         );
+    }
+
+    #[derive(CandidType)]
+    struct WirePublicKeyRequest {
+        vk: ByteBuf,
+        signing_nonce: ByteBuf,
+        schemes: Vec<SignatureScheme>,
+    }
+
+    #[derive(CandidType)]
+    struct WireRunRequest {
+        vk: ByteBuf,
+        nonce: ByteBuf,
+        encrypted_input: ByteBuf,
+        schemes: Vec<SignatureScheme>,
+        signing_nonce: ByteBuf,
+        committed: Option<ByteBuf>,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct WirePublicKeyResponse {
+        keys: Vec<(SignatureScheme, ByteBuf)>,
+        attestation: ByteBuf,
+    }
+
+    #[derive(CandidType, Deserialize)]
+    struct WireRunResponse {
+        committed: ByteBuf,
+        signatures: Vec<(SignatureScheme, ByteBuf)>,
+    }
+
+    fn encode_attestation_message_offline(
+        vk: &[u8; 32],
+        signing_nonce: &[u8; 32],
+        canister_id: &[u8],
+        keys: &BTreeMap<SignatureScheme, ByteBuf>,
+    ) -> Vec<u8> {
+        let mut entries: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .map(|(scheme, key)| {
+                let scheme_id: &[u8] = match scheme {
+                    SignatureScheme::Ecdsa_Secp256k1 => b"ecdsa-secp256k1",
+                    SignatureScheme::Schnorr_Secp256k1 => b"schnorr-secp256k1",
+                    SignatureScheme::Ed25519 => b"ed25519",
+                    SignatureScheme::Fn_Dsa_1024_V0_4_0 => b"fn-dsa-1024-v0-4-0",
+                };
+                (scheme_id, key.as_slice())
+            })
+            .collect();
+        entries.sort_by_key(|(scheme_id, _)| *scheme_id);
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(vk);
+        msg.extend_from_slice(signing_nonce);
+        msg.push(u8::try_from(canister_id.len()).unwrap());
+        msg.extend_from_slice(canister_id);
+        msg.push(u8::try_from(entries.len()).unwrap());
+        for (scheme_id, key) in entries {
+            msg.push(u8::try_from(scheme_id.len()).unwrap());
+            msg.extend_from_slice(scheme_id);
+            msg.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
+            msg.extend_from_slice(key);
+        }
+        msg
+    }
+
+    #[test]
+    fn wire_scheme_order_and_duplicates_collapse_to_a_set() {
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
+        let vk = [0xaa; 32];
+        let seed = [5; 32];
+        let signing_nonce = [0x51; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
+        let digest: [u8; 32] = Sha256::digest(b"correct horse battery staple").into();
+
+        let drive_pk = |schemes: Vec<SignatureScheme>, rand: &[u8; 32]| -> Vec<u8> {
+            let wire = encode_one(WirePublicKeyRequest {
+                vk: ByteBuf::from(vk.to_vec()),
+                signing_nonce: ByteBuf::from(signing_nonce.to_vec()),
+                schemes,
+            })
+            .unwrap();
+            let decoded: PublicKeyRequest = decode_one(&wire).unwrap();
+            let result = sealed_sign::public_keys(
+                &dk,
+                &vk,
+                &sealed_seed,
+                &att_key.sealed_secret_key,
+                &signing_nonce,
+                &CANISTER_ID,
+                &decoded.schemes,
+                rand,
+            );
+            encode_one(result).unwrap()
+        };
+
+        let canonical_pk = decode_one::<PublicKeyResult>(&drive_pk(
+            vec![SignatureScheme::Ed25519, SignatureScheme::Fn_Dsa_1024_V0_4_0],
+            &[0x10; 32],
+        ))
+        .unwrap()
+        .unwrap();
+        let reversed_and_dup_pk = decode_one::<PublicKeyResult>(&drive_pk(
+            vec![
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Ed25519,
+            ],
+            &[0x11; 32],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(canonical_pk.keys, reversed_and_dup_pk.keys);
+        assert_ne!(canonical_pk.attestation, reversed_and_dup_pk.attestation);
+        for resp in [&canonical_pk, &reversed_and_dup_pk] {
+            assert!(signing::verify_public_keys_attestation(
+                &att_key.public_key,
+                &vk,
+                &signing_nonce,
+                &CANISTER_ID,
+                &resp.keys,
+                &resp.attestation,
+            ));
+        }
+
+        let single_ed_pk = decode_one::<PublicKeyResult>(&drive_pk(vec![SignatureScheme::Ed25519], &[0x12; 32]))
+            .unwrap()
+            .unwrap();
+        let many_dup_pk = decode_one::<PublicKeyResult>(&drive_pk(vec![SignatureScheme::Ed25519; 4_000], &[0x13; 32]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(single_ed_pk.keys, many_dup_pk.keys);
+        assert_ne!(single_ed_pk.attestation, many_dup_pk.attestation);
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &signing_nonce,
+            &CANISTER_ID,
+            &many_dup_pk.keys,
+            &many_dup_pk.attestation,
+        ));
+
+        let all_pk_reply = drive_pk(
+            vec![
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Ecdsa_Secp256k1,
+            ],
+            &[0x14; 32],
+        );
+        let wire_pk = decode_one::<Result<WirePublicKeyResponse, Error>>(&all_pk_reply)
+            .unwrap()
+            .unwrap();
+        let wire_pk_order: Vec<SignatureScheme> = wire_pk.keys.iter().map(|(scheme, _)| *scheme).collect();
+        assert_eq!(
+            wire_pk_order,
+            [
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Schnorr_Secp256k1,
+            ]
+        );
+        let all_keys = decode_one::<PublicKeyResult>(&all_pk_reply).unwrap().unwrap().keys;
+
+        let drive_run = |schemes: Vec<SignatureScheme>, rand: &[u8; 32]| -> Vec<u8> {
+            let wire = encode_one(WireRunRequest {
+                vk: ByteBuf::from(vk.to_vec()),
+                nonce: ByteBuf::from([57u8; 32].to_vec()),
+                encrypted_input: ByteBuf::new(),
+                schemes,
+                signing_nonce: ByteBuf::from(signing_nonce.to_vec()),
+                committed: Some(ByteBuf::from(digest.to_vec())),
+            })
+            .unwrap();
+            let decoded: RunRequest = decode_one(&wire).unwrap();
+            let committed =
+                sealed_sign::commit_output(&decoded.schemes, Some(&digest), GuestOutput::Stdout(digest.to_vec()))
+                    .unwrap();
+            let result = sealed_sign::sign_committed(
+                committed,
+                &decoded.schemes,
+                &dk,
+                &vk,
+                &sealed_seed,
+                &signing_nonce,
+                sealed_sign::SigningRand::Tape(rand),
+            );
+            encode_one(result).unwrap()
+        };
+
+        let canonical_run = decode_one::<RunResult>(&drive_run(SignatureScheme::ALL.to_vec(), &[0x20; 32]))
+            .unwrap()
+            .unwrap();
+        let run_reply = drive_run(
+            vec![
+                SignatureScheme::Schnorr_Secp256k1,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Schnorr_Secp256k1,
+            ],
+            &[0x21; 32],
+        );
+        let run_result = decode_one::<RunResult>(&run_reply).unwrap().unwrap();
+        assert_eq!(run_result.committed, canonical_run.committed);
+        for scheme in SignatureScheme::ALL {
+            assert!(signing::verify(
+                scheme,
+                &all_keys[&scheme],
+                &canonical_run.committed,
+                &canonical_run.signatures[&scheme],
+            ));
+            assert!(signing::verify(
+                scheme,
+                &all_keys[&scheme],
+                &run_result.committed,
+                &run_result.signatures[&scheme],
+            ));
+            if scheme.uses_aux_rand() {
+                assert_ne!(canonical_run.signatures[&scheme], run_result.signatures[&scheme]);
+            } else {
+                assert_eq!(canonical_run.signatures[&scheme], run_result.signatures[&scheme]);
+            }
+        }
+        let wire_run = decode_one::<Result<WireRunResponse, Error>>(&run_reply)
+            .unwrap()
+            .unwrap();
+        let wire_run_order: Vec<SignatureScheme> = wire_run.signatures.iter().map(|(scheme, _)| *scheme).collect();
+        assert_eq!(
+            wire_run_order,
+            [
+                SignatureScheme::Ecdsa_Secp256k1,
+                SignatureScheme::Ed25519,
+                SignatureScheme::Fn_Dsa_1024_V0_4_0,
+                SignatureScheme::Schnorr_Secp256k1,
+            ]
+        );
+    }
+
+    #[test]
+    fn public_keys_attestation_verifies_and_rejects_any_tampering() {
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
+        let vrfy_key = VerifyingKey1024::decode(&att_key.public_key).expect("valid fn-dsa-1024 verifying key");
+        let att_domain = DomainContext(b"teevm/v0/public-keys");
+        let vk = [0xaa; 32];
+        let seed = [5; 32];
+        let nonce = [0x42; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
+        let canister_id = CANISTER_ID.as_slice();
+        let other_canister = [0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x08, 0x01, 0x01];
+
+        let order_a = vec![
+            SignatureScheme::Ed25519,
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        ];
+        let order_b = vec![
+            SignatureScheme::Schnorr_Secp256k1,
+            SignatureScheme::Ed25519,
+            SignatureScheme::Ecdsa_Secp256k1,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+        ];
+
+        let call_pk = |schemes: Vec<SignatureScheme>, rand: &[u8; 32]| {
+            let wire = encode_one(WirePublicKeyRequest {
+                vk: ByteBuf::from(vk.to_vec()),
+                signing_nonce: ByteBuf::from(nonce.to_vec()),
+                schemes,
+            })
+            .unwrap();
+            let decoded: PublicKeyRequest = decode_one(&wire).unwrap();
+            sealed_sign::public_keys(
+                &dk,
+                &vk,
+                &sealed_seed,
+                &att_key.sealed_secret_key,
+                &nonce,
+                canister_id,
+                &decoded.schemes,
+                rand,
+            )
+            .unwrap()
+        };
+
+        let resp_a = call_pk(order_a, &[0x31; 32]);
+        let resp_b = call_pk(order_b, &[0x32; 32]);
+        assert_eq!(resp_a.attestation.len(), 1280);
+        assert_eq!(resp_a.attestation[0], 0x3A);
+        assert_eq!(resp_a.keys, resp_b.keys);
+        assert_ne!(resp_a.attestation, resp_b.attestation);
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &resp_b.keys,
+            &resp_b.attestation,
+        ));
+
+        let exact_msg = encode_attestation_message_offline(&vk, &nonce, canister_id, &resp_a.keys);
+        assert_eq!(
+            Some(exact_msg.clone()),
+            signing::public_keys_attestation_message(&vk, &nonce, canister_id, &resp_a.keys)
+        );
+        assert!(vrfy_key.verify(&resp_a.attestation, &att_domain, &HASH_ID_RAW, &exact_msg));
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &resp_a.keys,
+            &resp_a.attestation,
+        ));
+
+        for pos in [0, 15, 31] {
+            let mut bad_vk = vk;
+            bad_vk[pos] ^= 0x01;
+            assert!(
+                !signing::verify_public_keys_attestation(
+                    &att_key.public_key,
+                    &bad_vk,
+                    &nonce,
+                    canister_id,
+                    &resp_a.keys,
+                    &resp_a.attestation,
+                ),
+                "vk flip at {pos} must fail"
+            );
+        }
+
+        for pos in [0, 15, 31] {
+            let mut bad_nonce = nonce;
+            bad_nonce[pos] ^= 0x01;
+            assert!(
+                !signing::verify_public_keys_attestation(
+                    &att_key.public_key,
+                    &vk,
+                    &bad_nonce,
+                    canister_id,
+                    &resp_a.keys,
+                    &resp_a.attestation,
+                ),
+                "nonce flip at {pos} must fail"
+            );
+        }
+
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            &other_canister,
+            &resp_a.keys,
+            &resp_a.attestation,
+        ));
+        let mut flipped_canister = canister_id.to_vec();
+        *flipped_canister.last_mut().unwrap() ^= 0x01;
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            &flipped_canister,
+            &resp_a.keys,
+            &resp_a.attestation,
+        ));
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            &canister_id[..canister_id.len() - 1],
+            &resp_a.keys,
+            &resp_a.attestation,
+        ));
+
+        let mut swapped_keys = resp_a.keys.clone();
+        let ed_key = swapped_keys[&SignatureScheme::Ed25519].clone();
+        let schnorr_key = swapped_keys[&SignatureScheme::Schnorr_Secp256k1].clone();
+        swapped_keys.insert(SignatureScheme::Ed25519, schnorr_key);
+        swapped_keys.insert(SignatureScheme::Schnorr_Secp256k1, ed_key);
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &swapped_keys,
+            &resp_a.attestation,
+        ));
+        let mut subset_keys = resp_a.keys.clone();
+        subset_keys.remove(&SignatureScheme::Ed25519);
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &subset_keys,
+            &resp_a.attestation,
+        ));
+
+        for (&scheme, key) in &resp_a.keys {
+            for pos in [0, key.len() - 1] {
+                let mut bad_keys = resp_a.keys.clone();
+                bad_keys.get_mut(&scheme).unwrap()[pos] ^= 0x01;
+                assert!(
+                    !signing::verify_public_keys_attestation(
+                        &att_key.public_key,
+                        &vk,
+                        &nonce,
+                        canister_id,
+                        &bad_keys,
+                        &resp_a.attestation,
+                    ),
+                    "{scheme:?} key flip at {pos} must fail"
+                );
+            }
+        }
+
+        let single_ed = call_pk(vec![SignatureScheme::Ed25519], &[0x33; 32]);
+        assert!(signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &single_ed.keys,
+            &single_ed.attestation,
+        ));
+        let ed_bytes = single_ed.keys[&SignatureScheme::Ed25519].clone();
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &BTreeMap::from([(SignatureScheme::Schnorr_Secp256k1, ed_bytes.clone())]),
+            &single_ed.attestation,
+        ));
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &BTreeMap::from([(SignatureScheme::Ecdsa_Secp256k1, ed_bytes)]),
+            &single_ed.attestation,
+        ));
+
+        let mut bad_sig = resp_a.attestation.clone();
+        bad_sig[42] ^= 0x01;
+        assert!(!signing::verify_public_keys_attestation(
+            &att_key.public_key,
+            &vk,
+            &nonce,
+            canister_id,
+            &resp_a.keys,
+            &bad_sig,
+        ));
+    }
+
+    #[test]
+    fn stdout_signature_and_public_keys_attestation_never_cross_verify() {
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        let att_key = sample_sealed_attestation_key(&dk);
+        let vk = [0xaa; 32];
+        let seed = [5; 32];
+        let signing_nonce = [0x88; 32];
+        let sealed_seed = dk.seal(&signing::seed_path(&vk), &seed);
+        let schemes = BTreeSet::from([SignatureScheme::Fn_Dsa_1024_V0_4_0, SignatureScheme::Ed25519]);
+
+        let pub_resp = sealed_sign::public_keys(
+            &dk,
+            &vk,
+            &sealed_seed,
+            &att_key.sealed_secret_key,
+            &signing_nonce,
+            &CANISTER_ID,
+            &schemes,
+            &[0x41; 32],
+        )
+        .unwrap();
+        let module_falcon_pk = &pub_resp.keys[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
+        let att_msg =
+            signing::public_keys_attestation_message(&vk, &signing_nonce, &CANISTER_ID, &pub_resp.keys).unwrap();
+
+        let falcon_only = BTreeSet::from([SignatureScheme::Fn_Dsa_1024_V0_4_0]);
+        let committed = sealed_sign::commit_output(&falcon_only, None, GuestOutput::Stdout(att_msg.clone())).unwrap();
+        let run_resp = sealed_sign::sign_committed(
+            committed,
+            &falcon_only,
+            &dk,
+            &vk,
+            &sealed_seed,
+            &signing_nonce,
+            sealed_sign::SigningRand::Tape(&[0x42; 32]),
+        )
+        .unwrap();
+        assert_eq!(run_resp.committed.as_slice(), att_msg.as_slice());
+        let stdout_sig = &run_resp.signatures[&SignatureScheme::Fn_Dsa_1024_V0_4_0];
+
+        assert!(signing::verify_public_keys_attestation_message(
+            &att_key.public_key,
+            &att_msg,
+            &pub_resp.attestation,
+        ));
+        assert!(signing::verify(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            module_falcon_pk,
+            &att_msg,
+            stdout_sig,
+        ));
+
+        assert!(!signing::verify_public_keys_attestation_message(
+            &att_key.public_key,
+            &att_msg,
+            stdout_sig,
+        ));
+        assert!(!signing::verify_public_keys_attestation_message(
+            module_falcon_pk,
+            &att_msg,
+            stdout_sig,
+        ));
+
+        assert!(!signing::verify(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            &att_key.public_key,
+            &att_msg,
+            &pub_resp.attestation,
+        ));
+        assert!(!signing::verify(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            module_falcon_pk,
+            &att_msg,
+            &pub_resp.attestation,
+        ));
+
+        assert!(VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
+            stdout_sig,
+            &DOMAIN_NONE,
+            &HASH_ID_RAW,
+            &att_msg,
+        ));
+        assert!(!VerifyingKey1024::decode(&att_key.public_key).unwrap().verify(
+            &pub_resp.attestation,
+            &DOMAIN_NONE,
+            &HASH_ID_RAW,
+            &att_msg,
+        ));
+        assert!(!VerifyingKey1024::decode(module_falcon_pk).unwrap().verify(
+            stdout_sig,
+            &DomainContext(b"teevm/v0/stdout"),
+            &HASH_ID_RAW,
+            &att_msg,
+        ));
     }
 }

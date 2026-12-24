@@ -824,6 +824,10 @@ mod tests {
             settle_for(tee, true, alice, 40, 40),
             Err(Error::InvalidArgument(_))
         ));
+        assert!(matches!(
+            settle_for(tee, true, alice, 40, 0),
+            Err(Error::InvalidArgument(_))
+        ));
         assert_eq!(stored_balance(alice), Some(int(0)));
     }
 
@@ -840,6 +844,7 @@ mod tests {
         assert_eq!(stored_balance(alice), Some(int(12)));
         assert_eq!(reserved_of(tee, alice), 8);
         assert_eq!(settle_for(tee, true, alice, 8, 3), Ok(int(17)));
+        assert_eq!(stored_balance(alice), Some(int(17)));
         assert_eq!(reserved_of(tee, alice), 0);
     }
 
@@ -859,6 +864,9 @@ mod tests {
         ));
         assert_eq!(stored_balance(alice), Some(int(12)));
         assert_eq!(reserved_of(tee, alice), 8);
+        assert_eq!(settle_for(tee, true, alice, 8, 8), Ok(int(12)));
+        assert_eq!(stored_balance(alice), Some(int(12)));
+        assert_eq!(reserved_of(tee, alice), 0);
     }
 
     #[test]
@@ -894,21 +902,59 @@ mod tests {
         let alice = account(17);
         let tee = account(0x17);
         let signer = account(0x18);
-        credit(alice, 80).unwrap();
-        assert_eq!(debit(tee, alice, 30), Ok(int(50)));
+        credit(alice, 90).unwrap();
+        assert_eq!(debit(tee, alice, 40), Ok(int(50)));
         assert!(matches!(
-            settle_for(signer, true, alice, 30, 0),
+            settle_for(signer, true, alice, 40, 0),
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            settle_for(signer, false, alice, 30, 0),
+            settle_for(signer, false, alice, 40, 0),
             Err(Error::Unauthorized(_))
         ));
         assert_eq!(stored_balance(alice), Some(int(50)));
-        assert_eq!(reserved_of(tee, alice), 30);
+        assert_eq!(reserved_of(tee, alice), 40);
         assert_eq!(reserved_of(signer, alice), 0);
-        assert_eq!(settle_for(tee, true, alice, 30, 30), Ok(int(50)));
+        assert_eq!(settle_for(tee, true, alice, 40, 17), Ok(int(73)));
+        assert!(matches!(
+            settle_for(signer, true, alice, 23, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(stored_balance(alice), Some(int(73)));
         assert_eq!(reserved_of(tee, alice), 0);
+    }
+
+    #[test]
+    fn a_charge_does_not_follow_a_pointless_claim_below_zero() {
+        let alice = account(22);
+        let tee = account(0x23);
+        assert_eq!(credit(alice, 1), Ok(int(1)));
+        charge_pointless_claim(alice).unwrap();
+        let after_fee = 1 - CLAIM_FEE;
+        assert_eq!(stored_balance(alice), Some(int(after_fee)));
+        assert!(matches!(debit(tee, alice, 100), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(alice), Some(int(after_fee)));
+    }
+
+    #[test]
+    fn amounts_beyond_64_bits_are_refused() {
+        let alice = account(23);
+        let tee = account(0x24);
+        let too_large = i64::MAX as u64 + 1;
+        let invalid = |result: Result<i64, Error>| matches!(result, Err(Error::InvalidArgument(_)));
+
+        assert!(invalid(amount(Nat::from(too_large))));
+        assert_eq!(stored_balance(alice), None);
+        assert_eq!(credit(alice, i64::MAX - 1), Ok(int(i64::MAX - 1)));
+        assert!(
+            matches!(credit(alice, 2), Err(Error::InvalidArgument(_))),
+            "the balance would pass i64::MAX"
+        );
+
+        assert!(invalid(amount(Nat::from(too_large))));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX - 1)));
+        assert!(matches!(debit(tee, alice, i64::MAX), Err(Error::InvalidArgument(_))));
+        assert_eq!(stored_balance(alice), Some(int(i64::MAX - 1)));
     }
 
     #[test]
