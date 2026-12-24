@@ -121,7 +121,7 @@ assert_eq!(checked.committed(), expected_output.as_slice());
 - `SignerClient::fn_dsa_public_key(identifier)` fetches the 1793-byte Falcon-1024 verifying key derived for `(caller, identifier)` (identifier at most 128 bytes).
 - `SignerClient::sign_fn_dsa(identifier, digest)` signs a 32-byte digest under `DOMAIN_NONE` and `HASH_ID_RAW`, returning both the 1793-byte `public_key` and 1280-byte `signature` (`FnDsaSignature`) in one paid call and checking both locally via `verify_deploy`.
 - `SignerClient::sign_deploy_message(identifier, version, new_hash, previous_hash)` signs `signed_message(version, new_hash, previous_hash)` in one paid call.
-- `SignerClient::sign_updatable_deploy(wasm, identifier, version, previous_hash)` validates the Wasm module, signs its deploy message in a single paid `sign` call (without calling `fn_dsa_public_key`), and returns a verified `BuiltDeploy` ready for `TeevmClient::deploy_built`.
+- `SignerClient::sign_program(wasm, identifier, version, previous_hash)` validates the Wasm module, signs its deploy message in a single paid `sign` call (without calling `fn_dsa_public_key`), and returns a verified `BuiltDeploy` ready for `TeevmClient::deploy_built`.
 
 ```rust
 use teevm_client::{SignerClient, TeevmClient, module_hash};
@@ -130,12 +130,12 @@ let signer = SignerClient::mainnet(identity.clone())?;
 let client = TeevmClient::mainnet(identity)?;
 
 let wasm_v1 = std::fs::read("guest-v1.wasm")?;
-let first = signer.sign_updatable_deploy(&wasm_v1, b"my-app", 1, None).await?;
+let first = signer.sign_program(&wasm_v1, b"my-app", 1, None).await?;
 let vk = client.deploy_built(&first).await?;
 
 let wasm_v2 = std::fs::read("guest-v2.wasm")?;
 let replace = signer
-    .sign_updatable_deploy(&wasm_v2, b"my-app", 2, Some(module_hash(&wasm_v1)))
+    .sign_program(&wasm_v2, b"my-app", 2, Some(module_hash(&wasm_v1)))
     .await?;
 let vk = client.deploy_built(&replace).await?;
 ```

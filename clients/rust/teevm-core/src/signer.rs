@@ -145,7 +145,7 @@ where
 
     /// Validates raw or gzip-compressed `wasm`, signs its updatable deploy message via the remote
     /// signer in a single paid `sign` call, and returns a verified [`BuiltDeploy`].
-    pub async fn sign_updatable_deploy(
+    pub async fn sign_program(
         &self,
         wasm: &[u8],
         identifier: &[u8],

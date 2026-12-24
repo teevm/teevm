@@ -192,7 +192,7 @@ fn signer_client_public_key_and_sign_verify_and_single_call_deploy() {
     let transport_deploy = MockSignerTransport::new(caller());
     let deploy_client = SignerClient::new(transport_deploy, mainnet_signer());
     let first = deploy_client
-        .sign_updatable_deploy(wasm_v1, b"my-app", 1, None)
+        .sign_program(wasm_v1, b"my-app", 1, None)
         .block_on()
         .unwrap();
     assert_eq!(
@@ -218,7 +218,7 @@ fn signer_client_public_key_and_sign_verify_and_single_call_deploy() {
     ));
 
     let replace = deploy_client
-        .sign_updatable_deploy(wasm_v2, b"my-app", 2, Some(hash_v1))
+        .sign_program(wasm_v2, b"my-app", 2, Some(hash_v1))
         .block_on()
         .unwrap();
     assert_eq!(
@@ -300,10 +300,7 @@ fn signer_client_rejects_bad_arguments_and_corrupt_replies_without_wasting_calls
         ClientError::Argument(ArgumentError::VersionTooLow { version: 0 })
     );
     assert_eq!(
-        client
-            .sign_updatable_deploy(b"not-wasm", b"id", 1, None)
-            .block_on()
-            .unwrap_err(),
+        client.sign_program(b"not-wasm", b"id", 1, None).block_on().unwrap_err(),
         ClientError::Argument(ArgumentError::InvalidWasmMagic)
     );
 
@@ -350,7 +347,7 @@ fn signer_client_rejects_bad_arguments_and_corrupt_replies_without_wasting_calls
     let counting = CountingTransport(MockSignerTransport::new(caller()));
     let counted_client = SignerClient::new(&counting, mainnet_signer());
     counted_client
-        .sign_updatable_deploy(b"\0asm\x01\0\0\0", b"app", 1, None)
+        .sign_program(b"\0asm\x01\0\0\0", b"app", 1, None)
         .block_on()
         .unwrap();
     assert_eq!(counting.0.calls(), vec![(mainnet_signer(), "sign".to_string())]);

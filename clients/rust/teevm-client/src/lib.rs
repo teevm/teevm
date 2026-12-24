@@ -377,15 +377,13 @@ impl SignerClient {
 
     /// Validates raw or gzip-compressed `wasm`, signs its updatable deploy message via the remote
     /// signer in a single paid `sign` call, and returns a verified [`BuiltDeploy`].
-    pub async fn sign_updatable_deploy(
+    pub async fn sign_program(
         &self,
         wasm: &[u8],
         identifier: &[u8],
         version: u32,
         previous_hash: Option<[u8; 32]>,
     ) -> Result<BuiltDeploy, ClientError> {
-        self.inner
-            .sign_updatable_deploy(wasm, identifier, version, previous_hash)
-            .await
+        self.inner.sign_program(wasm, identifier, version, previous_hash).await
     }
 }

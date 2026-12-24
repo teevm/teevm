@@ -210,7 +210,7 @@ async fn sign_deploy_remote(
     )?;
     let session = open_signer_session_with_identity(flags, loaded.identity)?;
     let built = session
-        .sign_updatable_deploy(
+        .sign_program(
             &prepared.wasm_bytes,
             &prepared.identifier,
             version,

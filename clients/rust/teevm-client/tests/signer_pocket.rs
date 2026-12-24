@@ -181,7 +181,7 @@ fn pocketic_signer_client_signs_deploy_and_passes_verify_deploy() {
 
     let before = credit_balance(&pic, credits, user);
     let built_v1 = runtime
-        .block_on(client.sign_updatable_deploy(wasm_v1, b"deploy-id", 1, None))
+        .block_on(client.sign_program(wasm_v1, b"deploy-id", 1, None))
         .unwrap();
     let after_v1 = credit_balance(&pic, credits, user);
     assert_eq!(before - after_v1, i64::try_from(CREDIT_PRICE).unwrap());
@@ -198,7 +198,7 @@ fn pocketic_signer_client_signs_deploy_and_passes_verify_deploy() {
     ));
 
     let built_v2 = runtime
-        .block_on(client.sign_updatable_deploy(wasm_v2, b"deploy-id", 2, Some(hash_v1)))
+        .block_on(client.sign_program(wasm_v2, b"deploy-id", 2, Some(hash_v1)))
         .unwrap();
     let after_v2 = credit_balance(&pic, credits, user);
     assert_eq!(after_v1 - after_v2, i64::try_from(CREDIT_PRICE).unwrap());

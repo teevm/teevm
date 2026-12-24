@@ -232,7 +232,7 @@ impl SignerSession {
     }
 
     /// Validates `wasm`, signs its updatable deploy message in one paid call, and returns a verified [`BuiltDeploy`].
-    pub async fn sign_updatable_deploy(
+    pub async fn sign_program(
         &self,
         wasm: &[u8],
         identifier: &[u8],
@@ -241,7 +241,7 @@ impl SignerSession {
     ) -> Result<BuiltDeploy, Error> {
         Ok(self
             .client
-            .sign_updatable_deploy(wasm, identifier, version, previous_hash)
+            .sign_program(wasm, identifier, version, previous_hash)
             .await?)
     }
 }
