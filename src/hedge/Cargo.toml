@@ -1,6 +1,6 @@
 [package]
 name = "teevm-hedge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Shared hedge secret, vetKD fetch, and BLAKE3-KDF for the teeVM canisters"
 edition.workspace = true
 license.workspace = true
