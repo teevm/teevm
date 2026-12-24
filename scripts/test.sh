@@ -85,6 +85,7 @@ source scripts/pocket-ic-cleanup.sh
 pocket_ic_cleanup_enable
 
 bash scripts/test-pocket-ic-cleanup.sh
+bash scripts/test-deploy-guards.sh
 pocket_ic_run cargo test --locked --workspace "$@"
 cargo test --locked -p teevm-core --no-default-features "$@"
 cargo test --locked -p teevm-core --no-default-features --features verify "$@"
