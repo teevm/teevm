@@ -68,7 +68,7 @@ if (!matches) {
 }
 ```
 
-Offline checks (`verifyPublicKeys`, `verifyRun`, and `verifyPinnedProof`) do not require an open session and throw an error when verification fails.
+Offline checks (`verifyPublicKeys`, `verifyRun`, `verifyPinnedProof`, and `checkGuest`) do not require an open session and throw an error when verification or guest validation fails. See [`docs/guest-wasm.md`](../../docs/guest-wasm.md) for the supported guest Wasm features and limits.
 
 The exported TypeScript names and their meaning are in [`js/client.d.ts`](js/client.d.ts). The WIT contract is [`wit/world.wit`](wit/world.wit).
 
@@ -152,6 +152,6 @@ The same `api` functions are available after the bundle loads. Node 26 JSPI is t
 
 ## Rust
 
-The crate also exports `Session`, `Identity`, `PinnedProofRequest`, `pinned_attestation_key`, `verify_pinned_proof`, `verify_keys`, and `verify_output` for other WASI 0.3 components. `Session::mainnet` opens a mainnet session, and `Session::deploy` deploys immutable modules only. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
+The crate also exports `Session`, `Identity`, `PinnedProofRequest`, `GuestInfo`, `check_guest`, `pinned_attestation_key`, `verify_pinned_proof`, `verify_keys`, and `verify_output` for other WASI 0.3 components. `Session::mainnet` opens a mainnet session, and `Session::deploy` deploys immutable modules only. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
 
 PocketIC tests and custom or hedge deployments build a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified key into `PINNED_ATTESTATION_KEY` and restores `open(config)` with URL, canister id, ledger id, and root key.

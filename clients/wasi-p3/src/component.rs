@@ -163,6 +163,16 @@ impl Guest for Component {
         .map(drop)
         .map_err(|error| error.to_string())
     }
+
+    fn check_guest(wasm: Vec<u8>) -> Result<types::GuestInfo, String> {
+        let info = crate::check_guest(&wasm).map_err(|error| error.to_string())?;
+        Ok(types::GuestInfo {
+            vk: info.vk.as_bytes().to_vec(),
+            decompressed_bytes: u64::try_from(info.decompressed_bytes).unwrap_or(u64::MAX),
+            transformed_bytes: u64::try_from(info.transformed_bytes).unwrap_or(u64::MAX),
+            initial_pages: info.initial_pages,
+        })
+    }
 }
 
 fn take_session() -> Result<Session, String> {

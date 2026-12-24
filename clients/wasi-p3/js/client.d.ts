@@ -131,6 +131,18 @@ export interface VerifyPinnedProofRequest {
   signatures: SchemeBytes[];
 }
 
+/** Summary of a guest Wasm module that passed offline validation and canister transformation. */
+export interface GuestInfo {
+  /** 32-byte immutable VK (BLAKE3 of the decompressed Wasm bytes). */
+  vk: Uint8Array;
+  /** Decompressed guest Wasm length in bytes. */
+  decompressedBytes: bigint;
+  /** Transformed program-canister Wasm length in bytes. */
+  transformedBytes: bigint;
+  /** Initial linear memory pages (64 KiB each) of the transformed program canister. */
+  initialPages: number;
+}
+
 /**
  * Opens a mainnet session verified against this build's pinned attestation key. Returns the caller principal.
  * @throws Error when the identity is invalid.
@@ -204,3 +216,9 @@ export function verifyRun(request: VerifyRunRequest): void;
  * @throws Error naming the first check that fails.
  */
 export function verifyPinnedProof(request: VerifyPinnedProofRequest): void;
+
+/**
+ * Offline guest Wasm validation and canister transformation check (raw or gzipped). Does not open a session.
+ * @throws Error when decompression, validation, or transformation fails.
+ */
+export function checkGuest(wasm: Uint8Array): GuestInfo;

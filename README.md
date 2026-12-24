@@ -150,6 +150,10 @@ just test
 - [IMPLEMENTATION.md](IMPLEMENTATION.md) covers wire formats, cryptographic parameters, billing
   mechanics, stable memory layouts, and mainnet deployment.
 - [BUILD.md](BUILD.md) covers the release wasm build and the published module hash.
+- [`docs/guest-wasm.md`](docs/guest-wasm.md) lists supported guest Wasm features, module limits,
+  `wasi_snapshot_preview1` imports, and offline checking with `teevm check`.
+- [`docs/guest-program-canisters.md`](docs/guest-program-canisters.md) explains how deployed guests
+  are transformed into per-program canisters.
 - [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
   define the Candid canister interfaces.
 - [`clients/README.md`](clients/README.md) lists all teeVM clients (Rust, WASI 0.3 for JS and TS,

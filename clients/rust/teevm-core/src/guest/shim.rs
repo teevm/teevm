@@ -462,7 +462,6 @@ pub(super) fn wasi_signature(name: &str) -> Option<(&'static [ValType], &'static
         .map(|entry| (entry.params, entry.results))
 }
 
-#[cfg(test)]
 pub(super) fn wasi_entries() -> Vec<(&'static str, &'static [ValType], &'static [ValType])> {
     wasi_table()
         .iter()
@@ -482,11 +481,11 @@ pub(super) struct Funcs {
 }
 
 impl Funcs {
-    pub(super) fn plan(base: u32) -> Self {
+    pub(super) fn plan(base: u32, chacha_wasm: &[u8]) -> Self {
         let memory_size = base + wasi_len();
         let memory_grow = memory_size + 1;
         let chacha_block = memory_grow + 1;
-        let exec = chacha_block + super::chacha_link::function_count();
+        let exec = chacha_block + super::chacha_link::function_count(chacha_wasm);
         let inspect = exec + 1;
         Self {
             base,
@@ -547,7 +546,7 @@ pub(super) struct ShimCode {
     pub bodies: Vec<Function>,
 }
 
-pub(super) fn emit(layout: &Layout) -> ShimCode {
+pub(super) fn emit(layout: &Layout, chacha_wasm: &[u8]) -> Result<ShimCode, String> {
     let mut sigs = Vec::new();
     let mut bodies = Vec::new();
     let mut push = |params: &[ValType], results: &[ValType], body: Function| {
@@ -555,23 +554,22 @@ pub(super) fn emit(layout: &Layout) -> ShimCode {
         bodies.push(body);
     };
     for entry in wasi_table() {
-        push(entry.params, entry.results, emit_wasi(layout, entry));
+        push(entry.params, entry.results, emit_wasi(layout, entry, chacha_wasm));
     }
     push(&[], &[I32], emit_memory_size(layout));
     push(&[I32], &[I32], emit_memory_grow(layout));
     for func in super::chacha_link::link(
+        chacha_wasm,
         layout.funcs.chacha_block,
         layout.globals.chacha_sp,
         layout.globals.chacha_base,
-    )
-    .expect("the chacha20 crate wasm failed to link")
-    {
+    )? {
         push(&func.params, &func.results, func.body);
     }
     push(&[], &[], emit_exec(layout));
     push(&[], &[], emit_inspect());
     debug_assert_eq!(bodies.len() as u32, layout.funcs.count);
-    ShimCode { sigs, bodies }
+    Ok(ShimCode { sigs, bodies })
 }
 
 /// Stack-neutral. Sets drop-flag `bit`.
@@ -671,7 +669,7 @@ fn mem(offset: u64, align: u32) -> MemArg {
     }
 }
 
-fn emit_wasi(layout: &Layout, entry: &WasiFn) -> Function {
+fn emit_wasi(layout: &Layout, entry: &WasiFn, chacha_wasm: &[u8]) -> Function {
     match entry.kind {
         WasiKind::Nosys => B::new(&[]).returning(ERRNO_NOSYS),
         WasiKind::SchedYield | WasiKind::EnvironGet => B::new(&[]).returning(ERRNO_SUCCESS),
@@ -687,7 +685,7 @@ fn emit_wasi(layout: &Layout, entry: &WasiFn) -> Function {
         WasiKind::FdRead => emit_fd_read(layout),
         WasiKind::FdWrite => emit_fd_write(layout),
         WasiKind::ProcExit => emit_proc_exit(layout),
-        WasiKind::RandomGet => emit_random_get(layout),
+        WasiKind::RandomGet => emit_random_get(layout, chacha_wasm),
     }
 }
 
@@ -942,7 +940,7 @@ fn emit_memory_grow(layout: &Layout) -> Function {
     b.finish()
 }
 
-fn emit_random_get(layout: &Layout) -> Function {
+fn emit_random_get(layout: &Layout, chacha_wasm: &[u8]) -> Function {
     // 0 buf, 1 len, 2 pages needed, 3 guard page address.
     let mut b = B::new(&[(2, I32)]);
     if_exited_ret0(&mut b, layout);
@@ -972,7 +970,7 @@ fn emit_random_get(layout: &Layout) -> Function {
         .const_i32(PAGE)
         .i(Instruction::I32Add)
         .global_set(layout.globals.chacha_sp);
-    let sigma = super::chacha_link::sigma();
+    let sigma = super::chacha_link::sigma(chacha_wasm);
     for (index, word) in sigma.as_chunks::<4>().0.iter().enumerate() {
         let word = i32::from_le_bytes(*word);
         b.local_get(3)
@@ -994,7 +992,7 @@ fn emit_random_get(layout: &Layout) -> Function {
         .global_get(layout.globals.counter)
         .local_get(0)
         .local_get(1)
-        .call(layout.funcs.chacha_block + super::chacha_link::export_index());
+        .call(layout.funcs.chacha_block + super::chacha_link::export_index(chacha_wasm));
     b.global_get(layout.globals.counter)
         .local_get(1)
         .i(Instruction::I64ExtendI32U)

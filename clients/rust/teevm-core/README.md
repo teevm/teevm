@@ -135,6 +135,8 @@ That build drops `Client`, `Transport`, `seal`, the deploy builders, the Candid 
 | `verify` | `ed25519` and `secp256k1` (all four stdout schemes, no `ic-cert`) | the two rows above |
 | `ic-cert` | `RootKey`, `verify_certificate`, and `verify_attestation_key` (used by IC HTTP transport, key export, build or setup, and the captured mainnet certificate test) | `ic-cbor`, `ic-certificate-verification`, `ic-certification`, `ic-verify-bls-signature` |
 | `prove` (default) | `verify`, `ic-cert`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `sign` | Falcon-1024 developer key generation and deploy signing (`generate_falcon_keypair`, `sign_deploy_falcon`, and with `prove`, `updatable_sign_falcon`) | `zeroize` |
+| `check-guest` | Offline guest Wasm validation and deploy-time canister transformation (`check_guest`, `GuestInfo`, `GuestCheckError`) | `flate2`, `wasm-encoder`, `wasmparser` |
 | `test-overrides` | Compile-time `TEEVM_ATTESTATION_KEY` override for `PINNED_ATTESTATION_KEY` | none |
 
 The builds with no features and with `verify` compile for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.

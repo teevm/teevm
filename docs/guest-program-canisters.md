@@ -27,7 +27,7 @@ For a developer-signed replacement on an existing updatable `vk`, teeVM takes th
 
 ### Wasm transform and WASI shim
 
-An IC canister declares at most one Wasm memory and imports only `ic0` functions. The transform merges the guest with a small WASI shim compiled once and embedded in teeVM.
+An IC canister declares at most one Wasm memory and imports only `ic0` functions. The transform merges the guest with a small WASI shim compiled once and embedded in teeVM. See [`docs/guest-wasm.md`](guest-wasm.md) for the supported Wasm feature matrix, numeric limits, full `wasi_snapshot_preview1` import table, and offline `teevm check` usage.
 
 The transform makes eight edits to the guest module:
 

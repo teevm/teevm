@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 default = ["prove", "component"]
 prove = [
     "teevm-core/prove",
+    "teevm-core/check-guest",
     "dep:candid",
     "dep:ciborium",
     "dep:ed25519-dalek",

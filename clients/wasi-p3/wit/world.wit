@@ -125,12 +125,24 @@ interface types {
         /// Signatures over `committed` from `run`. One per scheme in `public-keys`.
         signatures: list<scheme-bytes>,
     }
+
+    /// Summary of a guest Wasm module that passed offline validation and canister transformation.
+    record guest-info {
+        /// 32-byte immutable VK (`BLAKE3` of the decompressed Wasm bytes).
+        vk: list<u8>,
+        /// Decompressed guest Wasm length in bytes.
+        decompressed-bytes: u64,
+        /// Transformed program-canister Wasm length in bytes.
+        transformed-bytes: u64,
+        /// Initial linear memory pages (64 KiB each) of the transformed program canister.
+        initial-pages: u32,
+    }
 }
 
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
-        identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
+        guest-info, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
         verify-pinned-proof-request, verify-public-keys-request, verify-run-request,
     };
 
@@ -167,6 +179,9 @@ interface api {
 
     /// Offline check of a run under this build's pinned attestation key. Does not open a session.
     verify-pinned-proof: func(request: verify-pinned-proof-request) -> result<_, string>;
+
+    /// Offline guest Wasm validation and canister transformation check (raw or gzipped). Does not open a session.
+    check-guest: func(wasm: list<u8>) -> result<guest-info, string>;
 }
 
 /// WASI 0.3 client component. The host supplies HTTP, clocks, and randomness.

@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use teevm_core::{
-    FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, SignatureScheme, Vk,
-    decode_wasm_module, falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto, module_hash,
-    public_key_decodes, updatable_sign_falcon, updatable_vk,
+    FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, GuestInfo, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, SignatureScheme,
+    Vk, check_guest, decode_wasm_module, falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto,
+    module_hash, public_key_decodes, updatable_sign_falcon, updatable_vk,
 };
 use zeroize::Zeroizing;
 
@@ -157,6 +157,12 @@ pub fn vk_from_wasm_file(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     let decompressed = decode_wasm_module(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(hex(&module_hash(&decompressed)))
+}
+
+/// Validates and transforms a raw or gzip-compressed guest Wasm module offline.
+pub fn check_wasm_file(path: &Path) -> Result<GuestInfo, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    check_guest(&bytes).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Builds a Candid-encoded `DeployRequest` offline and writes it to `out` or `<wasm>.deploy.bin`.
@@ -437,6 +443,11 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use teevm_core::{DeployRequest, FALCON_SECRET_KEY_LEN, MAX_WASM_BYTES, signed_message, verify_deploy};
+    use wasm_encoder::{
+        CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, HeapType, ImportSection,
+        Instruction, MemorySection, MemoryType, Module, RawSection, RefType, TableSection, TableType, TypeSection,
+        ValType,
+    };
 
     use super::*;
 
@@ -829,6 +840,344 @@ mod tests {
         let updated = sign_deploy(&wasm_path, Some(&spec), Some(&out), false).unwrap();
         let (req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&updated.out_path).unwrap()).unwrap();
         assert!(req.signed.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct GuestFixture<'a> {
+        import: Option<(&'a str, &'a str, EntityType)>,
+        extra_types: &'a [(&'a [ValType], &'a [ValType])],
+        start_params: &'a [ValType],
+        export_start: bool,
+        export_memory: bool,
+        memory_pages: u64,
+        tables: u32,
+        instructions: &'a [Instruction<'a>],
+    }
+
+    impl Default for GuestFixture<'_> {
+        fn default() -> Self {
+            Self {
+                import: None,
+                extra_types: &[],
+                start_params: &[],
+                export_start: true,
+                export_memory: true,
+                memory_pages: 1,
+                tables: 0,
+                instructions: &[],
+            }
+        }
+    }
+
+    fn build_guest(spec: GuestFixture<'_>) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function(spec.start_params.iter().copied(), []);
+        for &(params, results) in spec.extra_types {
+            types.ty().function(params.iter().copied(), results.iter().copied());
+        }
+
+        let mut module = Module::new();
+        module.section(&types);
+
+        let mut func_offset = 0u32;
+        if let Some((module_name, field_name, entity)) = spec.import {
+            let mut imports = ImportSection::new();
+            imports.import(module_name, field_name, entity);
+            module.section(&imports);
+            if matches!(entity, EntityType::Function(_)) {
+                func_offset = 1;
+            }
+        }
+
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        module.section(&functions);
+
+        if spec.tables > 0 {
+            let mut table_section = TableSection::new();
+            for _ in 0..spec.tables {
+                table_section.table(TableType {
+                    element_type: RefType::FUNCREF,
+                    table64: false,
+                    minimum: 1,
+                    maximum: Some(1),
+                    shared: false,
+                });
+            }
+            module.section(&table_section);
+        }
+
+        if spec.export_memory {
+            let mut memories = MemorySection::new();
+            memories.memory(MemoryType {
+                minimum: spec.memory_pages,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            module.section(&memories);
+        }
+
+        let mut exports = ExportSection::new();
+        if spec.export_memory {
+            exports.export("memory", ExportKind::Memory, 0);
+        }
+        if spec.export_start {
+            exports.export("_start", ExportKind::Func, func_offset);
+        }
+        module.section(&exports);
+
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        for insn in spec.instructions {
+            func.instruction(insn);
+        }
+        func.instruction(&Instruction::End);
+        code.function(&func);
+        module.section(&code);
+        module.finish()
+    }
+
+    fn compact_import_guest(discriminator: u8, module_name: &str, items: &[(&str, u32)]) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        types.ty().function([ValType::I32, ValType::I32], [ValType::I32]);
+        types.ty().function([], []);
+
+        let mut import_bytes = vec![1u8];
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut import_bytes, module_name);
+        import_bytes.push(0x00);
+        import_bytes.push(discriminator);
+        match discriminator {
+            0x7F => {
+                import_bytes.push(items.len() as u8);
+                for &(name, ty) in items {
+                    push_str(&mut import_bytes, name);
+                    import_bytes.extend_from_slice(&[0x00, ty as u8]);
+                }
+            }
+            0x7E => {
+                let shared_ty = items[0].1;
+                import_bytes.extend_from_slice(&[0x00, shared_ty as u8]);
+                import_bytes.push(items.len() as u8);
+                for &(name, ty) in items {
+                    assert_eq!(ty, shared_ty);
+                    push_str(&mut import_bytes, name);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let mut functions = FunctionSection::new();
+        functions.function(2);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, items.len() as u32);
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::End);
+        code.function(&func);
+
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&RawSection {
+            id: 2,
+            data: &import_bytes,
+        });
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    }
+
+    #[test]
+    fn check_accepts_valid_raw_gzipped_and_compact_import_guests() {
+        let dir = temp_dir("check-ok");
+        let valid = build_guest(GuestFixture {
+            import: Some(("wasi_snapshot_preview1", "sched_yield", EntityType::Function(1))),
+            extra_types: &[(&[], &[ValType::I32])],
+            memory_pages: 2,
+            instructions: &[Instruction::Call(0), Instruction::Drop],
+            ..GuestFixture::default()
+        });
+        let raw_path = dir.join("guest.wasm");
+        let gz_path = dir.join("guest.wasm.gz");
+        std::fs::write(&raw_path, &valid).unwrap();
+        std::fs::write(&gz_path, gzip(&valid)).unwrap();
+
+        let raw_info = check_wasm_file(&raw_path).unwrap();
+        let gz_info = check_wasm_file(&gz_path).unwrap();
+        assert_eq!(raw_info, gz_info);
+        assert_eq!(raw_info.vk, Vk::new(module_hash(&valid)));
+        assert_eq!(raw_info.decompressed_bytes, valid.len());
+        assert!(raw_info.transformed_bytes > valid.len());
+        assert_eq!(raw_info.initial_pages, 2);
+
+        for (name, wasm) in [
+            (
+                "compact-7f.wasm",
+                compact_import_guest(
+                    0x7F,
+                    "wasi_snapshot_preview1",
+                    &[("sched_yield", 0), ("args_sizes_get", 1)],
+                ),
+            ),
+            (
+                "compact-7e.wasm",
+                compact_import_guest(
+                    0x7E,
+                    "wasi_snapshot_preview1",
+                    &[("args_sizes_get", 1), ("environ_sizes_get", 1)],
+                ),
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &wasm).unwrap();
+            let info = check_wasm_file(&path).unwrap();
+            assert_eq!(info.vk, Vk::new(module_hash(&wasm)));
+            assert_eq!(info.initial_pages, 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_rejects_disallowed_features_imports_signatures_shape_limits_and_transform_errors() {
+        let dir = temp_dir("check-err");
+        let run_err = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            check_wasm_file(&path).unwrap_err()
+        };
+
+        // Rejected feature: WIDE_ARITHMETIC (i64.add128).
+        let wide_arith = build_guest(GuestFixture {
+            instructions: &[
+                Instruction::I64Const(0),
+                Instruction::I64Const(0),
+                Instruction::I64Const(0),
+                Instruction::I64Const(0),
+                Instruction::I64Add128,
+                Instruction::Drop,
+                Instruction::Drop,
+            ],
+            ..GuestFixture::default()
+        });
+        assert!(run_err("wide.wasm", &wide_arith).contains("invalid Wasm"));
+
+        // Rejected feature: SIMD (v128.const).
+        let simd = build_guest(GuestFixture {
+            instructions: &[Instruction::V128Const(0), Instruction::Drop],
+            ..GuestFixture::default()
+        });
+        assert!(run_err("simd.wasm", &simd).contains("invalid Wasm"));
+
+        // Disallowed import namespace.
+        let bad_ns = build_guest(GuestFixture {
+            import: Some(("env", "f", EntityType::Function(0))),
+            ..GuestFixture::default()
+        });
+        assert!(run_err("bad-ns.wasm", &bad_ns).contains("not from"));
+
+        // Unknown WASI preview 1 function.
+        let unknown_wasi = build_guest(GuestFixture {
+            import: Some(("wasi_snapshot_preview1", "nope", EntityType::Function(0))),
+            ..GuestFixture::default()
+        });
+        assert!(run_err("unknown-wasi.wasm", &unknown_wasi).contains("not a WASI preview 1 function"));
+
+        // Non-function import.
+        let non_fn_import = build_guest(GuestFixture {
+            import: Some((
+                "wasi_snapshot_preview1",
+                "memory",
+                EntityType::Memory(MemoryType {
+                    minimum: 1,
+                    maximum: None,
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                }),
+            )),
+            export_memory: false,
+            memory_pages: 0,
+            ..GuestFixture::default()
+        });
+        assert!(run_err("non-fn.wasm", &non_fn_import).contains("not a function"));
+
+        // Wrong signature on a known WASI function.
+        let wrong_sig = build_guest(GuestFixture {
+            import: Some(("wasi_snapshot_preview1", "fd_write", EntityType::Function(1))),
+            extra_types: &[(&[ValType::I32], &[])],
+            ..GuestFixture::default()
+        });
+        assert!(run_err("wrong-sig.wasm", &wrong_sig).contains("wrong signature"));
+
+        // Missing _start and wrong _start signature.
+        let missing_start = build_guest(GuestFixture {
+            export_start: false,
+            ..GuestFixture::default()
+        });
+        assert!(run_err("no-start.wasm", &missing_start).contains("_start"));
+        let bad_start = build_guest(GuestFixture {
+            start_params: &[ValType::I32],
+            ..GuestFixture::default()
+        });
+        assert!(run_err("bad-start.wasm", &bad_start).contains("_start"));
+
+        // Missing exported memory.
+        let missing_memory = build_guest(GuestFixture {
+            export_memory: false,
+            memory_pages: 0,
+            ..GuestFixture::default()
+        });
+        assert!(run_err("no-memory.wasm", &missing_memory).contains("memory"));
+
+        // Oversized raw and gzipped modules (> 10 MiB).
+        let mut oversized = build_guest(GuestFixture::default());
+        oversized.resize(MAX_WASM_BYTES + 1, 0);
+        assert!(run_err("over.wasm", &oversized).contains("decompressed Wasm exceeds"));
+        assert!(run_err("over.wasm.gz", &gzip(&oversized)).contains("decompressed Wasm exceeds"));
+
+        // Transform-stage failures caught offline: table.grow, > 4 tables, and > 64 MiB memory.
+        let table_grow = build_guest(GuestFixture {
+            tables: 1,
+            instructions: &[
+                Instruction::RefNull(HeapType::FUNC),
+                Instruction::I32Const(0),
+                Instruction::TableGrow(0),
+                Instruction::Drop,
+            ],
+            ..GuestFixture::default()
+        });
+        assert!(run_err("table-grow.wasm", &table_grow).contains("table instructions"));
+
+        let too_many_tables = build_guest(GuestFixture {
+            tables: 5,
+            ..GuestFixture::default()
+        });
+        assert!(run_err("five-tables.wasm", &too_many_tables).contains("above the cap of 4"));
+
+        let huge_memory = build_guest(GuestFixture {
+            memory_pages: 1025,
+            ..GuestFixture::default()
+        });
+        assert!(run_err("huge-mem.wasm", &huge_memory).contains("64 MiB guest limit"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

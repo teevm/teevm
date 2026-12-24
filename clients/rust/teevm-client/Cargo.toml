@@ -19,6 +19,7 @@ url = "2"
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [features]
+check-guest = ["teevm-core/check-guest"]
 test-overrides = ["teevm-core/test-overrides"]
 
 [dev-dependencies]

@@ -130,6 +130,8 @@ teevm keygen --out dev.json
 teevm vk --pubkey dev.json
 teevm vk --wasm guest.wasm
 
+teevm check --wasm guest.wasm
+
 teevm sign-deploy --wasm guest.wasm
 teevm sign-deploy --wasm guest.wasm --key dev.json --version 1
 teevm sign-deploy --wasm guest-v2.wasm --key dev.json --version 2 --previous-wasm guest.wasm
@@ -139,8 +141,9 @@ teevm sign-deploy --wasm guest-v2.wasm --key dev.json --version 2 --previous-was
 
 ## Offline developer and deploy commands
 
-`keygen`, `vk`, and `sign-deploy` run completely offline without touching the `icp` identity or network:
+`check`, `keygen`, `vk`, and `sign-deploy` run completely offline without touching the `icp` identity or network:
 
+- `check --wasm <FILE>` reads a raw or gzip-compressed Wasm module, enforces the 10 MiB decompressed limit, and runs the exact deploy-time guest validation and program-canister transform offline (against dummy canister id `aaaaa-aa`). Prints `ok`, `vk`, `decompressed-bytes`, `transformed-bytes`, and `initial-pages` on success and exits non-zero on failure. See [`docs/guest-wasm.md`](../../docs/guest-wasm.md) for supported Wasm features, limits, and WASI imports.
 - `keygen --out <FILE>` generates a Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) developer key pair, writes JSON (`scheme`, `public_key`, `secret_key`, `vk`) atomically without overwriting existing files or symlinks, and prints `vk <hex>`.
 - `vk --pubkey <FILE>` reads a developer-key JSON file or raw hex Falcon-1024 public key file and prints its lowercase hex VK (`BLAKE3(scheme_id || pk)`). `vk --wasm <FILE>` reads a raw or gzip-compressed Wasm module, verifies the `\0asm` header and 10 MiB decompressed limit, and prints `BLAKE3(decompressed wasm)`.
 - `sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] [--out <FILE>] [--allow-oversized]` writes a Candid-encoded `DeployRequest` (default `<wasm>.deploy.bin`) compatible with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`. It gzip-compresses the wire payload only when strictly smaller than the decompressed module, verifies generated Falcon-1024 signatures before writing, enforces the 10 MiB decompressed Wasm limit, and enforces the 2 MiB ICP ingress limit unless `--allow-oversized` is set.

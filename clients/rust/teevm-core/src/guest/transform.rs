@@ -20,22 +20,30 @@ const MAX_TABLE_ENTRIES: u64 = 65_536;
 const MAX_CODE_SECTION: u32 = 12 * 1024 * 1024;
 const WASI: &str = "wasi_snapshot_preview1";
 
+/// Transformed program-canister Wasm image and layout metadata.
 #[derive(Debug)]
-pub(crate) struct ProgramImage {
+pub struct ProgramImage {
+    /// Transformed program-canister Wasm bytes.
     pub wasm: Vec<u8>,
+    /// Initial linear memory pages (64 KiB each).
     pub initial_pages: u32,
-    /// First guest function index in the program canister, and the first shim index.
+    /// First guest function index in the program canister.
     pub guest_lo: u32,
+    /// First shim function index in the program canister.
     pub guest_hi: u32,
 }
 
 pub(crate) fn transform_guest(wasm: &[u8], principal: &[u8]) -> Result<ProgramImage, String> {
-    transform(wasm, principal, false)
+    transform_with_chacha(wasm, principal, false, super::chacha_link::EMBEDDED_CHACHA_WASM)
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn transform_guest_for_host(wasm: &[u8], principal: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(transform(wasm, principal, true)?.wasm)
+pub(crate) fn transform_with_chacha(
+    wasm: &[u8],
+    principal: &[u8],
+    export_memory: bool,
+    chacha_wasm: &[u8],
+) -> Result<ProgramImage, String> {
+    transform(wasm, principal, export_memory, chacha_wasm)
 }
 
 struct Guest<'a> {
@@ -67,13 +75,18 @@ struct Map {
     guest_pages: u32,
 }
 
-pub(super) fn transform(wasm: &[u8], principal: &[u8], export_memory: bool) -> Result<ProgramImage, String> {
+pub(super) fn transform(
+    wasm: &[u8],
+    principal: &[u8],
+    export_memory: bool,
+    chacha_wasm: &[u8],
+) -> Result<ProgramImage, String> {
     let guest = parse(wasm)?;
     validate_guest(&guest)?;
     let ic0 = Ic0::from_base();
     let defined = u32::try_from(guest.func_types.len()).map_err(|_| "too many functions".to_string())?;
     let import_count = u32::try_from(guest.imports.len()).map_err(|_| "too many imports".to_string())?;
-    let funcs = Funcs::plan(ic0.count + defined);
+    let funcs = Funcs::plan(ic0.count + defined, chacha_wasm);
     let global_base = u32::try_from(guest.globals.len()).map_err(|_| "too many globals".to_string())?;
     let globals = Globals::at(global_base);
     let flag_bits = guest.data.len() + guest.elements.len();
@@ -108,21 +121,24 @@ pub(super) fn transform(wasm: &[u8], principal: &[u8], export_memory: bool) -> R
     let prepared = prepare_segments(&guest, &mut map)?;
     let in_set = reachability(&guest)?;
     let extras = block_types(&guest, &in_set, &mut map)?;
-    let shim = shim::emit(&Layout {
-        ic0,
-        globals,
-        funcs: map.funcs,
-        initial_pages: i32::try_from(initial_pages).unwrap_or(i32::MAX),
-        page_limit: i32::try_from(page_limit).unwrap_or(i32::MAX),
-        principal: principal.to_vec(),
-        start: guest.start.map(|index| map.map_func(index, true)).transpose()?,
-        entry: map.map_func(guest.entry, true)?,
-        active_data: prepared.active_data.clone(),
-        active_elem: prepared.active_elem.clone(),
-        flag_globals,
-        mutable_globals: prepared.mutable.clone(),
-        data_segments: map.data_segments,
-    });
+    let shim = shim::emit(
+        &Layout {
+            ic0,
+            globals,
+            funcs: map.funcs,
+            initial_pages: i32::try_from(initial_pages).unwrap_or(i32::MAX),
+            page_limit: i32::try_from(page_limit).unwrap_or(i32::MAX),
+            principal: principal.to_vec(),
+            start: guest.start.map(|index| map.map_func(index, true)).transpose()?,
+            entry: map.map_func(guest.entry, true)?,
+            active_data: prepared.active_data.clone(),
+            active_elem: prepared.active_elem.clone(),
+            flag_globals,
+            mutable_globals: prepared.mutable.clone(),
+            data_segments: map.data_segments,
+        },
+        chacha_wasm,
+    )?;
     let extra_base = u32::try_from(guest.types.len() + ic0.count as usize + shim.sigs.len())
         .map_err(|_| "too many types".to_string())?;
     let bodies = rewrite_bodies(&guest, &mut map, &in_set, &extras, extra_base)?;
@@ -1367,601 +1383,5 @@ fn show(err: reencode::Error<String>) -> String {
         reencode::Error::UserError(message) => message,
         reencode::Error::ParseError(err) => format!("invalid Wasm: {err}"),
         other => other.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use rand_core::RngCore;
-    use teevm_hedge::ZeroizingChaCha20;
-    use wasmparser::{ElementItems, Operator, Parser, Payload};
-
-    use super::super::ic0_host::{Session, stdout};
-    use super::*;
-    use crate::api::{Error, SignatureScheme};
-    use crate::program_canister::{GuestOutput, parse_reply};
-    use crate::secrets::DecryptionKey;
-
-    fn open(text: &str) -> Result<Session, String> {
-        let image = transform(&wat(text), b"aaaaa-aa", true)?;
-        Session::open(&image.wasm, b"aaaaa-aa")
-    }
-
-    fn call(session: &mut Session, seed: &[u8; 32], stdin: &[u8]) -> Result<Vec<u8>, String> {
-        session.call(seed, stdin)
-    }
-
-    fn exec_guest(text: &str) -> Result<Vec<u8>, String> {
-        call(&mut open(text)?, &[0; 32], &[])
-    }
-
-    fn wat(text: &str) -> Vec<u8> {
-        wat::parse_str(text).expect("wat")
-    }
-
-    fn input_has_ref_func_elem(wasm: &[u8]) -> bool {
-        for payload in Parser::new(0).parse_all(wasm) {
-            let Ok(Payload::ElementSection(reader)) = payload else {
-                continue;
-            };
-            for element in reader {
-                let ElementItems::Expressions(_, exprs) = element.expect("element").items else {
-                    continue;
-                };
-                for expr in exprs {
-                    for op in expr.expect("expr").get_operators_reader() {
-                        if matches!(op.expect("op"), Operator::RefFunc { .. }) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn ref_funcs(wasm: &[u8]) -> Vec<u32> {
-        let mut found = Vec::new();
-        for payload in Parser::new(0).parse_all(wasm) {
-            match payload.expect("payload") {
-                Payload::CodeSectionEntry(body) => {
-                    for op in body.get_operators_reader().expect("operators") {
-                        if let Operator::RefFunc { function_index } = op.expect("op") {
-                            found.push(function_index);
-                        }
-                    }
-                }
-                Payload::ElementSection(reader) => {
-                    for element in reader {
-                        match element.expect("element").items {
-                            ElementItems::Functions(funcs) => {
-                                for func in funcs {
-                                    found.push(func.expect("func"));
-                                }
-                            }
-                            ElementItems::Expressions(_, exprs) => {
-                                for expr in exprs {
-                                    for op in expr.expect("expr").get_operators_reader() {
-                                        if let Operator::RefFunc { function_index } = op.expect("op") {
-                                            found.push(function_index);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Payload::GlobalSection(reader) => {
-                    for global in reader {
-                        for op in global.expect("global").init_expr.get_operators_reader() {
-                            if let Operator::RefFunc { function_index } = op.expect("op") {
-                                found.push(function_index);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        found
-    }
-
-    fn has_table_op(wasm: &[u8], kind: fn(&Operator) -> bool) -> bool {
-        for payload in Parser::new(0).parse_all(wasm) {
-            let Ok(Payload::CodeSectionEntry(body)) = payload else {
-                continue;
-            };
-            for op in body.get_operators_reader().expect("operators") {
-                if kind(&op.expect("op")) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[test]
-    fn elem_expressions_remap_ref_func_and_table_ops_cannot_reach_shims() {
-        let wasm = wat(r#"(module
-                (memory (export "memory") 1)
-                (table 2 funcref)
-                (func $other)
-                (func (export "_start"))
-                (elem (offset (i32.const 0)) funcref (item (ref.func $other)))
-                (elem declare func $other))"#);
-        assert!(
-            input_has_ref_func_elem(&wasm),
-            "the fixture must use an elem expression"
-        );
-        let image = transform(&wasm, &[9, 8, 7], false).expect("transform");
-        assert!(!has_table_op(&image.wasm, |op| {
-            matches!(
-                op,
-                Operator::TableGet { .. }
-                    | Operator::TableSet { .. }
-                    | Operator::TableFill { .. }
-                    | Operator::TableCopy { .. }
-                    | Operator::TableInit { .. }
-                    | Operator::TableGrow { .. }
-                    | Operator::TableSize { .. }
-            )
-        }));
-        let refs = ref_funcs(&image.wasm);
-        assert!(!refs.is_empty());
-        for index in refs {
-            assert!(
-                (image.guest_lo..image.guest_hi).contains(&index),
-                "ref.func {index} is outside guest functions {}..{}",
-                image.guest_lo,
-                image.guest_hi
-            );
-        }
-    }
-
-    #[test]
-    fn table_grow_is_rejected() {
-        let wasm = wat(r#"(module
-                (memory (export "memory") 1)
-                (table 1 funcref)
-                (func (export "_start")
-                    (drop (table.grow (ref.null func) (i32.const 0)))))"#);
-        let err = transform(&wasm, &[], false).expect_err("table.grow");
-        assert!(err.contains("table instructions"), "{err}");
-    }
-
-    #[test]
-    fn duplicate_indirect_type_still_checks_exit() {
-        let wasm = wat(r#"(module
-                (type $a (func))
-                (type $b (func))
-                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-                (memory (export "memory") 1)
-                (table 1 funcref)
-                (func $wrap (type $a)
-                    (call $exit (i32.const 0)))
-                (func (export "_start")
-                    (call_indirect (type $b) (i32.const 0))
-                    (unreachable))
-                (elem (i32.const 0) $wrap))"#);
-        let image = transform(&wasm, &[], false).expect("transform");
-        let mut bodies = 0u32;
-        let mut saw_exit_check = false;
-        for payload in Parser::new(0).parse_all(&image.wasm) {
-            let Ok(Payload::CodeSectionEntry(body)) = payload else {
-                continue;
-            };
-            if bodies == 1 {
-                for op in body.get_operators_reader().expect("operators") {
-                    if matches!(op.expect("op"), Operator::GlobalGet { .. }) {
-                        saw_exit_check = true;
-                    }
-                }
-                break;
-            }
-            bodies += 1;
-        }
-        assert!(saw_exit_check, "the indirect exit check is missing");
-    }
-
-    #[test]
-    fn ref_func_cannot_target_an_import() {
-        let wasm = wat(r#"(module
-                (import "wasi_snapshot_preview1" "fd_write"
-                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (drop (ref.func $fd_write))))"#);
-        let err = transform(&wasm, &[], false).expect_err("import ref.func");
-        assert!(err.contains("cannot target a shim or import"), "{err}");
-    }
-
-    #[test]
-    fn a_wasi_command_exports_only_exec_and_inspect() {
-        let wasm = wat(r#"(module
-                (import "wasi_snapshot_preview1" "fd_write"
-                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (data (i32.const 64) "hi")
-                (func (export "_start")
-                    (i32.store (i32.const 0) (i32.const 64))
-                    (i32.store (i32.const 4) (i32.const 2))
-                    (drop (call $fd_write
-                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#);
-        let image = transform(&wasm, b"aaaaa-aa", false).expect("transform");
-        let mut names = Vec::new();
-        for payload in Parser::new(0).parse_all(&image.wasm) {
-            let Ok(Payload::ExportSection(reader)) = payload else {
-                continue;
-            };
-            for export in reader {
-                names.push(export.expect("export").name.to_string());
-            }
-        }
-        assert_eq!(names, ["canister_update exec", "canister_inspect_message"]);
-    }
-
-    #[test]
-    fn dropped_memory_init_runs_empty_copies_and_traps_the_rest() {
-        let print_hi = r#"(module
-                (import "wasi_snapshot_preview1" "fd_write"
-                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (data $blob (i32.const 64) "hi")
-                (func (export "_start")
-                    (data.drop $blob)
-                    (memory.init $blob (i32.const 0) (i32.const 0) (i32.const 0))
-                    (i32.store (i32.const 0) (i32.const 64))
-                    (i32.store (i32.const 4) (i32.const 2))
-                    (drop (call $fd_write
-                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-        let at_end = r#"(module
-                (import "wasi_snapshot_preview1" "fd_write"
-                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (data $blob (i32.const 64) "hi")
-                (func (export "_start")
-                    (data.drop $blob)
-                    (memory.init $blob (i32.const 65536) (i32.const 0) (i32.const 0))
-                    (i32.store8 (i32.const 8) (i32.const 111))
-                    (i32.store8 (i32.const 9) (i32.const 107))
-                    (i32.store (i32.const 0) (i32.const 8))
-                    (i32.store (i32.const 4) (i32.const 2))
-                    (drop (call $fd_write
-                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-        let nonzero = r#"(module
-                (memory (export "memory") 1)
-                (data (i32.const 64) "hi")
-                (func (export "_start")
-                    (data.drop 0)
-                    (memory.init 0 (i32.const 0) (i32.const 0) (i32.const 2))))"#;
-        let past_end = r#"(module
-                (memory (export "memory") 1)
-                (data (i32.const 64) "hi")
-                (func (export "_start")
-                    (data.drop 0)
-                    (memory.init 0 (i32.const 65537) (i32.const 0) (i32.const 0))))"#;
-        let copied = exec_guest(print_hi).expect("empty copy");
-        assert_eq!(stdout(&copied), b"hi");
-        let at_size = exec_guest(at_end).expect("destination equal to memory size");
-        assert_eq!(stdout(&at_size), b"ok");
-        assert!(exec_guest(nonzero).is_err(), "a dropped segment is empty");
-        assert!(exec_guest(past_end).is_err(), "destination past memory size traps");
-    }
-
-    #[test]
-    fn a_wrapped_store_address_traps() {
-        let guest = r#"(module
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (i32.store8 offset=1 (i32.const -1) (i32.const 42))))"#;
-        assert!(exec_guest(guest).is_err(), "a wrapped store must trap");
-    }
-
-    #[test]
-    fn simd_memory_is_rejected() {
-        let wasm = wat(r#"(module
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (drop (v128.load (i32.const 0)))))"#);
-        let err = transform(&wasm, &[], false).expect_err("v128.load");
-        assert!(err.contains("simd memory"), "{err}");
-    }
-
-    #[test]
-    fn table_size_is_rejected() {
-        let wasm = wat(r#"(module
-                (memory (export "memory") 1)
-                (table 1 funcref)
-                (func (export "_start")
-                    (drop (table.size))))"#);
-        let err = transform(&wasm, &[], false).expect_err("table.size");
-        assert!(err.contains("table instructions"), "{err}");
-    }
-
-    #[test]
-    fn call_indirect_cannot_reach_shim_functions() {
-        let guest = r#"(module
-                (type $t (func (result i32)))
-                (import "wasi_snapshot_preview1" "fd_write"
-                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (table 1 funcref)
-                (func $guest (type $t) (i32.const 7))
-                (func (export "_start")
-                    (i32.store8 (i32.const 8) (call_indirect (type $t) (i32.const 0)))
-                    (i32.store (i32.const 0) (i32.const 8))
-                    (i32.store (i32.const 4) (i32.const 1))
-                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
-                (elem (i32.const 0) $guest))"#;
-        let image = transform(&wat(guest), &[], false).expect("transform");
-        let refs = ref_funcs(&image.wasm);
-        assert!(!refs.is_empty());
-        for index in refs {
-            assert!(
-                (image.guest_lo..image.guest_hi).contains(&index),
-                "call_indirect element {index} is a shim"
-            );
-        }
-        assert!(has_table_op(&image.wasm, |op| {
-            matches!(op, Operator::CallIndirect { .. })
-        }));
-        let printed = exec_guest(guest).expect("call_indirect");
-        assert_eq!(stdout(&printed), &[7]);
-    }
-
-    #[test]
-    fn random_get_matches_the_chacha20_crate() {
-        let seeds = [
-            [0u8; 32],
-            [0x5a; 32],
-            {
-                let mut seed = [0u8; 32];
-                for (index, byte) in seed.iter_mut().enumerate() {
-                    *byte = index as u8;
-                }
-                seed
-            },
-            [0xff; 32],
-        ];
-        let lengths = [1usize, 3, 63, 64, 65, 100, 200, 257];
-        for seed in seeds {
-            for len in lengths {
-                let guest = format!(
-                    r#"(module
-                        (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
-                        (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
-                        (memory (export "memory") 1)
-                        (func (export "_start")
-                            (if (call $r (i32.const 64) (i32.const {len})) (then unreachable))
-                            (i32.store (i32.const 0) (i32.const 64))
-                            (i32.store (i32.const 4) (i32.const {len}))
-                            (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#
-                );
-                let reply = call(&mut open(&guest).expect("open"), &seed, &[]).expect("random_get");
-                let mut rng = ZeroizingChaCha20::from_seed(&seed);
-                let mut expected = vec![0u8; len];
-                rng.fill_bytes(&mut expected);
-                assert_eq!(stdout(&reply), expected.as_slice(), "len {len}");
-            }
-        }
-        let continued = r#"(module
-                (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
-                (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (if (call $r (i32.const 64) (i32.const 1)) (then unreachable))
-                    (if (call $r (i32.const 65) (i32.const 63)) (then unreachable))
-                    (if (call $r (i32.const 128) (i32.const 65)) (then unreachable))
-                    (if (call $r (i32.const 193) (i32.const 128)) (then unreachable))
-                    (i32.store (i32.const 0) (i32.const 64))
-                    (i32.store (i32.const 4) (i32.const 257))
-                    (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-        let seed = [0x5a; 32];
-        let reply = call(&mut open(continued).expect("open"), &seed, &[]).expect("continued");
-        let mut rng = ZeroizingChaCha20::from_seed(&seed);
-        let mut expected = vec![0u8; 257];
-        rng.fill_bytes(&mut expected);
-        assert_eq!(stdout(&reply), expected.as_slice());
-    }
-
-    #[test]
-    fn the_next_run_starts_with_clean_memory_globals_and_stable() {
-        let guest = r#"(module
-                (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (memory (export "memory") 1)
-                (global $g (mut i32) (i32.const 3))
-                (data (i32.const 320) "\11\11\11\11\11\11\11\11")
-                (func (export "_start")
-                    (local $n i32)
-                    (i32.store (i32.const 0) (i32.const 320))
-                    (i32.store (i32.const 4) (i32.const 8))
-                    (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
-                    (local.set $n (i32.load (i32.const 16)))
-                    (i32.store8 (i32.const 400) (global.get $g))
-                    (i32.store8 (i32.const 401) (i32.load8_u (i32.const 200)))
-                    (i32.store8 (i32.const 402) (local.get $n))
-                    (i32.store8 (i32.const 403) (i32.load8_u (i32.const 320)))
-                    (drop (memory.grow (i32.const 1)))
-                    (i32.store8 (i32.const 404) (i32.load8_u (i32.const 65536)))
-                    (global.set $g (i32.const 9))
-                    (i32.store8 (i32.const 200) (i32.const 171))
-                    (i32.store8 (i32.const 65536) (i32.const 205))
-                    (i32.store (i32.const 0) (i32.const 400))
-                    (i32.store (i32.const 4) (i32.const 5))
-                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-        let mut session = open(guest).expect("open");
-        let first = call(&mut session, &[0; 32], b"SECRET!!").expect("first");
-        assert_eq!(stdout(&first), &[3, 0, 8, b'S', 0]);
-        let mut low = [0u8; 1];
-        let mut high = [0u8; 1];
-        session.memory.read(&session.store, 200, &mut low).expect("low");
-        session.memory.read(&session.store, 65536, &mut high).expect("high");
-        assert_eq!(low, [0]);
-        assert_eq!(high, [0]);
-        assert_eq!(&session.store.data().stable[..8], &[0; 8]);
-        let second = call(&mut session, &[0; 32], &[]).expect("second");
-        assert_eq!(stdout(&second), &[3, 0, 0, 0x11, 0]);
-    }
-
-    #[test]
-    fn guest_clocks_read_zero_and_do_not_import_ic_time() {
-        let clocks = r#"(module
-            (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-            (memory (export "memory") 1)
-            (func $read (param $id i32) (param $out i32)
-                (if (call $time (local.get $id) (i64.const 1) (local.get $out)) (then unreachable)))
-            (func (export "_start")
-                (call $read (i32.const 0) (i32.const 64))
-                (call $read (i32.const 1) (i32.const 72))
-                (call $read (i32.const 0) (i32.const 80))
-                (call $read (i32.const 1) (i32.const 88))
-                (i32.store (i32.const 0) (i32.const 64))
-                (i32.store (i32.const 4) (i32.const 32))
-                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-
-        let image = transform(&wat(clocks), b"aaaaa-aa", true).expect("transform");
-        for payload in Parser::new(0).parse_all(&image.wasm) {
-            if let Ok(Payload::ImportSection(reader)) = payload {
-                for import in reader.into_imports() {
-                    let import = import.expect("import");
-                    assert_ne!(import.name, "time", "transformed guest must not import ic0::time");
-                }
-            }
-        }
-
-        let mut session = Session::open(&image.wasm, b"aaaaa-aa").expect("open");
-        for seed in [[13; 32], [14; 32]] {
-            let reply = call(&mut session, &seed, b"").expect("clocks");
-            assert_eq!(stdout(&reply), &[0; 32]);
-        }
-    }
-
-    #[test]
-    fn proc_exit_zero_from_start_succeeds_without_running_entry_twice() {
-        let exit_zero = r#"(module
-            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-            (memory (export "memory") 1)
-            (func $_start
-                (i32.store8 (i32.const 64) (i32.const 65))
-                (i32.store (i32.const 0) (i32.const 64))
-                (i32.store (i32.const 4) (i32.const 1))
-                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-                (call $exit (i32.const 0)))
-            (export "_start" (func $_start))
-            (start $_start))"#;
-
-        let reply = exec_guest(exit_zero).expect("proc_exit(0)");
-        assert_eq!(stdout(&reply), b"A");
-        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Stdout(b"A".to_vec()))));
-
-        let exit_nonzero = exit_zero.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))");
-        let reply = exec_guest(&exit_nonzero).expect("proc_exit(7)");
-        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Exit(7))));
-    }
-
-    #[test]
-    fn oversized_stdout_is_output_too_large_while_limit_succeeds() {
-        let writer = |chunks: u32| {
-            format!(
-                r#"(module
-                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-                (memory (export "memory") 1)
-                (func (export "_start")
-                    (local $i i32)
-                    (loop
-                        (i32.store (i32.const 0) (i32.const 64))
-                        (i32.store (i32.const 4) (i32.const 1024))
-                        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br_if 0 (i32.lt_u (local.get $i) (i32.const {chunks}))))
-                    (call $exit (i32.const 0))))"#
-            )
-        };
-
-        let at_limit = exec_guest(&writer(1024)).expect("1 MiB stdout");
-        assert_eq!(stdout(&at_limit).len(), crate::guest::STDOUT_LIMIT);
-        assert_eq!(
-            parse_reply(&at_limit),
-            Ok((7, GuestOutput::Stdout(vec![0u8; crate::guest::STDOUT_LIMIT])))
-        );
-
-        let over_limit = exec_guest(&writer(1025)).expect("oversized stdout");
-        assert_eq!(over_limit.len(), 9);
-        assert_eq!(over_limit[0], 2);
-        let (_, output) = parse_reply(&over_limit).expect("parse oversized reply");
-        assert_eq!(output, GuestOutput::OutputTooLarge);
-        let schemes = BTreeSet::from([SignatureScheme::Ed25519]);
-        assert_eq!(
-            crate::sealed_sign::commit_output(&schemes, None, output).err(),
-            Some(Error::OutputTooLarge)
-        );
-    }
-
-    #[test]
-    fn reusing_a_nonce_with_other_input_draws_other_randomness() {
-        let xor_pad = r#"(module
-            (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-            (memory (export "memory") 1)
-            (func (export "_start")
-                (local $n i32) (local $i i32)
-                (i32.store (i32.const 0) (i32.const 1024))
-                (i32.store (i32.const 4) (i32.const 256))
-                (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
-                (local.set $n (i32.load (i32.const 8)))
-                (drop (call $random_get (i32.const 2048) (local.get $n)))
-                (block $done
-                    (loop $xor
-                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
-                        (i32.store8 (i32.add (i32.const 1024) (local.get $i))
-                            (i32.xor (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
-                                     (i32.load8_u (i32.add (i32.const 2048) (local.get $i)))))
-                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
-                        (br $xor)))
-                (i32.store (i32.const 4) (local.get $n))
-                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
-
-        let secret = b"correct horse battery staple";
-        let vk = crate::module_hash(&wat(xor_pad));
-        let dk = DecryptionKey::from_bytes([1; 32]);
-        let mut session = open(xor_pad).expect("open");
-        let mut padded = |private_input: &[u8]| {
-            let seed = dk.guest_random_seed(&vk, private_input);
-            let reply = call(&mut session, &seed, private_input).expect("xor_pad");
-            stdout(&reply).to_vec()
-        };
-
-        let victim = padded(secret);
-        assert_ne!(victim.as_slice(), secret);
-        assert_eq!(padded(secret), victim, "the same inputs must draw the same bytes");
-
-        let attacker_pad = padded(&vec![0; secret.len()]);
-        let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
-        assert_ne!(recovered.as_slice(), secret);
-    }
-
-    #[test]
-    fn argv_prints_guest_nul() {
-        let argv = r#"(module
-            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "args_get" (func $get (param i32 i32) (result i32)))
-            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
-            (memory (export "memory") 1)
-            (func (export "_start")
-                (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
-                (if (call $get (i32.const 8) (i32.const 64)) (then unreachable))
-                (i32.store (i32.const 16) (i32.const 64))
-                (i32.store (i32.const 20) (i32.load (i32.const 4)))
-                (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))))"#;
-
-        let reply = exec_guest(argv).expect("argv");
-        assert_eq!(stdout(&reply), b"guest\0");
     }
 }

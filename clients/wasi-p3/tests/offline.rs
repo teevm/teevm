@@ -266,3 +266,27 @@ fn checked_in_vector_matches_the_generator() {
         "rerun with TEEVM_BLESS=1"
     );
 }
+
+#[cfg(feature = "prove")]
+#[test]
+fn check_guest_validates_valid_and_rejects_invalid_modules() {
+    // Minimal valid WASI command module: () -> () exported as `_start`, 1-page exported `memory`.
+    let valid_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+        0x03, 0x02, 0x01, 0x00, // func 0: type 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory 0: min 1 page
+        0x07, 0x13, 0x02, // 2 exports
+        0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, // export "memory"
+        0x06, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x00, // export "_start"
+        0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code: func 0 = end
+    ];
+    let info = teevm_wasi_p3::check_guest(valid_wasm).expect("valid guest");
+    assert_eq!(info.vk, Vk::new(teevm_core::module_hash(valid_wasm)));
+    assert_eq!(info.decompressed_bytes, valid_wasm.len());
+    assert!(info.transformed_bytes > valid_wasm.len());
+    assert_eq!(info.initial_pages, 1);
+
+    let err = teevm_wasi_p3::check_guest(b"not wasm").unwrap_err().to_string();
+    assert!(err.contains("invalid Wasm magic"), "{err}");
+}
