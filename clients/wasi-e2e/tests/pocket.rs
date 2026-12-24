@@ -712,8 +712,9 @@ fn run_cli_remote_signer_against_pocketic() {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
 
+    let identity_pem_bytes = ed25519_pem([0x51u8; 32]);
     let identity_path = work.join("identity.pem");
-    std::fs::write(&identity_path, ed25519_pem([0x51u8; 32])).unwrap();
+    std::fs::write(&identity_path, &identity_pem_bytes).unwrap();
     let identity_arg = identity_path.display().to_string();
 
     let run = |cli_args: &[&str]| -> String {
@@ -758,6 +759,45 @@ fn run_cli_remote_signer_against_pocketic() {
     let v2_path = work.join("v2.wasm");
     std::fs::write(&v1_path, v1_bytes).unwrap();
     std::fs::write(&v2_path, v2_bytes).unwrap();
+
+    let before_rejected = balance_of(&pic);
+    let rejected_overwrite = Command::new(&wasmtime)
+        .args([
+            "run",
+            "-S",
+            "http=y",
+            "--dir",
+            work.to_str().unwrap(),
+            cli_wasm.to_str().unwrap(),
+            "--",
+            "--url",
+            url.as_str(),
+            "--signer-id",
+            &signer_text,
+            "--identity",
+            &identity_arg,
+            "--root-key",
+            &root_hex,
+            "sign-deploy",
+            "--wasm",
+            v1_path.to_str().unwrap(),
+            "--remote-signer",
+            "cli-app",
+            "--version",
+            "1",
+            "--out",
+            &identity_arg,
+        ])
+        .output()
+        .expect("run cli overwrite check");
+    assert!(!rejected_overwrite.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected_overwrite.stderr).contains("refusing to overwrite --identity"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rejected_overwrite.stderr)
+    );
+    assert_eq!(std::fs::read(&identity_path).unwrap(), identity_pem_bytes.as_bytes());
+    assert_eq!(balance_of(&pic), before_rejected);
 
     let before_v1 = balance_of(&pic);
     let v1_bin = work.join("v1.deploy.bin");

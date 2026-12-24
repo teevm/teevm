@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use teevm_core::{
     BuiltDeploy, FnDsaCryptoRng, FnDsaRngCore, FnDsaRngError, GuestInfo, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES,
-    SIGNER_MAX_IDENTIFIER_LEN, SignatureScheme, Vk, check_guest, decode_wasm_module, falcon_public_key_from_secret,
-    generate_falcon_keypair, immutable_auto, module_hash, prepare_wire_wasm, public_key_decodes, updatable_sign_falcon,
-    updatable_vk,
+    SIGNER_MAX_IDENTIFIER_LEN, SignatureScheme, Vk, check_guest, decode_wasm_module, encoded_signed_deploy_len,
+    falcon_public_key_from_secret, generate_falcon_keypair, immutable_auto, module_hash, prepare_wire_wasm,
+    public_key_decodes, updatable_sign_falcon, updatable_vk,
 };
 use zeroize::Zeroizing;
 
@@ -197,7 +197,7 @@ pub fn sign_deploy(
     allow_oversized: bool,
 ) -> Result<SignDeployOutput, String> {
     let out_path = deploy_output_path(wasm, out);
-    reject_unsafe_deploy_output(&out_path, wasm, signed)?;
+    reject_unsafe_deploy_output(&out_path, wasm, signed, &[])?;
 
     let wasm_bytes = std::fs::read(wasm).map_err(|error| format!("read {}: {error}", wasm.display()))?;
     let built = match signed {
@@ -223,7 +223,8 @@ pub fn sign_deploy(
     write_built_deploy(&built, &out_path, allow_oversized)
 }
 
-/// Validates output safety, Wasm, version, identifier, and previous hash before paying the remote signer.
+/// Validates output safety, Wasm, version, identifier, previous hash, and full encoded deploy size
+/// before paying the remote signer.
 pub fn prepare_remote_sign_deploy(
     wasm: &Path,
     identifier: &SignerIdentifier,
@@ -231,6 +232,7 @@ pub fn prepare_remote_sign_deploy(
     previous: Option<&PreviousModule>,
     out: Option<&Path>,
     allow_oversized: bool,
+    protected_inputs: &[(&str, &Path)],
 ) -> Result<PreparedRemoteDeploy, String> {
     if version < 1 {
         return Err(format!("version must be at least 1, got {version}"));
@@ -242,19 +244,19 @@ pub fn prepare_remote_sign_deploy(
         version,
         previous: previous.cloned(),
     };
-    reject_unsafe_deploy_output(&out_path, wasm, Some(&spec))?;
+    reject_unsafe_deploy_output(&out_path, wasm, Some(&spec), protected_inputs)?;
     let wasm_bytes = std::fs::read(wasm).map_err(|error| format!("read {}: {error}", wasm.display()))?;
     let (_decompressed, wire) =
         prepare_wire_wasm(&wasm_bytes).map_err(|error| format!("{}: {error}", wasm.display()))?;
-    if wire.len() > MAX_INGRESS_ARG_BYTES && !allow_oversized {
+    let previous_hash = resolve_previous_hash(previous)?;
+    let encoded_len = encoded_signed_deploy_len(&wire, version, SignatureScheme::Fn_Dsa_1024_V0_4_0, previous_hash)
+        .map_err(|error| format!("encode DeployRequest: {error}"))?;
+    if encoded_len > MAX_INGRESS_ARG_BYTES && !allow_oversized {
         return Err(format!(
-            "Wasm wire payload is {} bytes, exceeding the {} byte ICP ingress argument budget ({} byte ICP ingress limit with 4 KiB reserved for the call envelope); pass --allow-oversized to sign and write it anyway",
-            wire.len(),
-            MAX_INGRESS_ARG_BYTES,
-            MAX_INGRESS_BYTES,
+            "Candid deploy request is {} bytes, exceeding the {} byte ICP ingress argument budget ({} byte ICP ingress limit with 4 KiB reserved for the call envelope); pass --allow-oversized to sign and write it anyway",
+            encoded_len, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES,
         ));
     }
-    let previous_hash = resolve_previous_hash(previous)?;
     Ok(PreparedRemoteDeploy {
         wasm_bytes,
         identifier: identifier_raw,
@@ -373,7 +375,12 @@ fn parse_json_scheme(value: &str) -> Result<SignatureScheme, String> {
     }
 }
 
-fn reject_unsafe_deploy_output(out_path: &Path, wasm: &Path, signed: Option<&SignDeployKey>) -> Result<(), String> {
+fn reject_unsafe_deploy_output(
+    out_path: &Path,
+    wasm: &Path,
+    signed: Option<&SignDeployKey>,
+    protected_inputs: &[(&str, &Path)],
+) -> Result<(), String> {
     match std::fs::symlink_metadata(out_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -396,6 +403,7 @@ fn reject_unsafe_deploy_output(out_path: &Path, wasm: &Path, signed: Option<&Sig
             inputs.push(("--previous-wasm", Path::new(prev_path)));
         }
     }
+    inputs.extend_from_slice(protected_inputs);
     for (flag, input) in inputs {
         if same_file_path(out_path, input) {
             return Err(format!(
@@ -1283,6 +1291,7 @@ mod tests {
             Some(&PreviousModule::Wasm(prev_path.to_str().unwrap().to_string())),
             None,
             false,
+            &[],
         )
         .unwrap();
         assert_eq!(prepared.wasm_bytes, b"\0asm\x01\0\0\0");
@@ -1309,10 +1318,89 @@ mod tests {
                 None,
                 Some(&wasm_path),
                 false,
+                &[],
             )
             .err()
             .unwrap()
             .contains("refusing to overwrite")
+        );
+
+        let identity_path = dir.join("identity.pem");
+        let password_path = dir.join("pw.txt");
+        std::fs::write(&identity_path, b"pem").unwrap();
+        std::fs::write(&password_path, b"pw").unwrap();
+        let protected = [
+            ("--identity", identity_path.as_path()),
+            ("--identity-password-file", password_path.as_path()),
+        ];
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                Some(&identity_path),
+                false,
+                &protected,
+            )
+            .err()
+            .unwrap()
+            .contains("refusing to overwrite --identity")
+        );
+        assert!(
+            prepare_remote_sign_deploy(
+                &wasm_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                Some(&password_path),
+                false,
+                &protected,
+            )
+            .err()
+            .unwrap()
+            .contains("refusing to overwrite --identity-password-file")
+        );
+
+        let mut near_limit = Vec::with_capacity(MAX_INGRESS_ARG_BYTES - 1024);
+        near_limit.extend_from_slice(b"\0asm\x01\0\0\0");
+        let mut state = 0x1234_5678_9abc_def0u64;
+        while near_limit.len() < MAX_INGRESS_ARG_BYTES - 1024 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            near_limit.extend_from_slice(&state.to_le_bytes());
+        }
+        near_limit.truncate(MAX_INGRESS_ARG_BYTES - 1024);
+        let near_limit_path = dir.join("near-limit.wasm");
+        std::fs::write(&near_limit_path, &near_limit).unwrap();
+        let (_raw, wire) = prepare_wire_wasm(&near_limit).unwrap();
+        assert!(wire.len() <= MAX_INGRESS_ARG_BYTES);
+        assert!(
+            prepare_remote_sign_deploy(
+                &near_limit_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                None,
+                false,
+                &[],
+            )
+            .err()
+            .unwrap()
+            .contains("Candid deploy request")
+        );
+        assert!(
+            prepare_remote_sign_deploy(
+                &near_limit_path,
+                &SignerIdentifier::Text("my-app".to_string()),
+                1,
+                None,
+                None,
+                true,
+                &[],
+            )
+            .is_ok()
         );
 
         assert!(
@@ -1323,6 +1411,7 @@ mod tests {
                 None,
                 None,
                 false,
+                &[],
             )
             .err()
             .unwrap()

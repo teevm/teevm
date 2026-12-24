@@ -3,14 +3,14 @@ use std::io::Read;
 use std::path::Path;
 
 use teevm_core::{RunOptions, SignatureScheme, updatable_vk};
-use teevm_wasi_p3::{Session, SignerSession, parse_scheme, verify_keys, verify_output};
+use teevm_wasi_p3::{Identity, Session, SignerSession, parse_scheme, verify_keys, verify_output};
 use zeroize::Zeroizing;
 
 use crate::args::{
     Command, Flags, PreviousModule, SignDeployKey, SignDeploySource, SignerCommand, SignerIdentifier, VerifyCommand,
     VkSource, help, hex_bytes, parse,
 };
-use crate::identity::load;
+use crate::identity::{load, load_detailed};
 use crate::offline::{
     check_wasm_file, identifier_bytes, keygen, prepare_remote_sign_deploy, sign_deploy, vk_from_pubkey_file,
     vk_from_wasm_file, write_built_deploy,
@@ -191,8 +191,24 @@ async fn sign_deploy_remote(
     out: Option<&Path>,
     allow_oversized: bool,
 ) -> Result<crate::offline::SignDeployOutput, String> {
-    let prepared = prepare_remote_sign_deploy(wasm, identifier, version, previous, out, allow_oversized)?;
-    let session = open_signer_session(flags)?;
+    let loaded = load_detailed(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    let mut protected_inputs: Vec<(&str, &Path)> = Vec::new();
+    if let Some(pem_path) = loaded.pem_path.as_deref() {
+        protected_inputs.push(("--identity", pem_path));
+    }
+    if let Some(password_path) = loaded.password_path.as_deref() {
+        protected_inputs.push(("--identity-password-file", password_path));
+    }
+    let prepared = prepare_remote_sign_deploy(
+        wasm,
+        identifier,
+        version,
+        previous,
+        out,
+        allow_oversized,
+        &protected_inputs,
+    )?;
+    let session = open_signer_session_with_identity(flags, loaded.identity)?;
     let built = session
         .sign_updatable_deploy(
             &prepared.wasm_bytes,
@@ -239,6 +255,10 @@ async fn signer_network(flags: &Flags, command: SignerCommand) -> Result<(), Str
 
 fn open_signer_session(flags: &Flags) -> Result<SignerSession, String> {
     let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    open_signer_session_with_identity(flags, identity)
+}
+
+fn open_signer_session_with_identity(flags: &Flags, identity: Identity) -> Result<SignerSession, String> {
     #[cfg(feature = "test-overrides")]
     {
         let url = flags.url.clone().ok_or("--url is required")?;

@@ -195,6 +195,16 @@ fn signer_client_public_key_and_sign_verify_and_single_call_deploy() {
         .sign_updatable_deploy(wasm_v1, b"my-app", 1, None)
         .block_on()
         .unwrap();
+    assert_eq!(
+        teevm_core::encoded_signed_deploy_len(
+            first.request().wasm_module.as_slice(),
+            1,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            None,
+        )
+        .unwrap(),
+        first.encode_candid().unwrap().len(),
+    );
     assert_eq!(first.vk().as_bytes(), signed.vk().as_bytes());
     let first_signed = first.request().signed.as_ref().unwrap();
     assert_eq!(first_signed.version, 1);
@@ -211,6 +221,16 @@ fn signer_client_public_key_and_sign_verify_and_single_call_deploy() {
         .sign_updatable_deploy(wasm_v2, b"my-app", 2, Some(hash_v1))
         .block_on()
         .unwrap();
+    assert_eq!(
+        teevm_core::encoded_signed_deploy_len(
+            replace.request().wasm_module.as_slice(),
+            2,
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            Some(hash_v1),
+        )
+        .unwrap(),
+        replace.encode_candid().unwrap().len(),
+    );
     assert_eq!(replace.vk(), first.vk());
     let replace_signed = replace.request().signed.as_ref().unwrap();
     assert_eq!(replace_signed.version, 2);

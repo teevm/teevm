@@ -100,8 +100,8 @@ pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
 pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
 pub use deploy::{
-    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, immutable, immutable_auto,
-    prepare_wire_wasm, updatable_first, updatable_replace,
+    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, encoded_signed_deploy_len, immutable,
+    immutable_auto, prepare_wire_wasm, updatable_first, updatable_replace,
 };
 #[cfg(feature = "prove")]
 pub use error::SealError;
