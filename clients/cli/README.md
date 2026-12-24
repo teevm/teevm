@@ -46,7 +46,7 @@ wasmtime run -S http=y --env HOME --env ICP_HOME --dir . --dir "$HOME/.local/sha
 
 WASI 0.3 `wasi:filesystem` does not expose a POSIX file mode parameter on `open-at`. When invoking `keygen` through `wasmtime run` directly instead of the `teevm` wrapper, set `umask 077` in the host shell so the key file is created with mode `0600`. Both the wrapper and direct Wasmtime invocations refuse to overwrite existing files, symlinks, and dangling symlinks via `symlink_metadata` and atomic `create_new` (`O_CREAT | O_EXCL`). On native Unix targets (used by `cargo test`), `OpenOptionsExt::mode(0o600)` sets `0600` directly at `open` time.
 
-Network commands talk to mainnet (`https://ic0.app`, teeVM canister `tacke-5iaaa-aaaay-aae4q-cai`, ledger canister `thdmq-qqaaa-aaaay-aae4a-cai`). `--identity` is an `icp` identity name, a PEM path, or an identity directory. Omit it to use the active `icp` identity. The default identity on a fresh `icp` install is anonymous. Paid commands need a non-anonymous identity with a credit account on the ledger.
+Network commands talk to mainnet (`https://ic0.app`, teeVM canister `tacke-5iaaa-aaaay-aae4q-cai`, ledger canister `thdmq-qqaaa-aaaay-aae4a-cai`, remote signer canister `7rqb7-fqaaa-aaaay-aafsa-cai`). `--identity` is an `icp` identity name, a PEM path, or an identity directory. Omit it to use the active `icp` identity. The default identity on a fresh `icp` install is anonymous. Paid commands need a non-anonymous identity with a credit account on the ledger.
 
 `--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519 (and SEC1 `EC PRIVATE KEY` PEM for secp256k1). `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
 
@@ -135,13 +135,26 @@ teevm check --wasm guest.wasm
 teevm sign-deploy --wasm guest.wasm
 teevm sign-deploy --wasm guest.wasm --key dev.json --version 1
 teevm sign-deploy --wasm guest-v2.wasm --key dev.json --version 2 --previous-wasm guest.wasm
+teevm --identity alice sign-deploy --wasm guest.wasm --remote-signer my-app --version 1
+teevm --identity alice sign-deploy --wasm guest-v2.wasm --remote-signer my-app --version 2 --previous-wasm guest.wasm
+
+teevm --identity alice signer public-key --identifier my-app
+teevm --identity alice signer sign --identifier my-app --digest <64-hex-digest>
 ```
 
 `prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
 
+## Remote signer
+
+The remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) derives Falcon-1024 keys per `(caller, identifier)` (identifier at most 128 bytes) and bills the caller's ledger credit account:
+
+- `teevm [--identity ID] sign-deploy --wasm <FILE> (--remote-signer <TEXT> | --remote-signer-hex <HEX>) --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>] [--out <FILE>] [--allow-oversized]` builds a signed `DeployRequest` using the remote signer in a single paid `sign` call (without calling `fn_dsa_public_key`) and writes it to `<out>` (default `<wasm>.deploy.bin`), printing `vk <hex>` and `out <path>`. Submit the output with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`.
+- `teevm [--identity ID] signer public-key (--identifier <TEXT> | --identifier-hex <HEX>)` fetches the 1793-byte Falcon-1024 verifying key and prints `public-key <hex>` and `vk <hex>`.
+- `teevm [--identity ID] signer sign (--identifier <TEXT> | --identifier-hex <HEX>) --digest <HEX>` signs a 32-byte digest (`DOMAIN_NONE`, `HASH_ID_RAW`) and prints `public-key <hex>`, `signature <hex>`, and `vk <hex>` in one paid call.
+
 ## Offline developer and deploy commands
 
-`check`, `keygen`, `vk`, and `sign-deploy` run completely offline without touching the `icp` identity or network:
+`check`, `keygen`, `vk`, and `sign-deploy` (without `--remote-signer` / `--remote-signer-hex`) run completely offline without touching the `icp` identity or network:
 
 - `check --wasm <FILE>` reads a raw or gzip-compressed Wasm module, enforces the 10 MiB decompressed limit, and runs the exact deploy-time guest validation and program-canister transform offline (against dummy canister id `aaaaa-aa`). Prints `ok`, `vk`, `decompressed-bytes`, `transformed-bytes`, and `initial-pages` on success and exits non-zero on failure. See [`docs/guest-wasm.md`](../../docs/guest-wasm.md) for supported Wasm features, limits, and WASI imports.
 - `keygen --out <FILE>` generates a Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) developer key pair, writes JSON (`scheme`, `public_key`, `secret_key`, `vk`) atomically without overwriting existing files or symlinks, and prints `vk <hex>`.
@@ -150,4 +163,4 @@ teevm sign-deploy --wasm guest-v2.wasm --key dev.json --version 2 --previous-was
 
 `teevm --help <command>` prints the flags for one command.
 
-PocketIC tests and custom or hedge deployments build a separate CLI with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified attestation key into the binary and adds `--url`, `--canister-id`, `--ledger-id`, and `--root-key`.
+PocketIC tests and custom or hedge deployments build a separate CLI with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified attestation key into the binary and adds `--url`, `--canister-id`, `--ledger-id`, `--signer-id`, and `--root-key`.

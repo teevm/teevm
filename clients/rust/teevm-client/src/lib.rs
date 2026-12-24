@@ -34,12 +34,13 @@ use teevm_core::{Client, Transport, TransportError};
 use zeroize::Zeroize;
 
 pub use teevm_core::{
-    ATTESTATION_KEY_LEN, ArgumentError, BuiltDeploy, ClientError, Error as CanisterError, IdBytes,
-    MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce,
-    PINNED_ATTESTATION_KEY, PinnedRun, Prices, Principal, RootKey, RunOptions, STDOUT_LIMIT, SignatureScheme,
-    SigningNonce, VerificationFailure, VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash,
-    check_expected_stdout, immutable, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace,
-    updatable_vk, verify_pinned_proof, verify_public_keys, verify_stdout,
+    ATTESTATION_KEY_LEN, ArgumentError, BuiltDeploy, ClientError, Error as CanisterError, FnDsaSignature, IdBytes,
+    MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
+    MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedRun, Prices, Principal, RootKey,
+    RunOptions, SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure,
+    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, mainnet_signer,
+    mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk, verify_deploy,
+    verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 #[cfg(feature = "check-guest")]
 pub use teevm_core::{GuestCheckError, GuestInfo, check_guest};
@@ -163,16 +164,9 @@ impl TeevmClient {
         root_key: RootKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
-        url::Url::parse(url).map_err(|error| ClientError::Transport(error.to_string()))?;
-        let agent = Agent::builder()
-            .with_url(url)
-            .with_arc_identity(identity)
-            .build()
-            .map_err(|error| ClientError::Transport(error.to_string()))?;
-        agent.set_root_key(root_key.as_bytes().to_vec());
-        let caller = agent.get_principal().map_err(ClientError::Transport)?;
+        let transport = build_transport(url, root_key, identity)?;
         Ok(Self {
-            inner: Client::new(AgentTransport { agent, caller }, teevm, ledger),
+            inner: Client::new(transport, teevm, ledger),
         })
     }
 
@@ -293,4 +287,105 @@ impl TryCryptoRng for OsRng {}
 
 fn principal(text: &str) -> Principal {
     Principal::from_text(text).unwrap_or_else(|_| panic!("canister id {text}"))
+}
+
+fn build_transport(url: &str, root_key: RootKey, identity: Arc<dyn Identity>) -> Result<AgentTransport, ClientError> {
+    url::Url::parse(url).map_err(|error| ClientError::Transport(error.to_string()))?;
+    let agent = Agent::builder()
+        .with_url(url)
+        .with_arc_identity(identity)
+        .build()
+        .map_err(|error| ClientError::Transport(error.to_string()))?;
+    agent.set_root_key(root_key.as_bytes().to_vec());
+    let caller = agent.get_principal().map_err(ClientError::Transport)?;
+    Ok(AgentTransport { agent, caller })
+}
+
+/// Native client for the teeVM remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+///
+/// Paid methods require a non-anonymous identity with a credit account on the ledger.
+pub struct SignerClient {
+    inner: teevm_core::SignerClient<AgentTransport>,
+}
+
+impl SignerClient {
+    /// Mainnet remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`), `https://ic0.app`,
+    /// and the mainnet IC root key.
+    pub fn mainnet(identity: Arc<dyn Identity>) -> Result<Self, ClientError> {
+        Self::connect(MAINNET_URL, mainnet_signer(), RootKey::mainnet(), identity)
+    }
+
+    /// Client for `url`, `signer`, and `root_key`.
+    ///
+    /// Available only with the `test-overrides` feature. Production builds talk to mainnet.
+    #[cfg(feature = "test-overrides")]
+    pub fn custom(
+        url: &str,
+        signer: Principal,
+        root_key: RootKey,
+        identity: Arc<dyn Identity>,
+    ) -> Result<Self, ClientError> {
+        Self::connect(url, signer, root_key, identity)
+    }
+
+    fn connect(
+        url: &str,
+        signer: Principal,
+        root_key: RootKey,
+        identity: Arc<dyn Identity>,
+    ) -> Result<Self, ClientError> {
+        let transport = build_transport(url, root_key, identity)?;
+        Ok(Self {
+            inner: teevm_core::SignerClient::new(transport, signer),
+        })
+    }
+
+    /// Principal of this client's identity.
+    pub fn caller(&self) -> Principal {
+        self.inner.caller()
+    }
+
+    /// Remote signer canister principal.
+    pub fn signer(&self) -> Principal {
+        self.inner.signer()
+    }
+
+    /// Fetches the 1793-byte Falcon-1024 verifying key for `(caller, identifier)`.
+    pub async fn fn_dsa_public_key(&self, identifier: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.inner.fn_dsa_public_key(identifier).await
+    }
+
+    /// Signs a 32-byte `digest` under `(caller, identifier)` with Falcon-1024 (`DOMAIN_NONE`, `HASH_ID_RAW`).
+    ///
+    /// Returns both the 1793-byte verifying key and 1280-byte signature in one paid call.
+    pub async fn sign_fn_dsa(&self, identifier: &[u8], digest: &[u8; 32]) -> Result<FnDsaSignature, ClientError> {
+        self.inner.sign_fn_dsa(identifier, digest).await
+    }
+
+    /// Signs the [`signed_message`] deploy digest for `(version, new_hash, previous_hash)` in one paid call.
+    pub async fn sign_deploy_message(
+        &self,
+        identifier: &[u8],
+        version: u32,
+        new_hash: &[u8; 32],
+        previous_hash: Option<&[u8; 32]>,
+    ) -> Result<FnDsaSignature, ClientError> {
+        self.inner
+            .sign_deploy_message(identifier, version, new_hash, previous_hash)
+            .await
+    }
+
+    /// Validates raw or gzip-compressed `wasm`, signs its updatable deploy message via the remote
+    /// signer in a single paid `sign` call, and returns a verified [`BuiltDeploy`].
+    pub async fn sign_updatable_deploy(
+        &self,
+        wasm: &[u8],
+        identifier: &[u8],
+        version: u32,
+        previous_hash: Option<[u8; 32]>,
+    ) -> Result<BuiltDeploy, ClientError> {
+        self.inner
+            .sign_updatable_deploy(wasm, identifier, version, previous_hash)
+            .await
+    }
 }

@@ -98,6 +98,14 @@ pub enum ArgumentError {
         /// Limit in bytes.
         limit: usize,
     },
+    /// Remote signer key identifier exceeded `SIGNER_MAX_IDENTIFIER_LEN`.
+    #[error("identifier must be at most {limit} bytes, got {got}")]
+    IdentifierTooLarge {
+        /// Length that was supplied.
+        got: usize,
+        /// Limit in bytes.
+        limit: usize,
+    },
     /// A paid method was called as the anonymous principal.
     #[error("anonymous principal cannot call a paid method")]
     Anonymous,
@@ -136,6 +144,12 @@ pub enum VerificationFailure {
     #[error("{scheme} signature did not verify")]
     Signature {
         /// Scheme whose signature failed.
+        scheme: SignatureScheme,
+    },
+    /// A returned public key failed length or decoding validation.
+    #[error("{scheme} public key did not decode")]
+    PublicKey {
+        /// Scheme whose public key failed.
         scheme: SignatureScheme,
     },
     /// An attested scheme needs a crate feature this build does not enable.

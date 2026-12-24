@@ -56,10 +56,10 @@ pub use offline::{check_guest, now_ns};
 pub use teevm_core::GuestInfo;
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
-pub use session::{PublicKeys, RunOutput, Session};
+pub use session::{PublicKeys, RunOutput, Session, SignerSession};
 
 #[cfg(all(feature = "prove", feature = "test-overrides", target_os = "wasi", target_env = "p3"))]
-pub use session::Config;
+pub use session::{Config, SignerConfig};
 
 #[cfg(all(target_os = "wasi", target_env = "p3"))]
 impl From<Error> for String {

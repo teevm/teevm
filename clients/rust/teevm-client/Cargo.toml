@@ -31,6 +31,6 @@ rand_chacha = "0.10.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 sha2 = "0.11.3"
-teevm-hedge = { path = "../../../src/hedge" }
+teevm-hedge = { path = "../../../src/hedge", features = ["falcon"] }
 teevm-ledger-api = { path = "../../../src/ledger-api" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

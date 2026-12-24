@@ -263,7 +263,7 @@ fn signed_deploy(
     signed_deploy_with_wire(wasm, wire, version, scheme, public_key, signature, previous_hash)
 }
 
-fn signed_deploy_with_wire(
+pub(crate) fn signed_deploy_with_wire(
     decompressed: &[u8],
     wire: Vec<u8>,
     version: u32,

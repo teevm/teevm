@@ -16,6 +16,8 @@ pub struct Flags {
     pub canister_id: Option<String>,
     /// Ledger canister id. Test builds only.
     pub ledger_id: Option<String>,
+    /// Remote signer canister id. Test builds only.
+    pub signer_id: Option<String>,
     /// Identity name or path.
     pub identity: Option<String>,
     /// Password file for an encrypted identity PEM.
@@ -86,7 +88,7 @@ pub enum Command {
         /// Input source (`--pubkey` or `--wasm`).
         source: VkSource,
     },
-    /// Build a Candid-encoded `DeployRequest` offline.
+    /// Build a Candid-encoded `DeployRequest` offline or via the remote signer.
     SignDeploy {
         /// Wasm module path (raw or gzipped).
         wasm: String,
@@ -97,6 +99,8 @@ pub enum Command {
         /// Allow Candid output larger than the 2 MiB ICP ingress limit.
         allow_oversized: bool,
     },
+    /// Query or sign with the remote signer canister.
+    Signer(SignerCommand),
     /// Validate and transform a guest Wasm module offline.
     Check {
         /// Wasm module path (raw or gzipped).
@@ -122,15 +126,50 @@ pub enum PreviousModule {
     Hash(String),
 }
 
+/// Key derivation identifier for the remote signer canister.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignerIdentifier {
+    /// UTF-8 identifier bytes.
+    Text(String),
+    /// Hex-encoded identifier bytes.
+    Hex(String),
+}
+
+/// Developer signing key source for an updatable `sign-deploy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignDeploySource {
+    /// Local developer-key JSON file path.
+    KeyFile(String),
+    /// Remote signer canister key identifier.
+    RemoteSigner(SignerIdentifier),
+}
+
 /// Signing parameters for an updatable `sign-deploy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignDeployKey {
-    /// Developer-key JSON file path.
-    pub key: String,
+    /// Developer signing key source (local key file or remote signer).
+    pub source: SignDeploySource,
     /// Deploy version (at least 1).
     pub version: u32,
     /// Previous Wasm module or hash for a replacement deploy.
     pub previous: Option<PreviousModule>,
+}
+
+/// Remote signer subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignerCommand {
+    /// Fetch the Falcon-1024 verifying key for an identifier.
+    PublicKey {
+        /// Key derivation identifier.
+        identifier: SignerIdentifier,
+    },
+    /// Sign a 32-byte digest with Falcon-1024 for an identifier.
+    Sign {
+        /// Key derivation identifier.
+        identifier: SignerIdentifier,
+        /// 32-byte digest hex.
+        digest: String,
+    },
 }
 
 /// Offline verify subcommand.
@@ -190,6 +229,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             && let Some(value) = flag_value(args, &mut index, "--ledger-id")?
         {
             flags.ledger_id = Some(value);
+        } else if cfg!(feature = "test-overrides")
+            && let Some(value) = flag_value(args, &mut index, "--signer-id")?
+        {
+            flags.signer_id = Some(value);
         } else if cfg!(feature = "test-overrides")
             && let Some(value) = flag_value(args, &mut index, "--root-key")?
         {
@@ -289,6 +332,7 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "keygen" => parse_keygen(&args[1..]),
         "vk" => parse_vk(&args[1..]),
         "sign-deploy" => parse_sign_deploy(&args[1..]),
+        "signer" => parse_signer(&args[1..]),
         "check" => parse_check(&args[1..]),
         other => Err(format!("unknown command {other}")),
     }
@@ -328,6 +372,8 @@ fn parse_sign_deploy(args: &[String]) -> Result<Command, String> {
         &[
             "--wasm",
             "--key",
+            "--remote-signer",
+            "--remote-signer-hex",
             "--version",
             "--previous-wasm",
             "--previous-hash",
@@ -337,27 +383,40 @@ fn parse_sign_deploy(args: &[String]) -> Result<Command, String> {
     )?;
     let wasm = single_required(args, "--wasm")?;
     let key = single_optional(args, "--key")?;
+    let remote_signer = single_optional(args, "--remote-signer")?;
+    let remote_signer_hex = single_optional(args, "--remote-signer-hex")?;
     let version = single_optional(args, "--version")?;
     let previous_wasm = single_optional(args, "--previous-wasm")?;
     let previous_hash = single_optional(args, "--previous-hash")?;
     let out = single_optional(args, "--out")?;
     let allow_oversized = args.iter().any(|arg| arg == "--allow-oversized");
 
-    let signed = match key {
+    let source = match (key, remote_signer, remote_signer_hex) {
+        (None, None, None) => None,
+        (Some(path), None, None) => Some(SignDeploySource::KeyFile(path)),
+        (None, Some(id), None) => Some(SignDeploySource::RemoteSigner(SignerIdentifier::Text(id))),
+        (None, None, Some(id_hex)) => Some(SignDeploySource::RemoteSigner(SignerIdentifier::Hex(id_hex))),
+        _ => {
+            return Err("--key, --remote-signer, and --remote-signer-hex cannot be combined".to_string());
+        }
+    };
+
+    let signed = match source {
         None => {
             if version.is_some() {
-                return Err("--version requires --key".to_string());
+                return Err("--version requires --key or --remote-signer".to_string());
             }
             if previous_wasm.is_some() {
-                return Err("--previous-wasm requires --key".to_string());
+                return Err("--previous-wasm requires --key or --remote-signer".to_string());
             }
             if previous_hash.is_some() {
-                return Err("--previous-hash requires --key".to_string());
+                return Err("--previous-hash requires --key or --remote-signer".to_string());
             }
             None
         }
-        Some(key) => {
-            let version_text = version.ok_or_else(|| "--version is required when --key is set".to_string())?;
+        Some(source) => {
+            let version_text =
+                version.ok_or_else(|| "--version is required when --key or --remote-signer is set".to_string())?;
             let version = version_text
                 .parse::<u32>()
                 .map_err(|_| format!("invalid --version {version_text}"))?;
@@ -370,7 +429,11 @@ fn parse_sign_deploy(args: &[String]) -> Result<Command, String> {
                 (None, Some(hash)) => Some(PreviousModule::Hash(hash)),
                 (None, None) => None,
             };
-            Some(SignDeployKey { key, version, previous })
+            Some(SignDeployKey {
+                source,
+                version,
+                previous,
+            })
         }
     };
 
@@ -380,6 +443,37 @@ fn parse_sign_deploy(args: &[String]) -> Result<Command, String> {
         out,
         allow_oversized,
     })
+}
+
+fn parse_signer(args: &[String]) -> Result<Command, String> {
+    let Some(kind) = args.first() else {
+        return Err("signer needs public-key or sign".to_string());
+    };
+    match kind.as_str() {
+        "public-key" => {
+            expect_flags(&args[1..], &["--identifier", "--identifier-hex"], &[])?;
+            let identifier = parse_signer_identifier(&args[1..])?;
+            Ok(Command::Signer(SignerCommand::PublicKey { identifier }))
+        }
+        "sign" => {
+            expect_flags(&args[1..], &["--identifier", "--identifier-hex", "--digest"], &[])?;
+            let identifier = parse_signer_identifier(&args[1..])?;
+            let digest = single_required(&args[1..], "--digest")?;
+            Ok(Command::Signer(SignerCommand::Sign { identifier, digest }))
+        }
+        other => Err(format!("unknown signer command {other}")),
+    }
+}
+
+fn parse_signer_identifier(args: &[String]) -> Result<SignerIdentifier, String> {
+    let text = single_optional(args, "--identifier")?;
+    let hex = single_optional(args, "--identifier-hex")?;
+    match (text, hex) {
+        (Some(value), None) => Ok(SignerIdentifier::Text(value)),
+        (None, Some(value)) => Ok(SignerIdentifier::Hex(value)),
+        (Some(_), Some(_)) => Err("--identifier and --identifier-hex cannot both be set".to_string()),
+        (None, None) => Err("signer requires --identifier or --identifier-hex".to_string()),
+    }
 }
 
 fn expect_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Result<(), String> {
@@ -512,6 +606,7 @@ pub fn help(topic: Option<&str>) -> &'static str {
         Some("keygen") => HELP_KEYGEN,
         Some("vk") => HELP_VK,
         Some("sign-deploy") => HELP_SIGN_DEPLOY,
+        Some("signer") => HELP_SIGNER,
         Some("check") => HELP_CHECK,
         Some(_) => HELP,
     }
@@ -540,7 +635,8 @@ Commands:
   verify               Check an attestation or signatures offline.
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
-  sign-deploy          Build a Candid-encoded deploy request offline.
+  sign-deploy          Build a Candid-encoded deploy request (offline or remote signer).
+  signer               Query or sign with the remote signer canister.
   check                Validate and transform a guest Wasm module offline.
 
 A network result is printed only after the matching offline check passes.
@@ -551,12 +647,13 @@ const HELP: &str = "\
 teevm — call a teeVM canister from a WASI 0.3 component
 
 Usage:
-  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--identity ID] [--root-key KEY] <command>
+  teevm [--url URL] [--canister-id ID] [--ledger-id ID] [--signer-id ID] [--identity ID] [--root-key KEY] <command>
 
 Flags:
   --url URL            IC HTTP boundary. Required for network commands.
-  --canister-id ID     teeVM canister principal. Required for network commands.
-  --ledger-id ID       Credit ledger canister principal. Required for network commands.
+  --canister-id ID     teeVM canister principal. Required for teeVM network commands.
+  --ledger-id ID       Credit ledger canister principal. Required for teeVM network commands.
+  --signer-id ID       Remote signer canister principal. Required for remote signer commands.
   --identity ID        icp identity name, PEM path, identity directory, or anonymous.
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
@@ -572,7 +669,8 @@ Commands:
   verify               Check an attestation or signatures offline.
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
-  sign-deploy          Build a Candid-encoded deploy request offline.
+  sign-deploy          Build a Candid-encoded deploy request (offline or remote signer).
+  signer               Query or sign with the remote signer canister.
   check                Validate and transform a guest Wasm module offline.
 
 A network result is printed only after the matching offline check passes.
@@ -646,12 +744,25 @@ Computes a 32-byte module VK offline and prints it as lowercase hex.
 ";
 
 const HELP_SIGN_DEPLOY: &str = "\
-teevm sign-deploy --wasm PATH [--key PATH --version N [--previous-wasm PATH | --previous-hash HEX]] [--out PATH] [--allow-oversized]
+teevm sign-deploy --wasm PATH [(--key PATH | --remote-signer ID | --remote-signer-hex HEX) --version N [--previous-wasm PATH | --previous-hash HEX]] [--out PATH] [--allow-oversized]
 
-Builds a Candid-encoded DeployRequest offline for `icp canister call ... deploy --args-file PATH --args-format bin`.
-Omit `--key` for an immutable deploy. Pass `--key` and `--version` (at least 1) for a Falcon-1024 updatable deploy,
-with optional `--previous-wasm` or `--previous-hash` on replacements. Output defaults to `<wasm>.deploy.bin`.
+Builds a Candid-encoded DeployRequest for `icp canister call ... deploy --args-file PATH --args-format bin`.
+Omit `--key` and `--remote-signer` for an immutable deploy (offline). Pass `--key` and `--version` (at least 1)
+for an offline Falcon-1024 updatable deploy, or `--remote-signer` / `--remote-signer-hex` to sign with the
+remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) using the configured `icp` identity in a single paid `sign` call.
+Optional `--previous-wasm` or `--previous-hash` sets the replaced module hash. Output defaults to `<wasm>.deploy.bin`.
 Enforces the 10 MiB decompressed Wasm limit and the 2 MiB ICP ingress limit (override ingress check with `--allow-oversized`).
+";
+
+const HELP_SIGNER: &str = "\
+teevm signer public-key (--identifier TEXT | --identifier-hex HEX)
+teevm signer sign (--identifier TEXT | --identifier-hex HEX) --digest HEX
+
+Calls the remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) using the configured `icp` identity.
+`public-key` fetches the 1793-byte Falcon-1024 verifying key and prints `public-key <hex>` and `vk <hex>`.
+`sign` signs a 32-byte (64-hex) digest with Falcon-1024 (`DOMAIN_NONE`, `HASH_ID_RAW`) and prints
+`public-key <hex>`, `signature <hex>`, and `vk <hex>` in one paid call.
+Identifiers are at most 128 bytes. Both commands require a non-anonymous identity with ledger credits.
 ";
 
 const HELP_CHECK: &str = "\
@@ -821,7 +932,7 @@ mod tests {
             Command::SignDeploy {
                 wasm: "app.wasm".to_string(),
                 signed: Some(SignDeployKey {
-                    key: "dev.json".to_string(),
+                    source: SignDeploySource::KeyFile("dev.json".to_string()),
                     version: 2,
                     previous: Some(PreviousModule::Wasm("old.wasm".to_string())),
                 }),
@@ -847,7 +958,7 @@ mod tests {
             Command::SignDeploy {
                 wasm: "app.wasm".to_string(),
                 signed: Some(SignDeployKey {
-                    key: "dev.json".to_string(),
+                    source: SignDeploySource::KeyFile("dev.json".to_string()),
                     version: 3,
                     previous: Some(PreviousModule::Hash("ab".to_string())),
                 }),
@@ -947,5 +1058,167 @@ mod tests {
         );
         assert!(help(None).contains("check"));
         assert!(help(Some("check")).contains("teevm check --wasm PATH"));
+    }
+
+    #[test]
+    fn remote_signer_and_signer_subcommand_argument_parsing() {
+        assert_eq!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--remote-signer",
+                "my-app",
+                "--version",
+                "1",
+            ]))
+            .unwrap()
+            .command,
+            Command::SignDeploy {
+                wasm: "app.wasm".to_string(),
+                signed: Some(SignDeployKey {
+                    source: SignDeploySource::RemoteSigner(SignerIdentifier::Text("my-app".to_string())),
+                    version: 1,
+                    previous: None,
+                }),
+                out: None,
+                allow_oversized: false,
+            }
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--remote-signer-hex",
+                "0a0b",
+                "--version",
+                "2",
+                "--previous-hash",
+                "cd",
+            ]))
+            .unwrap()
+            .command,
+            Command::SignDeploy {
+                wasm: "app.wasm".to_string(),
+                signed: Some(SignDeployKey {
+                    source: SignDeploySource::RemoteSigner(SignerIdentifier::Hex("0a0b".to_string())),
+                    version: 2,
+                    previous: Some(PreviousModule::Hash("cd".to_string())),
+                }),
+                out: None,
+                allow_oversized: false,
+            }
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--key",
+                "dev.json",
+                "--remote-signer",
+                "my-app",
+                "--version",
+                "1",
+            ]))
+            .unwrap_err()
+            .contains("cannot be combined")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--remote-signer",
+                "my-app",
+                "--remote-signer-hex",
+                "aa",
+                "--version",
+                "1",
+            ]))
+            .unwrap_err()
+            .contains("cannot be combined")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "sign-deploy",
+                "--wasm",
+                "app.wasm",
+                "--remote-signer",
+                "my-app",
+            ]))
+            .unwrap_err()
+            .contains("--version is required")
+        );
+
+        assert_eq!(
+            parse(&argv(&["teevm", "signer", "public-key", "--identifier", "my-app"]))
+                .unwrap()
+                .command,
+            Command::Signer(SignerCommand::PublicKey {
+                identifier: SignerIdentifier::Text("my-app".to_string()),
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "signer", "public-key", "--identifier-hex", "0102"]))
+                .unwrap()
+                .command,
+            Command::Signer(SignerCommand::PublicKey {
+                identifier: SignerIdentifier::Hex("0102".to_string()),
+            })
+        );
+        assert_eq!(
+            parse(&argv(&[
+                "teevm",
+                "signer",
+                "sign",
+                "--identifier",
+                "my-app",
+                "--digest",
+                "aa",
+            ]))
+            .unwrap()
+            .command,
+            Command::Signer(SignerCommand::Sign {
+                identifier: SignerIdentifier::Text("my-app".to_string()),
+                digest: "aa".to_string(),
+            })
+        );
+        assert!(
+            parse(&argv(&["teevm", "signer"]))
+                .unwrap_err()
+                .contains("public-key or sign")
+        );
+        assert!(
+            parse(&argv(&["teevm", "signer", "public-key"]))
+                .unwrap_err()
+                .contains("--identifier or --identifier-hex")
+        );
+        assert!(
+            parse(&argv(&[
+                "teevm",
+                "signer",
+                "public-key",
+                "--identifier",
+                "a",
+                "--identifier-hex",
+                "61",
+            ]))
+            .unwrap_err()
+            .contains("cannot both be set")
+        );
+        assert!(
+            parse(&argv(&["teevm", "signer", "sign", "--identifier", "my-app"]))
+                .unwrap_err()
+                .contains("--digest")
+        );
+        assert!(help(None).contains("signer"));
+        assert!(help(Some("signer")).contains("teevm signer public-key"));
     }
 }

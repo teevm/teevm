@@ -8,12 +8,24 @@ pub const MAINNET_TEEVM: &str = "tacke-5iaaa-aaaay-aae4q-cai";
 pub const MAINNET_TEEVM_PRINCIPAL: Principal =
     Principal::from_slice(&[0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x39, 0x01, 0x01]);
 
+/// Mainnet remote signer canister id in text form.
+pub const MAINNET_SIGNER: &str = "7rqb7-fqaaa-aaaay-aafsa-cai";
+
+/// Mainnet remote signer canister principal (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+pub const MAINNET_SIGNER_PRINCIPAL: Principal =
+    Principal::from_slice(&[0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x64, 0x01, 0x01]);
+
 /// Length in bytes of a Falcon-1024 attestation verifying key.
 pub const ATTESTATION_KEY_LEN: usize = vrfy_key_size(FN_DSA_LOGN_1024);
 
 /// Mainnet teeVM canister principal (`tacke-5iaaa-aaaay-aae4q-cai`).
 pub const fn mainnet_teevm() -> Principal {
     MAINNET_TEEVM_PRINCIPAL
+}
+
+/// Mainnet remote signer canister principal (`7rqb7-fqaaa-aaaay-aafsa-cai`).
+pub const fn mainnet_signer() -> Principal {
+    MAINNET_SIGNER_PRINCIPAL
 }
 
 mod generated {
@@ -50,6 +62,8 @@ mod tests {
     fn mainnet_principal_matches_text() {
         assert_eq!(MAINNET_TEEVM_PRINCIPAL.to_text(), MAINNET_TEEVM);
         assert_eq!(mainnet_teevm(), Principal::from_text(MAINNET_TEEVM).unwrap());
+        assert_eq!(MAINNET_SIGNER_PRINCIPAL.to_text(), MAINNET_SIGNER);
+        assert_eq!(mainnet_signer(), Principal::from_text(MAINNET_SIGNER).unwrap());
     }
 
     #[test]
