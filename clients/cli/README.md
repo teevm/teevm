@@ -119,7 +119,7 @@ teevm verify run \
 ```bash
 teevm --identity alice prices
 
-teevm --identity alice ledger-balance
+teevm --identity alice balance
 
 teevm --identity alice public-key --vk <vk-hex>
 
@@ -132,11 +132,11 @@ teevm vk --wasm guest.wasm
 
 teevm check --wasm guest.wasm
 
-teevm sign-deploy --wasm guest.wasm
-teevm sign-deploy --wasm guest.wasm --key dev.json --version 1
-teevm sign-deploy --wasm guest-v2.wasm --key dev.json --version 2 --previous-wasm guest.wasm
-teevm --identity alice sign-deploy --wasm guest.wasm --remote-signer my-app --version 1
-teevm --identity alice sign-deploy --wasm guest-v2.wasm --remote-signer my-app --version 2 --previous-wasm guest.wasm
+teevm sign --wasm guest.wasm
+teevm sign --wasm guest.wasm --key dev.json --version 1
+teevm sign --wasm guest-v2.wasm --key dev.json --version 2 --previous-wasm guest.wasm
+teevm --identity alice sign --wasm guest.wasm --remote-signer my-app --version 1
+teevm --identity alice sign --wasm guest-v2.wasm --remote-signer my-app --version 2 --previous-wasm guest.wasm
 
 teevm --identity alice signer public-key --identifier my-app
 teevm --identity alice signer sign --identifier my-app --digest <64-hex-digest>
@@ -148,18 +148,18 @@ teevm --identity alice signer sign --identifier my-app --digest <64-hex-digest>
 
 The remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`) derives Falcon-1024 keys per `(caller, identifier)` (identifier at most 128 bytes) and bills the caller's ledger credit account:
 
-- `teevm [--identity ID] sign-deploy --wasm <FILE> (--remote-signer <TEXT> | --remote-signer-hex <HEX>) --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>] [--out <FILE>] [--allow-oversized]` builds a signed `DeployRequest` using the remote signer in a single paid `sign` call (without calling `fn_dsa_public_key`) and writes it to `<out>` (default `<wasm>.deploy.bin`), printing `vk <hex>` and `out <path>`. Submit the output with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`.
+- `teevm [--identity ID] sign --wasm <FILE> (--remote-signer <TEXT> | --remote-signer-hex <HEX>) --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>] [--out <FILE>] [--allow-oversized]` builds a signed `DeployRequest` using the remote signer in a single paid `sign` call (without calling `fn_dsa_public_key`) and writes it to `<out>` (default `<wasm>.deploy.bin`), printing `vk <hex>` and `out <path>`. Submit the output with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`.
 - `teevm [--identity ID] signer public-key (--identifier <TEXT> | --identifier-hex <HEX>)` fetches the 1793-byte Falcon-1024 verifying key and prints `public-key <hex>` and `vk <hex>`.
 - `teevm [--identity ID] signer sign (--identifier <TEXT> | --identifier-hex <HEX>) --digest <HEX>` signs a 32-byte digest (`DOMAIN_NONE`, `HASH_ID_RAW`) and prints `public-key <hex>`, `signature <hex>`, and `vk <hex>` in one paid call.
 
 ## Offline developer and deploy commands
 
-`check`, `keygen`, `vk`, and `sign-deploy` (without `--remote-signer` / `--remote-signer-hex`) run completely offline without touching the `icp` identity or network:
+`check`, `keygen`, `vk`, and `sign` (without `--remote-signer` / `--remote-signer-hex`) run completely offline without touching the `icp` identity or network:
 
 - `check --wasm <FILE>` reads a raw or gzip-compressed Wasm module, enforces the 10 MiB decompressed limit, and runs the exact deploy-time guest validation and program-canister transform offline (against dummy canister id `aaaaa-aa`). Prints `ok`, `vk`, `decompressed-bytes`, `transformed-bytes`, and `initial-pages` on success and exits non-zero on failure. See [`docs/guest-wasm.md`](../../docs/guest-wasm.md) for supported Wasm features, limits, and WASI imports.
 - `keygen --out <FILE>` generates a Falcon-1024 (`Fn_Dsa_1024_V0_4_0`) developer key pair, writes JSON (`scheme`, `public_key`, `secret_key`, `vk`) atomically without overwriting existing files or symlinks, and prints `vk <hex>`.
 - `vk --pubkey <FILE>` reads a developer-key JSON file or raw hex Falcon-1024 public key file and prints its lowercase hex VK (`BLAKE3(scheme_id || pk)`). `vk --wasm <FILE>` reads a raw or gzip-compressed Wasm module, verifies the `\0asm` header and 10 MiB decompressed limit, and prints `BLAKE3(decompressed wasm)`.
-- `sign-deploy --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] [--out <FILE>] [--allow-oversized]` writes a Candid-encoded `DeployRequest` (default `<wasm>.deploy.bin`) compatible with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`. It gzip-compresses the wire payload only when strictly smaller than the decompressed module, verifies generated Falcon-1024 signatures before writing, enforces the 10 MiB decompressed Wasm limit, and enforces the 2 MiB ICP ingress limit unless `--allow-oversized` is set.
+- `sign --wasm <FILE> [--key <FILE> --version <N> [--previous-wasm <FILE> | --previous-hash <HEX>]] [--out <FILE>] [--allow-oversized]` writes a Candid-encoded `DeployRequest` (default `<wasm>.deploy.bin`) compatible with `icp canister call <canister> deploy --args-file <FILE> --args-format bin`. It gzip-compresses the wire payload only when strictly smaller than the decompressed module, verifies generated Falcon-1024 signatures before writing, enforces the 10 MiB decompressed Wasm limit, and enforces the 2 MiB ICP ingress limit unless `--allow-oversized` is set.
 
 `teevm --help <command>` prints the flags for one command.
 

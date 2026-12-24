@@ -55,7 +55,7 @@ All limits below are enforced directly in teeVM's validator, transformer, shim, 
 | Resource | Limit | Source constant / check |
 | --- | --- | --- |
 | Decompressed guest Wasm | **10 MiB** (10,485,760 bytes) | `MAX_DECOMPRESSED_WASM_BYTES` (`src/teevm/src/lib.rs`) / `MAX_WASM_BYTES` (`clients/rust/teevm-core/src/wasm.rs`) |
-| ICP ingress message (deploy wire payload) | **2 MiB** (2,097,152 bytes); **2,093,056 bytes** Candid argument budget (4 KiB envelope reserve) | `MAX_INGRESS_BYTES` / `MAX_INGRESS_ARG_BYTES` (`clients/rust/teevm-core/src/deploy.rs`); use gzip (`--gzip` or `sign-deploy`) for larger modules |
+| ICP ingress message (deploy wire payload) | **2 MiB** (2,097,152 bytes); **2,093,056 bytes** Candid argument budget (4 KiB envelope reserve) | `MAX_INGRESS_BYTES` / `MAX_INGRESS_ARG_BYTES` (`clients/rust/teevm-core/src/deploy.rs`); use gzip (`--gzip` or `sign`) for larger modules |
 | Guest linear memory | **64 MiB** (67,108,864 bytes = **1,024** 64 KiB pages) | `GUEST_MEMORY_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`); canister `wasm_memory_limit` adds 1 extra 64 KiB guard page for ChaCha20 |
 | Guest `stdin` (private input) | **2 MiB** (2,097,152 bytes) | `STDIN_MAX` (`clients/rust/teevm-core/src/guest/shim.rs`) |
 | Guest `stdout` (`committed` output) | **1 MiB** (1,048,576 bytes) | `GUEST_STDOUT_LIMIT` / `STDOUT_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`, `shim.rs`, `client.rs`; leaves room under the 2 MiB IC `RESPONSE_LIMIT` for signatures) |
@@ -140,7 +140,7 @@ transformed-bytes 58912
 initial-pages 17
 ```
 
-On failure, it prints the validation or transformation error to `stderr` and exits non-zero. Pair it with `deploy` (or `sign-deploy`) in build scripts and CI so invalid modules fail before spending deploy credits:
+On failure, it prints the validation or transformation error to `stderr` and exits non-zero. Pair it with `deploy` (or `sign`) in build scripts and CI so invalid modules fail before spending deploy credits:
 
 ```bash
 teevm check --wasm target/wasm32-wasip1/release/my_guest.wasm
@@ -183,4 +183,4 @@ console.log(info.vk, info.decompressedBytes, info.transformedBytes, info.initial
 
 ## Scope and trust note
 
-`teevm check` and `check_guest` run the exact same guest validation and program-canister transformation pipeline compiled into this version of teeVM against the built-in validator (using dummy canister id `aaaaa-aa`). They do **not** execute the guest program, check mainnet credit balances or cycle reserves, verify ICP ingress size limits (use `teevm sign-deploy` for ingress budget checks), or predict future ICP replica validator changes.
+`teevm check` and `check_guest` run the exact same guest validation and program-canister transformation pipeline compiled into this version of teeVM against the built-in validator (using dummy canister id `aaaaa-aa`). They do **not** execute the guest program, check mainnet credit balances or cycle reserves, verify ICP ingress size limits (use `teevm sign` for ingress budget checks), or predict future ICP replica validator changes.

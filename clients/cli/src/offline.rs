@@ -87,13 +87,13 @@ struct LoadedDeveloperKey {
     vk: Vk,
 }
 
-/// Output metadata from `teevm sign-deploy`.
+/// Output metadata from `teevm sign`.
 pub struct SignDeployOutput {
     pub vk: String,
     pub out_path: PathBuf,
 }
 
-/// Locally validated inputs for a remote-signer `sign-deploy` call.
+/// Locally validated inputs for a remote-signer `sign` call.
 pub struct PreparedRemoteDeploy {
     pub wasm_bytes: Vec<u8>,
     pub identifier: Vec<u8>,
@@ -928,7 +928,6 @@ mod tests {
             assert!(!missing_target.exists());
         }
 
-        // Re-running sign-deploy on an existing regular output file updates it cleanly.
         let out = dir.join("app.deploy.bin");
         sign_deploy(&wasm_path, None, Some(&out), false).unwrap();
         let updated = sign_deploy(&wasm_path, Some(&spec), Some(&out), false).unwrap();

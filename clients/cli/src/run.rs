@@ -122,7 +122,7 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         }
         Command::LedgerBalance => {
             let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;
-            println!("ledger-balance {balance}");
+            println!("balance {balance}");
         }
         Command::Deploy { wasm, gzip } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;

@@ -161,8 +161,8 @@ identity_dir() {
 
 needs_identity() {
     case ${1:-} in
-        public-key | prices | ledger-balance | deploy | prepare | run | signer) return 0 ;;
-        sign-deploy) [ "${sign_deploy_remote:-0}" -eq 1 ] && return 0 || return 1 ;;
+        public-key | prices | balance | deploy | prepare | run | signer) return 0 ;;
+        sign) [ "${sign_deploy_remote:-0}" -eq 1 ] && return 0 || return 1 ;;
         *) return 1 ;;
     esac
 }
@@ -275,7 +275,7 @@ sub_prev=
 prev=
 for arg in "$@"; do
     if [ "$saw_command" -eq 1 ]; then
-        if [ "$command" = "sign-deploy" ]; then
+        if [ "$command" = "sign" ]; then
             if [ -n "$sub_prev" ]; then
                 sub_prev=
             else

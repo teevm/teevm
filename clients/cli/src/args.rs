@@ -117,7 +117,7 @@ pub enum VkSource {
     Wasm(String),
 }
 
-/// Previous module reference for an updatable `sign-deploy` replacement.
+/// Previous module reference for an updatable `sign` replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviousModule {
     /// Path to the previous raw or gzipped Wasm module.
@@ -135,7 +135,7 @@ pub enum SignerIdentifier {
     Hex(String),
 }
 
-/// Developer signing key source for an updatable `sign-deploy`.
+/// Developer signing key source for an updatable `sign`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignDeploySource {
     /// Local developer-key JSON file path.
@@ -144,7 +144,7 @@ pub enum SignDeploySource {
     RemoteSigner(SignerIdentifier),
 }
 
-/// Signing parameters for an updatable `sign-deploy`.
+/// Signing parameters for an updatable `sign`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignDeployKey {
     /// Developer signing key source (local key file or remote signer).
@@ -280,7 +280,7 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             expect_flags(&args[1..], &[], &[])?;
             Ok(Command::Prices)
         }
-        "ledger-balance" => {
+        "balance" => {
             expect_flags(&args[1..], &[], &[])?;
             Ok(Command::LedgerBalance)
         }
@@ -331,7 +331,7 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "verify" => parse_verify(&args[1..]),
         "keygen" => parse_keygen(&args[1..]),
         "vk" => parse_vk(&args[1..]),
-        "sign-deploy" => parse_sign_deploy(&args[1..]),
+        "sign" => parse_sign_deploy(&args[1..]),
         "signer" => parse_signer(&args[1..]),
         "check" => parse_check(&args[1..]),
         other => Err(format!("unknown command {other}")),
@@ -598,14 +598,14 @@ pub fn help(topic: Option<&str>) -> &'static str {
         None | Some("help") => HELP,
         Some("public-key") => HELP_PUBLIC_KEY,
         Some("prices") => HELP_PRICES,
-        Some("ledger-balance") => HELP_LEDGER,
+        Some("balance") => HELP_LEDGER,
         Some("deploy") => HELP_DEPLOY,
         Some("prepare") => HELP_PREPARE,
         Some("run") => HELP_RUN,
         Some("verify") => HELP_VERIFY,
         Some("keygen") => HELP_KEYGEN,
         Some("vk") => HELP_VK,
-        Some("sign-deploy") => HELP_SIGN_DEPLOY,
+        Some("sign") => HELP_SIGN_DEPLOY,
         Some("signer") => HELP_SIGNER,
         Some("check") => HELP_CHECK,
         Some(_) => HELP,
@@ -628,14 +628,14 @@ Flags:
 Commands:
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
-  ledger-balance       Read the caller's ledger balance.
+  balance              Read the caller's ledger balance.
   deploy               Deploy an immutable Wasm module.
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
   verify               Check an attestation or signatures offline.
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
-  sign-deploy          Build a Candid-encoded deploy request (offline or remote signer).
+  sign                 Build a Candid-encoded deploy request (offline or remote signer).
   signer               Query or sign with the remote signer canister.
   check                Validate and transform a guest Wasm module offline.
 
@@ -662,14 +662,14 @@ Flags:
 Commands:
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
-  ledger-balance       Read the caller's ledger balance.
+  balance              Read the caller's ledger balance.
   deploy               Deploy an immutable Wasm module.
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
   verify               Check an attestation or signatures offline.
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
-  sign-deploy          Build a Candid-encoded deploy request (offline or remote signer).
+  sign                 Build a Candid-encoded deploy request (offline or remote signer).
   signer               Query or sign with the remote signer canister.
   check                Validate and transform a guest Wasm module offline.
 
@@ -692,7 +692,7 @@ Prints the uncertified prices query as microcent fields.
 ";
 
 const HELP_LEDGER: &str = "\
-teevm ledger-balance
+teevm balance
 
 Prints the caller's ledger balance in microcents.
 ";
@@ -744,7 +744,7 @@ Computes a 32-byte module VK offline and prints it as lowercase hex.
 ";
 
 const HELP_SIGN_DEPLOY: &str = "\
-teevm sign-deploy --wasm PATH [(--key PATH | --remote-signer ID | --remote-signer-hex HEX) --version N [--previous-wasm PATH | --previous-hash HEX]] [--out PATH] [--allow-oversized]
+teevm sign --wasm PATH [(--key PATH | --remote-signer ID | --remote-signer-hex HEX) --version N [--previous-wasm PATH | --previous-hash HEX]] [--out PATH] [--allow-oversized]
 
 Builds a Candid-encoded DeployRequest for `icp canister call ... deploy --args-file PATH --args-format bin`.
 Omit `--key` and `--remote-signer` for an immutable deploy (offline). Pass `--key` and `--version` (at least 1)
@@ -901,9 +901,7 @@ mod tests {
         );
 
         assert_eq!(
-            parse(&argv(&["teevm", "sign-deploy", "--wasm", "app.wasm"]))
-                .unwrap()
-                .command,
+            parse(&argv(&["teevm", "sign", "--wasm", "app.wasm"])).unwrap().command,
             Command::SignDeploy {
                 wasm: "app.wasm".to_string(),
                 signed: None,
@@ -914,7 +912,7 @@ mod tests {
         assert_eq!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--key",
@@ -943,7 +941,7 @@ mod tests {
         assert_eq!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--key",
@@ -968,14 +966,14 @@ mod tests {
         );
 
         assert!(
-            parse(&argv(&["teevm", "sign-deploy", "--wasm", "a.wasm", "--version", "1"]))
+            parse(&argv(&["teevm", "sign", "--wasm", "a.wasm", "--version", "1"]))
                 .unwrap_err()
                 .contains("--version requires --key")
         );
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "a.wasm",
                 "--previous-wasm",
@@ -985,26 +983,19 @@ mod tests {
             .contains("--previous-wasm requires --key")
         );
         assert!(
-            parse(&argv(&[
-                "teevm",
-                "sign-deploy",
-                "--wasm",
-                "a.wasm",
-                "--previous-hash",
-                "aa"
-            ]))
-            .unwrap_err()
-            .contains("--previous-hash requires --key")
+            parse(&argv(&["teevm", "sign", "--wasm", "a.wasm", "--previous-hash", "aa"]))
+                .unwrap_err()
+                .contains("--previous-hash requires --key")
         );
         assert!(
-            parse(&argv(&["teevm", "sign-deploy", "--wasm", "a.wasm", "--key", "k.json"]))
+            parse(&argv(&["teevm", "sign", "--wasm", "a.wasm", "--key", "k.json"]))
                 .unwrap_err()
                 .contains("--version is required")
         );
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "a.wasm",
                 "--key",
@@ -1018,7 +1009,7 @@ mod tests {
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "a.wasm",
                 "--key",
@@ -1065,7 +1056,7 @@ mod tests {
         assert_eq!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--remote-signer",
@@ -1089,7 +1080,7 @@ mod tests {
         assert_eq!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--remote-signer-hex",
@@ -1115,7 +1106,7 @@ mod tests {
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--key",
@@ -1131,7 +1122,7 @@ mod tests {
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--remote-signer",
@@ -1147,7 +1138,7 @@ mod tests {
         assert!(
             parse(&argv(&[
                 "teevm",
-                "sign-deploy",
+                "sign",
                 "--wasm",
                 "app.wasm",
                 "--remote-signer",
@@ -1220,5 +1211,42 @@ mod tests {
         );
         assert!(help(None).contains("signer"));
         assert!(help(Some("signer")).contains("teevm signer public-key"));
+        assert!(help(None).contains("\n  sign "));
+        assert!(help(None).contains("\n  balance "));
+        assert!(!help(None).contains("sign-deploy"));
+        assert!(!help(None).contains("ledger-balance"));
+        assert!(help(Some("sign")).contains("teevm sign --wasm PATH"));
+        assert!(help(Some("balance")).contains("teevm balance"));
+        assert_eq!(
+            parse(&argv(&["teevm", "help", "sign"])).unwrap().command,
+            Command::Help {
+                topic: Some("sign".to_string()),
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "help", "balance"])).unwrap().command,
+            Command::Help {
+                topic: Some("balance".to_string()),
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "balance"])).unwrap().command,
+            Command::LedgerBalance
+        );
+        assert!(
+            parse(&argv(&["teevm", "balance", "extra"]))
+                .unwrap_err()
+                .contains("unexpected argument extra")
+        );
+        assert!(
+            parse(&argv(&["teevm", "sign-deploy", "--wasm", "app.wasm"]))
+                .unwrap_err()
+                .contains("unknown command sign-deploy")
+        );
+        assert!(
+            parse(&argv(&["teevm", "ledger-balance"]))
+                .unwrap_err()
+                .contains("unknown command ledger-balance")
+        );
     }
 }

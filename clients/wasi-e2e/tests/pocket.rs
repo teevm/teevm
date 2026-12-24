@@ -493,7 +493,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let imm_bin = work.join("imm.deploy.bin");
     let imm_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         imm_wasm.to_str().unwrap(),
         "--out",
@@ -504,7 +504,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v1_bin = work.join("v1.deploy.bin");
     let v1_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v1_wasm.to_str().unwrap(),
         "--key",
@@ -519,7 +519,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v2_bin = work.join("v2.deploy.bin");
     let v2_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v2_wasm.to_str().unwrap(),
         "--key",
@@ -536,7 +536,7 @@ fn run_cli_offline_deploy_against_canister(pic: &PocketIc, teevm: Principal, use
 
     let v3_bin = work.join("v3.deploy.bin");
     let v3_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v3_wasm.to_str().unwrap(),
         "--key",
@@ -778,7 +778,7 @@ fn run_cli_remote_signer_against_pocketic() {
             &identity_arg,
             "--root-key",
             &root_hex,
-            "sign-deploy",
+            "sign",
             "--wasm",
             v1_path.to_str().unwrap(),
             "--remote-signer",
@@ -802,7 +802,7 @@ fn run_cli_remote_signer_against_pocketic() {
     let before_v1 = balance_of(&pic);
     let v1_bin = work.join("v1.deploy.bin");
     let v1_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v1_path.to_str().unwrap(),
         "--remote-signer",
@@ -828,7 +828,7 @@ fn run_cli_remote_signer_against_pocketic() {
     let before_v2 = balance_of(&pic);
     let v2_bin = work.join("v2.deploy.bin");
     let v2_out = run(&[
-        "sign-deploy",
+        "sign",
         "--wasm",
         v2_path.to_str().unwrap(),
         "--remote-signer",
