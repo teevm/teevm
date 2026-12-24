@@ -19,7 +19,7 @@ The table below matches `wasm_features()` in [`clients/rust/teevm-core/src/guest
 | `TAIL_CALL` | Supported | Enabled | `return_call` and `return_call_indirect` are remapped and exit-checked. |
 | `COMPACT_IMPORTS` (`0x7F` / `0x7E`) | Supported (rewritten) | Re-encoded before ICP | Accepted by `validate()` because `into_imports()` expands compact groups before every namespace, name, and signature check, and `transform_guest` re-encodes the canister module with standard single `ic0` imports before ICP sees it. |
 | `EXTENDED_CONST` | Allowed by `wasmparser` default | Disabled | Avoid relying on extended constant expressions; ICP's replica validator disables `extended_const` at install time. |
-| `FUNCTION_REFERENCES` | Allowed by `wasmparser` default (filtered) | Disabled | Non-nullable / typed function references are rejected by GC-type/funcref checks and disabled on ICP. |
+| `FUNCTION_REFERENCES` | Allowed by `wasmparser` default (tables/elements restricted) | Disabled | Tables and element segments allow only nullable `funcref`, while other typed or non-nullable references are not filtered by `validate()`; avoid relying on them because ICP disables `function_references` at install time. |
 | `SIMD` (`v128`) | Rejected | Enabled | Explicitly removed from `wasm_features()` and SIMD memory ops are rejected by `transform_guest`, because teeVM inserts bounds checks around scalar memory instructions. |
 | `MEMORY64` | Rejected | Enabled | Explicitly removed from `wasm_features()`; teeVM's WASI shim and memory guard require a single 32-bit linear memory. |
 | `WIDE_ARITHMETIC` (`i64.add128`, etc.) | Rejected | Disabled | Explicitly removed from `wasm_features()` because ICP disables wide arithmetic (`wasm_wide_arithmetic(false)` in `dfinity/ic`). |

@@ -20,6 +20,30 @@ if (hex(pinnedKey) !== expectedAttestationKey) {
   throw new Error("built component does not embed PocketIC's verified attestation key");
 }
 
+const guest = readFileSync(process.env.TEEVM_GUEST);
+const guestInfo = await api.checkGuest(guest);
+if (!(guestInfo.vk instanceof Uint8Array) || guestInfo.vk.length !== 32) {
+  throw new Error(`unexpected checkGuest vk length ${guestInfo.vk?.length}`);
+}
+if (typeof guestInfo.decompressedBytes !== "bigint" || guestInfo.decompressedBytes !== BigInt(guest.length)) {
+  throw new Error(`unexpected checkGuest decompressedBytes ${guestInfo.decompressedBytes}`);
+}
+if (typeof guestInfo.transformedBytes !== "bigint" || guestInfo.transformedBytes <= guestInfo.decompressedBytes) {
+  throw new Error(`unexpected checkGuest transformedBytes ${guestInfo.transformedBytes}`);
+}
+if (typeof guestInfo.initialPages !== "number" || guestInfo.initialPages < 1) {
+  throw new Error(`unexpected checkGuest initialPages ${guestInfo.initialPages}`);
+}
+let invalidGuestRejected = false;
+try {
+  await api.checkGuest(new Uint8Array([1, 2, 3]));
+} catch (error) {
+  invalidGuestRejected = /invalid Wasm magic/.test(error?.payload ?? error?.message ?? String(error));
+}
+if (!invalidGuestRejected) {
+  throw new Error("checkGuest accepted invalid Wasm bytes");
+}
+
 const schemes = ["ecdsa-secp256k1", "schnorr-secp256k1", "ed25519", "fn-dsa-1024-v0-4-0"];
 const caller = await api.open({
   url: process.env.TEEVM_URL,
@@ -37,8 +61,10 @@ if (prices.deployBase !== 70000000n) {
   throw new Error(`unexpected deploy base ${prices.deployBase}`);
 }
 
-const guest = readFileSync(process.env.TEEVM_GUEST);
 const vk = await api.deploy(guest, false);
+if (hex(vk) !== hex(guestInfo.vk)) {
+  throw new Error(`deploy vk ${hex(vk)} did not match checkGuest vk ${hex(guestInfo.vk)}`);
+}
 
 const signingNonce = bytes("51".repeat(32));
 const keys = await api.publicKeys(vk, signingNonce, schemes);
