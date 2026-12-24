@@ -153,10 +153,10 @@ Enable the opt-in `check-guest` feature (off by default so verify-only and stand
 
 ```toml
 # With teevm-core (also works with default-features = false):
-teevm-core = { version = "0.1.0", features = ["check-guest"] }
+teevm-core = { version = "0.2.0", features = ["check-guest"] }
 
 # Or re-exported through teevm-client:
-teevm-client = { version = "0.1.0", features = ["check-guest"] }
+teevm-client = { version = "0.2.0", features = ["check-guest"] }
 ```
 
 ```rust
