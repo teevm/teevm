@@ -273,7 +273,7 @@ mod tests {
         }));
         assert!(manifest.lines().any(|line| {
             let trimmed = line.trim();
-            trimmed.starts_with("hpke ") && trimmed.contains("\"=0.15.2\"")
+            trimmed.starts_with("hpke ") && trimmed.contains("\"=0.15.3\"")
         }));
         assert_eq!(IMPL_TAG, "fn-dsa-0.4.0");
     }

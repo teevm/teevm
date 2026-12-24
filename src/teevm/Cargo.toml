@@ -10,8 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # ICP
-candid = "0.10.41"
-ic-cdk = "0.20.3"
+candid = "0.10.42"
+ic-cdk = "0.20.4"
 ic-cdk-management-canister = "0.3.0"
 ic-cdk-timers = "1.0.1"
 ic-stable-structures = "0.7.2"
@@ -24,24 +24,24 @@ blake3 = { version = "1.8.9", default-features = false }
 ciborium = "0.2.2"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 hex = "0.4.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 
 # Cryptography. fn-dsa stays on 0.4.0: before 1.0 its releases may change keys and signatures
-# for the same seed. hpke stays on 0.15.2: the crate and ml-kem are unaudited and implement draft
+# for the same seed. hpke stays on 0.15.3: the crate and ml-kem are unaudited and implement draft
 # PQ hybrid KEMs.
 # Nonces are derived. The `getrandom` default does not build for wasm32-unknown-unknown.
 aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "alloc"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fn-dsa = "=0.4.0"
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha"] }
 # `std` enables getrandom 0.4, which does not build for wasm32-unknown-unknown.
 # Signing uses RFC 6979 and an explicit RNG.
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"] }
 sha2 = "0.11.3"
 zeroize = "1.9.2"
-wasm-encoder = { version = "0.239.0", features = ["wasmparser"] }
-wasmparser = "0.239.0"
+wasm-encoder = { version = "0.264.0", features = ["wasmparser"] }
+wasmparser = "0.264.0"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 ic-dummy-getrandom-for-wasm = "0.1.0"
@@ -53,21 +53,21 @@ primeorder = { version = "0.14.0", default-features = false, features = ["critic
 critical-section = "1.2.0"
 
 [build-dependencies]
-wasmparser = "0.239.0"
+wasmparser = "0.264.0"
 
 [dev-dependencies]
-bitcoin = "0.32.102"
+bitcoin = "0.32.103"
 bitcoinconsensus = "0.106.0"
-candid_parser = "0.4.2"
+candid_parser = "0.4.4"
 # `x25519` is test-only, for the old-format ciphertext rejection test.
-hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha", "x25519"] }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha", "x25519"] }
 # `arithmetic` only. `precomputed-tables` stays on the wasm target, so native tests
 # take the no-table path.
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }
 pocket-ic = "16.1.0"
 rand_chacha_03 = { package = "rand_chacha", version = "0.3.1" }
-rand_chacha_010 = { package = "rand_chacha", version = "0.10.0" }
+rand_chacha_010 = { package = "rand_chacha", version = "0.10.1" }
 rand_core = { version = "0.6.4", default-features = false }
-serde_json = "1.0.154"
-wasmi = { version = "2.0.4", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch", "indirect-dispatch", "prefer-btree-collections"] }
-wat = "1.263.0"
+serde_json = "1.0.157"
+wasmtime = { version = "52.0.1", default-features = false, features = ["runtime", "cranelift"] }
+wat = "1.264.0"

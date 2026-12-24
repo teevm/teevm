@@ -237,6 +237,9 @@ fn store(
     scratch: u32,
     insn: impl FnOnce(MemArg) -> Instruction<'static>,
 ) -> Result<(), String> {
+    if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
+        return Err("guest-chacha must use memory 0".to_string());
+    }
     if memarg.offset < link.data_at {
         function.instruction(&insn(arg(memarg, memarg.offset)));
         return Ok(());
@@ -249,7 +252,7 @@ fn store(
 }
 
 fn relocate_address(function: &mut Function, link: &Link, memarg: wasmparser::MemArg) -> Result<u64, String> {
-    if memarg.memory != 0 {
+    if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
         return Err("guest-chacha must use memory 0".to_string());
     }
     if memarg.offset < link.data_at {
@@ -269,7 +272,8 @@ fn arg(memarg: wasmparser::MemArg, offset: u64) -> MemArg {
     MemArg {
         offset,
         align: u32::from(memarg.align),
-        memory_index: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
     }
 }
 
@@ -701,7 +705,8 @@ mod tests {
             align: 0,
             max_align: 0,
             offset,
-            memory: 0,
+            target: wasmparser::MemArgTarget::Memory(0),
+            ordering: None,
         }
     }
 

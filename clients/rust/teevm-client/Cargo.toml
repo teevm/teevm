@@ -8,8 +8,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-candid = "0.10.41"
-getrandom = "0.3"
+candid = "0.10.42"
+getrandom = "0.4"
 ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
 k256 = { version = "0.14.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
@@ -22,12 +22,12 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 test-overrides = ["teevm-core/test-overrides"]
 
 [dev-dependencies]
-candid = "0.10.41"
+candid = "0.10.42"
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fn-dsa = "=0.4.0"
 pocket-ic = { path = "../../../third_party/pocket-ic" }
-rand_chacha = "0.10.0"
-serde = { version = "1.0.229", features = ["derive"] }
+rand_chacha = "0.10.1"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 sha2 = "0.11.3"
 teevm-hedge = { path = "../../../src/hedge" }

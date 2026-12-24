@@ -38,11 +38,11 @@ component = ["dep:wit-bindgen"]
 test-overrides = ["teevm-core/test-overrides"]
 
 [dependencies]
-candid = { version = "0.10.41", optional = true }
+candid = { version = "0.10.42", optional = true }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa"], optional = true }
 sha2 = { version = "0.11.3", optional = true }
-serde = { version = "1.0.229", features = ["derive"], optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
 teevm-core = { version = "0.1.0", path = "../rust/teevm-core", default-features = false, features = ["verify"] }
 zeroize = { version = "1.9.2", features = ["alloc"], optional = true }
 
@@ -63,7 +63,7 @@ wasip3 = { version = "0.12.0", features = ["http-compat"], optional = true }
 wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"], optional = true }
 
 [dev-dependencies]
-candid = "0.10.41"
+candid = "0.10.42"
 ciborium = "0.2.2"
 ed25519-dalek = { version = "3.0.0", default-features = false }
 fn-dsa = "=0.4.0"
