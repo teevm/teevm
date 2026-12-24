@@ -106,6 +106,14 @@ run_expect_fail "reinstall ledger" "refusing --mode reinstall" --mode reinstall 
 run_expect_fail "reinstall teevm signer" "refusing --mode reinstall" --mode reinstall teevm signer
 run_expect_fail "reinstall current teevm" "refusing --mode reinstall" --mode reinstall teevm
 
+run_expect_fail "unparsed option after --" "refusing invalid canister target --mode" --mode upgrade signer -- --mode reinstall
+run_expect_fail "unrecognized option" "refusing unrecognized option --unknown" --mode upgrade --unknown signer
+run_expect_fail "missing mode value" "refusing --mode without a value" signer --mode
+run_expect_fail "unrecognized mode value" "refusing unrecognized --mode value bogus" --mode bogus signer
+run_expect_fail "reject environment override" "refusing -e" -e local --mode upgrade signer
+run_expect_fail "reject network override" "refusing --network" --network local --mode upgrade signer
+run_expect_fail "reject subnet-type override" "refusing --subnet-type" --subnet-type fiduciary --mode upgrade signer
+
 run_expect_fail "signer without mode" "pass --mode upgrade" signer
 run_expect_fail "signer auto mode" "pass --mode upgrade" --mode auto signer
 run_expect_fail "signer install mode" "pass --mode upgrade" --mode install signer
@@ -151,7 +159,7 @@ grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6
 (
     CASE_STATUS_JSON='{"module_hash":[240,101,247,200]}'
     run_expect_ok "signer -m upgrade array module_hash" -m upgrade signer
-    grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae -m upgrade signer' "$log_file" || {
+    grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae --mode upgrade signer' "$log_file" || {
         printf 'FAIL: unexpected signer -m upgrade invocation\nlog:\n%s\n' "$(cat "$log_file")" >&2
         exit 1
     }
@@ -160,7 +168,7 @@ grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6
 run_expect_ok "signer --mode=upgrade" --mode=upgrade signer
 
 run_expect_ok "signer before --mode upgrade" signer --mode upgrade
-grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae signer --mode upgrade' "$log_file" || {
+grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae --mode upgrade signer' "$log_file" || {
     printf 'FAIL: unexpected signer-first deploy invocation\nlog:\n%s\n' "$(cat "$log_file")" >&2
     exit 1
 }
@@ -190,7 +198,5 @@ grep -qx 'deploy -e production --subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6
     printf 'FAIL: default deploy with --identity did not target teevm ledger only\nlog:\n%s\n' "$(cat "$log_file")" >&2
     exit 1
 }
-
-run_expect_fail "reject environment override" "refusing -e" -e local --mode upgrade signer
 
 echo "deploy guards ok"

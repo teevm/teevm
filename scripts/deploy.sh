@@ -23,32 +23,48 @@ mode=
 saw_reinstall=0
 project_root=.
 icp_args=()
+deploy_args=()
 targets=()
 expect_value=
+expect_flag=
 end_of_options=0
+
+record_mode() {
+    mode=$1
+    if [[ "$mode" == "reinstall" ]]; then
+        saw_reinstall=1
+    fi
+}
 
 for arg in "$@"; do
     if [[ -n "$expect_value" ]]; then
         case "$expect_value" in
             mode)
-                mode=$arg
-                if [[ "$mode" == "reinstall" ]]; then
-                    saw_reinstall=1
-                fi
+                record_mode "$arg"
                 ;;
             icp)
                 icp_args+=("$arg")
+                deploy_args+=("$arg")
                 ;;
             project_root)
                 icp_args+=("$arg")
+                deploy_args+=("$arg")
                 project_root=$arg
+                ;;
+            deploy)
+                deploy_args+=("$arg")
                 ;;
         esac
         expect_value=
+        expect_flag=
         continue
     fi
 
     if (( end_of_options )); then
+        if [[ "$arg" == -* ]]; then
+            printf 'refusing invalid canister target %s\n' "$arg" >&2
+            exit 1
+        fi
         targets+=("$arg")
         continue
     fi
@@ -57,56 +73,79 @@ for arg in "$@"; do
         --)
             end_of_options=1
             ;;
-        --subnet|--subnet=*|--engine|--engine=*|-e|-e*|--environment|--environment=*)
+        --subnet|--subnet=*|--subnet-type|--subnet-type=*|--engine|--engine=*|-e|-e*|--environment|--environment=*|-n|-n*|--network|--network=*)
             printf 'refusing %s\nmainnet deploy is: icp deploy -e production --subnet %s\n' "$arg" "$subnet" >&2
             exit 1
             ;;
         --mode|-m)
             expect_value=mode
+            expect_flag=$arg
             ;;
         --mode=*)
-            mode=${arg#--mode=}
-            if [[ "$mode" == "reinstall" ]]; then
-                saw_reinstall=1
-            fi
+            record_mode "${arg#--mode=}"
             ;;
         -m=*)
-            mode=${arg#-m=}
-            if [[ "$mode" == "reinstall" ]]; then
-                saw_reinstall=1
-            fi
+            record_mode "${arg#-m=}"
             ;;
         -m?*)
-            mode=${arg#-m}
-            if [[ "$mode" == "reinstall" ]]; then
-                saw_reinstall=1
-            fi
+            record_mode "${arg#-m}"
             ;;
         --project-root)
             icp_args+=("$arg")
+            deploy_args+=("$arg")
             expect_value=project_root
+            expect_flag=$arg
             ;;
         --project-root=*)
             icp_args+=("$arg")
+            deploy_args+=("$arg")
             project_root=${arg#--project-root=}
             ;;
         --identity|--identity-password-file)
             icp_args+=("$arg")
+            deploy_args+=("$arg")
             expect_value=icp
+            expect_flag=$arg
             ;;
         --identity=*|--identity-password-file=*)
             icp_args+=("$arg")
+            deploy_args+=("$arg")
             ;;
-        --cycles|--args|--args-file|--args-format|-n|--network|--subnet-type|--log-level)
-            expect_value=skip
+        --cycles|--args|--args-file|--args-format|--log-level)
+            deploy_args+=("$arg")
+            expect_value=deploy
+            expect_flag=$arg
+            ;;
+        --cycles=*|--args=*|--args-file=*|--args-format=*|--log-level=*)
+            deploy_args+=("$arg")
+            ;;
+        --yes|-y|--debug|--verbose|-v|--quiet|-q)
+            deploy_args+=("$arg")
             ;;
         -*)
+            printf 'refusing unrecognized option %s\n' "$arg" >&2
+            exit 1
             ;;
         *)
             targets+=("$arg")
             ;;
     esac
 done
+
+if [[ -n "$expect_value" ]]; then
+    printf 'refusing %s without a value\n' "$expect_flag" >&2
+    exit 1
+fi
+
+if [[ -n "$mode" ]]; then
+    case "$mode" in
+        auto|install|reinstall|upgrade) ;;
+        *)
+            printf 'refusing unrecognized --mode value %s\n' "$mode" >&2
+            exit 1
+            ;;
+    esac
+fi
 
 targets_teevm=0
 targets_ledger=0
@@ -272,10 +311,17 @@ sys.exit(0 if mh is None or mh == "" or mh == [] else 1)
     fi
 fi
 
+if [[ -n "$mode" ]]; then
+    deploy_args+=(--mode "$mode")
+fi
+
+if (( ${#targets[@]} == 0 )); then
+    resolved_targets=(teevm ledger)
+else
+    resolved_targets=("${targets[@]}")
+fi
+
 cleanup_err_file
 trap - EXIT
 
-if (( ${#targets[@]} == 0 )); then
-    exec icp deploy -e production --subnet "$subnet" "$@" teevm ledger
-fi
-exec icp deploy -e production --subnet "$subnet" "$@"
+exec icp deploy -e production --subnet "$subnet" "${deploy_args[@]+"${deploy_args[@]}"}" "${resolved_targets[@]}"
