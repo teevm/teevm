@@ -29,6 +29,10 @@
 //! - `sign`: Falcon-1024 developer key generation and deploy signing
 //!   (`generate_falcon_keypair`, `sign_deploy_falcon`, and with `prove`,
 //!   `updatable_sign_falcon`). Opt-in so default and verify-only builds stay minimal.
+//! - `check-guest`: offline guest Wasm validation and deploy-time program-canister
+//!   transformation (`check_guest`, `GuestInfo`, `GuestCheckError`). Opt-in
+//!   so default and verify-only builds stay minimal (`wasmparser` and `wasm-encoder`
+//!   are pulled in only when this feature is enabled).
 //! - `test-overrides`: allows setting [`PINNED_ATTESTATION_KEY`] at build time
 //!   via `TEEVM_ATTESTATION_KEY` for PocketIC, custom canister, or hedge builds.
 //!
@@ -66,6 +70,8 @@ mod client;
 #[cfg(feature = "prove")]
 mod deploy;
 mod error;
+#[cfg(feature = "check-guest")]
+mod guest;
 mod ids;
 mod pinned;
 mod proof;
@@ -78,6 +84,8 @@ mod signature;
 mod transport;
 mod types;
 mod verified;
+#[cfg(any(feature = "prove", feature = "check-guest"))]
+mod wasm;
 
 #[cfg(feature = "ic-cert")]
 pub use certificate::{
@@ -90,12 +98,17 @@ pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
 pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
 pub use deploy::{
-    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, MAX_WASM_BYTES, WASM_MAGIC, check_against_stored,
-    decode_wasm_module, immutable, immutable_auto, prepare_wire_wasm, updatable_first, updatable_replace,
+    BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, immutable, immutable_auto,
+    prepare_wire_wasm, updatable_first, updatable_replace,
 };
 #[cfg(feature = "prove")]
 pub use error::SealError;
 pub use error::{ArgumentError, ClientError, VerificationFailure};
+#[cfg(feature = "check-guest")]
+#[doc(hidden)]
+pub use guest::internal as guest_internal;
+#[cfg(feature = "check-guest")]
+pub use guest::{GuestCheckError, GuestInfo, check_guest};
 pub use ic_principal::Principal;
 pub use ids::{IdBytes, Nonce, SigningNonce, Vk};
 pub use pinned::{
@@ -128,3 +141,5 @@ pub use types::{
 #[cfg(feature = "ic-cert")]
 pub use verified::VerifiedAttestationKey;
 pub use verified::{VerifiedPublicKeys, VerifiedRun};
+#[cfg(any(feature = "prove", feature = "check-guest"))]
+pub use wasm::{MAX_WASM_BYTES, WASM_MAGIC, decode_wasm_module};

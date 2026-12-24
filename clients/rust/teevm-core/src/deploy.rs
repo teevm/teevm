@@ -1,8 +1,7 @@
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 
 use candid::encode_args;
 use flate2::Compression;
-use flate2::bufread::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use serde_bytes::ByteBuf;
 
@@ -10,19 +9,14 @@ use crate::error::{ArgumentError, ClientError};
 use crate::ids::Vk;
 use crate::signature::{module_hash, public_key_decodes, signed_message, updatable_vk, verify_deploy};
 use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
+use crate::wasm::{GZIP_MAGIC, check_len, decode_wasm_module};
 
-/// Maximum uncompressed Wasm length accepted by the deploy builders, in bytes.
-pub const MAX_WASM_BYTES: usize = 10 * 1024 * 1024;
 /// ICP ingress message size limit, in bytes.
 pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum Candid argument size for an ICP ingress call, reserving 4 KiB for the CBOR envelope
 /// (sender, canister id, method name, expiry, nonce, signature, and optional delegation).
 pub const MAX_INGRESS_ARG_BYTES: usize = MAX_INGRESS_BYTES - 4 * 1024;
-/// Wasm binary magic header (`\0asm`).
-pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
-
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// A deploy request whose VK, signature, and `previous_hash` shape have been checked.
 #[derive(Clone, Debug)]
@@ -48,33 +42,6 @@ impl BuiltDeploy {
     }
 }
 
-/// Decodes a raw or gzip-compressed Wasm module, enforcing [`MAX_WASM_BYTES`] and [`WASM_MAGIC`].
-pub fn decode_wasm_module(bytes: &[u8]) -> Result<Vec<u8>, ArgumentError> {
-    let decompressed = if bytes.starts_with(&GZIP_MAGIC) {
-        let mut decoder = MultiGzDecoder::new(bytes);
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            let n = decoder.read(&mut chunk).map_err(|_| ArgumentError::InvalidGzip)?;
-            if n == 0 {
-                break;
-            }
-            if out.len().saturating_add(n) > MAX_WASM_BYTES {
-                return Err(ArgumentError::WasmTooLarge { limit: MAX_WASM_BYTES });
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
-        out
-    } else {
-        check_len(bytes)?;
-        bytes.to_vec()
-    };
-    if !decompressed.starts_with(&WASM_MAGIC) {
-        return Err(ArgumentError::InvalidWasmMagic);
-    }
-    Ok(decompressed)
-}
-
 /// Decodes `input` via [`decode_wasm_module`] and selects gzip wire bytes only when strictly
 /// smaller than the decompressed module. Returns `(decompressed, wire)`.
 pub fn prepare_wire_wasm(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ArgumentError> {
@@ -94,8 +61,8 @@ pub fn prepare_wire_wasm(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ArgumentErr
     Ok((decompressed, wire))
 }
 
-/// Immutable deploy from raw or gzip-compressed Wasm, checking [`MAX_WASM_BYTES`] and
-/// [`WASM_MAGIC`] and emitting gzipped wire bytes only when strictly smaller than raw.
+/// Immutable deploy from raw or gzip-compressed Wasm, checking [`crate::MAX_WASM_BYTES`] and
+/// [`crate::WASM_MAGIC`] and emitting gzipped wire bytes only when strictly smaller than raw.
 pub fn immutable_auto(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
     let (decompressed, wire) = prepare_wire_wasm(input)?;
     let vk = Vk::new(module_hash(&decompressed));
@@ -111,7 +78,7 @@ pub fn immutable_auto(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
 
 /// Builds and signs a Falcon-1024 updatable deploy from raw or gzip-compressed Wasm.
 ///
-/// Checks [`MAX_WASM_BYTES`] and [`WASM_MAGIC`], emits gzipped wire bytes only when strictly
+/// Checks [`crate::MAX_WASM_BYTES`] and [`crate::WASM_MAGIC`], emits gzipped wire bytes only when strictly
 /// smaller than raw, signs [`signed_message`] under `DOMAIN_NONE` and `HASH_ID_RAW`, and verifies
 /// the signature before returning.
 #[cfg(feature = "sign")]
@@ -142,7 +109,7 @@ pub fn updatable_sign_falcon<R: crate::sign::FnDsaCryptoRng + crate::sign::FnDsa
 
 /// Immutable deploy. `gzip` wraps the Wasm. The VK is BLAKE3 of the uncompressed bytes.
 ///
-/// Returns [`ArgumentError::WasmTooLarge`] when `wasm` exceeds [`MAX_WASM_BYTES`].
+/// Returns [`ArgumentError::WasmTooLarge`] when `wasm` exceeds [`crate::MAX_WASM_BYTES`].
 /// Returns [`ArgumentError::Gzip`] when gzip encoding fails.
 pub fn immutable(wasm: &[u8], gzip: bool) -> Result<BuiltDeploy, ArgumentError> {
     check_len(wasm)?;
@@ -332,14 +299,6 @@ fn signed_deploy_with_wire(
             }),
         },
     })
-}
-
-fn check_len(wasm: &[u8]) -> Result<(), ArgumentError> {
-    if wasm.len() > MAX_WASM_BYTES {
-        Err(ArgumentError::WasmTooLarge { limit: MAX_WASM_BYTES })
-    } else {
-        Ok(())
-    }
 }
 
 fn wire_wasm(wasm: &[u8], gzip: bool) -> Result<Vec<u8>, ArgumentError> {

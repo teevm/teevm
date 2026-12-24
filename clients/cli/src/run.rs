@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::args::{Command, Flags, VerifyCommand, VkSource, help, hex_bytes, parse};
 use crate::identity::load;
-use crate::offline::{keygen, sign_deploy, vk_from_pubkey_file, vk_from_wasm_file};
+use crate::offline::{check_wasm_file, keygen, sign_deploy, vk_from_pubkey_file, vk_from_wasm_file};
 
 pub async fn main() -> Result<(), String> {
     let args = wasip3::cli::environment::get_arguments();
@@ -46,6 +46,15 @@ pub async fn main() -> Result<(), String> {
             )?;
             println!("vk {}", result.vk);
             println!("out {}", result.out_path.display());
+            Ok(())
+        }
+        Command::Check { wasm } => {
+            let info = check_wasm_file(Path::new(&wasm))?;
+            println!("ok");
+            println!("vk {}", hex(info.vk.as_bytes()));
+            println!("decompressed-bytes {}", info.decompressed_bytes);
+            println!("transformed-bytes {}", info.transformed_bytes);
+            println!("initial-pages {}", info.initial_pages);
             Ok(())
         }
         command => network(invocation.flags, command).await,
@@ -138,7 +147,8 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         | Command::Verify(_)
         | Command::Keygen { .. }
         | Command::Vk { .. }
-        | Command::SignDeploy { .. } => unreachable!(),
+        | Command::SignDeploy { .. }
+        | Command::Check { .. } => unreachable!(),
     }
     Ok(())
 }

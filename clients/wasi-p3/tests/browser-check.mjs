@@ -39,8 +39,10 @@ writeFileSync(
   check,
   `import { api } from ${JSON.stringify(`${dir}/teevm.js`)};\n` +
     `import { verify } from ${JSON.stringify(`${verifyDir}/teevm-verify.js`)};\n` +
-    `import type { Identity, RunOptions, VerifyPinnedProofRequest } from ${JSON.stringify(declarations)};\n` +
+    `import type { GuestInfo, Identity, RunOptions, VerifyPinnedProofRequest } from ${JSON.stringify(declarations)};\n` +
     `import type * as Verify from ${JSON.stringify(verifyDeclarations)};\n` +
+    `const guestInfo: GuestInfo = api.checkGuest(new Uint8Array());\n` +
+    `void guestInfo;\n` +
     `const identity: Identity = { tag: "anonymous" };\n` +
     `api.open(identity);\n` +
     `const pinnedKey: Uint8Array = api.pinnedAttestationKey();\n` +

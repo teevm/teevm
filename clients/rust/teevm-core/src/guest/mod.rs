@@ -1,0 +1,414 @@
+//! Guest programs: WASI preview 1 validation and program canister transformation.
+
+mod chacha_link;
+mod shim;
+mod transform;
+
+use wasm_encoder::ValType as EncValType;
+use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures};
+
+use crate::error::ArgumentError;
+use crate::ids::Vk;
+use crate::signature::module_hash;
+use crate::wasm::decode_wasm_module;
+
+pub use transform::ProgramImage;
+
+/// Maximum guest linear memory in bytes (64 MiB = 1,024 64 KiB Wasm pages).
+pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Maximum guest stdout length in bytes (1 MiB).
+///
+/// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
+pub const GUEST_STDOUT_LIMIT: usize = 1024 * 1024;
+
+const WASI_MODULE: &str = "wasi_snapshot_preview1";
+const OFFLINE_CHECK_PRINCIPAL: &[u8] = b"aaaaa-aa";
+
+/// Summary of a guest Wasm module that passed offline validation and canister transformation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestInfo {
+    /// 32-byte immutable verifying key (`BLAKE3` of the decompressed Wasm bytes).
+    pub vk: Vk,
+    /// Decompressed guest Wasm length in bytes.
+    pub decompressed_bytes: usize,
+    /// Transformed program-canister Wasm length in bytes.
+    pub transformed_bytes: usize,
+    /// Initial linear memory pages (64 KiB each) of the transformed program canister.
+    pub initial_pages: u32,
+}
+
+/// Failure from [`check_guest`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GuestCheckError {
+    /// Decompression, size-limit, or magic-header check failed.
+    #[error(transparent)]
+    Decode(#[from] ArgumentError),
+    /// Guest validation or program-canister transformation failed.
+    #[error("{0}")]
+    InvalidGuest(String),
+}
+
+/// Compact imports (`0x7F`/`0x7E`) are intentionally accepted: `into_imports()` expands groups
+/// before every WASI namespace, name, and signature check, and `transform_guest` re-encodes them
+/// as standard single imports before ICP sees the module. `WIDE_ARITHMETIC` stays excluded because
+/// ICP does not support it yet (`wasm_wide_arithmetic(false)` in `dfinity/ic`).
+fn wasm_features() -> WasmFeatures {
+    WasmFeatures::default().difference(
+        WasmFeatures::MULTI_MEMORY
+            | WasmFeatures::CUSTOM_PAGE_SIZES
+            | WasmFeatures::MEMORY64
+            | WasmFeatures::COMPONENT_MODEL
+            | WasmFeatures::THREADS
+            | WasmFeatures::SHARED_EVERYTHING_THREADS
+            | WasmFeatures::GC
+            | WasmFeatures::EXCEPTIONS
+            | WasmFeatures::LEGACY_EXCEPTIONS
+            | WasmFeatures::SIMD
+            | WasmFeatures::RELAXED_SIMD
+            | WasmFeatures::WIDE_ARITHMETIC,
+    )
+}
+
+fn val_type_eq(a: wasmparser::ValType, b: EncValType) -> bool {
+    matches!(
+        (a, b),
+        (wasmparser::ValType::I32, EncValType::I32)
+            | (wasmparser::ValType::I64, EncValType::I64)
+            | (wasmparser::ValType::F32, EncValType::F32)
+            | (wasmparser::ValType::F64, EncValType::F64)
+    )
+}
+
+fn matches_signature(ty: &wasmparser::FuncType, params: &[EncValType], results: &[EncValType]) -> bool {
+    ty.params().len() == params.len()
+        && ty.results().len() == results.len()
+        && ty
+            .params()
+            .iter()
+            .zip(params)
+            .all(|(&actual, &expected)| val_type_eq(actual, expected))
+        && ty
+            .results()
+            .iter()
+            .zip(results)
+            .all(|(&actual, &expected)| val_type_eq(actual, expected))
+}
+
+/// Accepts only valid WASI preview 1 command modules that the program canister shim can link.
+pub fn validate(wasm: &[u8]) -> Result<(), String> {
+    let mut validator = Validator::new_with_features(wasm_features());
+    let mut types = Vec::new();
+    let mut func_types = Vec::new();
+    let mut has_start = false;
+    let mut has_memory = false;
+
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|e| format!("invalid Wasm: {e}"))?;
+        let valid = validator.payload(&payload).map_err(|e| format!("invalid Wasm: {e}"))?;
+        if let ValidPayload::Func(to_validate, body) = valid {
+            let mut func_validator = to_validate.into_validator(Default::default());
+            func_validator
+                .validate(&body)
+                .map_err(|e| format!("invalid Wasm: {e}"))?;
+            continue;
+        }
+        match payload {
+            Payload::Version {
+                encoding: Encoding::Module,
+                ..
+            } => {}
+            Payload::Version { .. } => return Err("invalid Wasm: component modules are not supported".to_string()),
+            Payload::TypeSection(section) => {
+                for ty in section.into_iter_err_on_gc_types() {
+                    types.push(ty.map_err(|e| format!("invalid Wasm: {e}"))?);
+                }
+            }
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(|e| format!("invalid Wasm: {e}"))?;
+                    let (namespace, name) = (import.module, import.name);
+                    if namespace != WASI_MODULE {
+                        return Err(format!("import `{namespace}::{name}` is not from `{WASI_MODULE}`"));
+                    }
+                    let TypeRef::Func(type_idx) = import.ty else {
+                        return Err(format!("import `{namespace}::{name}` is not a function"));
+                    };
+                    let ty = types
+                        .get(type_idx as usize)
+                        .ok_or_else(|| format!("invalid Wasm: missing type {type_idx}"))?;
+                    match shim::wasi_signature(name) {
+                        Some((params, results)) if matches_signature(ty, params, results) => {}
+                        Some(_) => return Err(format!("import `{namespace}::{name}` has the wrong signature")),
+                        None => {
+                            return Err(format!("import `{namespace}::{name}` is not a WASI preview 1 function"));
+                        }
+                    }
+                    func_types.push(type_idx);
+                }
+            }
+            Payload::FunctionSection(section) => {
+                for type_idx in section {
+                    func_types.push(type_idx.map_err(|e| format!("invalid Wasm: {e}"))?);
+                }
+            }
+            Payload::ExportSection(section) => {
+                for export in section {
+                    let export = export.map_err(|e| format!("invalid Wasm: {e}"))?;
+                    match (export.name, export.kind) {
+                        ("_start", ExternalKind::Func) => {
+                            if let Some(&type_idx) = func_types.get(export.index as usize)
+                                && let Some(ty) = types.get(type_idx as usize)
+                                && ty.params().is_empty()
+                                && ty.results().is_empty()
+                            {
+                                has_start = true;
+                            }
+                        }
+                        ("memory", ExternalKind::Memory) => {
+                            has_memory = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !has_start {
+        return Err("missing the `_start: [] -> []` command entry point".to_string());
+    }
+    if !has_memory {
+        return Err("missing the exported `memory`".to_string());
+    }
+    Ok(())
+}
+
+/// Validates and transforms a raw or gzipped WASI preview 1 guest module offline.
+///
+/// Decompresses gzip input under the same 10 MiB limit as `deploy`, validates Wasm features,
+/// imports, signatures, `_start`, and `memory`, then runs the exact deploy-time program-canister
+/// transform against dummy canister id `aaaaa-aa`. Does not execute the guest or talk to the network.
+pub fn check_guest(wasm: &[u8]) -> Result<GuestInfo, GuestCheckError> {
+    let decompressed = decode_wasm_module(wasm)?;
+    validate(&decompressed).map_err(GuestCheckError::InvalidGuest)?;
+    let image =
+        transform::transform_guest(&decompressed, OFFLINE_CHECK_PRINCIPAL).map_err(GuestCheckError::InvalidGuest)?;
+    Ok(GuestInfo {
+        vk: Vk::new(module_hash(&decompressed)),
+        decompressed_bytes: decompressed.len(),
+        transformed_bytes: image.wasm.len(),
+        initial_pages: image.initial_pages,
+    })
+}
+
+/// Internal hooks for the `teevm` canister crate so it shares this exact validation and
+/// transformation pipeline without duplicating code.
+#[doc(hidden)]
+pub mod internal {
+    pub use super::{GUEST_MEMORY_LIMIT, GUEST_STDOUT_LIMIT, ProgramImage, validate};
+
+    pub const EMBEDDED_CHACHA_WASM: &[u8] = super::chacha_link::EMBEDDED_CHACHA_WASM;
+
+    pub fn transform_with_chacha(
+        wasm: &[u8],
+        principal: &[u8],
+        export_memory: bool,
+        chacha_wasm: &[u8],
+    ) -> Result<ProgramImage, String> {
+        super::transform::transform_with_chacha(wasm, principal, export_memory, chacha_wasm)
+    }
+
+    pub fn check_chacha_layout(wasm: &[u8]) -> Result<(), String> {
+        super::chacha_link::chacha_layout::check_layout(wasm)
+    }
+
+    pub fn wasi_entries() -> Vec<(
+        &'static str,
+        &'static [wasm_encoder::ValType],
+        &'static [wasm_encoder::ValType],
+    )> {
+        super::shim::wasi_entries()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use wasm_encoder::{
+        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection, MemoryType,
+        Module, RawSection, TypeSection,
+    };
+    use wasmparser::Imports;
+
+    use super::*;
+    use crate::wasm::MAX_WASM_BYTES;
+
+    fn minimal_guest() -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::End);
+        code.function(&func);
+
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    }
+
+    fn compact_import_module(discriminator: u8, module_name: &str, items: &[(&str, u32)]) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], [EncValType::I32]);
+        types
+            .ty()
+            .function([EncValType::I32, EncValType::I32], [EncValType::I32]);
+        types.ty().function([], []);
+
+        let mut import_bytes = vec![1u8];
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut import_bytes, module_name);
+        import_bytes.push(0x00);
+        import_bytes.push(discriminator);
+        match discriminator {
+            0x7F => {
+                import_bytes.push(items.len() as u8);
+                for &(name, ty) in items {
+                    push_str(&mut import_bytes, name);
+                    import_bytes.extend_from_slice(&[0x00, ty as u8]);
+                }
+            }
+            0x7E => {
+                let shared_ty = items[0].1;
+                import_bytes.extend_from_slice(&[0x00, shared_ty as u8]);
+                import_bytes.push(items.len() as u8);
+                for &(name, ty) in items {
+                    assert_eq!(ty, shared_ty);
+                    push_str(&mut import_bytes, name);
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let mut functions = FunctionSection::new();
+        functions.function(2);
+
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, items.len() as u32);
+
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::End);
+        code.function(&func);
+
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&RawSection {
+            id: 2,
+            data: &import_bytes,
+        });
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn check_guest_accepts_raw_and_gzipped_modules() {
+        let wasm = minimal_guest();
+        let raw_info = check_guest(&wasm).expect("raw guest");
+        let gz_info = check_guest(&gzip(&wasm)).expect("gzipped guest");
+        assert_eq!(raw_info, gz_info);
+        assert_eq!(raw_info.vk, Vk::new(module_hash(&wasm)));
+        assert_eq!(raw_info.decompressed_bytes, wasm.len());
+        assert!(raw_info.transformed_bytes > raw_info.decompressed_bytes);
+        assert_eq!(raw_info.initial_pages, 1);
+    }
+
+    #[test]
+    fn check_guest_accepts_compact_wasi_imports_and_emits_single_imports() {
+        let cases: &[(u8, &[(&str, u32)])] = &[
+            (0x7F, &[("sched_yield", 0), ("args_sizes_get", 1)]),
+            (0x7E, &[("args_sizes_get", 1), ("environ_sizes_get", 1)]),
+        ];
+        for &(discriminator, items) in cases {
+            let wasm = compact_import_module(discriminator, WASI_MODULE, items);
+            Validator::new_with_features(WasmFeatures::all())
+                .validate_all(&wasm)
+                .expect("fixture must be valid Wasm");
+            check_guest(&wasm).expect("compact imports must pass check_guest");
+            let image = transform::transform_guest(&wasm, OFFLINE_CHECK_PRINCIPAL).expect("transform");
+            let mut saw_import_section = false;
+            for payload in Parser::new(0).parse_all(&image.wasm) {
+                if let Payload::ImportSection(section) = payload.expect("transformed payload") {
+                    saw_import_section = true;
+                    for group in section {
+                        assert!(
+                            matches!(group.expect("transformed import"), Imports::Single(_, _)),
+                            "transformed output must emit only standard single imports"
+                        );
+                    }
+                }
+            }
+            assert!(saw_import_section);
+        }
+    }
+
+    #[test]
+    fn check_guest_rejects_oversized_and_invalid_modules() {
+        let mut oversized = minimal_guest();
+        oversized.resize(MAX_WASM_BYTES + 1, 0);
+        assert!(matches!(
+            check_guest(&oversized),
+            Err(GuestCheckError::Decode(ArgumentError::WasmTooLarge { .. }))
+        ));
+        assert!(matches!(
+            check_guest(&gzip(&oversized)),
+            Err(GuestCheckError::Decode(ArgumentError::WasmTooLarge { .. }))
+        ));
+        assert!(matches!(
+            check_guest(b"not wasm"),
+            Err(GuestCheckError::Decode(ArgumentError::InvalidWasmMagic))
+        ));
+    }
+}

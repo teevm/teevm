@@ -103,6 +103,12 @@ pub fn verify_pinned_proof(request: &PinnedProofRequest<'_>) -> Result<VerifiedR
     })?)
 }
 
+/// Offline guest Wasm validation and canister transformation check (raw or gzipped).
+#[cfg(feature = "prove")]
+pub fn check_guest(wasm: &[u8]) -> Result<teevm_core::GuestInfo, Error> {
+    teevm_core::check_guest(wasm).map_err(|error| Error::new(error.to_string()))
+}
+
 /// Parses a scheme id.
 pub fn parse_scheme(id: &str) -> Result<SignatureScheme, Error> {
     SignatureScheme::parse(id).ok_or_else(|| Error::new(format!("unknown scheme {id}")))

@@ -139,6 +139,22 @@ assert!(verify_stdout(
 ));
 ```
 
+## Offline guest Wasm check
+
+Enable the opt-in `check-guest` feature to validate and transform raw or gzipped guest Wasm modules offline before deploying (see [`docs/guest-wasm.md`](../../../docs/guest-wasm.md)):
+
+```toml
+teevm-client = { version = "0.1.0", features = ["check-guest"] }
+```
+
+```rust
+use teevm_client::check_guest;
+
+let wasm = std::fs::read("guest.wasm")?;
+let info = check_guest(&wasm)?;
+println!("vk={} transformed_bytes={} initial_pages={}", info.vk, info.transformed_bytes, info.initial_pages);
+```
+
 ## PocketIC and custom builds
 
 PocketIC tests and custom or hedge deployments enable `--features test-overrides`, verify the canister's IC attestation certificate once during setup (`teevm_core::verify_attestation_key`), and compile a separate build with `TEEVM_ATTESTATION_KEY=<verified-hex>` so `PINNED_ATTESTATION_KEY` embeds that key. `TeevmClient::custom` connects to the live URL, canister ids, and network root key and verifies against that build-time constant. Production builds omit `custom`.

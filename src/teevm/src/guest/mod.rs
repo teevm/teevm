@@ -1,169 +1,57 @@
 //! Guest programs: WASI preview 1 validation and program canister transformation.
+//!
+//! The implementation lives in `teevm-core` (behind its opt-in `check-guest` feature) so the
+//! canister, Rust clients, WASI component, and CLI share one validator and transformer.
 
-mod chacha_link;
 #[cfg(test)]
 mod ic0_host;
-mod shim;
-mod transform;
 
-pub(crate) use transform::transform_guest;
+pub use teevm_core::guest_internal::{GUEST_MEMORY_LIMIT, GUEST_STDOUT_LIMIT as STDOUT_LIMIT, ProgramImage, validate};
+
+const BUILT_CHACHA_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guest_chacha.wasm"));
+
+pub(crate) fn transform_guest(wasm: &[u8], principal: &[u8]) -> Result<ProgramImage, String> {
+    teevm_core::guest_internal::transform_with_chacha(wasm, principal, false, BUILT_CHACHA_WASM)
+}
+
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use transform::transform_guest_for_host;
-
-use wasm_encoder::ValType as EncValType;
-use wasmparser::{Encoding, ExternalKind, Parser, Payload, TypeRef, ValidPayload, Validator, WasmFeatures};
-
-pub const GUEST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-/// Leaves room under the 2 MiB IC response limit for the signatures returned with this stdout.
-pub const STDOUT_LIMIT: usize = 1024 * 1024;
-
-const WASI_MODULE: &str = "wasi_snapshot_preview1";
-
-/// Compact imports (`0x7F`/`0x7E`) are intentionally accepted: `into_imports()` expands groups
-/// before every WASI namespace, name, and signature check, and `transform_guest` re-encodes them
-/// as standard single imports before ICP sees the module. `WIDE_ARITHMETIC` stays excluded because
-/// ICP does not support it yet (`wasm_wide_arithmetic(false)` in `dfinity/ic`).
-fn wasm_features() -> WasmFeatures {
-    WasmFeatures::default().difference(
-        WasmFeatures::MULTI_MEMORY
-            | WasmFeatures::CUSTOM_PAGE_SIZES
-            | WasmFeatures::MEMORY64
-            | WasmFeatures::COMPONENT_MODEL
-            | WasmFeatures::THREADS
-            | WasmFeatures::SHARED_EVERYTHING_THREADS
-            | WasmFeatures::GC
-            | WasmFeatures::EXCEPTIONS
-            | WasmFeatures::LEGACY_EXCEPTIONS
-            | WasmFeatures::SIMD
-            | WasmFeatures::RELAXED_SIMD
-            | WasmFeatures::WIDE_ARITHMETIC,
-    )
-}
-
-fn val_type_eq(a: wasmparser::ValType, b: EncValType) -> bool {
-    matches!(
-        (a, b),
-        (wasmparser::ValType::I32, EncValType::I32)
-            | (wasmparser::ValType::I64, EncValType::I64)
-            | (wasmparser::ValType::F32, EncValType::F32)
-            | (wasmparser::ValType::F64, EncValType::F64)
-    )
-}
-
-fn matches_signature(ty: &wasmparser::FuncType, params: &[EncValType], results: &[EncValType]) -> bool {
-    ty.params().len() == params.len()
-        && ty.results().len() == results.len()
-        && ty
-            .params()
-            .iter()
-            .zip(params)
-            .all(|(&actual, &expected)| val_type_eq(actual, expected))
-        && ty
-            .results()
-            .iter()
-            .zip(results)
-            .all(|(&actual, &expected)| val_type_eq(actual, expected))
-}
-
-/// Accepts only valid WASI preview 1 command modules that the program canister shim can link.
-pub fn validate(wasm: &[u8]) -> Result<(), String> {
-    let mut validator = Validator::new_with_features(wasm_features());
-    let mut types = Vec::new();
-    let mut func_types = Vec::new();
-    let mut has_start = false;
-    let mut has_memory = false;
-
-    for payload in Parser::new(0).parse_all(wasm) {
-        let payload = payload.map_err(|e| format!("invalid Wasm: {e}"))?;
-        let valid = validator.payload(&payload).map_err(|e| format!("invalid Wasm: {e}"))?;
-        if let ValidPayload::Func(to_validate, body) = valid {
-            let mut func_validator = to_validate.into_validator(Default::default());
-            func_validator
-                .validate(&body)
-                .map_err(|e| format!("invalid Wasm: {e}"))?;
-            continue;
-        }
-        match payload {
-            Payload::Version {
-                encoding: Encoding::Module,
-                ..
-            } => {}
-            Payload::Version { .. } => return Err("invalid Wasm: component modules are not supported".to_string()),
-            Payload::TypeSection(section) => {
-                for ty in section.into_iter_err_on_gc_types() {
-                    types.push(ty.map_err(|e| format!("invalid Wasm: {e}"))?);
-                }
-            }
-            Payload::ImportSection(section) => {
-                for import in section.into_imports() {
-                    let import = import.map_err(|e| format!("invalid Wasm: {e}"))?;
-                    let (namespace, name) = (import.module, import.name);
-                    if namespace != WASI_MODULE {
-                        return Err(format!("import `{namespace}::{name}` is not from `{WASI_MODULE}`"));
-                    }
-                    let TypeRef::Func(type_idx) = import.ty else {
-                        return Err(format!("import `{namespace}::{name}` is not a function"));
-                    };
-                    let ty = types
-                        .get(type_idx as usize)
-                        .ok_or_else(|| format!("invalid Wasm: missing type {type_idx}"))?;
-                    match shim::wasi_signature(name) {
-                        Some((params, results)) if matches_signature(ty, params, results) => {}
-                        Some(_) => return Err(format!("import `{namespace}::{name}` has the wrong signature")),
-                        None => {
-                            return Err(format!("import `{namespace}::{name}` is not a WASI preview 1 function"));
-                        }
-                    }
-                    func_types.push(type_idx);
-                }
-            }
-            Payload::FunctionSection(section) => {
-                for type_idx in section {
-                    func_types.push(type_idx.map_err(|e| format!("invalid Wasm: {e}"))?);
-                }
-            }
-            Payload::ExportSection(section) => {
-                for export in section {
-                    let export = export.map_err(|e| format!("invalid Wasm: {e}"))?;
-                    match (export.name, export.kind) {
-                        ("_start", ExternalKind::Func) => {
-                            if let Some(&type_idx) = func_types.get(export.index as usize)
-                                && let Some(ty) = types.get(type_idx as usize)
-                                && ty.params().is_empty()
-                                && ty.results().is_empty()
-                            {
-                                has_start = true;
-                            }
-                        }
-                        ("memory", ExternalKind::Memory) => {
-                            has_memory = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_start {
-        return Err("missing the `_start: [] -> []` command entry point".to_string());
-    }
-    if !has_memory {
-        return Err("missing the exported `memory`".to_string());
-    }
-    Ok(())
+pub(crate) fn transform_guest_for_host(wasm: &[u8], principal: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(teevm_core::guest_internal::transform_with_chacha(wasm, principal, true, BUILT_CHACHA_WASM)?.wasm)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use rand_core::RngCore;
+    use teevm_core::guest_internal::{EMBEDDED_CHACHA_WASM, check_chacha_layout, transform_with_chacha, wasi_entries};
+    use teevm_hedge::ZeroizingChaCha20;
     use wasm_encoder::{
         CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection, MemoryType,
-        Module, RawSection, TypeSection,
+        Module, RawSection, TypeSection, ValType as EncValType,
     };
-    use wasmparser::Imports;
+    use wasmparser::{ElementItems, Imports, Operator, Parser, Payload, Validator, WasmFeatures};
 
+    use super::ic0_host::{Session, stdout};
     use super::*;
+    use crate::api::{Error, SignatureScheme};
+    use crate::program_canister::{GuestOutput, parse_reply};
+    use crate::secrets::DecryptionKey;
+
+    const WASI_MODULE: &str = "wasi_snapshot_preview1";
+
+    fn transform(wasm: &[u8], principal: &[u8], export_memory: bool) -> Result<ProgramImage, String> {
+        transform_with_chacha(wasm, principal, export_memory, BUILT_CHACHA_WASM)
+    }
+
+    #[test]
+    fn shipped_guest_chacha_matches_teevm_core_embedded() {
+        check_chacha_layout(BUILT_CHACHA_WASM).expect("shipped guest-chacha");
+        assert_eq!(
+            BUILT_CHACHA_WASM, EMBEDDED_CHACHA_WASM,
+            "clients/rust/teevm-core/src/guest/guest_chacha.wasm drifted from src/guest-chacha"
+        );
+    }
 
     fn cat(exit: i32) -> Vec<u8> {
         wat::parse_str(format!(
@@ -256,7 +144,7 @@ mod tests {
 
     #[test]
     fn wasi_table_is_exactly_preview1() {
-        let names: Vec<_> = shim::wasi_entries().into_iter().map(|(name, _, _)| name).collect();
+        let names: Vec<_> = wasi_entries().into_iter().map(|(name, _, _)| name).collect();
         assert_eq!(
             names,
             [
@@ -312,7 +200,7 @@ mod tests {
 
     #[test]
     fn every_wasi_function_links() {
-        let imports: String = shim::wasi_entries()
+        let imports: String = wasi_entries()
             .into_iter()
             .map(|(name, params, results)| {
                 let ty = |kw: &str, types: &[EncValType]| {
@@ -465,5 +353,816 @@ mod tests {
             .validate_all(&wrong_sig_compact2)
             .expect("wrong-sig compact2 fixture must be valid Wasm");
         assert!(validate(&wrong_sig_compact2).unwrap_err().contains("wrong signature"));
+    }
+
+    fn open(text: &str) -> Result<Session, String> {
+        let image = transform(&wat(text), b"aaaaa-aa", true)?;
+        Session::open(&image.wasm, b"aaaaa-aa")
+    }
+
+    fn call(session: &mut Session, seed: &[u8; 32], stdin: &[u8]) -> Result<Vec<u8>, String> {
+        session.call(seed, stdin)
+    }
+
+    fn exec_guest(text: &str) -> Result<Vec<u8>, String> {
+        call(&mut open(text)?, &[0; 32], &[])
+    }
+
+    fn wat(text: &str) -> Vec<u8> {
+        wat::parse_str(text).expect("wat")
+    }
+
+    fn input_has_ref_func_elem(wasm: &[u8]) -> bool {
+        for payload in Parser::new(0).parse_all(wasm) {
+            let Ok(Payload::ElementSection(reader)) = payload else {
+                continue;
+            };
+            for element in reader {
+                let ElementItems::Expressions(_, exprs) = element.expect("element").items else {
+                    continue;
+                };
+                for expr in exprs {
+                    for op in expr.expect("expr").get_operators_reader() {
+                        if matches!(op.expect("op"), Operator::RefFunc { .. }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn ref_funcs(wasm: &[u8]) -> Vec<u32> {
+        let mut found = Vec::new();
+        for payload in Parser::new(0).parse_all(wasm) {
+            match payload.expect("payload") {
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().expect("operators") {
+                        if let Operator::RefFunc { function_index } = op.expect("op") {
+                            found.push(function_index);
+                        }
+                    }
+                }
+                Payload::ElementSection(reader) => {
+                    for element in reader {
+                        match element.expect("element").items {
+                            ElementItems::Functions(funcs) => {
+                                for func in funcs {
+                                    found.push(func.expect("func"));
+                                }
+                            }
+                            ElementItems::Expressions(_, exprs) => {
+                                for expr in exprs {
+                                    for op in expr.expect("expr").get_operators_reader() {
+                                        if let Operator::RefFunc { function_index } = op.expect("op") {
+                                            found.push(function_index);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Payload::GlobalSection(reader) => {
+                    for global in reader {
+                        for op in global.expect("global").init_expr.get_operators_reader() {
+                            if let Operator::RefFunc { function_index } = op.expect("op") {
+                                found.push(function_index);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn has_table_op(wasm: &[u8], kind: fn(&Operator) -> bool) -> bool {
+        for payload in Parser::new(0).parse_all(wasm) {
+            let Ok(Payload::CodeSectionEntry(body)) = payload else {
+                continue;
+            };
+            for op in body.get_operators_reader().expect("operators") {
+                if kind(&op.expect("op")) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn elem_expressions_remap_ref_func_and_table_ops_cannot_reach_shims() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (table 2 funcref)
+                (func $other)
+                (func (export "_start"))
+                (elem (offset (i32.const 0)) funcref (item (ref.func $other)))
+                (elem declare func $other))"#);
+        assert!(
+            input_has_ref_func_elem(&wasm),
+            "the fixture must use an elem expression"
+        );
+        let image = transform(&wasm, &[9, 8, 7], false).expect("transform");
+        assert!(!has_table_op(&image.wasm, |op| {
+            matches!(
+                op,
+                Operator::TableGet { .. }
+                    | Operator::TableSet { .. }
+                    | Operator::TableFill { .. }
+                    | Operator::TableCopy { .. }
+                    | Operator::TableInit { .. }
+                    | Operator::TableGrow { .. }
+                    | Operator::TableSize { .. }
+            )
+        }));
+        let refs = ref_funcs(&image.wasm);
+        assert!(!refs.is_empty());
+        for index in refs {
+            assert!(
+                (image.guest_lo..image.guest_hi).contains(&index),
+                "ref.func {index} is outside guest functions {}..{}",
+                image.guest_lo,
+                image.guest_hi
+            );
+        }
+    }
+
+    #[test]
+    fn table_grow_is_rejected() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func (export "_start")
+                    (drop (table.grow (ref.null func) (i32.const 0)))))"#);
+        let err = transform(&wasm, &[], false).expect_err("table.grow");
+        assert!(err.contains("table instructions"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_indirect_type_still_checks_exit() {
+        let wasm = wat(r#"(module
+                (type $a (func))
+                (type $b (func))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func $wrap (type $a)
+                    (call $exit (i32.const 0)))
+                (func (export "_start")
+                    (call_indirect (type $b) (i32.const 0))
+                    (unreachable))
+                (elem (i32.const 0) $wrap))"#);
+        let image = transform(&wasm, &[], false).expect("transform");
+        let mut bodies = 0u32;
+        let mut saw_exit_check = false;
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            let Ok(Payload::CodeSectionEntry(body)) = payload else {
+                continue;
+            };
+            if bodies == 1 {
+                for op in body.get_operators_reader().expect("operators") {
+                    if matches!(op.expect("op"), Operator::GlobalGet { .. }) {
+                        saw_exit_check = true;
+                    }
+                }
+                break;
+            }
+            bodies += 1;
+        }
+        assert!(saw_exit_check, "the indirect exit check is missing");
+    }
+
+    #[test]
+    fn ref_func_cannot_target_an_import() {
+        let wasm = wat(r#"(module
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (drop (ref.func $fd_write))))"#);
+        let err = transform(&wasm, &[], false).expect_err("import ref.func");
+        assert!(err.contains("cannot target a shim or import"), "{err}");
+    }
+
+    #[test]
+    fn a_wasi_command_exports_only_exec_and_inspect() {
+        let wasm = wat(r#"(module
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 64) "hi")
+                (func (export "_start")
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 2))
+                    (drop (call $fd_write
+                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#);
+        let image = transform(&wasm, b"aaaaa-aa", false).expect("transform");
+        let mut names = Vec::new();
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            let Ok(Payload::ExportSection(reader)) = payload else {
+                continue;
+            };
+            for export in reader {
+                names.push(export.expect("export").name.to_string());
+            }
+        }
+        assert_eq!(names, ["canister_update exec", "canister_inspect_message"]);
+    }
+
+    #[test]
+    fn dropped_memory_init_runs_empty_copies_and_traps_the_rest() {
+        let print_hi = r#"(module
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data $blob (i32.const 64) "hi")
+                (func (export "_start")
+                    (data.drop $blob)
+                    (memory.init $blob (i32.const 0) (i32.const 0) (i32.const 0))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 2))
+                    (drop (call $fd_write
+                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let at_end = r#"(module
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data $blob (i32.const 64) "hi")
+                (func (export "_start")
+                    (data.drop $blob)
+                    (memory.init $blob (i32.const 65536) (i32.const 0) (i32.const 0))
+                    (i32.store8 (i32.const 8) (i32.const 111))
+                    (i32.store8 (i32.const 9) (i32.const 107))
+                    (i32.store (i32.const 0) (i32.const 8))
+                    (i32.store (i32.const 4) (i32.const 2))
+                    (drop (call $fd_write
+                        (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let nonzero = r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 64) "hi")
+                (func (export "_start")
+                    (data.drop 0)
+                    (memory.init 0 (i32.const 0) (i32.const 0) (i32.const 2))))"#;
+        let past_end = r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 64) "hi")
+                (func (export "_start")
+                    (data.drop 0)
+                    (memory.init 0 (i32.const 65537) (i32.const 0) (i32.const 0))))"#;
+        let copied = exec_guest(print_hi).expect("empty copy");
+        assert_eq!(stdout(&copied), b"hi");
+        let at_size = exec_guest(at_end).expect("destination equal to memory size");
+        assert_eq!(stdout(&at_size), b"ok");
+        assert!(exec_guest(nonzero).is_err(), "a dropped segment is empty");
+        assert!(exec_guest(past_end).is_err(), "destination past memory size traps");
+    }
+
+    #[test]
+    fn a_wrapped_store_address_traps() {
+        let guest = r#"(module
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (i32.store8 offset=1 (i32.const -1) (i32.const 42))))"#;
+        assert!(exec_guest(guest).is_err(), "a wrapped store must trap");
+    }
+
+    #[test]
+    fn simd_memory_is_rejected() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (drop (v128.load (i32.const 0)))))"#);
+        let err = transform(&wasm, &[], false).expect_err("v128.load");
+        assert!(err.contains("simd memory"), "{err}");
+    }
+
+    #[test]
+    fn table_size_is_rejected() {
+        let wasm = wat(r#"(module
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func (export "_start")
+                    (drop (table.size))))"#);
+        let err = transform(&wasm, &[], false).expect_err("table.size");
+        assert!(err.contains("table instructions"), "{err}");
+    }
+
+    #[test]
+    fn call_indirect_cannot_reach_shim_functions() {
+        let guest = r#"(module
+                (type $t (func (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func $guest (type $t) (i32.const 7))
+                (func (export "_start")
+                    (i32.store8 (i32.const 8) (call_indirect (type $t) (i32.const 0)))
+                    (i32.store (i32.const 0) (i32.const 8))
+                    (i32.store (i32.const 4) (i32.const 1))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+                (elem (i32.const 0) $guest))"#;
+        let image = transform(&wat(guest), &[], false).expect("transform");
+        let refs = ref_funcs(&image.wasm);
+        assert!(!refs.is_empty());
+        for index in refs {
+            assert!(
+                (image.guest_lo..image.guest_hi).contains(&index),
+                "call_indirect element {index} is a shim"
+            );
+        }
+        assert!(has_table_op(&image.wasm, |op| {
+            matches!(op, Operator::CallIndirect { .. })
+        }));
+        let printed = exec_guest(guest).expect("call_indirect");
+        assert_eq!(stdout(&printed), &[7]);
+    }
+
+    #[test]
+    fn random_get_matches_the_chacha20_crate() {
+        let seeds = [
+            [0u8; 32],
+            [0x5a; 32],
+            {
+                let mut seed = [0u8; 32];
+                for (index, byte) in seed.iter_mut().enumerate() {
+                    *byte = index as u8;
+                }
+                seed
+            },
+            [0xff; 32],
+        ];
+        let lengths = [1usize, 3, 63, 64, 65, 100, 200, 257];
+        for seed in seeds {
+            for len in lengths {
+                let guest = format!(
+                    r#"(module
+                        (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
+                        (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+                        (memory (export "memory") 1)
+                        (func (export "_start")
+                            (if (call $r (i32.const 64) (i32.const {len})) (then unreachable))
+                            (i32.store (i32.const 0) (i32.const 64))
+                            (i32.store (i32.const 4) (i32.const {len}))
+                            (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#
+                );
+                let reply = call(&mut open(&guest).expect("open"), &seed, &[]).expect("random_get");
+                let mut rng = ZeroizingChaCha20::from_seed(&seed);
+                let mut expected = vec![0u8; len];
+                rng.fill_bytes(&mut expected);
+                assert_eq!(stdout(&reply), expected.as_slice(), "len {len}");
+            }
+        }
+        let continued = r#"(module
+                (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $w (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (if (call $r (i32.const 64) (i32.const 1)) (then unreachable))
+                    (if (call $r (i32.const 65) (i32.const 63)) (then unreachable))
+                    (if (call $r (i32.const 128) (i32.const 65)) (then unreachable))
+                    (if (call $r (i32.const 193) (i32.const 128)) (then unreachable))
+                    (i32.store (i32.const 0) (i32.const 64))
+                    (i32.store (i32.const 4) (i32.const 257))
+                    (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let seed = [0x5a; 32];
+        let reply = call(&mut open(continued).expect("open"), &seed, &[]).expect("continued");
+        let mut rng = ZeroizingChaCha20::from_seed(&seed);
+        let mut expected = vec![0u8; 257];
+        rng.fill_bytes(&mut expected);
+        assert_eq!(stdout(&reply), expected.as_slice());
+    }
+
+    #[test]
+    fn the_next_run_starts_with_clean_memory_globals_and_stable() {
+        let guest = r#"(module
+                (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (global $g (mut i32) (i32.const 3))
+                (data (i32.const 320) "\11\11\11\11\11\11\11\11")
+                (func (export "_start")
+                    (local $n i32)
+                    (i32.store (i32.const 0) (i32.const 320))
+                    (i32.store (i32.const 4) (i32.const 8))
+                    (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 16)))
+                    (local.set $n (i32.load (i32.const 16)))
+                    (i32.store8 (i32.const 400) (global.get $g))
+                    (i32.store8 (i32.const 401) (i32.load8_u (i32.const 200)))
+                    (i32.store8 (i32.const 402) (local.get $n))
+                    (i32.store8 (i32.const 403) (i32.load8_u (i32.const 320)))
+                    (drop (memory.grow (i32.const 1)))
+                    (i32.store8 (i32.const 404) (i32.load8_u (i32.const 65536)))
+                    (global.set $g (i32.const 9))
+                    (i32.store8 (i32.const 200) (i32.const 171))
+                    (i32.store8 (i32.const 65536) (i32.const 205))
+                    (i32.store (i32.const 0) (i32.const 400))
+                    (i32.store (i32.const 4) (i32.const 5))
+                    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let mut session = open(guest).expect("open");
+        let first = call(&mut session, &[0; 32], b"SECRET!!").expect("first");
+        assert_eq!(stdout(&first), &[3, 0, 8, b'S', 0]);
+        let mut low = [0u8; 1];
+        let mut high = [0u8; 1];
+        session.memory.read(&session.store, 200, &mut low).expect("low");
+        session.memory.read(&session.store, 65536, &mut high).expect("high");
+        assert_eq!(low, [0]);
+        assert_eq!(high, [0]);
+        assert_eq!(&session.store.data().stable[..8], &[0; 8]);
+        let second = call(&mut session, &[0; 32], &[]).expect("second");
+        assert_eq!(stdout(&second), &[3, 0, 0, 0x11, 0]);
+    }
+
+    #[test]
+    fn guest_clocks_read_zero_and_do_not_import_ic_time() {
+        let clocks = r#"(module
+            (import "wasi_snapshot_preview1" "clock_time_get" (func $time (param i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func $read (param $id i32) (param $out i32)
+                (if (call $time (local.get $id) (i64.const 1) (local.get $out)) (then unreachable)))
+            (func (export "_start")
+                (call $read (i32.const 0) (i32.const 64))
+                (call $read (i32.const 1) (i32.const 72))
+                (call $read (i32.const 0) (i32.const 80))
+                (call $read (i32.const 1) (i32.const 88))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 32))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
+        let image = transform(&wat(clocks), b"aaaaa-aa", true).expect("transform");
+        for payload in Parser::new(0).parse_all(&image.wasm) {
+            if let Ok(Payload::ImportSection(reader)) = payload {
+                for import in reader.into_imports() {
+                    let import = import.expect("import");
+                    assert_ne!(import.name, "time", "transformed guest must not import ic0::time");
+                }
+            }
+        }
+
+        let mut session = Session::open(&image.wasm, b"aaaaa-aa").expect("open");
+        for seed in [[13; 32], [14; 32]] {
+            let reply = call(&mut session, &seed, b"").expect("clocks");
+            assert_eq!(stdout(&reply), &[0; 32]);
+        }
+    }
+
+    #[test]
+    fn proc_exit_zero_from_start_succeeds_without_running_entry_twice() {
+        let exit_zero = r#"(module
+            (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func $_start
+                (i32.store8 (i32.const 64) (i32.const 65))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 1))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (call $exit (i32.const 0)))
+            (export "_start" (func $_start))
+            (start $_start))"#;
+
+        let reply = exec_guest(exit_zero).expect("proc_exit(0)");
+        assert_eq!(stdout(&reply), b"A");
+        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Stdout(b"A".to_vec()))));
+
+        let exit_nonzero = exit_zero.replace("(call $exit (i32.const 0))", "(call $exit (i32.const 7))");
+        let reply = exec_guest(&exit_nonzero).expect("proc_exit(7)");
+        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Exit(7))));
+    }
+
+    #[test]
+    fn oversized_stdout_is_output_too_large_while_limit_succeeds() {
+        let writer = |chunks: u32| {
+            format!(
+                r#"(module
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    (local $i i32)
+                    (loop
+                        (i32.store (i32.const 0) (i32.const 64))
+                        (i32.store (i32.const 4) (i32.const 1024))
+                        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br_if 0 (i32.lt_u (local.get $i) (i32.const {chunks}))))
+                    (call $exit (i32.const 0))))"#
+            )
+        };
+
+        let at_limit = exec_guest(&writer(1024)).expect("1 MiB stdout");
+        assert_eq!(stdout(&at_limit).len(), crate::guest::STDOUT_LIMIT);
+        assert_eq!(
+            parse_reply(&at_limit),
+            Ok((7, GuestOutput::Stdout(vec![0u8; crate::guest::STDOUT_LIMIT])))
+        );
+
+        let over_limit = exec_guest(&writer(1025)).expect("oversized stdout");
+        assert_eq!(over_limit.len(), 9);
+        assert_eq!(over_limit[0], 2);
+        let (_, output) = parse_reply(&over_limit).expect("parse oversized reply");
+        assert_eq!(output, GuestOutput::OutputTooLarge);
+        let schemes = BTreeSet::from([SignatureScheme::Ed25519]);
+        assert_eq!(
+            crate::sealed_sign::commit_output(&schemes, None, output).err(),
+            Some(Error::OutputTooLarge)
+        );
+    }
+
+    #[test]
+    fn reusing_a_nonce_with_other_input_draws_other_randomness() {
+        let xor_pad = r#"(module
+            (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $n i32) (local $i i32)
+                (i32.store (i32.const 0) (i32.const 1024))
+                (i32.store (i32.const 4) (i32.const 256))
+                (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+                (local.set $n (i32.load (i32.const 8)))
+                (drop (call $random_get (i32.const 2048) (local.get $n)))
+                (block $done
+                    (loop $xor
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                        (i32.store8 (i32.add (i32.const 1024) (local.get $i))
+                            (i32.xor (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
+                                     (i32.load8_u (i32.add (i32.const 2048) (local.get $i)))))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $xor)))
+                (i32.store (i32.const 4) (local.get $n))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
+        let secret = b"correct horse battery staple";
+        let vk = crate::module_hash(&wat(xor_pad));
+        let dk = DecryptionKey::from_bytes([1; 32]);
+        let mut session = open(xor_pad).expect("open");
+        let mut padded = |private_input: &[u8]| {
+            let seed = dk.guest_random_seed(&vk, private_input);
+            let reply = call(&mut session, &seed, private_input).expect("xor_pad");
+            stdout(&reply).to_vec()
+        };
+
+        let victim = padded(secret);
+        assert_ne!(victim.as_slice(), secret);
+        assert_eq!(padded(secret), victim, "the same inputs must draw the same bytes");
+
+        let attacker_pad = padded(&vec![0; secret.len()]);
+        let recovered: Vec<u8> = victim.iter().zip(&attacker_pad).map(|(a, b)| a ^ b).collect();
+        assert_ne!(recovered.as_slice(), secret);
+    }
+
+    #[test]
+    fn argv_prints_guest_nul() {
+        let argv = r#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "args_get" (func $get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (if (call $sizes (i32.const 0) (i32.const 4)) (then unreachable))
+                (if (call $get (i32.const 8) (i32.const 64)) (then unreachable))
+                (i32.store (i32.const 16) (i32.const 64))
+                (i32.store (i32.const 20) (i32.load (i32.const 4)))
+                (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 24)))))"#;
+
+        let reply = exec_guest(argv).expect("argv");
+        assert_eq!(stdout(&reply), b"guest\0");
+    }
+
+    fn chacha_shell(extra: &str, body: &str) -> String {
+        format!(
+            r#"(module
+                (memory 1)
+                {extra}
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)
+                    {body}))"#
+        )
+    }
+
+    fn reject_chacha(text: &str, message: &str) {
+        let err = check_chacha_layout(&wat(text)).expect_err("layout");
+        assert!(err.contains(message), "{err}");
+    }
+
+    #[test]
+    fn chacha_layout_checks() {
+        let allowed = chacha_shell(
+            "",
+            r#"(drop (i64.load offset=1048576 (i32.const 0)))
+               (drop (i64.load offset=1048584 (i32.const 0)))
+               (drop (i32.load8_u offset=8 (local.get 0)))
+               (drop (i32.load offset=0 (local.get 2)))
+               (drop (i32.load offset=4 (global.get 0)))
+               (memory.fill (i32.add (global.get 0) (i32.const 4)) (i32.const 0) (i32.const 8))
+               (memory.copy (local.get 2) (global.get 0) (i32.const 4))"#,
+        );
+        check_chacha_layout(&wat(&allowed)).expect("allowed accesses");
+
+        let residue = chacha_shell(
+            "",
+            r#"(local i32)
+               (local.set 4 (i32.and (local.get 3) (i32.const 3)))
+               (drop (i32.load offset=4
+                 (i32.or (i32.add (global.get 0) (i32.const 380)) (local.get 4))))"#,
+        );
+        check_chacha_layout(&wat(&residue)).expect("stack residue");
+
+        reject_chacha(
+            r#"(module
+                (import "env" "f" (func))
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "must not import",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one global",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (global (mut i32) (i32.const 0))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one global",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global i32 (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "mutable i32",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 0))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "initialized to 1048576",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one data segment",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte k")
+                (data (i32.const 0) "x")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "exactly one data segment",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "must be active",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 0) "expand 32-byte k")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "active at 1048576",
+        );
+        reject_chacha(
+            r#"(module
+                (memory 1)
+                (global (mut i32) (i32.const 1048576))
+                (data (i32.const 1048576) "expand 32-byte x")
+                (func (export "chacha20_fill") (param i32) (param i64) (param i32) (param i32)))"#,
+            "expand 32-byte k",
+        );
+        reject_chacha(
+            &chacha_shell("", "(drop (i64.load offset=1048592 (i32.const 0)))"),
+            "outside the constant pool",
+        );
+        reject_chacha(
+            &chacha_shell("", "(drop (i64.load offset=1048576 (i32.const 1)))"),
+            "outside the constant pool",
+        );
+        reject_chacha(
+            &chacha_shell("", "(drop (i32.load offset=0 (i32.const 4)))"),
+            "stack pointer, the seed, or the output",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                "(drop (i32.load offset=0 (i32.add (i32.const 1048576) (i32.const 0))))",
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell("", "(memory.fill (i32.const 8) (i32.const 0) (i32.const 1))"),
+            "memory.fill address",
+        );
+        reject_chacha(
+            &chacha_shell("", "(memory.copy (global.get 0) (i32.const 16) (i32.const 1))"),
+            "memory.copy address",
+        );
+        reject_chacha(
+            &chacha_shell("", "(drop (i64.load offset=1048588 (i32.const 0)))"),
+            "outside the constant pool",
+        );
+        reject_chacha(
+            &chacha_shell("", "(i32.store offset=1048576 (i32.const 0) (i32.const 1))"),
+            "must not store into the constant pool",
+        );
+        reject_chacha(
+            &chacha_shell("", "(drop (i32.load offset=0 (i32.and (global.get 0) (i32.const 0))))"),
+            "stack pointer, the seed, or the output",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                "(drop (i32.load offset=0 (i32.or (global.get 0) (i32.const 1048576))))",
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (global.get 0))
+                   (if (local.get 3)
+                     (then (local.set 4 (i32.const 1048576))))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                r#"(local i32)
+                   (if (local.get 3)
+                     (then (local.set 4 (i32.const 1048576)))
+                     (else (local.set 4 (global.get 0))))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                r#"(local i32)
+                   (block
+                     (local.set 4 (i32.const 1048576))
+                     (br_if 0 (local.get 3))
+                     (local.set 4 (global.get 0)))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (global.get 0))
+                   (loop
+                     (drop (i32.load offset=0 (local.get 4)))
+                     (local.set 4 (i32.const 1048576))
+                     (br 0))"#,
+            ),
+            "computed address",
+        );
+        reject_chacha(
+            &chacha_shell(
+                "",
+                r#"(local i32)
+                   (local.set 4 (i32.const 1048576))
+                   (if (local.get 3)
+                     (then
+                       (unreachable)
+                       (block)
+                       (local.set 4 (global.get 0)))
+                     (else))
+                   (drop (i32.load offset=0 (local.get 4)))"#,
+            ),
+            "computed address",
+        );
     }
 }

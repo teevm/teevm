@@ -219,6 +219,16 @@ if [[ "${#vk_from_wasm}" -ne 64 ]]; then
     echo "unexpected vk --wasm output: $vk_from_wasm" >&2
     exit 1
 fi
+if PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" check --wasm "$offline_dir/min.wasm" 2>/dev/null; then
+    echo "teevm check accepted a module missing _start and memory" >&2
+    exit 1
+fi
+# Minimal valid WASI command module: () -> () exported as _start, 1-page exported memory.
+printf '\000asm\001\000\000\000\001\004\001\140\000\000\003\002\001\000\005\003\001\000\001\007\023\002\006memory\002\000\006_start\000\000\012\004\001\002\000\013' > "$offline_dir/valid.wasm"
+check_out=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" check --wasm "$offline_dir/valid.wasm")
+printf '%s\n' "$check_out" | grep -qx 'ok' || { echo "teevm check missing ok: $check_out" >&2; exit 1; }
+printf '%s\n' "$check_out" | grep -q '^vk [0-9a-f]\{64\}$' || { echo "teevm check missing vk: $check_out" >&2; exit 1; }
+printf '%s\n' "$check_out" | grep -q '^initial-pages 1$' || { echo "teevm check missing initial-pages: $check_out" >&2; exit 1; }
 PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" >"$offline_dir/sign-imm.out"
 [[ -s "$offline_dir/min.wasm.deploy.bin" ]] || { echo "missing default sign-deploy output" >&2; exit 1; }
 PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" sign-deploy --wasm "$offline_dir/min.wasm" --key "$offline_dir/dev.json" --version 1 --out "$offline_dir/updatable-v1.deploy.bin" >"$offline_dir/sign-v1.out"

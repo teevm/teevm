@@ -41,6 +41,8 @@ pub use teevm_core::{
     check_expected_stdout, immutable, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace,
     updatable_vk, verify_pinned_proof, verify_public_keys, verify_stdout,
 };
+#[cfg(feature = "check-guest")]
+pub use teevm_core::{GuestCheckError, GuestInfo, check_guest};
 
 /// Internet Computer mainnet HTTP endpoint used by [`TeevmClient::mainnet`].
 pub const MAINNET_URL: &str = "https://ic0.app";

@@ -4612,6 +4612,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
+ "teevm-core",
  "teevm-hedge",
  "teevm-ledger-api",
  "wasm-encoder",
@@ -4635,6 +4636,7 @@ dependencies = [
  "teevm-core",
  "teevm-wasi-p3",
  "wasip3",
+ "wasm-encoder",
  "zeroize",
 ]
 
@@ -4688,6 +4690,8 @@ dependencies = [
  "serde_bytes",
  "sha2 0.11.3",
  "thiserror 2.0.24",
+ "wasm-encoder",
+ "wasmparser",
  "zeroize",
 ]
 

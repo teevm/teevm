@@ -46,12 +46,14 @@ mod verifier;
 pub use error::Error;
 #[cfg(feature = "prove")]
 pub use identity::{Identity, IdentityError};
-#[cfg(feature = "prove")]
-pub use offline::now_ns;
 pub use offline::{
     PinnedProofRequest, mainnet_attestation_key, parse_scheme, pinned_attestation_key, verify_keys, verify_output,
     verify_pinned_proof,
 };
+#[cfg(feature = "prove")]
+pub use offline::{check_guest, now_ns};
+#[cfg(feature = "prove")]
+pub use teevm_core::GuestInfo;
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
 pub use session::{PublicKeys, RunOutput, Session};

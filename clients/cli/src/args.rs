@@ -97,6 +97,11 @@ pub enum Command {
         /// Allow Candid output larger than the 2 MiB ICP ingress limit.
         allow_oversized: bool,
     },
+    /// Validate and transform a guest Wasm module offline.
+    Check {
+        /// Wasm module path (raw or gzipped).
+        wasm: String,
+    },
 }
 
 /// Input source for `teevm vk`.
@@ -284,8 +289,15 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "keygen" => parse_keygen(&args[1..]),
         "vk" => parse_vk(&args[1..]),
         "sign-deploy" => parse_sign_deploy(&args[1..]),
+        "check" => parse_check(&args[1..]),
         other => Err(format!("unknown command {other}")),
     }
+}
+
+fn parse_check(args: &[String]) -> Result<Command, String> {
+    expect_flags(args, &["--wasm"], &[])?;
+    let wasm = single_required(args, "--wasm")?;
+    Ok(Command::Check { wasm })
 }
 
 fn parse_keygen(args: &[String]) -> Result<Command, String> {
@@ -500,6 +512,7 @@ pub fn help(topic: Option<&str>) -> &'static str {
         Some("keygen") => HELP_KEYGEN,
         Some("vk") => HELP_VK,
         Some("sign-deploy") => HELP_SIGN_DEPLOY,
+        Some("check") => HELP_CHECK,
         Some(_) => HELP,
     }
 }
@@ -528,6 +541,7 @@ Commands:
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
   sign-deploy          Build a Candid-encoded deploy request offline.
+  check                Validate and transform a guest Wasm module offline.
 
 A network result is printed only after the matching offline check passes.
 ";
@@ -559,6 +573,7 @@ Commands:
   keygen               Generate a Falcon-1024 developer key pair offline.
   vk                   Compute a module VK from a public key or Wasm offline.
   sign-deploy          Build a Candid-encoded deploy request offline.
+  check                Validate and transform a guest Wasm module offline.
 
 A network result is printed only after the matching offline check passes.
 ";
@@ -637,6 +652,14 @@ Builds a Candid-encoded DeployRequest offline for `icp canister call ... deploy 
 Omit `--key` for an immutable deploy. Pass `--key` and `--version` (at least 1) for a Falcon-1024 updatable deploy,
 with optional `--previous-wasm` or `--previous-hash` on replacements. Output defaults to `<wasm>.deploy.bin`.
 Enforces the 10 MiB decompressed Wasm limit and the 2 MiB ICP ingress limit (override ingress check with `--allow-oversized`).
+";
+
+const HELP_CHECK: &str = "\
+teevm check --wasm PATH
+
+Validates a raw or gzipped WASI preview 1 guest module and runs the deploy-time
+program-canister transform offline (using dummy canister id `aaaaa-aa`).
+Prints `ok` plus module metadata on success and exits non-zero on failure.
 ";
 
 #[cfg(test)]
@@ -899,5 +922,30 @@ mod tests {
             .unwrap_err()
             .contains("cannot both be set")
         );
+    }
+
+    #[test]
+    fn check_argument_parsing_and_help() {
+        assert_eq!(
+            parse(&argv(&["teevm", "check", "--wasm", "guest.wasm"]))
+                .unwrap()
+                .command,
+            Command::Check {
+                wasm: "guest.wasm".to_string()
+            }
+        );
+        assert!(parse(&argv(&["teevm", "check"])).unwrap_err().contains("--wasm"));
+        assert!(
+            parse(&argv(&["teevm", "check", "--wasm", "a.wasm", "--wasm", "b.wasm"]))
+                .unwrap_err()
+                .contains("more than once")
+        );
+        assert!(
+            parse(&argv(&["teevm", "check", "--wasm", "a.wasm", "--gzip"]))
+                .unwrap_err()
+                .contains("unknown flag --gzip")
+        );
+        assert!(help(None).contains("check"));
+        assert!(help(Some("check")).contains("teevm check --wasm PATH"));
     }
 }

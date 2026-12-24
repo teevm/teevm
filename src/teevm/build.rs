@@ -37,6 +37,7 @@ fn main() {
     for path in [
         guest_manifest,
         guest_src,
+        workspace.join("clients/rust/teevm-core/src/guest/chacha_layout.rs"),
         workspace.join("Cargo.lock"),
         workspace.join("rust-toolchain.toml"),
         workspace.join(".cargo/config.toml"),
@@ -45,5 +46,5 @@ fn main() {
     }
 }
 
-#[path = "src/guest/chacha_layout.rs"]
+#[path = "../../clients/rust/teevm-core/src/guest/chacha_layout.rs"]
 mod chacha_layout;
