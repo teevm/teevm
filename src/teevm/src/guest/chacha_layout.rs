@@ -3,7 +3,7 @@
 //! `chacha_link` relocates the stack pointer and the constant pool onto a guard
 //! page. These checks reject a build whose addressing no longer matches that move.
 
-use wasmparser::{BlockType, DataKind, Global, Imports, MemArg, Operator, Parser, Payload, ValType};
+use wasmparser::{BlockType, DataKind, Global, MemArg, Operator, Parser, Payload, ValType};
 
 const POOL: u64 = 1_048_576;
 const POOL_LEN: u64 = 16;
@@ -48,12 +48,8 @@ fn parse(wasm: &[u8]) -> Result<Module<'_>, String> {
     for payload in Parser::new(0).parse_all(wasm) {
         match payload.map_err(|err| format!("guest-chacha wasm is invalid: {err}"))? {
             Payload::ImportSection(section) => {
-                for group in section {
-                    let Imports::Single(_, _) =
-                        group.map_err(|err| format!("guest-chacha import is invalid: {err}"))?
-                    else {
-                        return Err("guest-chacha must not use compact imports".to_string());
-                    };
+                for import in section.into_imports() {
+                    import.map_err(|err| format!("guest-chacha import is invalid: {err}"))?;
                     module.imports += 1;
                 }
             }
