@@ -16,7 +16,7 @@ Add `teevm-hedge` to `Cargo.toml` with the features you need:
 
 ```toml
 [dependencies]
-teevm-hedge = { version = "0.1.0", features = ["falcon", "canister"] }
+teevm-hedge = { version = "0.2.0", features = ["falcon", "canister"] }
 ```
 
 ## License
