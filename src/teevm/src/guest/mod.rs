@@ -1681,4 +1681,155 @@ mod tests {
             assert_eq!(stdout(&reply), &[1, 1, 3]);
         }
     }
+
+    #[test]
+    fn rejects_function_references_and_out_of_bounds_globals() {
+        // 1. `ref.as_non_null` (guard-page escape payload via SymStack) is rejected at validation and transform.
+        let ref_as_non_null = wat(r#"(module
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (elem declare func $helper)
+            (func $helper)
+            (func (export "_start")
+                (local $addr i32)
+                (if (call $random_get (i32.const 128) (i32.const 8)) (then unreachable))
+                (local.set $addr (i32.add (i32.const 65535) (memory.size)))
+                (local.get $addr)
+                (block
+                    ref.func $helper
+                    ref.as_non_null
+                    drop
+                    i32.const 0
+                    drop
+                )
+                i32.const 0x1337
+                i32.store))"#);
+        assert!(validate(&ref_as_non_null).unwrap_err().starts_with("invalid Wasm"));
+        assert!(transform(&ref_as_non_null, b"aaaaa-aa", true).is_err());
+
+        // 2. `br_on_null` / `br_on_non_null` (missing BoundsTracker meet-edge payload) are rejected.
+        let br_on_null = wat(r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32)
+                (block
+                    (local.set $p (i32.const 65536))
+                    ref.null func
+                    br_on_null 0
+                    drop
+                    (local.set $p (i32.const 0))
+                    (drop (i32.load (local.get $p)))
+                )
+                (i32.store (local.get $p) (i32.const 0x4242))))"#);
+        assert!(validate(&br_on_null).unwrap_err().starts_with("invalid Wasm"));
+        assert!(
+            transform(&br_on_null, b"aaaaa-aa", true)
+                .unwrap_err()
+                .contains("typed function reference")
+        );
+
+        let br_on_non_null = wat(r#"(module
+            (memory (export "memory") 1)
+            (elem declare func $helper)
+            (func $helper)
+            (func (export "_start")
+                (block (result (ref func))
+                    ref.func $helper
+                    br_on_non_null 0
+                    unreachable
+                )
+                drop))"#);
+        assert!(validate(&br_on_non_null).unwrap_err().starts_with("invalid Wasm"));
+        assert!(
+            transform(&br_on_non_null, b"aaaaa-aa", true)
+                .unwrap_err()
+                .contains("typed function reference")
+        );
+
+        // 3. `call_ref` / `return_call_ref` (`proc_exit` unwinding bypass payload) are rejected.
+        let call_ref = wat(r#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (type $t (func))
+            (elem declare func $do_exit)
+            (func $do_exit (type $t)
+                (call $exit (i32.const 42)))
+            (func (export "_start")
+                ref.func $do_exit
+                call_ref $t
+                unreachable))"#);
+        assert!(validate(&call_ref).unwrap_err().starts_with("invalid Wasm"));
+        assert!(
+            transform(&call_ref, b"aaaaa-aa", true)
+                .unwrap_err()
+                .contains("typed function reference")
+        );
+
+        let return_call_ref = wat(r#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (type $t (func))
+            (elem declare func $do_exit)
+            (func $do_exit (type $t)
+                (call $exit (i32.const 42)))
+            (func (export "_start")
+                ref.func $do_exit
+                return_call_ref $t))"#);
+        assert!(validate(&return_call_ref).unwrap_err().starts_with("invalid Wasm"));
+        assert!(
+            transform(&return_call_ref, b"aaaaa-aa", true)
+                .unwrap_err()
+                .contains("typed function reference")
+        );
+
+        // `extended_const` is also excluded by the allowlist.
+        let extended_const = wat(r#"(module
+            (memory (export "memory") 1)
+            (global i32 (i32.add (i32.const 1) (i32.const 2)))
+            (func (export "_start")))"#);
+        assert!(validate(&extended_const).unwrap_err().starts_with("invalid Wasm"));
+
+        // 4. Out-of-range guest `global.get` and `global.set` are rejected by both validate and transform.
+        for op in [Instruction::GlobalGet(0), Instruction::GlobalSet(0)] {
+            let mut m = Module::new();
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            m.section(&types);
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            m.section(&funcs);
+            let mut mems = MemorySection::new();
+            mems.memory(MemoryType {
+                minimum: 1,
+                maximum: Some(1),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            m.section(&mems);
+            let mut exports = ExportSection::new();
+            exports.export("_start", ExportKind::Func, 0);
+            exports.export("memory", ExportKind::Memory, 0);
+            m.section(&exports);
+            let mut code = CodeSection::new();
+            let mut f = Function::new([]);
+            if matches!(op, Instruction::GlobalSet(_)) {
+                f.instruction(&Instruction::I32Const(999));
+                f.instruction(&op);
+            } else {
+                f.instruction(&op);
+                f.instruction(&Instruction::Drop);
+            }
+            f.instruction(&Instruction::End);
+            code.function(&f);
+            m.section(&code);
+            let wasm = m.finish();
+            assert!(validate(&wasm).unwrap_err().starts_with("invalid Wasm"));
+            assert!(
+                transform(&wasm, b"aaaaa-aa", true)
+                    .unwrap_err()
+                    .contains("global index 0 is out of bounds")
+            );
+        }
+    }
 }

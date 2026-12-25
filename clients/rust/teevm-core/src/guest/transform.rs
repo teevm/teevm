@@ -12,7 +12,7 @@ use wasm_encoder::{
 };
 use wasmparser::{
     DataKind, Element, ElementItems, ElementKind, Encoding, ExternalKind, FunctionBody, Operator, Parser, Payload,
-    TypeRef, ValidPayload, Validator, WasmFeatures,
+    TypeRef, ValidPayload, Validator,
 };
 
 use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, MutableGlobal};
@@ -71,6 +71,7 @@ struct Map {
     import_types: Vec<u32>,
     func_types: Vec<u32>,
     direct_call: bool,
+    guest_globals: u32,
     flag_globals: Vec<u32>,
     data_segments: u32,
     funcs: Funcs,
@@ -107,6 +108,7 @@ pub(super) fn transform(
         import_types: guest.imports.iter().map(|(_, ty)| *ty).collect(),
         func_types: guest.func_types.clone(),
         direct_call: false,
+        guest_globals: global_base,
         flag_globals: flag_globals.clone(),
         data_segments: u32::try_from(guest.data.len()).unwrap_or(0),
         funcs,
@@ -523,6 +525,12 @@ fn reachability(guest: &Guest<'_>, table_funcs: &HashSet<u32>) -> Result<Vec<boo
                 | Operator::TableFill { .. }
                 | Operator::TableCopy { .. }
                 | Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
+                Operator::BrOnNull { .. }
+                | Operator::BrOnNonNull { .. }
+                | Operator::CallRef { .. }
+                | Operator::ReturnCallRef { .. } => {
+                    return Err("typed function reference instructions are not allowed".to_string());
+                }
                 _ => {}
             }
         }
@@ -703,7 +711,7 @@ impl LocalTypes {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SymVal {
     Local(u32),
     Const(u32),
@@ -924,7 +932,7 @@ impl<'a> SymStack<'a> {
                     self.pop_n(ty.params().len());
                     self.push_unknown(ty.results().len());
                 } else {
-                    self.stack.clear();
+                    self.stack.truncate(self.stack_base());
                 }
             }
             Operator::CallIndirect { type_index, .. } => {
@@ -932,7 +940,7 @@ impl<'a> SymStack<'a> {
                     self.pop_n(ty.params().len() + 1);
                     self.push_unknown(ty.results().len());
                 } else {
-                    self.stack.clear();
+                    self.stack.truncate(self.stack_base());
                 }
             }
             other => {
@@ -940,7 +948,7 @@ impl<'a> SymStack<'a> {
                     self.pop_n(pops);
                     self.push_unknown(pushes);
                 } else {
-                    self.stack.clear();
+                    self.stack.truncate(self.stack_base());
                 }
             }
         }
@@ -1513,7 +1521,7 @@ fn precompute_straight_line_hoist(
                             accesses[idx] = Some((b, end));
                         }
                     } else {
-                        sym.stack.clear();
+                        sym.stack.truncate(sym.stack_base());
                     }
                 }
             }
@@ -2391,7 +2399,7 @@ fn push_i32_global(globals: &mut GlobalSection, mutable: bool, value: i32) {
 }
 
 fn validate_image(image: &[u8]) -> Result<(), String> {
-    let mut validator = Validator::new_with_features(WasmFeatures::default());
+    let mut validator = Validator::new_with_features(super::wasm_features());
     for payload in Parser::new(0).parse_all(image) {
         let payload = payload.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
         if let ValidPayload::Func(to_validate, body) = validator
@@ -2679,6 +2687,15 @@ impl Reencode for Map {
             .map_err(reencode::Error::UserError)
     }
 
+    fn global_index(&mut self, global: u32) -> Result<u32, reencode::Error<String>> {
+        if global >= self.guest_globals {
+            return Err(reencode::Error::UserError(format!(
+                "global index {global} is out of bounds"
+            )));
+        }
+        Ok(global)
+    }
+
     fn instruction<'a>(&mut self, op: Operator<'a>) -> Result<Instruction<'a>, reencode::Error<String>> {
         match op {
             Operator::TableGet { .. }
@@ -2689,6 +2706,12 @@ impl Reencode for Map {
             | Operator::TableCopy { .. }
             | Operator::TableInit { .. } => Err(reencode::Error::UserError(
                 "table instructions are not allowed".to_string(),
+            )),
+            Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::CallRef { .. }
+            | Operator::ReturnCallRef { .. } => Err(reencode::Error::UserError(
+                "typed function reference instructions are not allowed".to_string(),
             )),
             Operator::MemoryGrow { mem } if mem != 0 => {
                 Err(reencode::Error::UserError("memory.grow must use memory 0".to_string()))
@@ -2720,5 +2743,280 @@ fn show(err: reencode::Error<String>) -> String {
         reencode::Error::UserError(message) => message,
         reencode::Error::ParseError(err) => format!("invalid Wasm: {err}"),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasm_encoder::{BlockType, HeapType};
+
+    use super::*;
+
+    fn empty_guest() -> Guest<'static> {
+        Guest {
+            types: Vec::new(),
+            imports: Vec::new(),
+            func_types: vec![99],
+            tables: Vec::new(),
+            memory: wasmparser::MemoryType {
+                memory64: false,
+                shared: false,
+                initial: 1,
+                maximum: Some(1),
+                page_size_log2: None,
+            },
+            globals: Vec::new(),
+            start: None,
+            entry: 0,
+            elements: Vec::new(),
+            data: Vec::new(),
+            bodies: Vec::new(),
+        }
+    }
+
+    fn module_with_start_body(guest_globals: u32, body: Function) -> Vec<u8> {
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        module.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        module.section(&mems);
+        if guest_globals > 0 {
+            let mut globals = GlobalSection::new();
+            for _ in 0..guest_globals {
+                globals.global(
+                    GlobalType {
+                        val_type: ValType::I32,
+                        mutable: true,
+                        shared: false,
+                    },
+                    &ConstExpr::i32_const(0),
+                );
+            }
+            module.section(&globals);
+        }
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, 0);
+        exports.export("memory", ExportKind::Memory, 0);
+        module.section(&exports);
+        let mut code = CodeSection::new();
+        code.function(&body);
+        module.section(&code);
+        module.finish()
+    }
+
+    #[test]
+    fn sym_stack_unhandled_opcodes_never_pop_below_stack_base() {
+        let guest = empty_guest();
+        let local_types = LocalTypes {
+            params: vec![ValType::I32],
+            runs: Vec::new(),
+        };
+
+        for unhandled in [
+            Operator::RefAsNonNull,
+            Operator::Call { function_index: 0 },
+            Operator::CallIndirect {
+                type_index: 99,
+                table_index: 0,
+            },
+        ] {
+            let mut sym = SymStack::new(&local_types);
+            sym.step(&Operator::LocalGet { local_index: 0 }, &guest);
+            assert_eq!(sym.stack.len(), 1);
+
+            sym.step(
+                &Operator::Block {
+                    blockty: wasmparser::BlockType::Empty,
+                },
+                &guest,
+            );
+            assert_eq!(sym.stack_base(), 1);
+
+            sym.step(&Operator::I32Const { value: 7 }, &guest);
+            assert_eq!(sym.stack.len(), 2);
+
+            sym.step(&unhandled, &guest);
+            assert_eq!(
+                sym.stack.len(),
+                sym.stack_base(),
+                "unhandled op must truncate to stack_base, never below it"
+            );
+
+            // Follow-up push + drop inside the inner block must not overwrite or leak into stack[0].
+            sym.step(&Operator::I32Const { value: 0 }, &guest);
+            assert_eq!(sym.stack.len(), 2);
+            sym.step(&Operator::Drop, &guest);
+            assert_eq!(sym.stack.len(), 1);
+
+            sym.step(&Operator::End, &guest);
+            assert_eq!(sym.stack_base(), 0);
+            assert_eq!(sym.stack.len(), 1);
+            assert_eq!(sym.pop(), SymVal::Local(0));
+        }
+
+        // `precompute_straight_line_hoist` must also preserve outer stack slots across inner unhandled ops.
+        let ops = [
+            Operator::LocalGet { local_index: 0 },
+            Operator::Block {
+                blockty: wasmparser::BlockType::Empty,
+            },
+            Operator::RefAsNonNull,
+            Operator::I32Const { value: 0 },
+            Operator::Drop,
+            Operator::End,
+            Operator::I32Const { value: 0x1337 },
+            Operator::I32Store {
+                memarg: wasmparser::MemArg {
+                    align: 2,
+                    max_align: 2,
+                    offset: 0,
+                    target: wasmparser::MemArgTarget::Memory(0),
+                    ordering: None,
+                },
+            },
+            Operator::End,
+        ];
+        let bounds = MemoryBounds {
+            initial_bytes: 65_536,
+            max_bytes: 65_536,
+        };
+        let hoisted = precompute_straight_line_hoist(&ops, &local_types, &guest, bounds);
+        assert_eq!(
+            hoisted[7], 4,
+            "outer Local(0) address must remain intact after inner block"
+        );
+    }
+
+    #[test]
+    fn transform_rejects_typed_function_reference_ops() {
+        let cases: &[(&str, Function)] = &[
+            ("br_on_null", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::Block(BlockType::Empty));
+                f.instruction(&Instruction::RefNull(HeapType::FUNC));
+                f.instruction(&Instruction::BrOnNull(0));
+                f.instruction(&Instruction::Drop);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("br_on_non_null", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::Block(BlockType::Result(ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::FUNC,
+                }))));
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::BrOnNonNull(0));
+                f.instruction(&Instruction::Unreachable);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::Drop);
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("call_ref", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::CallRef(0));
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("return_call_ref", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::ReturnCallRef(0));
+                f.instruction(&Instruction::End);
+                f
+            }),
+        ];
+        for (name, body) in cases {
+            let wasm = module_with_start_body(0, body.clone());
+            let err = transform_guest(&wasm, b"aaaaa-aa").expect_err(&format!("{name} must be rejected"));
+            assert!(
+                err.contains("typed function reference instructions are not allowed"),
+                "{name}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_global_index_rejects_out_of_range_guest_globals() {
+        // In-range guest global 0 succeeds when 1 guest global is declared.
+        let mut valid_body = Function::new([]);
+        valid_body.instruction(&Instruction::GlobalGet(0));
+        valid_body.instruction(&Instruction::GlobalSet(0));
+        valid_body.instruction(&Instruction::End);
+        let valid_wasm = module_with_start_body(1, valid_body);
+        transform_guest(&valid_wasm, b"aaaaa-aa").expect("valid guest global 0 must transform");
+
+        // Out-of-range guest global.get / global.set in function bodies are rejected by Map::global_index.
+        for guest_globals in [0u32, 1u32] {
+            for target in [guest_globals, guest_globals + 1] {
+                let mut get_body = Function::new([]);
+                get_body.instruction(&Instruction::GlobalGet(target));
+                get_body.instruction(&Instruction::Drop);
+                get_body.instruction(&Instruction::End);
+                let err = transform_guest(&module_with_start_body(guest_globals, get_body), b"aaaaa-aa")
+                    .expect_err("out-of-range global.get must be rejected");
+                assert!(
+                    err.contains(&format!("global index {target} is out of bounds")),
+                    "{err}"
+                );
+
+                let mut set_body = Function::new([]);
+                set_body.instruction(&Instruction::I32Const(1));
+                set_body.instruction(&Instruction::GlobalSet(target));
+                set_body.instruction(&Instruction::End);
+                let err = transform_guest(&module_with_start_body(guest_globals, set_body), b"aaaaa-aa")
+                    .expect_err("out-of-range global.set must be rejected");
+                assert!(
+                    err.contains(&format!("global index {target} is out of bounds")),
+                    "{err}"
+                );
+            }
+        }
+
+        // Out-of-range global.get inside a constant expression (active data offset) is also rejected.
+        let mut m = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        m.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, 0);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut start = Function::new([]);
+        start.instruction(&Instruction::End);
+        code.function(&start);
+        m.section(&code);
+        let mut data = DataSection::new();
+        data.active(0, &ConstExpr::global_get(0), [1u8]);
+        m.section(&data);
+        let err = transform_guest(&m.finish(), b"aaaaa-aa").expect_err("out-of-range const global.get must fail");
+        assert!(err.contains("global index 0 is out of bounds"), "{err}");
     }
 }

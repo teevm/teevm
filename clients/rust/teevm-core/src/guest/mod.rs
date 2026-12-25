@@ -48,25 +48,22 @@ pub enum GuestCheckError {
     InvalidGuest(String),
 }
 
-/// Compact imports (`0x7F`/`0x7E`) are intentionally accepted: `into_imports()` expands groups
-/// before every WASI namespace, name, and signature check, and `transform_guest` re-encodes them
-/// as standard single imports before ICP sees the module. `WIDE_ARITHMETIC` stays excluded because
-/// ICP does not support it yet (`wasm_wide_arithmetic(false)` in `dfinity/ic`).
-fn wasm_features() -> WasmFeatures {
-    WasmFeatures::default().difference(
-        WasmFeatures::MULTI_MEMORY
-            | WasmFeatures::CUSTOM_PAGE_SIZES
-            | WasmFeatures::MEMORY64
-            | WasmFeatures::COMPONENT_MODEL
-            | WasmFeatures::THREADS
-            | WasmFeatures::SHARED_EVERYTHING_THREADS
-            | WasmFeatures::GC
-            | WasmFeatures::EXCEPTIONS
-            | WasmFeatures::LEGACY_EXCEPTIONS
-            | WasmFeatures::SIMD
-            | WasmFeatures::RELAXED_SIMD
-            | WasmFeatures::WIDE_ARITHMETIC,
-    )
+/// Explicit allowlist matching ICP's enabled core proposals (`dfinity/ic`
+/// `rs/embedders/src/wasm_utils/validation.rs`) plus `COMPACT_IMPORTS` (`0x7F`/`0x7E`), which
+/// `into_imports()` expands before namespace/name/signature checks and `transform_guest` re-encodes
+/// as standard single imports before ICP sees the module. Using an allowlist ensures future
+/// `wasmparser` defaults (such as `FUNCTION_REFERENCES`, `EXTENDED_CONST`, or `WIDE_ARITHMETIC`)
+/// stay disabled until explicitly supported by the validator and transformer.
+pub(super) fn wasm_features() -> WasmFeatures {
+    WasmFeatures::FLOATS
+        | WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::COMPACT_IMPORTS
 }
 
 fn val_type_eq(a: wasmparser::ValType, b: EncValType) -> bool {
