@@ -36,6 +36,10 @@ use teevm::{
 use teevm_ledger_api::{
     BalanceResult, CENT, DOLLAR, Error as LedgerError, GrantRequest, LEDGER_ID_VAR, SettleRequest, TEEVM_ID_VAR,
 };
+use wasm_encoder::{
+    BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemArg, MemorySection,
+    MemoryType, Module, TypeSection,
+};
 
 const KEY_NAME: &str = "test_key_1";
 const SECRET: &[u8] = b"correct horse battery staple";
@@ -5177,4 +5181,95 @@ fn seven_node_chunked_install_budget_covers_upload_chunk_fees_in_pocket_ic() {
     assert_eq!(pic.cycle_balance(ok_id), cycles_before_clear);
     let mem_after_clear = nat_u128(&pic.canister_status(ok_id, Some(controller)).unwrap().memory_size);
     assert_eq!(mem_before_clear - mem_after_clear, chunk_mem);
+}
+
+#[test]
+fn outlined_heavy_guest_installs_and_over_complex_guest_fails_before_create() {
+    let build_single_func_guest = |func: Function| {
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.function(&func);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    };
+
+    let mem = |offset: u64| MemArg {
+        offset,
+        align: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
+    };
+    let mut heavy = Function::new([]);
+    for i in 0..4_386u32 {
+        let offset = u64::from((i % 16) + 1);
+        if i % 2 == 0 {
+            heavy.instruction(&Instruction::I32Const(0));
+            heavy.instruction(&Instruction::I32Load(mem(offset)));
+            heavy.instruction(&Instruction::Drop);
+        } else {
+            heavy.instruction(&Instruction::I32Const(0));
+            heavy.instruction(&Instruction::I32Const(i as i32));
+            heavy.instruction(&Instruction::I32Store(mem(offset)));
+        }
+    }
+    heavy.instruction(&Instruction::End);
+    let heavy_wasm = build_single_func_guest(heavy);
+
+    let target = 1_000_001u64;
+    let pairs = (target - 1) / 51;
+    let nops = (target - 1) % 51;
+    let mut over_complex = Function::new([]);
+    for _ in 0..pairs {
+        over_complex.instruction(&Instruction::Block(BlockType::Empty));
+        over_complex.instruction(&Instruction::End);
+    }
+    for _ in 0..nops {
+        over_complex.instruction(&Instruction::Nop);
+    }
+    over_complex.instruction(&Instruction::End);
+    let over_complex_wasm = build_single_func_guest(over_complex);
+
+    let teevm = TeeVm::install();
+
+    let before_canisters = program_canister_ids(&teevm);
+    let err = teevm
+        .deploy(&over_complex_wasm)
+        .expect_err("over-complex guest must be rejected before canister creation");
+    match err {
+        Error::InvalidModule(msg) => {
+            assert!(msg.contains("function 14"), "{msg}");
+            assert!(msg.contains("1000001"), "{msg}");
+            assert!(msg.contains("1000000"), "{msg}");
+        }
+        other => panic!("expected Error::InvalidModule, got {other:?}"),
+    }
+    assert_eq!(
+        program_canister_ids(&teevm),
+        before_canisters,
+        "over-complex rejection must not create a program canister"
+    );
+
+    let vk = deployed_vk(&teevm, &heavy_wasm);
+    assert_eq!(program_canister_ids(&teevm).len(), before_canisters.len() + 1);
+    let run = teevm.prove(&vk, &[7; 32], b"", SignatureScheme::Ed25519).unwrap();
+    assert!(run.committed.is_empty());
 }

@@ -27,8 +27,8 @@ mod tests {
     use teevm_core::guest_internal::{EMBEDDED_CHACHA_WASM, check_chacha_layout, transform_with_chacha, wasi_entries};
     use teevm_hedge::ZeroizingChaCha20;
     use wasm_encoder::{
-        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection, MemoryType,
-        Module, RawSection, TypeSection, ValType as EncValType,
+        BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection,
+        MemoryType, Module, RawSection, TypeSection, ValType as EncValType,
     };
     use wasmparser::{ElementItems, Imports, Operator, Parser, Payload, Validator, WasmFeatures};
 
@@ -628,6 +628,306 @@ mod tests {
                 (func (export "_start")
                     (i32.store8 offset=1 (i32.const -1) (i32.const 42))))"#;
         assert!(exec_guest(guest).is_err(), "a wrapped store must trap");
+    }
+
+    fn run_body_with_guard_page(body: &str, alloc_guard: bool) -> Result<Vec<u8>, String> {
+        let guard = if alloc_guard {
+            r#"(if (call $random_get (i32.const 0) (i32.const 1)) (then unreachable))"#
+        } else {
+            ""
+        };
+        let guest = format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data $seg "abcd")
+                (func (export "_start")
+                    {guard}
+                    {body}))"#
+        );
+        exec_guest(&guest)
+    }
+
+    #[test]
+    fn outlined_fixed_load_and_store_bounds_and_traps() {
+        for addr in [-1i32, -100, i32::MIN] {
+            for op in [
+                format!("(drop (i32.load8_u (i32.const {addr})))"),
+                format!("(drop (i32.load16_u (i32.const {addr})))"),
+                format!("(drop (i32.load (i32.const {addr})))"),
+                format!("(drop (i64.load (i32.const {addr})))"),
+                format!("(i32.store8 (i32.const {addr}) (i32.const 1))"),
+                format!("(i32.store16 (i32.const {addr}) (i32.const 1))"),
+                format!("(i32.store (i32.const {addr}) (i32.const 1))"),
+                format!("(i64.store (i32.const {addr}) (i64.const 1))"),
+                format!("(f32.store (i32.const {addr}) (f32.const 1.5))"),
+                format!("(f64.store (i32.const {addr}) (f64.const 2.5))"),
+            ] {
+                assert!(
+                    run_body_with_guard_page(&op, true).is_err(),
+                    "negative address must trap: {op}"
+                );
+            }
+        }
+
+        for op in [
+            "(drop (i32.load offset=8 (i32.const 2147483644)))",
+            "(i32.store offset=8 (i32.const 2147483644) (i32.const 7))",
+            "(drop (i32.load8_u offset=1 (i32.const -1)))",
+            "(i32.store8 offset=1 (i32.const -1) (i32.const 7))",
+            "(drop (i32.load offset=4 (i32.const -4)))",
+            "(i32.store offset=4 (i32.const -4) (i32.const 7))",
+            "(drop (i64.load (i32.const 2147483640)))",
+            "(i64.store (i32.const 2147483640) (i64.const 7))",
+            "(drop (i64.load offset=2147483644 (i32.const 0)))",
+            "(i64.store offset=2147483644 (i32.const 0) (i64.const 7))",
+        ] {
+            assert!(
+                run_body_with_guard_page(op, true).is_err(),
+                "wraparound or huge offset must trap: {op}"
+            );
+        }
+
+        for alloc_guard in [false, true] {
+            for op in [
+                "(drop (i32.load8_u (i32.const 65536)))",
+                "(i32.store8 (i32.const 65536) (i32.const 1))",
+                "(drop (i32.load16_u (i32.const 65535)))",
+                "(i32.store16 (i32.const 65535) (i32.const 1))",
+                "(drop (i32.load (i32.const 65533)))",
+                "(i32.store (i32.const 65533) (i32.const 1))",
+                "(drop (i64.load (i32.const 65529)))",
+                "(i64.store (i32.const 65529) (i64.const 1))",
+                "(drop (f32.load (i32.const 65533)))",
+                "(f32.store (i32.const 65533) (f32.const 1.0))",
+                "(drop (f64.load (i32.const 65529)))",
+                "(f64.store (i32.const 65529) (f64.const 1.0))",
+                "(drop (i32.load8_u offset=16 (i32.const 65520)))",
+                "(i32.store8 offset=16 (i32.const 65520) (i32.const 1))",
+                "(drop (i32.load16_u offset=15 (i32.const 65520)))",
+                "(i32.store16 offset=15 (i32.const 65520) (i32.const 1))",
+                "(drop (i32.load offset=13 (i32.const 65520)))",
+                "(i32.store offset=13 (i32.const 65520) (i32.const 1))",
+                "(drop (i64.load offset=9 (i32.const 65520)))",
+                "(i64.store offset=9 (i32.const 65520) (i64.const 1))",
+            ] {
+                assert!(
+                    run_body_with_guard_page(op, alloc_guard).is_err(),
+                    "past-end access must trap (alloc_guard={alloc_guard}): {op}"
+                );
+            }
+        }
+
+        let exact_zero_offset = r#"
+            (i32.store8 (i32.const 65535) (i32.const 0x41))
+            (i32.store8 (i32.const 100) (i32.load8_u (i32.const 65535)))
+            (i32.store16 (i32.const 65534) (i32.const 0x4342))
+            (i32.store16 (i32.const 101) (i32.load16_u (i32.const 65534)))
+            (i32.store (i32.const 65532) (i32.const 0x47464544))
+            (i32.store (i32.const 103) (i32.load (i32.const 65532)))
+            (i64.store (i32.const 65528) (i64.const 0x4f4e4d4c4b4a4948))
+            (i64.store (i32.const 107) (i64.load (i32.const 65528)))
+            (f32.store (i32.const 65532) (f32.reinterpret_i32 (i32.const 0x53525150)))
+            (f32.store (i32.const 115) (f32.load (i32.const 65532)))
+            (f64.store (i32.const 65528) (f64.reinterpret_i64 (i64.const 0x5b5a595857565554)))
+            (f64.store (i32.const 119) (f64.load (i32.const 65528)))
+            (i32.store (i32.const 0) (i32.const 100))
+            (i32.store (i32.const 4) (i32.const 27))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        let reply = run_body_with_guard_page(exact_zero_offset, true).expect("exact zero-offset boundary");
+        assert_eq!(stdout(&reply), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ[");
+
+        let exact_nonzero_offset = r#"
+            (i32.store8 offset=15 (i32.const 65520) (i32.const 0x61))
+            (i32.store8 (i32.const 100) (i32.load8_u offset=15 (i32.const 65520)))
+            (i32.store16 offset=14 (i32.const 65520) (i32.const 0x6362))
+            (i32.store16 (i32.const 101) (i32.load16_u offset=14 (i32.const 65520)))
+            (i32.store offset=12 (i32.const 65520) (i32.const 0x67666564))
+            (i32.store (i32.const 103) (i32.load offset=12 (i32.const 65520)))
+            (i64.store offset=8 (i32.const 65520) (i64.const 0x6f6e6d6c6b6a6968))
+            (i64.store (i32.const 107) (i64.load offset=8 (i32.const 65520)))
+            (f32.store offset=12 (i32.const 65520) (f32.reinterpret_i32 (i32.const 0x73727170)))
+            (f32.store (i32.const 115) (f32.load offset=12 (i32.const 65520)))
+            (f64.store offset=8 (i32.const 65520) (f64.reinterpret_i64 (i64.const 0x7b7a797877767574)))
+            (f64.store (i32.const 119) (f64.load offset=8 (i32.const 65520)))
+            (i32.store (i32.const 0) (i32.const 100))
+            (i32.store (i32.const 4) (i32.const 27))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        let reply = run_body_with_guard_page(exact_nonzero_offset, true).expect("exact nonzero-offset boundary");
+        assert_eq!(stdout(&reply), b"abcdefghijklmnopqrstuvwxyz{");
+    }
+
+    #[test]
+    fn outlined_bulk_memory_bounds_and_traps() {
+        let fill_ok = r#"
+            (memory.fill (i32.const 0) (i32.const 0xaa) (i32.const 65536))
+            (memory.fill (i32.const 65536) (i32.const 0xaa) (i32.const 0))
+            (i32.store8 (i32.const 16) (i32.load8_u (i32.const 0)))
+            (i32.store8 (i32.const 17) (i32.load8_u (i32.const 65535)))
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 2))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        assert_eq!(
+            stdout(&run_body_with_guard_page(fill_ok, true).expect("fill boundary")),
+            &[0xaa, 0xaa]
+        );
+
+        for op in [
+            "(memory.fill (i32.const 1) (i32.const 0xaa) (i32.const 65536))",
+            "(memory.fill (i32.const 65537) (i32.const 0xaa) (i32.const 0))",
+            "(memory.fill (i32.const -1) (i32.const 0xaa) (i32.const 0))",
+            "(memory.fill (i32.const -1) (i32.const 0xaa) (i32.const 1))",
+            "(memory.fill (i32.const 0) (i32.const 0xaa) (i32.const -1))",
+            "(memory.fill (i32.const 2147483644) (i32.const 0xaa) (i32.const 8))",
+            "(memory.fill (i32.const -4) (i32.const 0xaa) (i32.const 4))",
+        ] {
+            assert!(
+                run_body_with_guard_page(op, true).is_err(),
+                "out-of-bounds memory.fill must trap: {op}"
+            );
+        }
+
+        let copy_ok = r#"
+            (i32.store (i32.const 32) (i32.const 0x64636261))
+            (memory.copy (i32.const 65532) (i32.const 32) (i32.const 4))
+            (memory.copy (i32.const 65536) (i32.const 65536) (i32.const 0))
+            (i32.store (i32.const 0) (i32.const 65532))
+            (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        assert_eq!(
+            stdout(&run_body_with_guard_page(copy_ok, true).expect("copy boundary")),
+            b"abcd"
+        );
+
+        for op in [
+            "(memory.copy (i32.const 65533) (i32.const 0) (i32.const 4))",
+            "(memory.copy (i32.const 65537) (i32.const 0) (i32.const 0))",
+            "(memory.copy (i32.const 0) (i32.const 65533) (i32.const 4))",
+            "(memory.copy (i32.const 0) (i32.const 65537) (i32.const 0))",
+            "(memory.copy (i32.const -1) (i32.const 0) (i32.const 0))",
+            "(memory.copy (i32.const 0) (i32.const -1) (i32.const 0))",
+            "(memory.copy (i32.const 0) (i32.const 0) (i32.const -1))",
+            "(memory.copy (i32.const -4) (i32.const 0) (i32.const 4))",
+            "(memory.copy (i32.const 0) (i32.const -4) (i32.const 4))",
+            "(memory.copy (i32.const 2147483644) (i32.const 0) (i32.const 8))",
+            "(memory.copy (i32.const 0) (i32.const 2147483644) (i32.const 8))",
+        ] {
+            assert!(
+                run_body_with_guard_page(op, true).is_err(),
+                "out-of-bounds memory.copy must trap: {op}"
+            );
+        }
+
+        let init_ok = r#"
+            (memory.init $seg (i32.const 65532) (i32.const 0) (i32.const 4))
+            (memory.init $seg (i32.const 65536) (i32.const 0) (i32.const 0))
+            (i32.store (i32.const 0) (i32.const 65532))
+            (i32.store (i32.const 4) (i32.const 4))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        assert_eq!(
+            stdout(&run_body_with_guard_page(init_ok, true).expect("init boundary")),
+            b"abcd"
+        );
+
+        for op in [
+            "(memory.init $seg (i32.const 65533) (i32.const 0) (i32.const 4))",
+            "(memory.init $seg (i32.const 65537) (i32.const 0) (i32.const 0))",
+            "(memory.init $seg (i32.const -1) (i32.const 0) (i32.const 0))",
+            "(memory.init $seg (i32.const 0) (i32.const 0) (i32.const -1))",
+            "(memory.init $seg (i32.const -2) (i32.const 0) (i32.const 4))",
+            "(memory.init $seg (i32.const 2147483644) (i32.const 0) (i32.const 4))",
+        ] {
+            assert!(
+                run_body_with_guard_page(op, true).is_err(),
+                "out-of-bounds memory.init must trap: {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn outlined_bounds_track_memory_grow_and_guard_page() {
+        assert!(
+            run_body_with_guard_page("(drop (i32.load8_u (i32.const 65536)))", true).is_err(),
+            "access at 65536 before grow must trap even with guard page"
+        );
+
+        let after_grow_ok = r#"
+            (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+            (if (call $random_get (i32.const 0) (i32.const 1)) (then unreachable))
+            (i32.store8 (i32.const 65536) (i32.const 0x58))
+            (i32.store8 (i32.const 131071) (i32.const 0x59))
+            (i32.store8 (i32.const 16) (i32.load8_u (i32.const 65536)))
+            (i32.store8 (i32.const 17) (i32.load8_u (i32.const 131071)))
+            (i32.store (i32.const 0) (i32.const 16))
+            (i32.store (i32.const 4) (i32.const 2))
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+        "#;
+        assert_eq!(
+            stdout(&run_body_with_guard_page(after_grow_ok, false).expect("post-grow boundary")),
+            b"XY"
+        );
+
+        let after_grow_past_end = r#"
+            (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+            (if (call $random_get (i32.const 0) (i32.const 1)) (then unreachable))
+            (drop (i32.load8_u (i32.const 131072)))
+        "#;
+        assert!(
+            run_body_with_guard_page(after_grow_past_end, false).is_err(),
+            "access at 131072 after grow and guard-page allocation must trap"
+        );
+    }
+
+    #[test]
+    fn transform_guest_for_host_rejects_over_complex_module() {
+        let target = 1_000_001u64;
+        let pairs = (target - 1) / 51;
+        let nops = (target - 1) % 51;
+        let mut func = Function::new([]);
+        for _ in 0..pairs {
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::End);
+        }
+        for _ in 0..nops {
+            func.instruction(&Instruction::Nop);
+        }
+        func.instruction(&Instruction::End);
+
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.function(&func);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        let wasm = module.finish();
+
+        let err = transform_guest_for_host(&wasm, b"aaaaa-aa").expect_err("over-complex host transform");
+        assert!(err.contains("function 14"), "{err}");
+        assert!(err.contains("1000001"), "{err}");
+        assert!(err.contains("1000000"), "{err}");
     }
 
     #[test]

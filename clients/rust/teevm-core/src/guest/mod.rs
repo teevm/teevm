@@ -239,8 +239,8 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use wasm_encoder::{
-        CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection, MemoryType,
-        Module, RawSection, TypeSection,
+        BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemArg,
+        MemorySection, MemoryType, Module, RawSection, TypeSection,
     };
     use wasmparser::Imports;
 
@@ -410,5 +410,162 @@ mod tests {
             check_guest(b"not wasm"),
             Err(GuestCheckError::Decode(ArgumentError::InvalidWasmMagic))
         ));
+    }
+
+    fn function_with_complexity(target: u64) -> Function {
+        assert!(target >= 1);
+        let pairs = (target - 1) / 51;
+        let nops = (target - 1) % 51;
+        let mut func = Function::new([]);
+        for _ in 0..pairs {
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::End);
+        }
+        for _ in 0..nops {
+            func.instruction(&Instruction::Nop);
+        }
+        func.instruction(&Instruction::End);
+        func
+    }
+
+    fn guest_with_functions(bodies: Vec<Function>) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        for _ in 0..bodies.len() {
+            functions.function(0);
+        }
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        for body in &bodies {
+            code.function(body);
+        }
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    }
+
+    #[test]
+    fn complexity_limit_accepts_exact_cap_and_rejects_one_over() {
+        let at_cap = guest_with_functions(vec![function_with_complexity(1_000_000)]);
+        let image = transform::transform_guest(&at_cap, OFFLINE_CHECK_PRINCIPAL).expect("exact cap passes transform");
+        assert_eq!(
+            transform::max_function_complexity(&image.wasm).expect("measure"),
+            (14, 1_000_000)
+        );
+        check_guest(&at_cap).expect("exact cap passes check_guest");
+
+        let over_cap = guest_with_functions(vec![function_with_complexity(1_000_001)]);
+        let err = transform::transform_guest(&over_cap, OFFLINE_CHECK_PRINCIPAL).expect_err("over cap fails transform");
+        assert!(err.contains("function 14"), "{err}");
+        assert!(err.contains("1000001"), "{err}");
+        assert!(err.contains("1000000"), "{err}");
+
+        let check_err = check_guest(&over_cap).expect_err("over cap fails check_guest");
+        let check_msg = check_err.to_string();
+        assert!(check_msg.contains("function 14"), "{check_msg}");
+        assert!(check_msg.contains("1000001"), "{check_msg}");
+        assert!(check_msg.contains("1000000"), "{check_msg}");
+    }
+
+    #[test]
+    fn complexity_limit_reports_multiple_offending_functions() {
+        let two_over = guest_with_functions(vec![
+            function_with_complexity(1_000_001),
+            function_with_complexity(1_000_002),
+        ]);
+        let err = transform::transform_guest(&two_over, OFFLINE_CHECK_PRINCIPAL).expect_err("two offenders");
+        assert!(err.contains("14 (1000001)"), "{err}");
+        assert!(err.contains("15 (1000002)"), "{err}");
+        assert!(err.contains("1000000"), "{err}");
+
+        let ten_over = guest_with_functions((0..10).map(|i| function_with_complexity(1_000_001 + i)).collect());
+        let err = transform::transform_guest(&ten_over, OFFLINE_CHECK_PRINCIPAL).expect_err("ten offenders");
+        assert!(err.contains("14 (1000001)"), "{err}");
+        assert!(err.contains("21 (1000008)"), "{err}");
+        assert!(err.contains("and 2 more"), "{err}");
+        assert!(err.contains("1000000"), "{err}");
+    }
+
+    #[test]
+    fn heavy_memory_function_stays_well_under_complexity_cap() {
+        let mem = |offset: u64| MemArg {
+            offset,
+            align: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mut func = Function::new([]);
+        for i in 0..4_386u32 {
+            let offset = if i % 2 == 0 { 0 } else { u64::from((i % 16) + 1) };
+            match i % 8 {
+                0 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Load8U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                1 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Load16U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                2 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                3 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I64Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                4 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Const(1));
+                    func.instruction(&Instruction::I32Store8(mem(offset)));
+                }
+                5 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Const(2));
+                    func.instruction(&Instruction::I32Store16(mem(offset)));
+                }
+                6 => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I32Const(4));
+                    func.instruction(&Instruction::I32Store(mem(offset)));
+                }
+                _ => {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::I64Const(8));
+                    func.instruction(&Instruction::I64Store(mem(offset)));
+                }
+            }
+        }
+        func.instruction(&Instruction::End);
+
+        let guest = guest_with_functions(vec![func]);
+        let image = transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL).expect("heavy guest transforms");
+        let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
+        assert_eq!(max_idx, 14);
+        assert!(max_score < 300_000, "expected complexity < 300000, got {max_score}");
+        let code_size = transform::code_section_size(&image.wasm);
+        assert!(
+            code_size > 0 && code_size < 128 * 1024,
+            "unexpected code section size {code_size}"
+        );
     }
 }
