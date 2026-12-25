@@ -7,11 +7,17 @@ use std::{collections::BTreeSet, io::Write, path::PathBuf, time::Duration};
 
 use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args, encode_one};
 use flate2::{Compression, write::GzEncoder};
+use ic_cdk_management_canister::{
+    CanisterInstallMode as ManagementInstallMode, ChunkHash, ClearChunkStoreArgs, UploadChunkArgs, UploadChunkResult,
+};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
     update_candid_as,
 };
-use rand_chacha_010::{ChaCha20Rng, rand_core::SeedableRng};
+use rand_chacha_010::{
+    ChaCha20Rng,
+    rand_core::{Rng, SeedableRng},
+};
 use serde_bytes::ByteBuf;
 use sha2::{Digest, Sha256};
 use teevm::{
@@ -4885,4 +4891,290 @@ fn old_developer_signature_cannot_restore_a_replaced_build() {
             .as_slice(),
         b"later"
     );
+}
+
+fn large_incompressible_guest(text: &str, payload_len: usize, seed: u8) -> Vec<u8> {
+    let mut rng = ChaCha20Rng::from_seed([seed; 32]);
+    let mut noise = vec![0u8; payload_len];
+    rng.fill_bytes(&mut noise);
+
+    let base = print_guest(text);
+    let mut module = wasm_encoder::Module::new();
+    let mut saw_data = false;
+    for payload in wasmparser::Parser::new(0).parse_all(&base) {
+        match payload.unwrap() {
+            wasmparser::Payload::DataSection(reader) => {
+                saw_data = true;
+                let mut data = wasm_encoder::DataSection::new();
+                for seg in reader {
+                    let seg = seg.unwrap();
+                    match seg.kind {
+                        wasmparser::DataKind::Active {
+                            memory_index,
+                            offset_expr,
+                        } => {
+                            let mut reader = offset_expr.get_operators_reader();
+                            let op = reader.read().unwrap();
+                            let offset = match op {
+                                wasmparser::Operator::I32Const { value } => value,
+                                other => panic!("unexpected offset op {other:?}"),
+                            };
+                            data.active(
+                                memory_index,
+                                &wasm_encoder::ConstExpr::i32_const(offset),
+                                seg.data.iter().copied(),
+                            );
+                        }
+                        wasmparser::DataKind::Passive => {
+                            data.passive(seg.data.iter().copied());
+                        }
+                    }
+                }
+                data.passive(noise.iter().copied());
+                module.section(&data);
+            }
+            wasmparser::Payload::Version { .. } | wasmparser::Payload::End(_) => {}
+            other => {
+                if let Some((id, range)) = other.as_section() {
+                    module.section(&wasm_encoder::RawSection {
+                        id,
+                        data: &base[range.start as usize..range.end as usize],
+                    });
+                }
+            }
+        }
+    }
+    assert!(saw_data);
+    module.finish()
+}
+
+fn large_raw_ic_wasm(payload_len: usize) -> Vec<u8> {
+    let mut rng = ChaCha20Rng::from_seed([0x42; 32]);
+    let mut noise = vec![0u8; payload_len];
+    rng.fill_bytes(&mut noise);
+
+    let mut module = wasm_encoder::Module::new();
+    let mut mems = wasm_encoder::MemorySection::new();
+    mems.memory(wasm_encoder::MemoryType {
+        minimum: 1,
+        maximum: None,
+        memory64: false,
+        shared: false,
+        page_size_log2: None,
+    });
+    module.section(&mems);
+    let mut data = wasm_encoder::DataSection::new();
+    data.passive(noise);
+    module.section(&data);
+    module.finish()
+}
+
+fn management_forwarder_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+            (import "ic0" "msg_arg_data_size" (func $arg_size (result i32)))
+            (import "ic0" "msg_arg_data_copy" (func $arg_copy (param i32 i32 i32)))
+            (import "ic0" "msg_reject_msg_size" (func $rej_size (result i32)))
+            (import "ic0" "msg_reject_msg_copy" (func $rej_copy (param i32 i32 i32)))
+            (import "ic0" "call_new" (func $call_new (param i32 i32 i32 i32 i32 i32 i32 i32)))
+            (import "ic0" "call_data_append" (func $call_data_append (param i32 i32)))
+            (import "ic0" "call_perform" (func $call_perform (result i32)))
+            (import "ic0" "msg_reply_data_append" (func $reply_append (param i32 i32)))
+            (import "ic0" "msg_reply" (func $reply))
+            (import "ic0" "trap" (func $trap (param i32 i32)))
+            (memory (export "memory") 40)
+            (data (i32.const 0) "upload_chunk")
+            (data (i32.const 32) "clear_chunk_store")
+            (data (i32.const 64) "install_chunked_code")
+            (data (i32.const 96) "failed")
+            (func $on_reply (param i32)
+                (local $sz i32)
+                (local.set $sz (call $arg_size))
+                (call $arg_copy (i32.const 256) (i32.const 0) (local.get $sz))
+                (call $reply_append (i32.const 256) (local.get $sz))
+                (call $reply))
+            (func $on_reject (param i32)
+                (local $sz i32)
+                (local.set $sz (call $rej_size))
+                (call $rej_copy (i32.const 256) (i32.const 0) (local.get $sz))
+                (call $trap (i32.const 256) (local.get $sz)))
+            (table 2 funcref)
+            (elem (i32.const 0) $on_reply $on_reject)
+            (func $forward (param $mptr i32) (param $mlen i32)
+                (local $sz i32)
+                (local.set $sz (call $arg_size))
+                (call $arg_copy (i32.const 256) (i32.const 0) (local.get $sz))
+                (call $call_new (i32.const 0) (i32.const 0) (local.get $mptr) (local.get $mlen) (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 0))
+                (call $call_data_append (i32.const 256) (local.get $sz))
+                (if (call $call_perform) (then (call $trap (i32.const 96) (i32.const 6)))))
+            (func (export "canister_update fwd_upload") (call $forward (i32.const 0) (i32.const 12)))
+            (func (export "canister_update fwd_clear") (call $forward (i32.const 32) (i32.const 17)))
+            (func (export "canister_update fwd_install") (call $forward (i32.const 64) (i32.const 20)))
+        )"#,
+    )
+    .unwrap()
+}
+
+#[derive(CandidType)]
+struct InstallChunkedCodeCompleteArgs {
+    mode: ManagementInstallMode,
+    target_canister: Principal,
+    store_canister: Option<Principal>,
+    chunk_hashes_list: Vec<ChunkHash>,
+    wasm_module_hash: Vec<u8>,
+    arg: Vec<u8>,
+    sender_canister_version: Option<u64>,
+}
+
+#[test]
+fn chunked_deploy_and_reinstall_above_single_message_succeed_and_clear_chunks() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x61);
+    let vk = program::updatable_vk(developer.scheme, &developer.public_key);
+
+    let first_raw = large_incompressible_guest("chunked-v1", 2_075_000, 0x41);
+    let first_gz = gzip_bytes(&first_raw);
+    assert!(first_gz.len() > 1_500_000, "first_gz={}", first_gz.len());
+    assert!(first_gz.len() < 2 * 1024 * 1024, "first_gz={}", first_gz.len());
+    let first_hash = module_hash(&first_raw);
+    let first_sig = developer_signature(&developer, 1, &first_hash, None);
+    let first_req = signed_request(&developer, &vk, &first_gz, 1, None, first_sig);
+    let deployed = update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (first_req,))
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(vk_of(&deployed), vk);
+
+    let id = *program_canister_ids(&teevm).last().expect("program canister");
+    assert!(
+        teevm.pic.stored_chunks(id, Some(teevm.id)).unwrap().is_empty(),
+        "chunk store should be cleared after chunked create"
+    );
+    let status = teevm.pic.canister_status(id, Some(teevm.id)).unwrap();
+    let daily = nat_u128(&status.idle_cycles_burned_per_day);
+    let freeze = daily.saturating_mul(60).div_ceil(86_400);
+    assert!(nat_u128(&status.cycles) >= daily.saturating_mul(92).saturating_add(freeze));
+    assert_eq!(
+        teevm
+            .prove(&vk, &[1; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"chunked-v1"
+    );
+
+    let second_raw = large_incompressible_guest("chunked-v2", 1_650_000, 0x42);
+    let second_gz = gzip_bytes(&second_raw);
+    assert!(second_gz.len() > 1_500_000, "second_gz={}", second_gz.len());
+    let second_hash = module_hash(&second_raw);
+    let second_sig = developer_signature(&developer, 2, &second_hash, Some(&first_hash));
+    let second_req = signed_request(&developer, &vk, &second_gz, 2, Some(&first_hash), second_sig);
+    let updated = update_candid_as::<_, (DeployResult,)>(&teevm.pic, teevm.id, teevm.user, "deploy", (second_req,))
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(vk_of(&updated), vk);
+
+    assert_eq!(
+        *program_canister_ids(&teevm).last().expect("program canister"),
+        id,
+        "chunked reinstall keeps the same program canister"
+    );
+    assert!(
+        teevm.pic.stored_chunks(id, Some(teevm.id)).unwrap().is_empty(),
+        "chunk store should be cleared after chunked reinstall"
+    );
+    assert_eq!(
+        teevm
+            .prove(&vk, &[2; 32], b"", SignatureScheme::Ed25519)
+            .unwrap()
+            .committed
+            .as_slice(),
+        b"chunked-v2"
+    );
+}
+
+#[test]
+fn seven_node_chunked_install_budget_covers_upload_chunk_fees_in_pocket_ic() {
+    let pic = PocketIcBuilder::new().with_application_subnet().build();
+    let controller = principal(0xC0);
+    let fwd = pic.create_canister_with_settings(Some(controller), None);
+    pic.add_cycles(fwd, 50_000_000_000_000);
+    pic.install_canister(fwd, management_forwarder_wasm(), vec![], Some(controller));
+
+    let raw = large_raw_ic_wasm(2_150_000);
+    let gz = gzip_bytes(&raw);
+    let chunk_count = gz.len().div_ceil(1024 * 1024) as u128;
+    assert_eq!(chunk_count, 3);
+
+    let mem_base = raw.len() as u128 + 65_536 + 3 * 1024 * 1024;
+    let chunk_mem = chunk_count * (1024 * 1024);
+    let idle_sec = |mem: u128| 10_000u128 + (317_500u128 * mem).div_ceil(1024 * 1024 * 1024);
+    let old_reserve = idle_sec(mem_base) * 60;
+    let old_deposit = 300_005_000_000u128 + old_reserve + old_reserve / 8;
+
+    let new_reserve = idle_sec(mem_base + chunk_mem) * 60;
+    let new_deposit = 300_005_000_000u128 + new_reserve + new_reserve / 8 + chunk_count * 200_000_000;
+
+    let run_chunked_install = |initial_cycles: u128| -> (Principal, Result<Vec<u8>, RejectResponse>) {
+        let cid = pic
+            .create_canister_with_params(
+                Some(controller),
+                pocket_ic::CreateCanisterParams {
+                    settings: Some(CanisterSettings {
+                        controllers: Some(vec![controller, fwd]),
+                        freezing_threshold: Some(Nat::from(60u64)),
+                        ..CanisterSettings::default()
+                    }),
+                    cycles: Some(initial_cycles),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut hashes = Vec::new();
+        let mut balance = pic.cycle_balance(cid);
+        for chunk in gz.chunks(1024 * 1024) {
+            let arg = encode_one(UploadChunkArgs {
+                canister_id: cid,
+                chunk: chunk.to_vec(),
+            })
+            .unwrap();
+            let reply = pic.update_call(fwd, controller, "fwd_upload", arg).unwrap();
+            let uploaded: UploadChunkResult = decode_one(&reply).unwrap();
+            hashes.push(ChunkHash { hash: uploaded.hash });
+            let after = pic.cycle_balance(cid);
+            assert_eq!(balance - after, 200_000_000);
+            balance = after;
+        }
+        let install_arg = encode_one(InstallChunkedCodeCompleteArgs {
+            mode: ManagementInstallMode::Install,
+            target_canister: cid,
+            store_canister: None,
+            chunk_hashes_list: hashes,
+            wasm_module_hash: Sha256::digest(&gz).to_vec(),
+            arg: vec![],
+            sender_canister_version: None,
+        })
+        .unwrap();
+        let res = pic.update_call(fwd, controller, "fwd_install", install_arg);
+        (cid, res)
+    };
+
+    let (_, old_res) = run_chunked_install(old_deposit);
+    let err = old_res.expect_err("deposit without upload_chunk fees must fail install_chunked_code");
+    assert!(
+        err.reject_message.contains("out of cycles"),
+        "unexpected reject: {err:?}"
+    );
+
+    let (ok_id, new_res) = run_chunked_install(new_deposit);
+    new_res.expect("deposit accounting for upload_chunk fees must succeed");
+
+    let mem_before_clear = nat_u128(&pic.canister_status(ok_id, Some(controller)).unwrap().memory_size);
+    let cycles_before_clear = pic.cycle_balance(ok_id);
+    let clear_arg = encode_one(ClearChunkStoreArgs { canister_id: ok_id }).unwrap();
+    pic.update_call(fwd, controller, "fwd_clear", clear_arg).unwrap();
+    assert_eq!(pic.cycle_balance(ok_id), cycles_before_clear);
+    let mem_after_clear = nat_u128(&pic.canister_status(ok_id, Some(controller)).unwrap().memory_size);
+    assert_eq!(mem_before_clear - mem_after_clear, chunk_mem);
 }

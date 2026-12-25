@@ -7,10 +7,10 @@ use flate2::{Compression, GzBuilder};
 use ic_cdk::api::{PerformanceCounterType, canister_self, performance_counter, subnet_self_node_count};
 use ic_cdk::call::{Call, CallFailed, Error as CallError, RejectCode};
 use ic_cdk_management_canister::{
-    CanisterInstallMode, CanisterSettings, CanisterStatusArgs, ChunkHash, CreateCanisterArgs, DeleteCanisterArgs,
-    DepositCyclesArgs, InstallChunkedCodeArgs, InstallCodeArgs, StopCanisterArgs, UpdateSettingsArgs, UploadChunkArgs,
-    canister_status, create_canister_with_extra_cycles, delete_canister, deposit_cycles, install_chunked_code,
-    install_code, stop_canister, update_settings, upload_chunk,
+    CanisterInstallMode, CanisterSettings, CanisterStatusArgs, ChunkHash, ClearChunkStoreArgs, CreateCanisterArgs,
+    DeleteCanisterArgs, DepositCyclesArgs, InstallChunkedCodeArgs, InstallCodeArgs, StopCanisterArgs,
+    UpdateSettingsArgs, UploadChunkArgs, canister_status, clear_chunk_store, create_canister_with_extra_cycles,
+    delete_canister, deposit_cycles, install_chunked_code, install_code, stop_canister, update_settings, upload_chunk,
 };
 use sha2::{Digest, Sha256};
 
@@ -31,6 +31,7 @@ const DAY_SECONDS: u128 = 24 * 60 * 60;
 const BASE_PER_SECOND_13: u128 = 10_000;
 const GIB_PER_SECOND_13: u128 = 317_500;
 const UPDATE_BASE_13: u128 = 5_000_000;
+const UPLOAD_CHUNK_13: u128 = 200_000_000;
 const CYCLES_PER_INSTRUCTION_13: u128 = 1;
 const GIB: u128 = 1024 * 1024 * 1024;
 const STABLE_STAGING: u128 = 2 * 1024 * 1024 + 1024 * 1024;
@@ -258,6 +259,29 @@ fn install_margin(reserve: u128) -> u128 {
     reserve / 8
 }
 
+fn chunk_count(gzip_len: usize) -> usize {
+    if gzip_len <= SINGLE_MESSAGE {
+        0
+    } else {
+        gzip_len.div_ceil(CHUNK)
+    }
+}
+
+fn chunk_upload_cycles(nodes: u32, gzip_len: usize) -> u128 {
+    sev(UPLOAD_CHUNK_13, nodes).saturating_mul(chunk_count(gzip_len) as u128)
+}
+
+fn chunk_store_bytes(gzip_len: usize) -> u128 {
+    (chunk_count(gzip_len) as u128).saturating_mul(CHUNK as u128)
+}
+
+fn install_need(nodes: u32, memory_bytes: u128, measured_daily: u128) -> u128 {
+    let reserve = freezing_reserve(nodes, memory_bytes).max(reserve_from_daily(measured_daily));
+    install_prepayment(nodes)
+        .saturating_add(reserve)
+        .saturating_add(install_margin(reserve))
+}
+
 fn funded_balance(nodes: u32, memory_bytes: u128, measured_daily: u128) -> u128 {
     let reserve = freezing_reserve(nodes, memory_bytes).max(reserve_from_daily(measured_daily));
     let horizon = measured_daily
@@ -267,8 +291,13 @@ fn funded_balance(nodes: u32, memory_bytes: u128, measured_daily: u128) -> u128 
     horizon.max(install).saturating_add(reserve)
 }
 
-fn opening_deposit(nodes: u32, memory_bytes: u128) -> u128 {
-    funded_balance(nodes, memory_bytes, 0)
+fn pre_install_balance(nodes: u32, memory_bytes: u128, gzip_len: usize, measured_daily: u128) -> u128 {
+    let memory = memory_bytes.saturating_add(chunk_store_bytes(gzip_len));
+    funded_balance(nodes, memory, measured_daily).saturating_add(chunk_upload_cycles(nodes, gzip_len))
+}
+
+fn opening_deposit(nodes: u32, memory_bytes: u128, gzip_len: usize) -> u128 {
+    pre_install_balance(nodes, memory_bytes, gzip_len, 0)
 }
 
 fn install_prepayment(nodes: u32) -> u128 {
@@ -299,7 +328,7 @@ async fn lookup(id: PrincipalId) -> Result<Presence, Error> {
 }
 
 async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
-    let estimate = opening_deposit(subnet_self_node_count(), prepared.memory_bytes);
+    let estimate = opening_deposit(subnet_self_node_count(), prepared.memory_bytes, prepared.gzip.len());
     let settings = CanisterSettings {
         controllers: Some(vec![canister_self()]),
         freezing_threshold: Some(Nat::from(FREEZING_THRESHOLD_SECS)),
@@ -334,8 +363,7 @@ async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
 }
 
 async fn reinstall(id: PrincipalId, prepared: &Prepared) -> Result<(), Error> {
-    // A reinstall withdraws the same instruction prepayment. Top up first.
-    fund_horizon(id, prepared).await?;
+    fund_for_install(id, prepared).await?;
     install_module(id, prepared, CanisterInstallMode::Reinstall, true).await
 }
 
@@ -345,14 +373,23 @@ async fn install_module(
     mode: CanisterInstallMode,
     reconcile: bool,
 ) -> Result<(), Error> {
+    let chunked = chunk_count(prepared.gzip.len()) > 0;
     for attempt in 0..REINSTALL_ATTEMPTS {
-        match send_module(id, &prepared.gzip, mode).await {
-            Ok(()) => return Ok(()),
+        match send_module(id, prepared, mode).await {
+            Ok(()) => {
+                if chunked {
+                    let _ = clear_chunk_store(&ClearChunkStoreArgs { canister_id: id }).await;
+                }
+                return Ok(());
+            }
             Err(error) if reconcile && is_sys_unknown(&error) => {
                 if let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: id }).await
                     && status.module_hash.as_deref() == Some(prepared.hash.as_slice())
                     && hash_matches(status.module_hash.as_deref(), &prepared.gzip)
                 {
+                    if chunked {
+                        let _ = clear_chunk_store(&ClearChunkStoreArgs { canister_id: id }).await;
+                    }
                     return Ok(());
                 }
                 if attempt + 1 == REINSTALL_ATTEMPTS {
@@ -365,18 +402,18 @@ async fn install_module(
     Err(Error::BillingFailed("reinstall did not converge".to_string()))
 }
 
-async fn send_module(id: PrincipalId, gzip: &[u8], mode: CanisterInstallMode) -> Result<(), CallError> {
-    if gzip.len() <= SINGLE_MESSAGE {
+async fn send_module(id: PrincipalId, prepared: &Prepared, mode: CanisterInstallMode) -> Result<(), CallError> {
+    if prepared.gzip.len() <= SINGLE_MESSAGE {
         install_code(&InstallCodeArgs {
             mode,
             canister_id: id,
-            wasm_module: gzip.to_vec(),
+            wasm_module: prepared.gzip.clone(),
             arg: Vec::new(),
         })
         .await
     } else {
         let mut hashes = Vec::new();
-        for chunk in gzip.chunks(CHUNK) {
+        for chunk in prepared.gzip.chunks(CHUNK) {
             let uploaded = upload_chunk(&UploadChunkArgs {
                 canister_id: id,
                 chunk: chunk.to_vec(),
@@ -384,16 +421,32 @@ async fn send_module(id: PrincipalId, gzip: &[u8], mode: CanisterInstallMode) ->
             .await?;
             hashes.push(ChunkHash { hash: uploaded.hash });
         }
+        ensure_install_balance(id, prepared).await?;
         install_chunked_code(&InstallChunkedCodeArgs {
             mode,
             target_canister: id,
             store_canister: None,
             chunk_hashes_list: hashes,
-            wasm_module_hash: sha256(gzip).to_vec(),
+            wasm_module_hash: prepared.hash.to_vec(),
             arg: Vec::new(),
         })
         .await
     }
+}
+
+async fn ensure_install_balance(id: PrincipalId, prepared: &Prepared) -> Result<(), CallError> {
+    let status = canister_status(&CanisterStatusArgs { canister_id: id }).await?;
+    let measured_daily = nat_u128(&status.idle_cycles_burned_per_day);
+    let nodes = subnet_self_node_count();
+    let memory = prepared
+        .memory_bytes
+        .saturating_add(chunk_store_bytes(prepared.gzip.len()));
+    let need = install_need(nodes, memory, measured_daily);
+    let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
+    if liquid < need {
+        deposit_cycles(&DepositCyclesArgs { canister_id: id }, need - liquid).await?;
+    }
+    Ok(())
 }
 
 async fn prepare_balance(id: PrincipalId, estimate: u128) -> Result<(), Error> {
@@ -413,6 +466,22 @@ async fn prepare_balance(id: PrincipalId, estimate: u128) -> Result<(), Error> {
     let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
     if liquid < estimate {
         deposit_cycles(&DepositCyclesArgs { canister_id: id }, estimate - liquid)
+            .await
+            .map_err(|error| failed("deposit_cycles", &error))?;
+    }
+    Ok(())
+}
+
+async fn fund_for_install(id: PrincipalId, prepared: &Prepared) -> Result<(), Error> {
+    let status = canister_status(&CanisterStatusArgs { canister_id: id })
+        .await
+        .map_err(|error| failed("canister_status", &error))?;
+    let measured_daily = nat_u128(&status.idle_cycles_burned_per_day);
+    let nodes = subnet_self_node_count();
+    let need = pre_install_balance(nodes, prepared.memory_bytes, prepared.gzip.len(), measured_daily);
+    let liquid = nat_u128(&status.cycles).saturating_sub(nat_u128(&status.reserved_cycles));
+    if liquid < need {
+        deposit_cycles(&DepositCyclesArgs { canister_id: id }, need - liquid)
             .await
             .map_err(|error| failed("deposit_cycles", &error))?;
     }
@@ -572,7 +641,7 @@ mod tests {
     fn opening_deposit_covers_the_install_prepayment() {
         let nodes = 13;
         assert!(install_prepayment(nodes) >= INSTALL_INSTRUCTIONS);
-        let deposit = opening_deposit(nodes, STABLE_STAGING);
+        let deposit = opening_deposit(nodes, STABLE_STAGING, SINGLE_MESSAGE);
         let reserve = freezing_reserve(nodes, STABLE_STAGING);
         assert!(deposit >= install_prepayment(nodes) + reserve + install_margin(reserve));
     }
@@ -591,7 +660,7 @@ mod tests {
         let memory = STABLE_STAGING + 65_536;
         let reserve = freezing_reserve(nodes, memory);
         let horizon = idle_horizon_cycles(nodes, memory);
-        let deposit = opening_deposit(nodes, memory);
+        let deposit = opening_deposit(nodes, memory, SINGLE_MESSAGE);
         assert!(horizon < prepay);
         assert!(deposit >= prepay + observed_gap);
         assert!(deposit >= prepay + reserve + install_margin(reserve));
@@ -601,6 +670,41 @@ mod tests {
         let after_install = funded_balance(nodes, memory, measured_daily);
         assert!(after_install >= horizon + reserve);
         assert!(after_install >= prepay + reserve);
+    }
+
+    #[test]
+    fn chunked_deposits_leave_install_prepayment_and_reserve_after_uploads() {
+        assert_eq!(chunk_count(SINGLE_MESSAGE), 0);
+        assert_eq!(chunk_count(SINGLE_MESSAGE + 1), 2);
+        assert_eq!(chunk_count(2 * CHUNK), 2);
+        assert_eq!(chunk_count(2 * CHUNK + 1), 3);
+        assert_eq!(chunk_upload_cycles(7, SINGLE_MESSAGE), 0);
+        assert_eq!(chunk_upload_cycles(7, 2_023_828), 400_000_000);
+        assert_eq!(chunk_upload_cycles(7, 2_150_000), 600_000_000);
+        assert_eq!(chunk_upload_cycles(13, 2_150_000), 3 * sev(UPLOAD_CHUNK_13, 13));
+
+        for nodes in [7u32, 13u32] {
+            for gzip_len in [SINGLE_MESSAGE + 1, 2_023_828, 2 * CHUNK + 1, 10 * CHUNK] {
+                let memory = STABLE_STAGING + 65_536 + gzip_len as u128;
+                let upload_cost = chunk_upload_cycles(nodes, gzip_len);
+                let store_mem = chunk_store_bytes(gzip_len);
+                let deposit = opening_deposit(nodes, memory, gzip_len);
+                let remaining = deposit - upload_cost;
+                let reserve = freezing_reserve(nodes, memory + store_mem);
+                assert!(remaining >= install_prepayment(nodes) + reserve + install_margin(reserve));
+                assert!(remaining >= install_need(nodes, memory + store_mem, 0));
+
+                let high_daily = idle_per_second(nodes, 64 * 1024 * 1024 + store_mem) * DAY_SECONDS;
+                let pre_reinstall = pre_install_balance(nodes, memory, gzip_len, high_daily);
+                let post_upload = pre_reinstall - upload_cost;
+                assert!(post_upload >= install_need(nodes, memory + store_mem, high_daily));
+            }
+        }
+
+        let seven_node_3chunk = opening_deposit(7, STABLE_STAGING + 65_536 + 2_150_000, 2_150_000);
+        let after_3_uploads = seven_node_3chunk - 600_000_000;
+        let observed_3chunk_threshold = 300_005_000_000u128 + 656_033;
+        assert!(after_3_uploads >= observed_3chunk_threshold);
     }
 
     #[test]
