@@ -48,25 +48,22 @@ pub enum GuestCheckError {
     InvalidGuest(String),
 }
 
-/// Compact imports (`0x7F`/`0x7E`) are intentionally accepted: `into_imports()` expands groups
-/// before every WASI namespace, name, and signature check, and `transform_guest` re-encodes them
-/// as standard single imports before ICP sees the module. `WIDE_ARITHMETIC` stays excluded because
-/// ICP does not support it yet (`wasm_wide_arithmetic(false)` in `dfinity/ic`).
-fn wasm_features() -> WasmFeatures {
-    WasmFeatures::default().difference(
-        WasmFeatures::MULTI_MEMORY
-            | WasmFeatures::CUSTOM_PAGE_SIZES
-            | WasmFeatures::MEMORY64
-            | WasmFeatures::COMPONENT_MODEL
-            | WasmFeatures::THREADS
-            | WasmFeatures::SHARED_EVERYTHING_THREADS
-            | WasmFeatures::GC
-            | WasmFeatures::EXCEPTIONS
-            | WasmFeatures::LEGACY_EXCEPTIONS
-            | WasmFeatures::SIMD
-            | WasmFeatures::RELAXED_SIMD
-            | WasmFeatures::WIDE_ARITHMETIC,
-    )
+/// Explicit allowlist matching ICP's enabled core proposals (`dfinity/ic`
+/// `rs/embedders/src/wasm_utils/validation.rs`) plus `COMPACT_IMPORTS` (`0x7F`/`0x7E`), which
+/// `into_imports()` expands before namespace/name/signature checks and `transform_guest` re-encodes
+/// as standard single imports before ICP sees the module. Using an allowlist ensures future
+/// `wasmparser` defaults (such as `FUNCTION_REFERENCES`, `EXTENDED_CONST`, or `WIDE_ARITHMETIC`)
+/// stay disabled until explicitly supported by the validator and transformer.
+pub(super) fn wasm_features() -> WasmFeatures {
+    WasmFeatures::FLOATS
+        | WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::COMPACT_IMPORTS
 }
 
 fn val_type_eq(a: wasmparser::ValType, b: EncValType) -> bool {
@@ -235,6 +232,7 @@ pub mod internal {
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+    use std::time::{Duration, Instant};
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -561,11 +559,227 @@ mod tests {
         let image = transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL).expect("heavy guest transforms");
         let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
         assert_eq!(max_idx, 14);
-        assert!(max_score < 300_000, "expected complexity < 300000, got {max_score}");
+        assert!(max_score < 25_000, "expected complexity < 25000, got {max_score}");
         let code_size = transform::code_section_size(&image.wasm);
         assert!(
             code_size > 0 && code_size < 128 * 1024,
             "unexpected code section size {code_size}"
         );
+    }
+
+    #[test]
+    fn heavy_dynamic_memory_function_stays_well_under_complexity_cap() {
+        let mem = |offset: u64| MemArg {
+            offset,
+            align: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mut func = Function::new([(1, EncValType::I32)]);
+        for i in 0..4_386u32 {
+            let offset = if i % 2 == 0 { 0 } else { u64::from((i % 16) + 1) };
+            func.instruction(&Instruction::LocalGet(0));
+            func.instruction(&Instruction::I32Const(1));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalTee(0));
+            match i % 8 {
+                0 => {
+                    func.instruction(&Instruction::I32Load8U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                1 => {
+                    func.instruction(&Instruction::I32Load16U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                2 => {
+                    func.instruction(&Instruction::I32Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                3 => {
+                    func.instruction(&Instruction::I64Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                4 => {
+                    func.instruction(&Instruction::I32Const(1));
+                    func.instruction(&Instruction::I32Store8(mem(offset)));
+                }
+                5 => {
+                    func.instruction(&Instruction::I32Const(2));
+                    func.instruction(&Instruction::I32Store16(mem(offset)));
+                }
+                6 => {
+                    func.instruction(&Instruction::I32Const(4));
+                    func.instruction(&Instruction::I32Store(mem(offset)));
+                }
+                _ => {
+                    func.instruction(&Instruction::I64Const(8));
+                    func.instruction(&Instruction::I64Store(mem(offset)));
+                }
+            }
+        }
+        func.instruction(&Instruction::End);
+
+        let guest = guest_with_functions(vec![func]);
+        let image =
+            transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL).expect("dynamic heavy guest transforms");
+        let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
+        assert_eq!(max_idx, 14);
+        assert!(max_score < 100_000, "expected complexity < 100000, got {max_score}");
+    }
+
+    #[test]
+    fn many_distinct_locals_in_one_block_transforms_in_linear_time() {
+        let mem = MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mut func = Function::new([(9_990, EncValType::I32)]);
+        for local in 0..9_990u32 {
+            func.instruction(&Instruction::LocalGet(local));
+            func.instruction(&Instruction::I32Load(mem));
+            func.instruction(&Instruction::Drop);
+        }
+        // Also follow with many blocks to verify tracked-local maps stay bounded across control flow.
+        for _ in 0..1_000 {
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::End);
+        }
+        func.instruction(&Instruction::End);
+
+        let guest = guest_with_functions(vec![func]);
+        let start = Instant::now();
+        let image = transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL)
+            .expect("9990 distinct locals transform cleanly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected linear-time transform for 9,990 distinct locals, took {elapsed:?}"
+        );
+        let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
+        assert_eq!(max_idx, 14);
+        assert!(max_score < 200_000, "expected complexity < 200000, got {max_score}");
+    }
+
+    #[test]
+    fn crafted_100k_straight_line_loads_stays_linear_on_deploy_path() {
+        let mem = |offset: u64| MemArg {
+            offset,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        // Shape A: 100,000 `local.get $p; i32.load; drop` on one local with increasing offsets.
+        let mut single_local = Function::new([(1, EncValType::I32)]);
+        for i in 0..100_000u32 {
+            single_local.instruction(&Instruction::LocalGet(0));
+            single_local.instruction(&Instruction::I32Load(mem(u64::from(i % 1024) * 4)));
+            single_local.instruction(&Instruction::Drop);
+        }
+        single_local.instruction(&Instruction::End);
+        let guest_a = guest_with_functions(vec![single_local]);
+        let start_a = Instant::now();
+        let image_a = transform::transform_guest(&guest_a, OFFLINE_CHECK_PRINCIPAL)
+            .expect("100k hoisted single-local loads stay within complexity cap");
+        assert!(
+            start_a.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 100k single-local loads, took {:?}",
+            start_a.elapsed()
+        );
+        let (_, score_a) = transform::max_function_complexity(&image_a.wasm).expect("complexity");
+        // Single hoisted check covers all 100,000 loads (500,000 base + 11 for one check).
+        assert!(score_a < 500_100, "expected hoisted complexity < 500100, got {score_a}");
+
+        // Shape B: 100,000 loads rotating across 1,000 distinct locals and increasing offsets.
+        let mut many_locals = Function::new([(1_000, EncValType::I32)]);
+        for i in 0..100_000u32 {
+            many_locals.instruction(&Instruction::LocalGet(i % 1_000));
+            many_locals.instruction(&Instruction::I32Load(mem(u64::from(i % 1024) * 4)));
+            many_locals.instruction(&Instruction::Drop);
+        }
+        many_locals.instruction(&Instruction::End);
+        let guest_b = guest_with_functions(vec![many_locals]);
+        let start_b = Instant::now();
+        let result_b = transform::transform_guest(&guest_b, OFFLINE_CHECK_PRINCIPAL);
+        assert!(
+            start_b.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 100k multi-local loads, took {:?}",
+            start_b.elapsed()
+        );
+        assert!(result_b.is_ok() || result_b.unwrap_err().contains("complexity"));
+    }
+
+    #[test]
+    fn deeply_nested_loops_writing_distinct_locals_stay_linear() {
+        let mem = MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        // Shape A: 10,000 nested loops each writing a distinct local (no memory accesses).
+        let mut no_mem = Function::new([(10_000, EncValType::I32)]);
+        for i in 0..10_000u32 {
+            no_mem.instruction(&Instruction::Loop(BlockType::Empty));
+            no_mem.instruction(&Instruction::I32Const(i as i32));
+            no_mem.instruction(&Instruction::LocalSet(i));
+        }
+        for _ in 0..10_000 {
+            no_mem.instruction(&Instruction::End);
+        }
+        no_mem.instruction(&Instruction::End);
+        let guest_a = guest_with_functions(vec![no_mem]);
+        let start_a = Instant::now();
+        let res_a = transform::transform_guest(&guest_a, OFFLINE_CHECK_PRINCIPAL)
+            .expect("10,000 nested loops without memory ops transform cleanly");
+        assert!(
+            start_a.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 10,000 nested loops without memory ops, took {:?}",
+            start_a.elapsed()
+        );
+        assert!(!res_a.wasm.is_empty());
+
+        // Shape B: 256 pre-checked locals entering 10,000 nested loops each writing a distinct local,
+        // with a scalar load inside the innermost loop so full BoundsTracker indexing runs.
+        let mut with_mem = Function::new([(10_000, EncValType::I32)]);
+        for i in 0..256u32 {
+            with_mem.instruction(&Instruction::LocalGet(i));
+            with_mem.instruction(&Instruction::I32Load(mem));
+            with_mem.instruction(&Instruction::Drop);
+        }
+        for i in 0..10_000u32 {
+            with_mem.instruction(&Instruction::Loop(BlockType::Empty));
+            with_mem.instruction(&Instruction::I32Const(i as i32));
+            with_mem.instruction(&Instruction::LocalSet(i));
+        }
+        with_mem.instruction(&Instruction::LocalGet(0));
+        with_mem.instruction(&Instruction::I32Load(mem));
+        with_mem.instruction(&Instruction::Drop);
+        for _ in 0..10_000 {
+            with_mem.instruction(&Instruction::End);
+        }
+        with_mem.instruction(&Instruction::End);
+        let guest_b = guest_with_functions(vec![with_mem]);
+        let start_b = Instant::now();
+        let res_b = transform::transform_guest(&guest_b, OFFLINE_CHECK_PRINCIPAL)
+            .expect("10,000 nested loops with memory ops transform cleanly");
+        assert!(
+            start_b.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 10,000 nested loops with memory ops, took {:?}",
+            start_b.elapsed()
+        );
+        assert!(!res_b.wasm.is_empty());
+
+        // Shape C: Bulk memory without scalar loads must not panic on empty hoist table.
+        let mut bulk_only = Function::new([]);
+        bulk_only.instruction(&Instruction::I32Const(0));
+        bulk_only.instruction(&Instruction::I32Const(0));
+        bulk_only.instruction(&Instruction::I32Const(16));
+        bulk_only.instruction(&Instruction::MemoryFill(0));
+        bulk_only.instruction(&Instruction::End);
+        let guest_c = guest_with_functions(vec![bulk_only]);
+        transform::transform_guest(&guest_c, OFFLINE_CHECK_PRINCIPAL)
+            .expect("bulk-only memory function transforms cleanly");
     }
 }

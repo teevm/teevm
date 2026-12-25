@@ -177,7 +177,7 @@ impl Session {
         host.reply.clear();
         self.exec
             .call(&mut self.store, &[], &mut [])
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| format!("{err:#}"))?;
         Ok(self.store.data().reply.clone())
     }
 }

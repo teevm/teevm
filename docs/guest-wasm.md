@@ -18,24 +18,24 @@ The table below matches `wasm_features()` in [`clients/rust/teevm-core/src/guest
 | `REFERENCE_TYPES` (`CALL_INDIRECT_OVERLONG`) | Supported (restricted) | Enabled | Fixed `funcref` tables and `call_indirect` are supported. `table.get`, `table.set`, `table.grow`, `table.size`, `table.fill`, `table.copy`, and `table.init` are rejected by `transform_guest`; `ref.func` cannot target shim/imported functions. |
 | `TAIL_CALL` | Supported | Enabled | `return_call` and `return_call_indirect` are remapped and exit-checked. |
 | `COMPACT_IMPORTS` (`0x7F` / `0x7E`) | Supported (rewritten) | Re-encoded before ICP | Accepted by `validate()` because `into_imports()` expands compact groups before every namespace, name, and signature check, and `transform_guest` re-encodes the canister module with standard single `ic0` imports before ICP sees it. |
-| `EXTENDED_CONST` | Allowed by `wasmparser` default | Disabled | Avoid relying on extended constant expressions; ICP's replica validator disables `extended_const` at install time. |
-| `FUNCTION_REFERENCES` | Allowed by `wasmparser` default (tables/elements restricted) | Disabled | Tables and element segments allow only nullable `funcref`, while other typed or non-nullable references are not filtered by `validate()`; avoid relying on them because ICP disables `function_references` at install time. |
-| `SIMD` (`v128`) | Rejected | Enabled | Explicitly removed from `wasm_features()` and SIMD memory ops are rejected by `transform_guest`, because teeVM inserts bounds checks around scalar memory instructions. |
-| `MEMORY64` | Rejected | Enabled | Explicitly removed from `wasm_features()`; teeVM's WASI shim and memory guard require a single 32-bit linear memory. |
-| `WIDE_ARITHMETIC` (`i64.add128`, etc.) | Rejected | Disabled | Explicitly removed from `wasm_features()` because ICP disables wide arithmetic (`wasm_wide_arithmetic(false)` in `dfinity/ic`). |
-| `RELAXED_SIMD` | Rejected | Disabled | Explicitly removed from `wasm_features()`. |
-| `MULTI_MEMORY` | Rejected | Disabled (validation) | Explicitly removed from `wasm_features()`; a guest may declare only one linear memory (memory 0). |
-| `EXCEPTIONS` / `LEGACY_EXCEPTIONS` | Rejected | Disabled | Explicitly removed from `wasm_features()`; exception tags are rejected. |
-| `GC` | Rejected | Disabled | Explicitly removed from `wasm_features()`; GC types are rejected via `into_iter_err_on_gc_types()`. |
-| `THREADS` / `SHARED_EVERYTHING_THREADS` | Rejected | Disabled | Explicitly removed from `wasm_features()`; shared memories and shared globals are rejected. |
-| `COMPONENT_MODEL` | Rejected | Disabled | Explicitly removed from `wasm_features()`; only core Wasm modules (`Encoding::Module`) are accepted, not components. |
-| `CUSTOM_PAGE_SIZES` | Rejected | Disabled | Explicitly removed from `wasm_features()`; only standard 64 KiB Wasm pages are accepted. |
-| `MEMORY_CONTROL`, `STACK_SWITCHING`, `CUSTOM_DESCRIPTORS`, `ACQUIRE_RELEASE_ATOMICS`, `MULTIBYTE_ARRAY_ACCESS` | Rejected (`wasmparser` default off) | Disabled | Off in `WasmFeatures::default()`. |
+| `EXTENDED_CONST` | Rejected | Disabled | Not in the `wasm_features()` allowlist; ICP's replica validator also disables `extended_const`. |
+| `FUNCTION_REFERENCES` | Rejected | Disabled | Not in the `wasm_features()` allowlist; `br_on_null`, `br_on_non_null`, `call_ref`, and `return_call_ref` are also rejected explicitly by `transform_guest`, and ICP disables `function_references`. |
+| `SIMD` (`v128`) | Rejected | Enabled | Not in the `wasm_features()` allowlist and SIMD memory ops are rejected by `transform_guest`, because teeVM inserts bounds checks around scalar memory instructions. |
+| `MEMORY64` | Rejected | Enabled | Not in the `wasm_features()` allowlist; teeVM's WASI shim and memory guard require a single 32-bit linear memory. |
+| `WIDE_ARITHMETIC` (`i64.add128`, etc.) | Rejected | Disabled | Not in the `wasm_features()` allowlist because ICP disables wide arithmetic (`wasm_wide_arithmetic(false)` in `dfinity/ic`). |
+| `RELAXED_SIMD` | Rejected | Disabled | Not in the `wasm_features()` allowlist. |
+| `MULTI_MEMORY` | Rejected | Disabled (validation) | Not in the `wasm_features()` allowlist; a guest may declare only one linear memory (memory 0). |
+| `EXCEPTIONS` / `LEGACY_EXCEPTIONS` | Rejected | Disabled | Not in the `wasm_features()` allowlist; exception tags are rejected. |
+| `GC` / `GC_TYPES` | Rejected | Disabled | Not in the `wasm_features()` allowlist (`externref`/`anyref` and GC types are rejected, and `into_iter_err_on_gc_types()` rejects GC type sections). |
+| `THREADS` / `SHARED_EVERYTHING_THREADS` | Rejected | Disabled | Not in the `wasm_features()` allowlist; shared memories and shared globals are rejected. |
+| `COMPONENT_MODEL` | Rejected | Disabled | Not in the `wasm_features()` allowlist; only core Wasm modules (`Encoding::Module`) are accepted, not components. |
+| `CUSTOM_PAGE_SIZES` | Rejected | Disabled | Not in the `wasm_features()` allowlist; only standard 64 KiB Wasm pages are accepted. |
+| All other `wasmparser` proposals (`MEMORY_CONTROL`, `STACK_SWITCHING`, `CUSTOM_DESCRIPTORS`, `ACQUIRE_RELEASE_ATOMICS`, `MULTIBYTE_ARRAY_ACCESS`, future additions) | Rejected | Disabled | `wasm_features()` is an explicit allowlist, so non-allowlisted proposals stay disabled by default. |
 
-### Why `COMPACT_IMPORTS` is accepted and `WIDE_ARITHMETIC` is rejected
+### Why `wasm_features()` uses an explicit allowlist
 
+- **Allowlist matching ICP's supported subset:** `wasm_features()` enables only `FLOATS | MUTABLE_GLOBAL | SATURATING_FLOAT_TO_INT | SIGN_EXTENSION | MULTI_VALUE | BULK_MEMORY | REFERENCE_TYPES | TAIL_CALL | COMPACT_IMPORTS`. Proposals enabled by newer `wasmparser` defaults — including `FUNCTION_REFERENCES`, `EXTENDED_CONST`, and `WIDE_ARITHMETIC` — are rejected up front during `teevm check` and `deploy` instead of admitting unhandled instructions into the transformer or failing later during ICP canister installation.
 - **`COMPACT_IMPORTS` (`0x7F` / `0x7E`):** Toolchains targeting newer Wasm binary encodings can emit compact import groups. teeVM accepts them safely because `wasmparser::ImportSectionReader::into_imports()` expands every group member before checking the `wasi_snapshot_preview1` namespace, function name, and signature, and `transform_guest` replaces the entire import section with standard single `ic0` imports before ICP ever receives the canister module.
-- **`WIDE_ARITHMETIC`:** Newer `wasmparser` defaults enable `WIDE_ARITHMETIC` (`i64.add128`, `i64.sub128`, `i64.mul_wide_s`, `i64.mul_wide_u`), but ICP's embedder validator explicitly disables `wasm_wide_arithmetic`. Rejecting it in `wasm_features()` surfaces the incompatibility immediately during `teevm check` and `deploy` validation instead of failing later during canister installation.
 
 ## Required module shape
 
@@ -61,7 +61,7 @@ All limits below are enforced directly in teeVM's validator, transformer, shim, 
 | Guest `stdout` (`committed` output) | **1 MiB** (1,048,576 bytes) | `GUEST_STDOUT_LIMIT` / `STDOUT_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`, `shim.rs`, `client.rs`; leaves room under the 2 MiB IC `RESPONSE_LIMIT` for signatures) |
 | Declared tables | **4** tables | `MAX_TABLES` (`clients/rust/teevm-core/src/guest/transform.rs`) |
 | Entries per table | **65,536** entries (`initial` and `maximum`) | `MAX_TABLE_ENTRIES` (`clients/rust/teevm-core/src/guest/transform.rs`) |
-| Total Wasm globals | **1,000** total (`guest_globals + 36 + ceil((data_segments + elem_segments) / 64) <= 1000`) | `Globals::FIXED = 36` (`shim.rs`) and global cap check (`transform.rs`) |
+| Total Wasm globals | **1,000** total (`guest_globals + 42 + ceil((data_segments + elem_segments) / 64) <= 1000`) | `Globals::FIXED = 42` (`shim.rs`) and global cap check (`transform.rs`) |
 | Transformed canister code section | **12 MiB** (12,582,912 bytes) | `MAX_CODE_SECTION` (`clients/rust/teevm-core/src/guest/transform.rs`) |
 | Per-run IC instruction budget | **40,000,000,000** (40 billion) instructions | `MAX_RUN_INSTRUCTIONS` / `MESSAGE_INSTRUCTION_LIMIT` (`src/teevm/src/api.rs`) |
 

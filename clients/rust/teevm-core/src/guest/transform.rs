@@ -1,6 +1,8 @@
 //! Turns a WASI command into a program canister Wasm module.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
@@ -10,7 +12,7 @@ use wasm_encoder::{
 };
 use wasmparser::{
     DataKind, Element, ElementItems, ElementKind, Encoding, ExternalKind, FunctionBody, Operator, Parser, Payload,
-    TypeRef, ValidPayload, Validator, WasmFeatures,
+    TypeRef, ValidPayload, Validator,
 };
 
 use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, MutableGlobal};
@@ -69,12 +71,13 @@ struct Map {
     import_types: Vec<u32>,
     func_types: Vec<u32>,
     direct_call: bool,
+    guest_globals: u32,
     flag_globals: Vec<u32>,
     data_segments: u32,
     funcs: Funcs,
+    globals: Globals,
     /// Encoder result types, indexed like the guest type section.
     results: Vec<Vec<ValType>>,
-    exited: u32,
 }
 
 pub(super) fn transform(
@@ -105,11 +108,12 @@ pub(super) fn transform(
         import_types: guest.imports.iter().map(|(_, ty)| *ty).collect(),
         func_types: guest.func_types.clone(),
         direct_call: false,
+        guest_globals: global_base,
         flag_globals: flag_globals.clone(),
         data_segments: u32::try_from(guest.data.len()).unwrap_or(0),
         funcs,
+        globals,
         results: Vec::new(),
-        exited: globals.exited,
     };
     for ty in &guest.types {
         let mut converted = Vec::new();
@@ -120,8 +124,9 @@ pub(super) fn transform(
     }
     let (initial_pages, page_limit) = memory_shape(&guest.memory)?;
     let prepared = prepare_segments(&guest, &mut map)?;
-    let in_set = reachability(&guest)?;
-    let extras = block_types(&guest, &in_set, &mut map)?;
+    let table_funcs = active_table_funcs(&guest)?;
+    let in_set = reachability(&guest, &table_funcs)?;
+    let extras = block_types(&guest, &in_set, &table_funcs, &mut map)?;
     let shim = shim::emit(
         &Layout {
             ic0,
@@ -142,7 +147,18 @@ pub(super) fn transform(
     )?;
     let extra_base = u32::try_from(guest.types.len() + ic0.count as usize + shim.sigs.len())
         .map_err(|_| "too many types".to_string())?;
-    let bodies = rewrite_bodies(&guest, &mut map, &in_set, &extras, extra_base)?;
+    let bodies = rewrite_bodies(
+        &guest,
+        &mut map,
+        &in_set,
+        &table_funcs,
+        &extras,
+        extra_base,
+        MemoryBounds {
+            initial_bytes: initial_pages * 65_536,
+            max_bytes: page_limit * 65_536,
+        },
+    )?;
     let image = assemble(&guest, &mut map, &shim, &extras, &bodies, &prepared, export_memory)?;
     validate_image(&image)?;
     check_code_section(&image)?;
@@ -455,7 +471,36 @@ fn encode_expr(map: &mut Map, expr: &wasmparser::ConstExpr<'_>) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
+fn active_table_funcs(guest: &Guest<'_>) -> Result<HashSet<u32>, String> {
+    let mut set = HashSet::new();
+    for element in &guest.elements {
+        if !matches!(element.kind, ElementKind::Active { .. }) {
+            continue;
+        }
+        match element.items.clone() {
+            ElementItems::Functions(reader) => {
+                for func in reader {
+                    set.insert(func.map_err(|err| format!("invalid element: {err}"))?);
+                }
+            }
+            ElementItems::Expressions(_, reader) => {
+                for expr in reader {
+                    let expr = expr.map_err(|err| format!("invalid element: {err}"))?;
+                    for op in expr.get_operators_reader() {
+                        if let Operator::RefFunc { function_index } =
+                            op.map_err(|err| format!("invalid element: {err}"))?
+                        {
+                            set.insert(function_index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(set)
+}
+
+fn reachability(guest: &Guest<'_>, table_funcs: &HashSet<u32>) -> Result<Vec<bool>, String> {
     let imports = guest.imports.len();
     let total = imports + guest.bodies.len();
     let mut edges = vec![Vec::new(); total];
@@ -480,6 +525,12 @@ fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
                 | Operator::TableFill { .. }
                 | Operator::TableCopy { .. }
                 | Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
+                Operator::BrOnNull { .. }
+                | Operator::BrOnNonNull { .. }
+                | Operator::CallRef { .. }
+                | Operator::ReturnCallRef { .. } => {
+                    return Err("typed function reference instructions are not allowed".to_string());
+                }
                 _ => {}
             }
         }
@@ -506,9 +557,12 @@ fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
             let calls_exit = edges[func]
                 .iter()
                 .any(|callee| in_set.get(*callee as usize).copied().unwrap_or(false));
-            let indirect_exit = indirect[func]
-                .iter()
-                .any(|ty| (0..total).any(|other| in_set[other] && same_func_type(guest, type_of(other), *ty)));
+            let indirect_exit = indirect[func].iter().any(|ty| {
+                table_funcs.iter().any(|&other| {
+                    let other = other as usize;
+                    in_set.get(other).copied().unwrap_or(false) && same_func_type(guest, type_of(other), *ty)
+                })
+            });
             if calls_exit || indirect_exit {
                 in_set[func] = true;
                 changed = true;
@@ -521,7 +575,12 @@ fn reachability(guest: &Guest<'_>) -> Result<Vec<bool>, String> {
     Ok(in_set)
 }
 
-fn block_types(guest: &Guest<'_>, in_set: &[bool], map: &mut Map) -> Result<Vec<Vec<ValType>>, String> {
+fn block_types(
+    guest: &Guest<'_>,
+    in_set: &[bool],
+    table_funcs: &HashSet<u32>,
+    map: &mut Map,
+) -> Result<Vec<Vec<ValType>>, String> {
     let mut extras = Vec::new();
     for (index, body) in guest.bodies.iter().enumerate() {
         let func = guest.imports.len() + index;
@@ -537,7 +596,7 @@ fn block_types(guest: &Guest<'_>, in_set: &[bool], map: &mut Map) -> Result<Vec<
                 Operator::Call { function_index } if in_set.get(function_index as usize).copied().unwrap_or(false) => {
                     map.results_of(function_index)?
                 }
-                Operator::CallIndirect { type_index, .. } if type_can_exit(guest, in_set, type_index) => {
+                Operator::CallIndirect { type_index, .. } if type_can_exit(guest, in_set, table_funcs, type_index) => {
                     map.type_results(type_index)?
                 }
                 _ => continue,
@@ -560,41 +619,17 @@ fn same_func_type(guest: &Guest<'_>, left: u32, right: u32) -> bool {
     a.params() == b.params() && a.results() == b.results()
 }
 
-fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], ty: u32) -> bool {
+fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], table_funcs: &HashSet<u32>, ty: u32) -> bool {
     let imports = guest.imports.len();
-    (0..imports + guest.func_types.len()).any(|func| {
+    table_funcs.iter().any(|&func| {
+        let func = func as usize;
         let func_ty = if func < imports {
             guest.imports[func].1
         } else {
             guest.func_types[func - imports]
         };
-        in_set[func] && same_func_type(guest, func_ty, ty)
+        in_set.get(func).copied().unwrap_or(false) && same_func_type(guest, func_ty, ty)
     })
-}
-
-fn needs_memory_scratch(body: &FunctionBody<'_>) -> bool {
-    let Ok(reader) = body.get_operators_reader() else {
-        return false;
-    };
-    reader
-        .into_iter()
-        .flatten()
-        .any(|op| is_guarded_store(&op) || matches!(op, Operator::MemoryInit { .. }))
-}
-
-fn is_guarded_store(op: &Operator<'_>) -> bool {
-    matches!(
-        op,
-        Operator::I32Store { .. }
-            | Operator::I64Store { .. }
-            | Operator::F32Store { .. }
-            | Operator::F64Store { .. }
-            | Operator::I32Store8 { .. }
-            | Operator::I32Store16 { .. }
-            | Operator::I64Store8 { .. }
-            | Operator::I64Store16 { .. }
-            | Operator::I64Store32 { .. }
-    )
 }
 
 fn is_simd_memory(op: &Operator<'_>) -> bool {
@@ -656,63 +691,1176 @@ fn is_guarded_memory(op: &Operator<'_>) -> bool {
     )
 }
 
-fn emit_guarded_memory(function: &mut Function, funcs: &Funcs, scratch: u32, op: &Operator<'_>) -> Result<(), String> {
-    let i32_local = scratch;
-    let i64_local = scratch + 3;
-    let f32_local = scratch + 4;
-    let f64_local = scratch + 5;
-    match op.clone() {
-        Operator::MemoryFill { mem } => {
-            if mem != 0 {
-                return Err("memory.fill must use memory 0".to_string());
-            }
-            function.instruction(&Instruction::Call(funcs.memory_fill));
+fn is_scalar_memory(op: &Operator<'_>) -> bool {
+    is_guarded_memory(op) && !matches!(op, Operator::MemoryFill { .. } | Operator::MemoryCopy { .. })
+}
+
+struct LocalTypes {
+    params: Vec<ValType>,
+    /// Prefix-summed `(end_local_index_exclusive, ValType)` for declared locals.
+    runs: Vec<(u32, ValType)>,
+}
+
+impl LocalTypes {
+    fn is_i32(&self, local_index: u32) -> bool {
+        if let Some(&ty) = self.params.get(local_index as usize) {
+            return ty == ValType::I32;
         }
-        Operator::MemoryCopy { dst_mem, src_mem } => {
-            if dst_mem != 0 || src_mem != 0 {
-                return Err("memory.copy must use memory 0".to_string());
-            }
-            function.instruction(&Instruction::Call(funcs.memory_copy));
+        let pos = self.runs.partition_point(|&(end, _)| end <= local_index);
+        self.runs.get(pos).is_some_and(|&(_, ty)| ty == ValType::I32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymVal {
+    Local(u32),
+    Const(u32),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackSlot {
+    Local { index: u32, clock: u32 },
+    Const(u32),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Func,
+    Block,
+    Loop,
+    If,
+}
+
+#[derive(Clone, Copy)]
+struct StackFrame {
+    stack_base: usize,
+    param_arity: usize,
+    result_arity: usize,
+    entry_unreachable: bool,
+    unreachable: bool,
+}
+
+struct SymStack<'a> {
+    local_types: &'a LocalTypes,
+    write_clock: HashMap<u32, u32>,
+    stack: Vec<StackSlot>,
+    frames: Vec<StackFrame>,
+}
+
+impl<'a> SymStack<'a> {
+    fn new(local_types: &'a LocalTypes) -> Self {
+        Self {
+            local_types,
+            write_clock: HashMap::new(),
+            stack: Vec::new(),
+            frames: vec![StackFrame {
+                stack_base: 0,
+                param_arity: 0,
+                result_arity: 0,
+                entry_unreachable: false,
+                unreachable: false,
+            }],
         }
-        other => {
-            let (memarg, size, kind) = memory_access(&other)?;
-            if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
-                return Err("a guest memory instruction must use memory 0".to_string());
-            }
-            let offset = i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
-            if !matches!(kind, Access::Load) {
-                function.instruction(&Instruction::LocalSet(value_local(
-                    kind, i32_local, i64_local, f32_local, f64_local,
-                )));
-            }
-            if offset == 0 {
-                let check = funcs
-                    .check_fixed(size)
-                    .ok_or_else(|| "unsupported guest memory access width".to_string())?;
-                function.instruction(&Instruction::Call(check));
-            } else {
-                let end_offset = (offset as u32).wrapping_add(size as u32) as i32;
-                function.instruction(&Instruction::I32Const(end_offset));
-                function.instruction(&Instruction::Call(funcs.check_range));
-            }
-            if !matches!(kind, Access::Load) {
-                function.instruction(&Instruction::LocalGet(value_local(
-                    kind, i32_local, i64_local, f32_local, f64_local,
-                )));
-            }
-            function.instruction(&access_insn(&other, memarg.offset)?);
+    }
+
+    fn is_unreachable(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.unreachable)
+    }
+
+    fn stack_base(&self) -> usize {
+        self.frames.last().map_or(0, |f| f.stack_base)
+    }
+
+    fn pop(&mut self) -> SymVal {
+        if self.is_unreachable() || self.stack.len() <= self.stack_base() {
+            return SymVal::Unknown;
         }
+        match self.stack.pop().unwrap_or(StackSlot::Unknown) {
+            StackSlot::Local { index, clock } => {
+                if self.write_clock.get(&index).copied().unwrap_or(0) == clock {
+                    SymVal::Local(index)
+                } else {
+                    SymVal::Unknown
+                }
+            }
+            StackSlot::Const(c) => SymVal::Const(c),
+            StackSlot::Unknown => SymVal::Unknown,
+        }
+    }
+
+    fn pop_n(&mut self, n: usize) {
+        for _ in 0..n {
+            self.pop();
+        }
+    }
+
+    fn push_slot(&mut self, slot: StackSlot) {
+        if !self.is_unreachable() {
+            self.stack.push(slot);
+        }
+    }
+
+    fn push_local(&mut self, local_index: u32) {
+        if self.local_types.is_i32(local_index) {
+            let clock = self.write_clock.get(&local_index).copied().unwrap_or(0);
+            self.push_slot(StackSlot::Local {
+                index: local_index,
+                clock,
+            });
+        } else {
+            self.push_slot(StackSlot::Unknown);
+        }
+    }
+
+    fn push_unknown(&mut self, n: usize) {
+        if !self.is_unreachable() {
+            for _ in 0..n {
+                self.stack.push(StackSlot::Unknown);
+            }
+        }
+    }
+
+    fn bump_write_clock(&mut self, local_index: u32) {
+        let entry = self.write_clock.entry(local_index).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn block_arity(guest: &Guest<'_>, blockty: wasmparser::BlockType) -> (usize, usize) {
+        match blockty {
+            wasmparser::BlockType::Empty => (0, 0),
+            wasmparser::BlockType::Type(_) => (0, 1),
+            wasmparser::BlockType::FuncType(ty_idx) => guest
+                .types
+                .get(ty_idx as usize)
+                .map_or((0, 0), |ty| (ty.params().len(), ty.results().len())),
+        }
+    }
+
+    fn step(&mut self, op: &Operator<'_>, guest: &Guest<'_>) {
+        match op {
+            Operator::Block { blockty } | Operator::Loop { blockty } => {
+                let (params, results) = Self::block_arity(guest, *blockty);
+                self.pop_n(params);
+                let stack_base = self.stack.len();
+                let parent_unreach = self.is_unreachable();
+                self.frames.push(StackFrame {
+                    stack_base,
+                    param_arity: params,
+                    result_arity: results,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                });
+                self.push_unknown(params);
+            }
+            Operator::If { blockty } => {
+                self.pop();
+                let (params, results) = Self::block_arity(guest, *blockty);
+                self.pop_n(params);
+                let stack_base = self.stack.len();
+                let parent_unreach = self.is_unreachable();
+                self.frames.push(StackFrame {
+                    stack_base,
+                    param_arity: params,
+                    result_arity: results,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                });
+                self.push_unknown(params);
+            }
+            Operator::Else => {
+                if let Some(frame) = self.frames.last_mut() {
+                    let base = frame.stack_base;
+                    let params = frame.param_arity;
+                    frame.unreachable = frame.entry_unreachable;
+                    self.stack.truncate(base);
+                    self.push_unknown(params);
+                }
+            }
+            Operator::End => {
+                if self.frames.len() > 1 {
+                    let frame = self.frames.pop().unwrap();
+                    self.stack.truncate(frame.stack_base);
+                    self.push_unknown(frame.result_arity);
+                }
+            }
+            Operator::Br { .. }
+            | Operator::Unreachable
+            | Operator::Return
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallIndirect { .. } => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                    let base = frame.stack_base;
+                    self.stack.truncate(base);
+                }
+            }
+            Operator::BrIf { .. } => {
+                self.pop();
+            }
+            Operator::BrTable { .. } => {
+                self.pop();
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                    let base = frame.stack_base;
+                    self.stack.truncate(base);
+                }
+            }
+            Operator::LocalGet { local_index } => {
+                self.push_local(*local_index);
+            }
+            Operator::LocalSet { local_index } => {
+                self.pop();
+                self.bump_write_clock(*local_index);
+            }
+            Operator::LocalTee { local_index } => {
+                self.pop();
+                self.bump_write_clock(*local_index);
+                self.push_local(*local_index);
+            }
+            Operator::I32Const { value } => {
+                self.push_slot(StackSlot::Const(*value as u32));
+            }
+            Operator::Call { function_index } => {
+                let ty_idx = if (*function_index as usize) < guest.imports.len() {
+                    guest.imports[*function_index as usize].1
+                } else {
+                    guest.func_types[*function_index as usize - guest.imports.len()]
+                };
+                if let Some(ty) = guest.types.get(ty_idx as usize) {
+                    self.pop_n(ty.params().len());
+                    self.push_unknown(ty.results().len());
+                } else {
+                    self.stack.truncate(self.stack_base());
+                }
+            }
+            Operator::CallIndirect { type_index, .. } => {
+                if let Some(ty) = guest.types.get(*type_index as usize) {
+                    self.pop_n(ty.params().len() + 1);
+                    self.push_unknown(ty.results().len());
+                } else {
+                    self.stack.truncate(self.stack_base());
+                }
+            }
+            other => {
+                if let Some((pops, pushes)) = simple_stack_effect(other) {
+                    self.pop_n(pops);
+                    self.push_unknown(pushes);
+                } else {
+                    self.stack.truncate(self.stack_base());
+                }
+            }
+        }
+    }
+}
+
+// Cap per-frame tracked locals and per-function map work so control-flow joins stay O(N) bounded.
+const MAX_TRACKED_LOCALS: usize = 256;
+
+type CheckedMap = Rc<HashMap<u32, u64>>;
+
+#[derive(Clone)]
+struct BlockFrame {
+    kind: FrameKind,
+    entry_unreachable: bool,
+    unreachable: bool,
+    saw_else: bool,
+    checked: CheckedMap,
+    saved_checked: CheckedMap,
+    exit_checked: Option<CheckedMap>,
+}
+
+fn local_written_in(local_writes: &HashMap<u32, Vec<usize>>, local: u32, start: usize, end: usize) -> bool {
+    let Some(writes) = local_writes.get(&local) else {
+        return false;
+    };
+    let pos = writes.partition_point(|&w| w <= start);
+    writes.get(pos).is_some_and(|&w| w < end)
+}
+
+fn meet_into(dst: &mut Option<CheckedMap>, src: &CheckedMap, empty: &CheckedMap, work_budget: &mut usize) {
+    match dst {
+        None => *dst = Some(Rc::clone(src)),
+        Some(map_rc) => {
+            if Rc::ptr_eq(map_rc, src) || map_rc.is_empty() {
+                return;
+            }
+            if src.is_empty() {
+                *map_rc = Rc::clone(empty);
+                return;
+            }
+            let cost = map_rc.len();
+            if *work_budget < cost {
+                *work_budget = 0;
+                *map_rc = Rc::clone(empty);
+                return;
+            }
+            *work_budget -= cost;
+            Rc::make_mut(map_rc).retain(|k, v| {
+                if let Some(&sv) = src.get(k) {
+                    *v = (*v).min(sv);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+struct BoundsTracker<'a> {
+    sym: SymStack<'a>,
+    loop_end: HashMap<usize, usize>,
+    local_writes: HashMap<u32, Vec<usize>>,
+    empty_checked: CheckedMap,
+    work_budget: usize,
+    frames: Vec<BlockFrame>,
+}
+
+impl<'a> BoundsTracker<'a> {
+    fn new(ops: &[Operator<'_>], local_types: &'a LocalTypes, has_scalar_mem: bool) -> Self {
+        let mut loop_end: HashMap<usize, usize> = HashMap::new();
+        let mut local_writes: HashMap<u32, Vec<usize>> = HashMap::new();
+        if has_scalar_mem {
+            let mut open_kinds: Vec<(bool, usize)> = Vec::new();
+            let mut open_loop_depth: usize = 0;
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operator::Loop { .. } => {
+                        open_kinds.push((true, idx));
+                        open_loop_depth += 1;
+                    }
+                    Operator::Block { .. } | Operator::If { .. } => {
+                        open_kinds.push((false, idx));
+                    }
+                    Operator::End => {
+                        if let Some((true, loop_start)) = open_kinds.pop() {
+                            open_loop_depth = open_loop_depth.saturating_sub(1);
+                            loop_end.insert(loop_start, idx);
+                        }
+                    }
+                    Operator::LocalSet { local_index } | Operator::LocalTee { local_index } if open_loop_depth > 0 => {
+                        local_writes.entry(*local_index).or_default().push(idx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let empty_checked = Rc::new(HashMap::new());
+        Self {
+            sym: SymStack::new(local_types),
+            loop_end,
+            local_writes,
+            work_budget: ops.len().saturating_mul(16).max(4_096),
+            frames: vec![BlockFrame {
+                kind: FrameKind::Func,
+                entry_unreachable: false,
+                unreachable: false,
+                saw_else: false,
+                checked: Rc::clone(&empty_checked),
+                saved_checked: Rc::clone(&empty_checked),
+                exit_checked: None,
+            }],
+            empty_checked,
+        }
+    }
+
+    fn charge_work(&mut self, units: usize) -> bool {
+        if self.work_budget >= units {
+            self.work_budget -= units;
+            true
+        } else {
+            self.work_budget = 0;
+            false
+        }
+    }
+
+    fn is_unreachable(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.unreachable)
+    }
+
+    fn pop(&mut self) -> SymVal {
+        self.sym.pop()
+    }
+
+    fn pop_n(&mut self, n: usize) {
+        self.sym.pop_n(n);
+    }
+
+    fn push_unknown(&mut self, n: usize) {
+        self.sym.push_unknown(n);
+    }
+
+    fn checked(&self, local_index: u32) -> u64 {
+        if self.is_unreachable() {
+            return 0;
+        }
+        self.frames
+            .last()
+            .and_then(|f| f.checked.get(&local_index).copied())
+            .unwrap_or(0)
+    }
+
+    fn record_checked(&mut self, local_index: u32, end: u64) {
+        if self.is_unreachable() {
+            return;
+        }
+        let Some(frame) = self.frames.last() else {
+            return;
+        };
+        if let Some(&existing) = frame.checked.get(&local_index) {
+            if end <= existing {
+                return;
+            }
+        } else if frame.checked.len() >= MAX_TRACKED_LOCALS {
+            return;
+        }
+        if Rc::strong_count(&frame.checked) > 1 {
+            let cost = frame.checked.len();
+            if !self.charge_work(cost) {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.checked = Rc::clone(&self.empty_checked);
+                }
+                return;
+            }
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            Rc::make_mut(&mut frame.checked).insert(local_index, end);
+        }
+    }
+
+    fn branch_to(&mut self, relative_depth: u32) {
+        if self.is_unreachable() {
+            return;
+        }
+        let Some(target_idx) = self.frames.len().checked_sub(1 + relative_depth as usize) else {
+            return;
+        };
+        if target_idx == 0 || self.frames[target_idx].kind == FrameKind::Loop {
+            return;
+        }
+        let last_idx = self.frames.len() - 1;
+        let empty = &self.empty_checked;
+        let budget = &mut self.work_budget;
+        if target_idx == last_idx {
+            let frame = &mut self.frames[last_idx];
+            let mut exit = frame.exit_checked.take();
+            meet_into(&mut exit, &frame.checked, empty, budget);
+            frame.exit_checked = exit;
+        } else {
+            let (left, right) = self.frames.split_at_mut(target_idx + 1);
+            meet_into(
+                &mut left[target_idx].exit_checked,
+                &right.last().unwrap().checked,
+                empty,
+                budget,
+            );
+        }
+    }
+
+    fn step(&mut self, op_index: usize, op: &Operator<'_>, guest: &Guest<'_>) {
+        self.sym.step(op, guest);
+        match op {
+            Operator::Block { .. } => {
+                let (parent_unreach, parent_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::Block,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: parent_checked,
+                    saved_checked: Rc::clone(&self.empty_checked),
+                    exit_checked: None,
+                });
+            }
+            Operator::Loop { .. } => {
+                let (parent_unreach, parent_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
+                let child_checked = if parent_checked.is_empty() {
+                    Rc::clone(&self.empty_checked)
+                } else if let Some(&end_idx) = self.loop_end.get(&op_index) {
+                    if !self.charge_work(parent_checked.len()) {
+                        Rc::clone(&self.empty_checked)
+                    } else if parent_checked
+                        .keys()
+                        .any(|&local| local_written_in(&self.local_writes, local, op_index, end_idx))
+                    {
+                        let filtered = parent_checked
+                            .iter()
+                            .filter(|&(&local, _)| !local_written_in(&self.local_writes, local, op_index, end_idx))
+                            .map(|(&k, &v)| (k, v))
+                            .collect::<HashMap<_, _>>();
+                        if filtered.is_empty() {
+                            Rc::clone(&self.empty_checked)
+                        } else {
+                            Rc::new(filtered)
+                        }
+                    } else {
+                        parent_checked
+                    }
+                } else {
+                    Rc::clone(&self.empty_checked)
+                };
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::Loop,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: child_checked,
+                    saved_checked: Rc::clone(&self.empty_checked),
+                    exit_checked: None,
+                });
+            }
+            Operator::If { .. } => {
+                let (parent_unreach, parent_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::If,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: Rc::clone(&parent_checked),
+                    saved_checked: parent_checked,
+                    exit_checked: None,
+                });
+            }
+            Operator::Else => {
+                let empty = &self.empty_checked;
+                let budget = &mut self.work_budget;
+                if let Some(frame) = self.frames.last_mut() {
+                    if !frame.unreachable {
+                        meet_into(&mut frame.exit_checked, &frame.checked, empty, budget);
+                    }
+                    frame.saw_else = true;
+                    frame.unreachable = frame.entry_unreachable;
+                    frame.checked = Rc::clone(&frame.saved_checked);
+                }
+            }
+            Operator::End => {
+                if self.frames.len() > 1 {
+                    let mut frame = self.frames.pop().unwrap();
+                    let empty = &self.empty_checked;
+                    let budget = &mut self.work_budget;
+                    let merged = if frame.kind == FrameKind::Loop {
+                        if !frame.unreachable { Some(frame.checked) } else { None }
+                    } else {
+                        if frame.kind == FrameKind::If && !frame.saw_else && !frame.entry_unreachable {
+                            meet_into(&mut frame.exit_checked, &frame.saved_checked, empty, budget);
+                        }
+                        if !frame.unreachable {
+                            meet_into(&mut frame.exit_checked, &frame.checked, empty, budget);
+                        }
+                        frame.exit_checked
+                    };
+                    if let Some(parent) = self.frames.last_mut() {
+                        match merged {
+                            Some(m) => parent.checked = m,
+                            None => {
+                                parent.checked = Rc::clone(&self.empty_checked);
+                                parent.unreachable = true;
+                                if let Some(sym_frame) = self.sym.frames.last_mut() {
+                                    sym_frame.unreachable = true;
+                                    let base = sym_frame.stack_base;
+                                    self.sym.stack.truncate(base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Operator::Br { relative_depth } => {
+                self.branch_to(*relative_depth);
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::BrIf { relative_depth } => {
+                self.branch_to(*relative_depth);
+            }
+            Operator::BrTable { targets } => {
+                let mut seen = HashSet::new();
+                for target in targets.targets().flatten() {
+                    if seen.insert(target) {
+                        self.branch_to(target);
+                    }
+                }
+                let default = targets.default();
+                if seen.insert(default) {
+                    self.branch_to(default);
+                }
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::Unreachable
+            | Operator::Return
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallIndirect { .. } => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                let Some(frame) = self.frames.last() else {
+                    return;
+                };
+                if !frame.checked.contains_key(local_index) {
+                    return;
+                }
+                if Rc::strong_count(&frame.checked) > 1 {
+                    let cost = frame.checked.len();
+                    if !self.charge_work(cost) {
+                        if let Some(frame) = self.frames.last_mut() {
+                            frame.checked = Rc::clone(&self.empty_checked);
+                        }
+                        return;
+                    }
+                }
+                if let Some(frame) = self.frames.last_mut() {
+                    Rc::make_mut(&mut frame.checked).remove(local_index);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn simple_stack_effect(op: &Operator<'_>) -> Option<(usize, usize)> {
+    use Operator::*;
+    match op {
+        Nop | DataDrop { .. } | ElemDrop { .. } => Some((0, 0)),
+        I64Const { .. }
+        | F32Const { .. }
+        | F64Const { .. }
+        | GlobalGet { .. }
+        | MemorySize { .. }
+        | RefNull { .. }
+        | RefFunc { .. } => Some((0, 1)),
+        Drop | GlobalSet { .. } => Some((1, 0)),
+        MemoryGrow { .. }
+        | RefIsNull
+        | I32Eqz
+        | I64Eqz
+        | I32Clz
+        | I32Ctz
+        | I32Popcnt
+        | I64Clz
+        | I64Ctz
+        | I64Popcnt
+        | F32Abs
+        | F32Neg
+        | F32Ceil
+        | F32Floor
+        | F32Trunc
+        | F32Nearest
+        | F32Sqrt
+        | F64Abs
+        | F64Neg
+        | F64Ceil
+        | F64Floor
+        | F64Trunc
+        | F64Nearest
+        | F64Sqrt
+        | I32WrapI64
+        | I32TruncF32S
+        | I32TruncF32U
+        | I32TruncF64S
+        | I32TruncF64U
+        | I64ExtendI32S
+        | I64ExtendI32U
+        | I64TruncF32S
+        | I64TruncF32U
+        | I64TruncF64S
+        | I64TruncF64U
+        | F32ConvertI32S
+        | F32ConvertI32U
+        | F32ConvertI64S
+        | F32ConvertI64U
+        | F32DemoteF64
+        | F64ConvertI32S
+        | F64ConvertI32U
+        | F64ConvertI64S
+        | F64ConvertI64U
+        | F64PromoteF32
+        | I32ReinterpretF32
+        | I64ReinterpretF64
+        | F32ReinterpretI32
+        | F64ReinterpretI64
+        | I32Extend8S
+        | I32Extend16S
+        | I64Extend8S
+        | I64Extend16S
+        | I64Extend32S
+        | I32TruncSatF32S
+        | I32TruncSatF32U
+        | I32TruncSatF64S
+        | I32TruncSatF64U
+        | I64TruncSatF32S
+        | I64TruncSatF32U
+        | I64TruncSatF64S
+        | I64TruncSatF64U => Some((1, 1)),
+        I32Eq | I32Ne | I32LtS | I32LtU | I32GtS | I32GtU | I32LeS | I32LeU | I32GeS | I32GeU | I64Eq | I64Ne
+        | I64LtS | I64LtU | I64GtS | I64GtU | I64LeS | I64LeU | I64GeS | I64GeU | F32Eq | F32Ne | F32Lt | F32Gt
+        | F32Le | F32Ge | F64Eq | F64Ne | F64Lt | F64Gt | F64Le | F64Ge | I32Add | I32Sub | I32Mul | I32DivS
+        | I32DivU | I32RemS | I32RemU | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU | I32Rotl | I32Rotr
+        | I64Add | I64Sub | I64Mul | I64DivS | I64DivU | I64RemS | I64RemU | I64And | I64Or | I64Xor | I64Shl
+        | I64ShrS | I64ShrU | I64Rotl | I64Rotr | F32Add | F32Sub | F32Mul | F32Div | F32Min | F32Max | F32Copysign
+        | F64Add | F64Sub | F64Mul | F64Div | F64Min | F64Max | F64Copysign => Some((2, 1)),
+        MemoryFill { .. } | MemoryCopy { .. } | MemoryInit { .. } => Some((3, 0)),
+        Select | TypedSelect { .. } => Some((3, 1)),
+        _ => None,
+    }
+}
+
+fn is_non_memory_trap(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32DivS
+            | Operator::I32DivU
+            | Operator::I32RemS
+            | Operator::I32RemU
+            | Operator::I64DivS
+            | Operator::I64DivU
+            | Operator::I64RemS
+            | Operator::I64RemU
+            | Operator::I32TruncF32S
+            | Operator::I32TruncF32U
+            | Operator::I32TruncF64S
+            | Operator::I32TruncF64U
+            | Operator::I64TruncF32S
+            | Operator::I64TruncF32U
+            | Operator::I64TruncF64S
+            | Operator::I64TruncF64U
+    )
+}
+
+#[derive(Clone, Copy)]
+struct MemoryBounds {
+    initial_bytes: u64,
+    max_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AccessSite {
+    addr: SymVal,
+    offset: i32,
+    size: i32,
+    hoisted_end: u64,
+}
+
+fn is_straight_line_barrier(op: &Operator<'_>) -> bool {
+    if is_non_memory_trap(op) {
+        return true;
+    }
+    match op {
+        Operator::Block { .. }
+        | Operator::Loop { .. }
+        | Operator::If { .. }
+        | Operator::Else
+        | Operator::End
+        | Operator::Br { .. }
+        | Operator::BrIf { .. }
+        | Operator::BrTable { .. }
+        | Operator::Return
+        | Operator::Unreachable
+        | Operator::Call { .. }
+        | Operator::CallIndirect { .. }
+        | Operator::ReturnCall { .. }
+        | Operator::ReturnCallIndirect { .. }
+        | Operator::MemoryGrow { .. }
+        | Operator::MemoryFill { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryInit { .. } => true,
+        Operator::LocalGet { .. }
+        | Operator::LocalSet { .. }
+        | Operator::LocalTee { .. }
+        | Operator::I32Const { .. } => false,
+        other if is_guarded_memory(other) => false,
+        other => simple_stack_effect(other).is_none(),
+    }
+}
+
+fn precompute_straight_line_hoist(
+    ops: &[Operator<'_>],
+    local_types: &LocalTypes,
+    guest: &Guest<'_>,
+    bounds: MemoryBounds,
+) -> Vec<u64> {
+    let mut sym = SymStack::new(local_types);
+    let mut accesses: Vec<Option<(u32, u64)>> = vec![None; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        if is_guarded_memory(op) {
+            match op {
+                Operator::MemoryFill { .. } | Operator::MemoryCopy { .. } => sym.pop_n(3),
+                other => {
+                    if let Ok((memarg, size, kind)) = memory_access(other) {
+                        let addr = if matches!(kind, Access::Load) {
+                            let a = sym.pop();
+                            sym.push_unknown(1);
+                            a
+                        } else {
+                            let _v = sym.pop();
+                            sym.pop()
+                        };
+                        let end = memarg.offset.saturating_add(size as u64);
+                        if !sym.is_unreachable()
+                            && end <= bounds.max_bytes
+                            && let SymVal::Local(b) = addr
+                        {
+                            accesses[idx] = Some((b, end));
+                        }
+                    } else {
+                        sym.stack.truncate(sym.stack_base());
+                    }
+                }
+            }
+        } else {
+            sym.step(op, guest);
+        }
+    }
+
+    let mut hoisted = vec![0u64; ops.len()];
+    let mut state: HashMap<u32, (u32, u64, u64)> = HashMap::new();
+    let mut epoch: u32 = 1;
+    for (i, op) in ops.iter().enumerate().rev() {
+        if is_straight_line_barrier(op) {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                state.clear();
+                epoch = 1;
+            }
+            continue;
+        }
+        match op {
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                if let Some(slot) = state.get_mut(local_index) {
+                    slot.0 = 0;
+                }
+            }
+            _ => {
+                if let Some((b, end)) = accesses[i] {
+                    let slot = state.entry(b).or_insert((0, 0, 0));
+                    if slot.0 != epoch {
+                        *slot = (epoch, 0, 0);
+                    }
+                    slot.2 = slot.2.max(end);
+                    if end <= bounds.initial_bytes {
+                        slot.1 = slot.1.max(end);
+                    }
+                    hoisted[i] = if end <= bounds.initial_bytes { slot.1 } else { slot.2 };
+                }
+            }
+        }
+    }
+    hoisted
+}
+
+struct FuncBuf<'a> {
+    locals: Vec<(u32, ValType)>,
+    next_local: u32,
+    i32_scratch: [Option<u32>; 3],
+    i64_scratch: Option<u32>,
+    f32_scratch: Option<u32>,
+    f64_scratch: Option<u32>,
+    insns: Vec<Instruction<'a>>,
+}
+
+impl<'a> FuncBuf<'a> {
+    fn new(locals: Vec<(u32, ValType)>, next_local: u32) -> Self {
+        Self {
+            locals,
+            next_local,
+            i32_scratch: [None; 3],
+            i64_scratch: None,
+            f32_scratch: None,
+            f64_scratch: None,
+            insns: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, ty: ValType) -> u32 {
+        let idx = self.next_local;
+        self.next_local = self.next_local.saturating_add(1);
+        if let Some((count, prev_ty)) = self.locals.last_mut()
+            && *prev_ty == ty
+        {
+            *count += 1;
+            return idx;
+        }
+        self.locals.push((1, ty));
+        idx
+    }
+
+    fn i32_slot(&mut self, slot: usize) -> u32 {
+        if let Some(idx) = self.i32_scratch[slot] {
+            idx
+        } else {
+            let idx = self.alloc(ValType::I32);
+            self.i32_scratch[slot] = Some(idx);
+            idx
+        }
+    }
+
+    fn value_scratch(&mut self, kind: Access) -> u32 {
+        match kind {
+            Access::Load | Access::StoreI32 => self.i32_slot(0),
+            Access::StoreI64 => {
+                if let Some(idx) = self.i64_scratch {
+                    idx
+                } else {
+                    let idx = self.alloc(ValType::I64);
+                    self.i64_scratch = Some(idx);
+                    idx
+                }
+            }
+            Access::StoreF32 => {
+                if let Some(idx) = self.f32_scratch {
+                    idx
+                } else {
+                    let idx = self.alloc(ValType::F32);
+                    self.f32_scratch = Some(idx);
+                    idx
+                }
+            }
+            Access::StoreF64 => {
+                if let Some(idx) = self.f64_scratch {
+                    idx
+                } else {
+                    let idx = self.alloc(ValType::F64);
+                    self.f64_scratch = Some(idx);
+                    idx
+                }
+            }
+        }
+    }
+
+    fn instruction(&mut self, insn: Instruction<'a>) {
+        self.insns.push(insn);
+    }
+
+    fn finish(self) -> Function {
+        let mut function = Function::new(self.locals);
+        for insn in &self.insns {
+            function.instruction(insn);
+        }
+        function
+    }
+}
+
+fn emit_checked_or_elided_bounds<'a>(
+    function: &mut FuncBuf<'a>,
+    map: &Map,
+    bounds: MemoryBounds,
+    tracker: &mut BoundsTracker<'_>,
+    site: AccessSite,
+) -> Result<(), String> {
+    let end = (site.offset as u32 as u64) + (site.size as u64);
+    if !tracker.is_unreachable() {
+        match site.addr {
+            SymVal::Const(c) => {
+                let total = (c as u64).saturating_add(end);
+                if total <= bounds.initial_bytes {
+                    return Ok(());
+                }
+                if total > bounds.max_bytes {
+                    function.instruction(Instruction::Drop);
+                    function.instruction(Instruction::I32Const(-1));
+                    return Ok(());
+                }
+            }
+            SymVal::Local(b) if tracker.checked(b) >= end => {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let known = match site.addr {
+        SymVal::Local(b) => Some(b),
+        _ => None,
+    };
+    let mut check_end = end;
+    let mut check_offset = site.offset;
+    let mut check_size = site.size;
+    if !tracker.is_unreachable()
+        && end <= bounds.max_bytes
+        && matches!(site.addr, SymVal::Local(_))
+        && site.hoisted_end > end
+    {
+        check_end = site.hoisted_end;
+        check_offset = (site.hoisted_end - 1) as i32;
+        check_size = 1;
+    }
+    emit_bounds_check(function, map, known, check_offset, check_size, bounds)?;
+    if !tracker.is_unreachable()
+        && check_end <= bounds.max_bytes
+        && let SymVal::Local(b) = site.addr
+    {
+        tracker.record_checked(b, check_end);
     }
     Ok(())
 }
 
-fn value_local(kind: Access, i32_local: u32, i64_local: u32, f32_local: u32, f64_local: u32) -> u32 {
-    match kind {
-        Access::Load | Access::StoreI32 => i32_local,
-        Access::StoreI64 => i64_local,
-        Access::StoreF32 => f32_local,
-        Access::StoreF64 => f64_local,
+fn is_pure_store_value(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32Const { .. }
+            | Operator::I64Const { .. }
+            | Operator::F32Const { .. }
+            | Operator::F64Const { .. }
+            | Operator::LocalGet { .. }
+            | Operator::GlobalGet { .. }
+    )
+}
+
+fn is_scalar_store(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32Store { .. }
+            | Operator::I64Store { .. }
+            | Operator::F32Store { .. }
+            | Operator::F64Store { .. }
+            | Operator::I32Store8 { .. }
+            | Operator::I32Store16 { .. }
+            | Operator::I64Store8 { .. }
+            | Operator::I64Store16 { .. }
+            | Operator::I64Store32 { .. }
+    )
+}
+
+fn emit_bounds_check<'a>(
+    function: &mut FuncBuf<'a>,
+    map: &Map,
+    known_local: Option<u32>,
+    offset: i32,
+    size: i32,
+    bounds: MemoryBounds,
+) -> Result<(), String> {
+    let end = (offset as u32 as u64) + (size as u64);
+    if end > bounds.max_bytes {
+        function.instruction(Instruction::Drop);
+        function.instruction(Instruction::I32Const(-1));
+        return Ok(());
     }
+    let src = match known_local {
+        Some(local) => local,
+        None => {
+            let addr_local = function.i32_slot(1);
+            function.instruction(Instruction::LocalTee(addr_local));
+            addr_local
+        }
+    };
+    function.instruction(Instruction::I32Const(-1));
+    function.instruction(Instruction::LocalGet(src));
+    if end <= bounds.initial_bytes {
+        if let Some(limit) = map.globals.limit_fixed(end) {
+            function.instruction(Instruction::GlobalGet(limit));
+        } else {
+            function.instruction(Instruction::GlobalGet(map.globals.guest_bytes));
+            function.instruction(Instruction::I32Const(end as i32));
+            function.instruction(Instruction::I32Sub);
+        }
+    } else {
+        function.instruction(Instruction::I32Const(end as i32));
+        function.instruction(Instruction::I32Add);
+        function.instruction(Instruction::LocalGet(src));
+        function.instruction(Instruction::I32Const(i32::MIN));
+        function.instruction(Instruction::I32And);
+        function.instruction(Instruction::I32Or);
+        function.instruction(Instruction::GlobalGet(map.globals.guest_bytes));
+    }
+    function.instruction(Instruction::I32LeU);
+    function.instruction(Instruction::Select);
+    Ok(())
+}
+
+fn emit_guarded_memory<'a>(
+    function: &mut FuncBuf<'a>,
+    map: &Map,
+    op: &Operator<'_>,
+    tracker: &mut BoundsTracker<'_>,
+    hoisted_end: u64,
+    bounds: MemoryBounds,
+) -> Result<(), String> {
+    match op {
+        Operator::MemoryFill { mem } => {
+            if *mem != 0 {
+                return Err("memory.fill must use memory 0".to_string());
+            }
+            tracker.pop_n(3);
+            function.instruction(Instruction::Call(map.funcs.memory_fill));
+        }
+        Operator::MemoryCopy { dst_mem, src_mem } => {
+            if *dst_mem != 0 || *src_mem != 0 {
+                return Err("memory.copy must use memory 0".to_string());
+            }
+            tracker.pop_n(3);
+            function.instruction(Instruction::Call(map.funcs.memory_copy));
+        }
+        other => {
+            let (memarg, size, kind) = memory_access(other)?;
+            if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
+                return Err("a guest memory instruction must use memory 0".to_string());
+            }
+            let offset = i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
+            let end = memarg.offset + size as u64;
+            if matches!(kind, Access::Load) {
+                let addr = tracker.pop();
+                emit_checked_or_elided_bounds(
+                    function,
+                    map,
+                    bounds,
+                    tracker,
+                    AccessSite {
+                        addr,
+                        offset,
+                        size,
+                        hoisted_end,
+                    },
+                )?;
+                function.instruction(access_insn(other, memarg.offset)?);
+                tracker.push_unknown(1);
+            } else {
+                let _val = tracker.pop();
+                let addr = tracker.pop();
+                let elided = !tracker.is_unreachable()
+                    && match addr {
+                        SymVal::Const(c) => (c as u64).saturating_add(end) <= bounds.initial_bytes,
+                        SymVal::Local(b) => tracker.checked(b) >= end,
+                        SymVal::Unknown => false,
+                    };
+                if !elided {
+                    let vl = function.value_scratch(kind);
+                    function.instruction(Instruction::LocalSet(vl));
+                    emit_checked_or_elided_bounds(
+                        function,
+                        map,
+                        bounds,
+                        tracker,
+                        AccessSite {
+                            addr,
+                            offset,
+                            size,
+                            hoisted_end,
+                        },
+                    )?;
+                    function.instruction(Instruction::LocalGet(vl));
+                }
+                function.instruction(access_insn(other, memarg.offset)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -725,8 +1873,8 @@ enum Access {
 }
 
 fn memory_access(op: &Operator<'_>) -> Result<(wasmparser::MemArg, i32, Access), String> {
-    let load = |memarg, size| Ok((memarg, size, Access::Load));
-    match op.clone() {
+    let load = |memarg: &wasmparser::MemArg, size| Ok((*memarg, size, Access::Load));
+    match op {
         Operator::I32Load { memarg }
         | Operator::F32Load { memarg }
         | Operator::I64Load32S { memarg }
@@ -740,27 +1888,27 @@ fn memory_access(op: &Operator<'_>) -> Result<(wasmparser::MemArg, i32, Access),
         | Operator::I32Load16U { memarg }
         | Operator::I64Load16S { memarg }
         | Operator::I64Load16U { memarg } => load(memarg, 2),
-        Operator::I32Store { memarg } => Ok((memarg, 4, Access::StoreI32)),
-        Operator::I32Store8 { memarg } => Ok((memarg, 1, Access::StoreI32)),
-        Operator::I32Store16 { memarg } => Ok((memarg, 2, Access::StoreI32)),
-        Operator::I64Store { memarg } => Ok((memarg, 8, Access::StoreI64)),
-        Operator::I64Store8 { memarg } => Ok((memarg, 1, Access::StoreI64)),
-        Operator::I64Store16 { memarg } => Ok((memarg, 2, Access::StoreI64)),
-        Operator::I64Store32 { memarg } => Ok((memarg, 4, Access::StoreI64)),
-        Operator::F32Store { memarg } => Ok((memarg, 4, Access::StoreF32)),
-        Operator::F64Store { memarg } => Ok((memarg, 8, Access::StoreF64)),
+        Operator::I32Store { memarg } => Ok((*memarg, 4, Access::StoreI32)),
+        Operator::I32Store8 { memarg } => Ok((*memarg, 1, Access::StoreI32)),
+        Operator::I32Store16 { memarg } => Ok((*memarg, 2, Access::StoreI32)),
+        Operator::I64Store { memarg } => Ok((*memarg, 8, Access::StoreI64)),
+        Operator::I64Store8 { memarg } => Ok((*memarg, 1, Access::StoreI64)),
+        Operator::I64Store16 { memarg } => Ok((*memarg, 2, Access::StoreI64)),
+        Operator::I64Store32 { memarg } => Ok((*memarg, 4, Access::StoreI64)),
+        Operator::F32Store { memarg } => Ok((*memarg, 4, Access::StoreF32)),
+        Operator::F64Store { memarg } => Ok((*memarg, 8, Access::StoreF64)),
         _ => Err("unsupported guest memory instruction".to_string()),
     }
 }
 
 fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, String> {
-    let arg = |memarg: wasmparser::MemArg| MemArg {
+    let arg = |memarg: &wasmparser::MemArg| MemArg {
         offset,
         align: u32::from(memarg.align),
         target: wasm_encoder::MemArgTarget::Memory(0),
         ordering: None,
     };
-    let insn = match op.clone() {
+    let insn = match op {
         Operator::I32Load { memarg } => Instruction::I32Load(arg(memarg)),
         Operator::I64Load { memarg } => Instruction::I64Load(arg(memarg)),
         Operator::F32Load { memarg } => Instruction::F32Load(arg(memarg)),
@@ -789,117 +1937,187 @@ fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, S
     Ok(insn)
 }
 
-fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch: u32) {
-    let src = scratch + 1;
-    let len = scratch + 2;
-    function.instruction(&Instruction::LocalSet(len));
-    function.instruction(&Instruction::LocalSet(src));
-    function.instruction(&Instruction::LocalSet(scratch));
+fn emit_memory_init<'a>(function: &mut FuncBuf<'a>, map: &Map, data_index: u32) {
+    let dst = function.i32_slot(0);
+    let src = function.i32_slot(1);
+    let len = function.i32_slot(2);
+    function.instruction(Instruction::LocalSet(len));
+    function.instruction(Instruction::LocalSet(src));
+    function.instruction(Instruction::LocalSet(dst));
     let global = map.flag_globals[(data_index / 64) as usize];
     let mask = (1u64 << (data_index % 64)) as i64;
-    function.instruction(&Instruction::GlobalGet(global));
-    function.instruction(&Instruction::I64Const(mask));
-    function.instruction(&Instruction::I64And);
-    function.instruction(&Instruction::I64Eqz);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::LocalGet(scratch));
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::Call(map.funcs.check_range));
-    function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::MemoryInit { mem: 0, data_index });
-    function.instruction(&Instruction::Else);
-    function.instruction(&Instruction::LocalGet(scratch));
-    function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::Call(map.funcs.check_dropped_init));
-    function.instruction(&Instruction::End);
+    function.instruction(Instruction::GlobalGet(global));
+    function.instruction(Instruction::I64Const(mask));
+    function.instruction(Instruction::I64And);
+    function.instruction(Instruction::I64Eqz);
+    function.instruction(Instruction::If(wasm_encoder::BlockType::Empty));
+    function.instruction(Instruction::LocalGet(dst));
+    function.instruction(Instruction::LocalGet(len));
+    function.instruction(Instruction::Call(map.funcs.check_range));
+    function.instruction(Instruction::LocalGet(src));
+    function.instruction(Instruction::LocalGet(len));
+    function.instruction(Instruction::MemoryInit { mem: 0, data_index });
+    function.instruction(Instruction::Else);
+    function.instruction(Instruction::LocalGet(dst));
+    function.instruction(Instruction::LocalGet(src));
+    function.instruction(Instruction::LocalGet(len));
+    function.instruction(Instruction::Call(map.funcs.check_dropped_init));
+    function.instruction(Instruction::End);
 }
 
 fn rewrite_bodies(
     guest: &Guest<'_>,
     map: &mut Map,
     in_set: &[bool],
+    table_funcs: &HashSet<u32>,
     extras: &[Vec<ValType>],
     extra_base: u32,
+    bounds: MemoryBounds,
 ) -> Result<Vec<Function>, String> {
     let mut out = Vec::with_capacity(guest.bodies.len());
     for (index, body) in guest.bodies.iter().enumerate() {
         let old = u32::try_from(guest.imports.len() + index).unwrap_or(0);
         let unwind = in_set[old as usize];
         let func_results = map.results_of(old)?;
-        let need_scratch = needs_memory_scratch(body);
-        let param_count = guest
-            .types
-            .get(map.func_types[index] as usize)
-            .map(|ty| ty.params().len())
-            .unwrap_or(0) as u32;
+        let mut param_types = Vec::new();
+        if let Some(ty) = guest.types.get(map.func_types[index] as usize) {
+            for p in ty.params() {
+                param_types.push(map.val_type(*p).map_err(show)?);
+            }
+        }
+        let param_count = param_types.len() as u32;
         let mut locals = Vec::new();
+        let mut local_runs = Vec::new();
         let mut declared = 0u32;
         for pair in body
             .get_locals_reader()
             .map_err(|err| format!("invalid locals: {err}"))?
         {
             let (count, ty) = pair.map_err(|err| format!("invalid locals: {err}"))?;
+            let vt = map.val_type(ty).map_err(show)?;
             declared = declared.saturating_add(count);
-            locals.push((count, map.val_type(ty).map_err(show)?));
+            locals.push((count, vt));
+            if count > 0 {
+                local_runs.push((param_count.saturating_add(declared), vt));
+            }
         }
+        let local_types = LocalTypes {
+            params: param_types,
+            runs: local_runs,
+        };
         let scratch = param_count.saturating_add(declared);
-        if need_scratch {
-            locals.push((3, ValType::I32));
-            locals.push((1, ValType::I64));
-            locals.push((1, ValType::F32));
-            locals.push((1, ValType::F64));
-        }
-        let mut function = Function::new(locals);
-        for op in body
+        let ops: Vec<Operator<'_>> = body
             .get_operators_reader()
             .map_err(|err| format!("invalid function: {err}"))?
-        {
-            let op = op.map_err(|err| format!("invalid instruction: {err}"))?;
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("invalid instruction: {err}"))?;
+        let mut function = FuncBuf::new(locals, scratch);
+        let has_scalar_mem = ops.iter().any(is_scalar_memory);
+        let hoisted_ends = if has_scalar_mem {
+            precompute_straight_line_hoist(&ops, &local_types, guest, bounds)
+        } else {
+            Vec::new()
+        };
+        let mut tracker = BoundsTracker::new(&ops, &local_types, has_scalar_mem);
+        let mut i = 0usize;
+        while i < ops.len() {
+            if is_pure_store_value(&ops[i]) && i + 1 < ops.len() && is_scalar_store(&ops[i + 1]) {
+                let store_op = &ops[i + 1];
+                let (memarg, size, _kind) = memory_access(store_op)?;
+                if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
+                    return Err("a guest memory instruction must use memory 0".to_string());
+                }
+                let offset =
+                    i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
+                let addr = tracker.pop();
+                emit_checked_or_elided_bounds(
+                    &mut function,
+                    map,
+                    bounds,
+                    &mut tracker,
+                    AccessSite {
+                        addr,
+                        offset,
+                        size,
+                        hoisted_end: hoisted_ends.get(i + 1).copied().unwrap_or(0),
+                    },
+                )?;
+                let val_insn = map.instruction(ops[i].clone()).map_err(show)?;
+                function.instruction(val_insn);
+                function.instruction(access_insn(store_op, memarg.offset)?);
+                i += 2;
+                continue;
+            }
+            let op = ops[i].clone();
             match op {
                 Operator::Call { function_index }
                     if unwind && in_set.get(function_index as usize).copied().unwrap_or(false) =>
                 {
                     let results = map.results_of(function_index)?;
                     let target = map.map_func(function_index, true)?;
-                    emit_checked(
-                        &mut function,
-                        &[Instruction::Call(target)],
-                        &results,
-                        &func_results,
-                        extras,
-                        extra_base,
-                        map.exited(),
-                    )?;
+                    let is_tail = results == func_results
+                        && match ops.get(i + 1) {
+                            Some(Operator::Return) => true,
+                            Some(Operator::End) if tracker.frames.len() == 1 => true,
+                            _ => false,
+                        };
+                    if is_tail {
+                        function.instruction(Instruction::Call(target));
+                    } else {
+                        emit_checked(
+                            &mut function,
+                            &[Instruction::Call(target)],
+                            &results,
+                            &func_results,
+                            extras,
+                            extra_base,
+                            map.exited(),
+                        )?;
+                    }
+                    tracker.step(i, &ops[i], guest);
                 }
                 Operator::CallIndirect {
                     type_index,
                     table_index,
-                } if unwind && type_can_exit(guest, in_set, type_index) => {
+                } if unwind && type_can_exit(guest, in_set, table_funcs, type_index) => {
                     let results = map.type_results(type_index)?;
-                    emit_checked(
-                        &mut function,
-                        &[Instruction::CallIndirect {
-                            type_index,
-                            table_index,
-                        }],
-                        &results,
-                        &func_results,
-                        extras,
-                        extra_base,
-                        map.exited(),
-                    )?;
+                    let is_tail = results == func_results
+                        && match ops.get(i + 1) {
+                            Some(Operator::Return) => true,
+                            Some(Operator::End) if tracker.frames.len() == 1 => true,
+                            _ => false,
+                        };
+                    let insn = Instruction::CallIndirect {
+                        type_index,
+                        table_index,
+                    };
+                    if is_tail {
+                        function.instruction(insn);
+                    } else {
+                        emit_checked(
+                            &mut function,
+                            &[insn],
+                            &results,
+                            &func_results,
+                            extras,
+                            extra_base,
+                            map.exited(),
+                        )?;
+                    }
+                    tracker.step(i, &ops[i], guest);
                 }
                 Operator::DataDrop { data_index } => {
                     for insn in shim::flag_set_insns(&map.flag_globals, data_index) {
-                        function.instruction(&insn);
+                        function.instruction(insn);
                     }
+                    tracker.step(i, &ops[i], guest);
                 }
                 Operator::ElemDrop { elem_index } => {
                     for insn in shim::flag_set_insns(&map.flag_globals, map.data_segments + elem_index) {
-                        function.instruction(&insn);
+                        function.instruction(insn);
                     }
+                    tracker.step(i, &ops[i], guest);
                 }
                 Operator::MemoryInit { data_index, mem } => {
                     if mem != 0 {
@@ -908,7 +2126,8 @@ fn rewrite_bodies(
                     if data_index >= map.data_segments {
                         return Err("memory.init uses an unknown data segment".to_string());
                     }
-                    emit_memory_init(&mut function, map, data_index, scratch);
+                    emit_memory_init(&mut function, map, data_index);
+                    tracker.step(i, &ops[i], guest);
                 }
                 Operator::TableInit { .. } => return Err("table instructions are not allowed".to_string()),
                 other => {
@@ -916,22 +2135,25 @@ fn rewrite_bodies(
                         return Err("simd memory instructions are not allowed".to_string());
                     }
                     if is_guarded_memory(&other) {
-                        emit_guarded_memory(&mut function, &map.funcs, scratch, &other)?;
+                        let hoisted_end = hoisted_ends.get(i).copied().unwrap_or(0);
+                        emit_guarded_memory(&mut function, map, &other, &mut tracker, hoisted_end, bounds)?;
                     } else {
                         let insn = map.instruction(other).map_err(show)?;
-                        function.instruction(&insn);
+                        function.instruction(insn);
+                        tracker.step(i, &ops[i], guest);
                     }
                 }
             }
+            i += 1;
         }
-        out.push(function);
+        out.push(function.finish());
     }
     Ok(out)
 }
 
-fn emit_checked(
-    function: &mut Function,
-    call: &[Instruction<'_>],
+fn emit_checked<'a>(
+    function: &mut FuncBuf<'a>,
+    call: &[Instruction<'a>],
     call_results: &[ValType],
     func_results: &[ValType],
     extras: &[Vec<ValType>],
@@ -942,20 +2164,21 @@ fn emit_checked(
     // call stays outside the check. The `if` type is `[results] -> [results]`: it pops the
     // call results, and the not-exited arm leaves them in place.
     for insn in call {
-        function.instruction(insn);
+        function.instruction(insn.clone());
     }
-    function.instruction(&Instruction::GlobalGet(exited));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(block_type(call_results, extras, extra_base)?));
-    function.instruction(&Instruction::Else);
+    function.instruction(Instruction::GlobalGet(exited));
+    function.instruction(Instruction::If(block_type(call_results, extras, extra_base)?));
     for _ in call_results {
-        function.instruction(&Instruction::Drop);
+        function.instruction(Instruction::Drop);
     }
     for ty in func_results {
         push_zero(function, *ty);
     }
-    function.instruction(&Instruction::Return);
-    function.instruction(&Instruction::End);
+    function.instruction(Instruction::Return);
+    if !call_results.is_empty() {
+        function.instruction(Instruction::Else);
+    }
+    function.instruction(Instruction::End);
     Ok(())
 }
 
@@ -976,7 +2199,7 @@ fn block_type(
     ))
 }
 
-fn push_zero(function: &mut Function, ty: ValType) {
+fn push_zero<'a>(function: &mut FuncBuf<'a>, ty: ValType) {
     let insn = match ty {
         ValType::I32 => Instruction::I32Const(0),
         ValType::I64 => Instruction::I64Const(0),
@@ -985,7 +2208,7 @@ fn push_zero(function: &mut Function, ty: ValType) {
         ValType::V128 => Instruction::V128Const(0),
         ValType::Ref(ty) => Instruction::RefNull(ty.heap_type),
     };
-    function.instruction(&insn);
+    function.instruction(insn);
 }
 
 fn assemble(
@@ -1080,12 +2303,23 @@ fn assemble(
         );
     }
     let initial = i32::try_from(minimum).unwrap_or(i32::MAX);
+    let initial_bytes = initial.wrapping_mul(65_536);
     for value in [0, 0, 0, 0, initial, 0, 0, 0] {
         push_i32_global(&mut globals, true, value);
     }
     push_i64_global(&mut globals, 0);
     for _ in 0..27 {
         push_i32_global(&mut globals, true, 0);
+    }
+    for value in [
+        initial_bytes,
+        initial_bytes.wrapping_sub(1),
+        initial_bytes.wrapping_sub(2),
+        initial_bytes.wrapping_sub(4),
+        initial_bytes.wrapping_sub(8),
+        initial_bytes.wrapping_sub(16),
+    ] {
+        push_i32_global(&mut globals, true, value);
     }
     for _ in &map.flag_globals {
         push_i64_global(&mut globals, 0);
@@ -1165,7 +2399,7 @@ fn push_i32_global(globals: &mut GlobalSection, mutable: bool, value: i32) {
 }
 
 fn validate_image(image: &[u8]) -> Result<(), String> {
-    let mut validator = Validator::new_with_features(WasmFeatures::default());
+    let mut validator = Validator::new_with_features(super::wasm_features());
     for payload in Parser::new(0).parse_all(image) {
         let payload = payload.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
         if let ValidPayload::Func(to_validate, body) = validator
@@ -1433,7 +2667,7 @@ impl Map {
     }
 
     fn exited(&self) -> u32 {
-        self.exited
+        self.globals.exited
     }
 
     fn convert_list(&mut self, types: &[wasmparser::ValType]) -> Result<Vec<ValType>, String> {
@@ -1453,6 +2687,15 @@ impl Reencode for Map {
             .map_err(reencode::Error::UserError)
     }
 
+    fn global_index(&mut self, global: u32) -> Result<u32, reencode::Error<String>> {
+        if global >= self.guest_globals {
+            return Err(reencode::Error::UserError(format!(
+                "global index {global} is out of bounds"
+            )));
+        }
+        Ok(global)
+    }
+
     fn instruction<'a>(&mut self, op: Operator<'a>) -> Result<Instruction<'a>, reencode::Error<String>> {
         match op {
             Operator::TableGet { .. }
@@ -1464,6 +2707,12 @@ impl Reencode for Map {
             | Operator::TableInit { .. } => Err(reencode::Error::UserError(
                 "table instructions are not allowed".to_string(),
             )),
+            Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::CallRef { .. }
+            | Operator::ReturnCallRef { .. } => Err(reencode::Error::UserError(
+                "typed function reference instructions are not allowed".to_string(),
+            )),
             Operator::MemoryGrow { mem } if mem != 0 => {
                 Err(reencode::Error::UserError("memory.grow must use memory 0".to_string()))
             }
@@ -1471,7 +2720,7 @@ impl Reencode for Map {
             Operator::MemorySize { mem } if mem != 0 => {
                 Err(reencode::Error::UserError("memory.size must use memory 0".to_string()))
             }
-            Operator::MemorySize { .. } => Ok(Instruction::Call(self.funcs.memory_size)),
+            Operator::MemorySize { .. } => Ok(Instruction::GlobalGet(self.globals.guest_pages)),
             Operator::Call { function_index } => {
                 self.direct_call = true;
                 let mapped = self.function_index(function_index);
@@ -1494,5 +2743,280 @@ fn show(err: reencode::Error<String>) -> String {
         reencode::Error::UserError(message) => message,
         reencode::Error::ParseError(err) => format!("invalid Wasm: {err}"),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasm_encoder::{BlockType, HeapType};
+
+    use super::*;
+
+    fn empty_guest() -> Guest<'static> {
+        Guest {
+            types: Vec::new(),
+            imports: Vec::new(),
+            func_types: vec![99],
+            tables: Vec::new(),
+            memory: wasmparser::MemoryType {
+                memory64: false,
+                shared: false,
+                initial: 1,
+                maximum: Some(1),
+                page_size_log2: None,
+            },
+            globals: Vec::new(),
+            start: None,
+            entry: 0,
+            elements: Vec::new(),
+            data: Vec::new(),
+            bodies: Vec::new(),
+        }
+    }
+
+    fn module_with_start_body(guest_globals: u32, body: Function) -> Vec<u8> {
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        module.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        module.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        module.section(&mems);
+        if guest_globals > 0 {
+            let mut globals = GlobalSection::new();
+            for _ in 0..guest_globals {
+                globals.global(
+                    GlobalType {
+                        val_type: ValType::I32,
+                        mutable: true,
+                        shared: false,
+                    },
+                    &ConstExpr::i32_const(0),
+                );
+            }
+            module.section(&globals);
+        }
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, 0);
+        exports.export("memory", ExportKind::Memory, 0);
+        module.section(&exports);
+        let mut code = CodeSection::new();
+        code.function(&body);
+        module.section(&code);
+        module.finish()
+    }
+
+    #[test]
+    fn sym_stack_unhandled_opcodes_never_pop_below_stack_base() {
+        let guest = empty_guest();
+        let local_types = LocalTypes {
+            params: vec![ValType::I32],
+            runs: Vec::new(),
+        };
+
+        for unhandled in [
+            Operator::RefAsNonNull,
+            Operator::Call { function_index: 0 },
+            Operator::CallIndirect {
+                type_index: 99,
+                table_index: 0,
+            },
+        ] {
+            let mut sym = SymStack::new(&local_types);
+            sym.step(&Operator::LocalGet { local_index: 0 }, &guest);
+            assert_eq!(sym.stack.len(), 1);
+
+            sym.step(
+                &Operator::Block {
+                    blockty: wasmparser::BlockType::Empty,
+                },
+                &guest,
+            );
+            assert_eq!(sym.stack_base(), 1);
+
+            sym.step(&Operator::I32Const { value: 7 }, &guest);
+            assert_eq!(sym.stack.len(), 2);
+
+            sym.step(&unhandled, &guest);
+            assert_eq!(
+                sym.stack.len(),
+                sym.stack_base(),
+                "unhandled op must truncate to stack_base, never below it"
+            );
+
+            // Follow-up push + drop inside the inner block must not overwrite or leak into stack[0].
+            sym.step(&Operator::I32Const { value: 0 }, &guest);
+            assert_eq!(sym.stack.len(), 2);
+            sym.step(&Operator::Drop, &guest);
+            assert_eq!(sym.stack.len(), 1);
+
+            sym.step(&Operator::End, &guest);
+            assert_eq!(sym.stack_base(), 0);
+            assert_eq!(sym.stack.len(), 1);
+            assert_eq!(sym.pop(), SymVal::Local(0));
+        }
+
+        // `precompute_straight_line_hoist` must also preserve outer stack slots across inner unhandled ops.
+        let ops = [
+            Operator::LocalGet { local_index: 0 },
+            Operator::Block {
+                blockty: wasmparser::BlockType::Empty,
+            },
+            Operator::RefAsNonNull,
+            Operator::I32Const { value: 0 },
+            Operator::Drop,
+            Operator::End,
+            Operator::I32Const { value: 0x1337 },
+            Operator::I32Store {
+                memarg: wasmparser::MemArg {
+                    align: 2,
+                    max_align: 2,
+                    offset: 0,
+                    target: wasmparser::MemArgTarget::Memory(0),
+                    ordering: None,
+                },
+            },
+            Operator::End,
+        ];
+        let bounds = MemoryBounds {
+            initial_bytes: 65_536,
+            max_bytes: 65_536,
+        };
+        let hoisted = precompute_straight_line_hoist(&ops, &local_types, &guest, bounds);
+        assert_eq!(
+            hoisted[7], 4,
+            "outer Local(0) address must remain intact after inner block"
+        );
+    }
+
+    #[test]
+    fn transform_rejects_typed_function_reference_ops() {
+        let cases: &[(&str, Function)] = &[
+            ("br_on_null", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::Block(BlockType::Empty));
+                f.instruction(&Instruction::RefNull(HeapType::FUNC));
+                f.instruction(&Instruction::BrOnNull(0));
+                f.instruction(&Instruction::Drop);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("br_on_non_null", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::Block(BlockType::Result(ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::FUNC,
+                }))));
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::BrOnNonNull(0));
+                f.instruction(&Instruction::Unreachable);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::Drop);
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("call_ref", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::CallRef(0));
+                f.instruction(&Instruction::End);
+                f
+            }),
+            ("return_call_ref", {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::RefFunc(0));
+                f.instruction(&Instruction::ReturnCallRef(0));
+                f.instruction(&Instruction::End);
+                f
+            }),
+        ];
+        for (name, body) in cases {
+            let wasm = module_with_start_body(0, body.clone());
+            let err = transform_guest(&wasm, b"aaaaa-aa").expect_err(&format!("{name} must be rejected"));
+            assert!(
+                err.contains("typed function reference instructions are not allowed"),
+                "{name}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_global_index_rejects_out_of_range_guest_globals() {
+        // In-range guest global 0 succeeds when 1 guest global is declared.
+        let mut valid_body = Function::new([]);
+        valid_body.instruction(&Instruction::GlobalGet(0));
+        valid_body.instruction(&Instruction::GlobalSet(0));
+        valid_body.instruction(&Instruction::End);
+        let valid_wasm = module_with_start_body(1, valid_body);
+        transform_guest(&valid_wasm, b"aaaaa-aa").expect("valid guest global 0 must transform");
+
+        // Out-of-range guest global.get / global.set in function bodies are rejected by Map::global_index.
+        for guest_globals in [0u32, 1u32] {
+            for target in [guest_globals, guest_globals + 1] {
+                let mut get_body = Function::new([]);
+                get_body.instruction(&Instruction::GlobalGet(target));
+                get_body.instruction(&Instruction::Drop);
+                get_body.instruction(&Instruction::End);
+                let err = transform_guest(&module_with_start_body(guest_globals, get_body), b"aaaaa-aa")
+                    .expect_err("out-of-range global.get must be rejected");
+                assert!(
+                    err.contains(&format!("global index {target} is out of bounds")),
+                    "{err}"
+                );
+
+                let mut set_body = Function::new([]);
+                set_body.instruction(&Instruction::I32Const(1));
+                set_body.instruction(&Instruction::GlobalSet(target));
+                set_body.instruction(&Instruction::End);
+                let err = transform_guest(&module_with_start_body(guest_globals, set_body), b"aaaaa-aa")
+                    .expect_err("out-of-range global.set must be rejected");
+                assert!(
+                    err.contains(&format!("global index {target} is out of bounds")),
+                    "{err}"
+                );
+            }
+        }
+
+        // Out-of-range global.get inside a constant expression (active data offset) is also rejected.
+        let mut m = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        m.section(&types);
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        m.section(&funcs);
+        let mut mems = MemorySection::new();
+        mems.memory(MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        m.section(&mems);
+        let mut exports = ExportSection::new();
+        exports.export("_start", ExportKind::Func, 0);
+        exports.export("memory", ExportKind::Memory, 0);
+        m.section(&exports);
+        let mut code = CodeSection::new();
+        let mut start = Function::new([]);
+        start.instruction(&Instruction::End);
+        code.function(&start);
+        m.section(&code);
+        let mut data = DataSection::new();
+        data.active(0, &ConstExpr::global_get(0), [1u8]);
+        m.section(&data);
+        let err = transform_guest(&m.finish(), b"aaaaa-aa").expect_err("out-of-range const global.get must fail");
+        assert!(err.contains("global index 0 is out of bounds"), "{err}");
     }
 }

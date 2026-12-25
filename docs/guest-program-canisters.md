@@ -36,7 +36,7 @@ The transform makes eight edits to the guest module:
 - Strips `icp:` custom sections and removes any Wasm `start` section. If a guest had a `start` function, `exec` calls it before `_start`.
 - Keeps shim functions out of the guest function table so `call_indirect` cannot jump into shim or `ic0` code.
 - Rejects `table.grow` and caps declared table count and sizes so indirect tables stay fixed-size like Rust and C WASI outputs.
-- Rewrites guest `memory.size` and `memory.grow` to shim functions that track logical `guest_pages` and cap growth at `GUEST_MEMORY_LIMIT`, which is 64 MiB.
+- Rewrites guest `memory.size` to read logical `guest_pages` inline and rewrites `memory.grow` to a shim function that tracks `guest_pages`, `guest_bytes`, and scalar bounds limits up to `GUEST_MEMORY_LIMIT`, which is 64 MiB.
 - Sets minimum linear memory to at least one 64 KiB page. `exec` uses page 0 as scratch before guest init and after guest wipe.
 - Converts active data segments to passive segments for per-run restore. Element segments stay active, because the replica rejects `table.init`, `table.set`, and `table.fill`. Tables are initialized when the module is installed and are not rewritten per run. Packs per-run dropped flags as bitfields in `i64` globals to stay within the IC limit of 1,000 globals. Checks those flags on guest `data.drop`, `elem.drop`, and `memory.init`. A dropped data segment is empty, so `memory.init` with source offset 0 and length 0 does not trap when the destination is inside the guest memory.
 
