@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
@@ -682,6 +683,26 @@ fn is_guarded_memory(op: &Operator<'_>) -> bool {
     )
 }
 
+fn is_scalar_memory(op: &Operator<'_>) -> bool {
+    is_guarded_memory(op) && !matches!(op, Operator::MemoryFill { .. } | Operator::MemoryCopy { .. })
+}
+
+struct LocalTypes {
+    params: Vec<ValType>,
+    /// Prefix-summed `(end_local_index_exclusive, ValType)` for declared locals.
+    runs: Vec<(u32, ValType)>,
+}
+
+impl LocalTypes {
+    fn is_i32(&self, local_index: u32) -> bool {
+        if let Some(&ty) = self.params.get(local_index as usize) {
+            return ty == ValType::I32;
+        }
+        let pos = self.runs.partition_point(|&(end, _)| end <= local_index);
+        self.runs.get(pos).is_some_and(|&(_, ty)| ty == ValType::I32)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SymVal {
     Local(u32),
@@ -714,17 +735,17 @@ struct StackFrame {
 }
 
 struct SymStack<'a> {
-    local_types: &'a [ValType],
-    write_clock: Vec<u32>,
+    local_types: &'a LocalTypes,
+    write_clock: HashMap<u32, u32>,
     stack: Vec<StackSlot>,
     frames: Vec<StackFrame>,
 }
 
 impl<'a> SymStack<'a> {
-    fn new(local_types: &'a [ValType]) -> Self {
+    fn new(local_types: &'a LocalTypes) -> Self {
         Self {
             local_types,
-            write_clock: vec![0; local_types.len()],
+            write_clock: HashMap::new(),
             stack: Vec::new(),
             frames: vec![StackFrame {
                 stack_base: 0,
@@ -750,7 +771,7 @@ impl<'a> SymStack<'a> {
         }
         match self.stack.pop().unwrap_or(StackSlot::Unknown) {
             StackSlot::Local { index, clock } => {
-                if self.write_clock.get(index as usize).copied() == Some(clock) {
+                if self.write_clock.get(&index).copied().unwrap_or(0) == clock {
                     SymVal::Local(index)
                 } else {
                     SymVal::Unknown
@@ -774,9 +795,8 @@ impl<'a> SymStack<'a> {
     }
 
     fn push_local(&mut self, local_index: u32) {
-        let idx = local_index as usize;
-        if self.local_types.get(idx) == Some(&ValType::I32) {
-            let clock = self.write_clock.get(idx).copied().unwrap_or(0);
+        if self.local_types.is_i32(local_index) {
+            let clock = self.write_clock.get(&local_index).copied().unwrap_or(0);
             self.push_slot(StackSlot::Local {
                 index: local_index,
                 clock,
@@ -795,9 +815,8 @@ impl<'a> SymStack<'a> {
     }
 
     fn bump_write_clock(&mut self, local_index: u32) {
-        if let Some(clock) = self.write_clock.get_mut(local_index as usize) {
-            *clock = clock.wrapping_add(1);
-        }
+        let entry = self.write_clock.entry(local_index).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     fn block_arity(guest: &Guest<'_>, blockty: wasmparser::BlockType) -> (usize, usize) {
@@ -928,8 +947,10 @@ impl<'a> SymStack<'a> {
     }
 }
 
-// Cap per-frame tracked locals so cloning/meeting checked maps across many blocks stays O(1) bounded.
+// Cap per-frame tracked locals and per-function map work so control-flow joins stay O(N) bounded.
 const MAX_TRACKED_LOCALS: usize = 256;
+
+type CheckedMap = Rc<HashMap<u32, u64>>;
 
 #[derive(Clone)]
 struct BlockFrame {
@@ -937,16 +958,38 @@ struct BlockFrame {
     entry_unreachable: bool,
     unreachable: bool,
     saw_else: bool,
-    checked: HashMap<u32, u64>,
-    saved_checked: HashMap<u32, u64>,
-    exit_checked: Option<HashMap<u32, u64>>,
+    checked: CheckedMap,
+    saved_checked: CheckedMap,
+    exit_checked: Option<CheckedMap>,
 }
 
-fn meet_into(dst: &mut Option<HashMap<u32, u64>>, src: &HashMap<u32, u64>) {
+fn local_written_in(local_writes: &HashMap<u32, Vec<usize>>, local: u32, start: usize, end: usize) -> bool {
+    let Some(writes) = local_writes.get(&local) else {
+        return false;
+    };
+    let pos = writes.partition_point(|&w| w <= start);
+    writes.get(pos).is_some_and(|&w| w < end)
+}
+
+fn meet_into(dst: &mut Option<CheckedMap>, src: &CheckedMap, empty: &CheckedMap, work_budget: &mut usize) {
     match dst {
-        None => *dst = Some(src.clone()),
-        Some(map) => {
-            map.retain(|k, v| {
+        None => *dst = Some(Rc::clone(src)),
+        Some(map_rc) => {
+            if Rc::ptr_eq(map_rc, src) || map_rc.is_empty() {
+                return;
+            }
+            if src.is_empty() {
+                *map_rc = Rc::clone(empty);
+                return;
+            }
+            let cost = map_rc.len();
+            if *work_budget < cost {
+                *work_budget = 0;
+                *map_rc = Rc::clone(empty);
+                return;
+            }
+            *work_budget -= cost;
+            Rc::make_mut(map_rc).retain(|k, v| {
                 if let Some(&sv) = src.get(k) {
                     *v = (*v).min(sv);
                     true
@@ -960,58 +1003,68 @@ fn meet_into(dst: &mut Option<HashMap<u32, u64>>, src: &HashMap<u32, u64>) {
 
 struct BoundsTracker<'a> {
     sym: SymStack<'a>,
-    loop_writes: HashMap<usize, HashSet<u32>>,
+    loop_end: HashMap<usize, usize>,
+    local_writes: HashMap<u32, Vec<usize>>,
+    empty_checked: CheckedMap,
+    work_budget: usize,
     frames: Vec<BlockFrame>,
 }
 
 impl<'a> BoundsTracker<'a> {
-    fn new(ops: &[Operator<'_>], local_types: &'a [ValType]) -> Self {
-        let mut loop_writes: HashMap<usize, HashSet<u32>> = HashMap::new();
-        let mut open_kinds: Vec<(bool, usize)> = Vec::new();
-        let mut open_loops: Vec<usize> = Vec::new();
-        for (idx, op) in ops.iter().enumerate() {
-            match op {
-                Operator::Loop { .. } => {
-                    open_kinds.push((true, idx));
-                    open_loops.push(idx);
-                    loop_writes.insert(idx, HashSet::new());
-                }
-                Operator::Block { .. } | Operator::If { .. } => {
-                    open_kinds.push((false, idx));
-                }
-                Operator::End => {
-                    if let Some((true, loop_idx)) = open_kinds.pop() {
-                        open_loops.pop();
-                        if let Some(&parent_loop) = open_loops.last() {
-                            let child = loop_writes.get(&loop_idx).cloned().unwrap_or_default();
-                            if let Some(parent_set) = loop_writes.get_mut(&parent_loop) {
-                                parent_set.extend(child);
-                            }
+    fn new(ops: &[Operator<'_>], local_types: &'a LocalTypes, has_scalar_mem: bool) -> Self {
+        let mut loop_end: HashMap<usize, usize> = HashMap::new();
+        let mut local_writes: HashMap<u32, Vec<usize>> = HashMap::new();
+        if has_scalar_mem {
+            let mut open_kinds: Vec<(bool, usize)> = Vec::new();
+            let mut open_loop_depth: usize = 0;
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Operator::Loop { .. } => {
+                        open_kinds.push((true, idx));
+                        open_loop_depth += 1;
+                    }
+                    Operator::Block { .. } | Operator::If { .. } => {
+                        open_kinds.push((false, idx));
+                    }
+                    Operator::End => {
+                        if let Some((true, loop_start)) = open_kinds.pop() {
+                            open_loop_depth = open_loop_depth.saturating_sub(1);
+                            loop_end.insert(loop_start, idx);
                         }
                     }
-                }
-                Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
-                    if let Some(&inner_loop) = open_loops.last()
-                        && let Some(set) = loop_writes.get_mut(&inner_loop)
-                    {
-                        set.insert(*local_index);
+                    Operator::LocalSet { local_index } | Operator::LocalTee { local_index } if open_loop_depth > 0 => {
+                        local_writes.entry(*local_index).or_default().push(idx);
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        let empty_checked = Rc::new(HashMap::new());
         Self {
             sym: SymStack::new(local_types),
-            loop_writes,
+            loop_end,
+            local_writes,
+            work_budget: ops.len().saturating_mul(16).max(4_096),
             frames: vec![BlockFrame {
                 kind: FrameKind::Func,
                 entry_unreachable: false,
                 unreachable: false,
                 saw_else: false,
-                checked: HashMap::new(),
-                saved_checked: HashMap::new(),
+                checked: Rc::clone(&empty_checked),
+                saved_checked: Rc::clone(&empty_checked),
                 exit_checked: None,
             }],
+            empty_checked,
+        }
+    }
+
+    fn charge_work(&mut self, units: usize) -> bool {
+        if self.work_budget >= units {
+            self.work_budget -= units;
+            true
+        } else {
+            self.work_budget = 0;
+            false
         }
     }
 
@@ -1045,14 +1098,27 @@ impl<'a> BoundsTracker<'a> {
         if self.is_unreachable() {
             return;
         }
-        if let Some(frame) = self.frames.last_mut() {
-            if let Some(existing) = frame.checked.get_mut(&local_index) {
-                if end > *existing {
-                    *existing = end;
-                }
-            } else if frame.checked.len() < MAX_TRACKED_LOCALS {
-                frame.checked.insert(local_index, end);
+        let Some(frame) = self.frames.last() else {
+            return;
+        };
+        if let Some(&existing) = frame.checked.get(&local_index) {
+            if end <= existing {
+                return;
             }
+        } else if frame.checked.len() >= MAX_TRACKED_LOCALS {
+            return;
+        }
+        if Rc::strong_count(&frame.checked) > 1 {
+            let cost = frame.checked.len();
+            if !self.charge_work(cost) {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.checked = Rc::clone(&self.empty_checked);
+                }
+                return;
+            }
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            Rc::make_mut(&mut frame.checked).insert(local_index, end);
         }
     }
 
@@ -1067,14 +1133,21 @@ impl<'a> BoundsTracker<'a> {
             return;
         }
         let last_idx = self.frames.len() - 1;
+        let empty = &self.empty_checked;
+        let budget = &mut self.work_budget;
         if target_idx == last_idx {
             let frame = &mut self.frames[last_idx];
             let mut exit = frame.exit_checked.take();
-            meet_into(&mut exit, &frame.checked);
+            meet_into(&mut exit, &frame.checked, empty, budget);
             frame.exit_checked = exit;
         } else {
             let (left, right) = self.frames.split_at_mut(target_idx + 1);
-            meet_into(&mut left[target_idx].exit_checked, &right.last().unwrap().checked);
+            meet_into(
+                &mut left[target_idx].exit_checked,
+                &right.last().unwrap().checked,
+                empty,
+                budget,
+            );
         }
     }
 
@@ -1085,36 +1158,56 @@ impl<'a> BoundsTracker<'a> {
                 let (parent_unreach, parent_checked) = self
                     .frames
                     .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
                 self.frames.push(BlockFrame {
                     kind: FrameKind::Block,
                     entry_unreachable: parent_unreach,
                     unreachable: parent_unreach,
                     saw_else: false,
                     checked: parent_checked,
-                    saved_checked: HashMap::new(),
+                    saved_checked: Rc::clone(&self.empty_checked),
                     exit_checked: None,
                 });
             }
             Operator::Loop { .. } => {
-                let (parent_unreach, mut child_checked) = self
+                let (parent_unreach, parent_checked) = self
                     .frames
                     .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
-                if let Some(writes) = self.loop_writes.get(&op_index) {
-                    for local in writes {
-                        child_checked.remove(local);
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
+                let child_checked = if parent_checked.is_empty() {
+                    Rc::clone(&self.empty_checked)
+                } else if let Some(&end_idx) = self.loop_end.get(&op_index) {
+                    if !self.charge_work(parent_checked.len()) {
+                        Rc::clone(&self.empty_checked)
+                    } else if parent_checked
+                        .keys()
+                        .any(|&local| local_written_in(&self.local_writes, local, op_index, end_idx))
+                    {
+                        let filtered = parent_checked
+                            .iter()
+                            .filter(|&(&local, _)| !local_written_in(&self.local_writes, local, op_index, end_idx))
+                            .map(|(&k, &v)| (k, v))
+                            .collect::<HashMap<_, _>>();
+                        if filtered.is_empty() {
+                            Rc::clone(&self.empty_checked)
+                        } else {
+                            Rc::new(filtered)
+                        }
+                    } else {
+                        parent_checked
                     }
-                }
+                } else {
+                    Rc::clone(&self.empty_checked)
+                };
                 self.frames.push(BlockFrame {
                     kind: FrameKind::Loop,
                     entry_unreachable: parent_unreach,
                     unreachable: parent_unreach,
                     saw_else: false,
                     checked: child_checked,
-                    saved_checked: HashMap::new(),
+                    saved_checked: Rc::clone(&self.empty_checked),
                     exit_checked: None,
                 });
             }
@@ -1122,39 +1215,43 @@ impl<'a> BoundsTracker<'a> {
                 let (parent_unreach, parent_checked) = self
                     .frames
                     .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
+                    .map(|f| (f.unreachable, Rc::clone(&f.checked)))
+                    .unwrap_or_else(|| (false, Rc::clone(&self.empty_checked)));
                 self.frames.push(BlockFrame {
                     kind: FrameKind::If,
                     entry_unreachable: parent_unreach,
                     unreachable: parent_unreach,
                     saw_else: false,
-                    checked: parent_checked.clone(),
+                    checked: Rc::clone(&parent_checked),
                     saved_checked: parent_checked,
                     exit_checked: None,
                 });
             }
             Operator::Else => {
+                let empty = &self.empty_checked;
+                let budget = &mut self.work_budget;
                 if let Some(frame) = self.frames.last_mut() {
                     if !frame.unreachable {
-                        meet_into(&mut frame.exit_checked, &frame.checked);
+                        meet_into(&mut frame.exit_checked, &frame.checked, empty, budget);
                     }
                     frame.saw_else = true;
                     frame.unreachable = frame.entry_unreachable;
-                    frame.checked = frame.saved_checked.clone();
+                    frame.checked = Rc::clone(&frame.saved_checked);
                 }
             }
             Operator::End => {
                 if self.frames.len() > 1 {
                     let mut frame = self.frames.pop().unwrap();
+                    let empty = &self.empty_checked;
+                    let budget = &mut self.work_budget;
                     let merged = if frame.kind == FrameKind::Loop {
                         if !frame.unreachable { Some(frame.checked) } else { None }
                     } else {
                         if frame.kind == FrameKind::If && !frame.saw_else && !frame.entry_unreachable {
-                            meet_into(&mut frame.exit_checked, &frame.saved_checked);
+                            meet_into(&mut frame.exit_checked, &frame.saved_checked, empty, budget);
                         }
                         if !frame.unreachable {
-                            meet_into(&mut frame.exit_checked, &frame.checked);
+                            meet_into(&mut frame.exit_checked, &frame.checked, empty, budget);
                         }
                         frame.exit_checked
                     };
@@ -1162,7 +1259,7 @@ impl<'a> BoundsTracker<'a> {
                         match merged {
                             Some(m) => parent.checked = m,
                             None => {
-                                parent.checked.clear();
+                                parent.checked = Rc::clone(&self.empty_checked);
                                 parent.unreachable = true;
                                 if let Some(sym_frame) = self.sym.frames.last_mut() {
                                     sym_frame.unreachable = true;
@@ -1207,8 +1304,23 @@ impl<'a> BoundsTracker<'a> {
                 }
             }
             Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                let Some(frame) = self.frames.last() else {
+                    return;
+                };
+                if !frame.checked.contains_key(local_index) {
+                    return;
+                }
+                if Rc::strong_count(&frame.checked) > 1 {
+                    let cost = frame.checked.len();
+                    if !self.charge_work(cost) {
+                        if let Some(frame) = self.frames.last_mut() {
+                            frame.checked = Rc::clone(&self.empty_checked);
+                        }
+                        return;
+                    }
+                }
                 if let Some(frame) = self.frames.last_mut() {
-                    frame.checked.remove(local_index);
+                    Rc::make_mut(&mut frame.checked).remove(local_index);
                 }
             }
             _ => {}
@@ -1373,7 +1485,7 @@ fn is_straight_line_barrier(op: &Operator<'_>) -> bool {
 
 fn precompute_straight_line_hoist(
     ops: &[Operator<'_>],
-    local_types: &[ValType],
+    local_types: &LocalTypes,
     guest: &Guest<'_>,
     bounds: MemoryBounds,
 ) -> Vec<u64> {
@@ -1411,27 +1523,26 @@ fn precompute_straight_line_hoist(
     }
 
     let mut hoisted = vec![0u64; ops.len()];
-    let mut state: Vec<(u32, u64, u64)> = vec![(0, 0, 0); local_types.len()];
+    let mut state: HashMap<u32, (u32, u64, u64)> = HashMap::new();
     let mut epoch: u32 = 1;
     for (i, op) in ops.iter().enumerate().rev() {
         if is_straight_line_barrier(op) {
             epoch = epoch.wrapping_add(1);
             if epoch == 0 {
-                state.fill((0, 0, 0));
+                state.clear();
                 epoch = 1;
             }
             continue;
         }
         match op {
             Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
-                if let Some(slot) = state.get_mut(*local_index as usize) {
+                if let Some(slot) = state.get_mut(local_index) {
                     slot.0 = 0;
                 }
             }
             _ => {
-                if let Some((b, end)) = accesses[i]
-                    && let Some(slot) = state.get_mut(b as usize)
-                {
+                if let Some((b, end)) = accesses[i] {
+                    let slot = state.entry(b).or_insert((0, 0, 0));
                     if slot.0 != epoch {
                         *slot = (epoch, 0, 0);
                     }
@@ -1860,14 +1971,15 @@ fn rewrite_bodies(
         let old = u32::try_from(guest.imports.len() + index).unwrap_or(0);
         let unwind = in_set[old as usize];
         let func_results = map.results_of(old)?;
-        let mut local_types = Vec::new();
+        let mut param_types = Vec::new();
         if let Some(ty) = guest.types.get(map.func_types[index] as usize) {
             for p in ty.params() {
-                local_types.push(map.val_type(*p).map_err(show)?);
+                param_types.push(map.val_type(*p).map_err(show)?);
             }
         }
-        let param_count = local_types.len() as u32;
+        let param_count = param_types.len() as u32;
         let mut locals = Vec::new();
+        let mut local_runs = Vec::new();
         let mut declared = 0u32;
         for pair in body
             .get_locals_reader()
@@ -1877,10 +1989,14 @@ fn rewrite_bodies(
             let vt = map.val_type(ty).map_err(show)?;
             declared = declared.saturating_add(count);
             locals.push((count, vt));
-            for _ in 0..count {
-                local_types.push(vt);
+            if count > 0 {
+                local_runs.push((param_count.saturating_add(declared), vt));
             }
         }
+        let local_types = LocalTypes {
+            params: param_types,
+            runs: local_runs,
+        };
         let scratch = param_count.saturating_add(declared);
         let ops: Vec<Operator<'_>> = body
             .get_operators_reader()
@@ -1889,8 +2005,13 @@ fn rewrite_bodies(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("invalid instruction: {err}"))?;
         let mut function = FuncBuf::new(locals, scratch);
-        let hoisted_ends = precompute_straight_line_hoist(&ops, &local_types, guest, bounds);
-        let mut tracker = BoundsTracker::new(&ops, &local_types);
+        let has_scalar_mem = ops.iter().any(is_scalar_memory);
+        let hoisted_ends = if has_scalar_mem {
+            precompute_straight_line_hoist(&ops, &local_types, guest, bounds)
+        } else {
+            Vec::new()
+        };
+        let mut tracker = BoundsTracker::new(&ops, &local_types, has_scalar_mem);
         let mut i = 0usize;
         while i < ops.len() {
             if is_pure_store_value(&ops[i]) && i + 1 < ops.len() && is_scalar_store(&ops[i + 1]) {
@@ -1911,7 +2032,7 @@ fn rewrite_bodies(
                         addr,
                         offset,
                         size,
-                        hoisted_end: hoisted_ends[i + 1],
+                        hoisted_end: hoisted_ends.get(i + 1).copied().unwrap_or(0),
                     },
                 )?;
                 let val_insn = map.instruction(ops[i].clone()).map_err(show)?;
@@ -2006,7 +2127,8 @@ fn rewrite_bodies(
                         return Err("simd memory instructions are not allowed".to_string());
                     }
                     if is_guarded_memory(&other) {
-                        emit_guarded_memory(&mut function, map, &other, &mut tracker, hoisted_ends[i], bounds)?;
+                        let hoisted_end = hoisted_ends.get(i).copied().unwrap_or(0);
+                        emit_guarded_memory(&mut function, map, &other, &mut tracker, hoisted_end, bounds)?;
                     } else {
                         let insn = map.instruction(other).map_err(show)?;
                         function.instruction(insn);

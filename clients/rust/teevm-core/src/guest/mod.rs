@@ -712,4 +712,77 @@ mod tests {
         );
         assert!(result_b.is_ok() || result_b.unwrap_err().contains("complexity"));
     }
+
+    #[test]
+    fn deeply_nested_loops_writing_distinct_locals_stay_linear() {
+        let mem = MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        // Shape A: 10,000 nested loops each writing a distinct local (no memory accesses).
+        let mut no_mem = Function::new([(10_000, EncValType::I32)]);
+        for i in 0..10_000u32 {
+            no_mem.instruction(&Instruction::Loop(BlockType::Empty));
+            no_mem.instruction(&Instruction::I32Const(i as i32));
+            no_mem.instruction(&Instruction::LocalSet(i));
+        }
+        for _ in 0..10_000 {
+            no_mem.instruction(&Instruction::End);
+        }
+        no_mem.instruction(&Instruction::End);
+        let guest_a = guest_with_functions(vec![no_mem]);
+        let start_a = Instant::now();
+        let res_a = transform::transform_guest(&guest_a, OFFLINE_CHECK_PRINCIPAL)
+            .expect("10,000 nested loops without memory ops transform cleanly");
+        assert!(
+            start_a.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 10,000 nested loops without memory ops, took {:?}",
+            start_a.elapsed()
+        );
+        assert!(!res_a.wasm.is_empty());
+
+        // Shape B: 256 pre-checked locals entering 10,000 nested loops each writing a distinct local,
+        // with a scalar load inside the innermost loop so full BoundsTracker indexing runs.
+        let mut with_mem = Function::new([(10_000, EncValType::I32)]);
+        for i in 0..256u32 {
+            with_mem.instruction(&Instruction::LocalGet(i));
+            with_mem.instruction(&Instruction::I32Load(mem));
+            with_mem.instruction(&Instruction::Drop);
+        }
+        for i in 0..10_000u32 {
+            with_mem.instruction(&Instruction::Loop(BlockType::Empty));
+            with_mem.instruction(&Instruction::I32Const(i as i32));
+            with_mem.instruction(&Instruction::LocalSet(i));
+        }
+        with_mem.instruction(&Instruction::LocalGet(0));
+        with_mem.instruction(&Instruction::I32Load(mem));
+        with_mem.instruction(&Instruction::Drop);
+        for _ in 0..10_000 {
+            with_mem.instruction(&Instruction::End);
+        }
+        with_mem.instruction(&Instruction::End);
+        let guest_b = guest_with_functions(vec![with_mem]);
+        let start_b = Instant::now();
+        let res_b = transform::transform_guest(&guest_b, OFFLINE_CHECK_PRINCIPAL)
+            .expect("10,000 nested loops with memory ops transform cleanly");
+        assert!(
+            start_b.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 10,000 nested loops with memory ops, took {:?}",
+            start_b.elapsed()
+        );
+        assert!(!res_b.wasm.is_empty());
+
+        // Shape C: Bulk memory without scalar loads must not panic on empty hoist table.
+        let mut bulk_only = Function::new([]);
+        bulk_only.instruction(&Instruction::I32Const(0));
+        bulk_only.instruction(&Instruction::I32Const(0));
+        bulk_only.instruction(&Instruction::I32Const(16));
+        bulk_only.instruction(&Instruction::MemoryFill(0));
+        bulk_only.instruction(&Instruction::End);
+        let guest_c = guest_with_functions(vec![bulk_only]);
+        transform::transform_guest(&guest_c, OFFLINE_CHECK_PRINCIPAL)
+            .expect("bulk-only memory function transforms cleanly");
+    }
 }
