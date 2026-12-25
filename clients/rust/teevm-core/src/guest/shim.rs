@@ -108,10 +108,16 @@ pub(super) struct Globals {
     pub cache: u32,
     pub chacha_sp: u32,
     pub chacha_base: u32,
+    pub guest_bytes: u32,
+    pub limit_1: u32,
+    pub limit_2: u32,
+    pub limit_4: u32,
+    pub limit_8: u32,
+    pub limit_16: u32,
 }
 
 impl Globals {
-    pub(super) const FIXED: u32 = 36;
+    pub(super) const FIXED: u32 = 42;
 
     pub(super) fn at(base: u32) -> Self {
         Self {
@@ -129,6 +135,23 @@ impl Globals {
             cache: base + 18,
             chacha_sp: base + 34,
             chacha_base: base + 35,
+            guest_bytes: base + 36,
+            limit_1: base + 37,
+            limit_2: base + 38,
+            limit_4: base + 39,
+            limit_8: base + 40,
+            limit_16: base + 41,
+        }
+    }
+
+    pub(super) fn limit_fixed(&self, end: u64) -> Option<u32> {
+        match end {
+            1 => Some(self.limit_1),
+            2 => Some(self.limit_2),
+            4 => Some(self.limit_4),
+            8 => Some(self.limit_8),
+            16 => Some(self.limit_16),
+            _ => None,
         }
     }
 }
@@ -472,12 +495,7 @@ pub(super) fn wasi_entries() -> Vec<(&'static str, &'static [ValType], &'static 
 #[derive(Clone, Copy)]
 pub(super) struct Funcs {
     pub base: u32,
-    pub memory_size: u32,
     pub memory_grow: u32,
-    pub check_fixed_1: u32,
-    pub check_fixed_2: u32,
-    pub check_fixed_4: u32,
-    pub check_fixed_8: u32,
     pub check_range: u32,
     pub memory_fill: u32,
     pub memory_copy: u32,
@@ -490,13 +508,8 @@ pub(super) struct Funcs {
 
 impl Funcs {
     pub(super) fn plan(base: u32, chacha_wasm: &[u8]) -> Self {
-        let memory_size = base + wasi_len();
-        let memory_grow = memory_size + 1;
-        let check_fixed_1 = memory_grow + 1;
-        let check_fixed_2 = check_fixed_1 + 1;
-        let check_fixed_4 = check_fixed_2 + 1;
-        let check_fixed_8 = check_fixed_4 + 1;
-        let check_range = check_fixed_8 + 1;
+        let memory_grow = base + wasi_len();
+        let check_range = memory_grow + 1;
         let memory_fill = check_range + 1;
         let memory_copy = memory_fill + 1;
         let check_dropped_init = memory_copy + 1;
@@ -505,12 +518,7 @@ impl Funcs {
         let inspect = exec + 1;
         Self {
             base,
-            memory_size,
             memory_grow,
-            check_fixed_1,
-            check_fixed_2,
-            check_fixed_4,
-            check_fixed_8,
             check_range,
             memory_fill,
             memory_copy,
@@ -524,16 +532,6 @@ impl Funcs {
 
     pub(super) fn wasi(&self, index: u32) -> u32 {
         self.base + index
-    }
-
-    pub(super) fn check_fixed(&self, size: i32) -> Option<u32> {
-        match size {
-            1 => Some(self.check_fixed_1),
-            2 => Some(self.check_fixed_2),
-            4 => Some(self.check_fixed_4),
-            8 => Some(self.check_fixed_8),
-            _ => None,
-        }
     }
 }
 
@@ -590,12 +588,7 @@ pub(super) fn emit(layout: &Layout, chacha_wasm: &[u8]) -> Result<ShimCode, Stri
     for entry in wasi_table() {
         push(entry.params, entry.results, emit_wasi(layout, entry, chacha_wasm));
     }
-    push(&[], &[I32], emit_memory_size(layout));
     push(&[I32], &[I32], emit_memory_grow(layout));
-    push(&[I32], &[I32], emit_check_fixed(layout, 1));
-    push(&[I32], &[I32], emit_check_fixed(layout, 2));
-    push(&[I32], &[I32], emit_check_fixed(layout, 4));
-    push(&[I32], &[I32], emit_check_fixed(layout, 8));
     push(&[I32, I32], &[I32], emit_check_range(layout));
     push(&[I32, I32, I32], &[], emit_memory_fill(layout));
     push(&[I32, I32, I32], &[], emit_memory_copy(layout));
@@ -938,15 +931,20 @@ fn emit_proc_exit(layout: &Layout) -> Function {
     b.finish()
 }
 
-fn emit_memory_size(layout: &Layout) -> Function {
-    let mut b = B::new(&[]);
-    b.global_get(layout.globals.guest_pages);
-    b.finish()
+fn set_guest_limits_const(b: &mut B, layout: &Layout, pages: i32) {
+    let bytes = pages.wrapping_mul(PAGE);
+    b.const_i32(pages).global_set(layout.globals.guest_pages);
+    b.const_i32(bytes).global_set(layout.globals.guest_bytes);
+    b.const_i32(bytes.wrapping_sub(1)).global_set(layout.globals.limit_1);
+    b.const_i32(bytes.wrapping_sub(2)).global_set(layout.globals.limit_2);
+    b.const_i32(bytes.wrapping_sub(4)).global_set(layout.globals.limit_4);
+    b.const_i32(bytes.wrapping_sub(8)).global_set(layout.globals.limit_8);
+    b.const_i32(bytes.wrapping_sub(16)).global_set(layout.globals.limit_16);
 }
 
 fn emit_memory_grow(layout: &Layout) -> Function {
-    // 0 delta, 1 new logical size, 2 scratch.
-    let mut b = B::new(&[(2, I32)]);
+    // 0 delta, 1 new logical size, 2 scratch, 3 new byte limit.
+    let mut b = B::new(&[(3, I32)]);
     b.local_get(0)
         .global_get(layout.globals.guest_pages)
         .i(Instruction::I32Add)
@@ -978,6 +976,31 @@ fn emit_memory_grow(layout: &Layout) -> Function {
     b.i(Instruction::End);
     b.global_get(layout.globals.guest_pages).local_set(2);
     b.local_get(1).global_set(layout.globals.guest_pages);
+    b.local_get(1)
+        .const_i32(16)
+        .i(Instruction::I32Shl)
+        .local_tee(3)
+        .global_set(layout.globals.guest_bytes);
+    b.local_get(3)
+        .const_i32(1)
+        .i(Instruction::I32Sub)
+        .global_set(layout.globals.limit_1);
+    b.local_get(3)
+        .const_i32(2)
+        .i(Instruction::I32Sub)
+        .global_set(layout.globals.limit_2);
+    b.local_get(3)
+        .const_i32(4)
+        .i(Instruction::I32Sub)
+        .global_set(layout.globals.limit_4);
+    b.local_get(3)
+        .const_i32(8)
+        .i(Instruction::I32Sub)
+        .global_set(layout.globals.limit_8);
+    b.local_get(3)
+        .const_i32(16)
+        .i(Instruction::I32Sub)
+        .global_set(layout.globals.limit_16);
     b.local_get(2);
     b.finish()
 }
@@ -996,24 +1019,6 @@ fn emit_range_trap(b: &mut B, layout: &Layout, addr: u32, len: u32) {
     b.i(Instruction::If(BlockType::Empty))
         .i(Instruction::Unreachable)
         .i(Instruction::End);
-}
-
-fn emit_check_fixed(layout: &Layout, size: i64) -> Function {
-    let mut b = B::new(&[]);
-    b.local_get(0)
-        .i(Instruction::I64ExtendI32U)
-        .const_i64(size)
-        .i(Instruction::I64Add)
-        .global_get(layout.globals.guest_pages)
-        .i(Instruction::I64ExtendI32U)
-        .const_i64(16)
-        .i(Instruction::I64Shl)
-        .i(Instruction::I64GtU);
-    b.i(Instruction::If(BlockType::Empty))
-        .i(Instruction::Unreachable)
-        .i(Instruction::End);
-    b.local_get(0);
-    b.finish()
 }
 
 fn emit_check_range(layout: &Layout) -> Function {
@@ -1337,7 +1342,7 @@ fn emit_prepare(b: &mut B, layout: &Layout) {
         b.const_i32(0).global_set(layout.globals.cache + index);
     }
     clear_flags(b, layout);
-    b.const_i32(layout.initial_pages).global_set(layout.globals.guest_pages);
+    set_guest_limits_const(b, layout, layout.initial_pages);
     ensure_stable(b, layout);
     b.call(layout.ic0.msg_arg_data_size).local_set(0);
     b.local_get(0).const_i32(32).i(Instruction::I32LtU);
@@ -1512,7 +1517,7 @@ fn emit_reply(b: &mut B, layout: &Layout) {
     ] {
         b.const_i32(0).global_set(global);
     }
-    b.const_i32(layout.initial_pages).global_set(layout.globals.guest_pages);
+    set_guest_limits_const(b, layout, layout.initial_pages);
     clear_flags(b, layout);
     accept_spent_plus_margin(b, layout);
     b.const_i32(0).call(layout.ic0.performance_counter).local_set(10);

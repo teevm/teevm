@@ -61,7 +61,7 @@ All limits below are enforced directly in teeVM's validator, transformer, shim, 
 | Guest `stdout` (`committed` output) | **1 MiB** (1,048,576 bytes) | `GUEST_STDOUT_LIMIT` / `STDOUT_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`, `shim.rs`, `client.rs`; leaves room under the 2 MiB IC `RESPONSE_LIMIT` for signatures) |
 | Declared tables | **4** tables | `MAX_TABLES` (`clients/rust/teevm-core/src/guest/transform.rs`) |
 | Entries per table | **65,536** entries (`initial` and `maximum`) | `MAX_TABLE_ENTRIES` (`clients/rust/teevm-core/src/guest/transform.rs`) |
-| Total Wasm globals | **1,000** total (`guest_globals + 36 + ceil((data_segments + elem_segments) / 64) <= 1000`) | `Globals::FIXED = 36` (`shim.rs`) and global cap check (`transform.rs`) |
+| Total Wasm globals | **1,000** total (`guest_globals + 42 + ceil((data_segments + elem_segments) / 64) <= 1000`) | `Globals::FIXED = 42` (`shim.rs`) and global cap check (`transform.rs`) |
 | Transformed canister code section | **12 MiB** (12,582,912 bytes) | `MAX_CODE_SECTION` (`clients/rust/teevm-core/src/guest/transform.rs`) |
 | Per-run IC instruction budget | **40,000,000,000** (40 billion) instructions | `MAX_RUN_INSTRUCTIONS` / `MESSAGE_INSTRUCTION_LIMIT` (`src/teevm/src/api.rs`) |
 

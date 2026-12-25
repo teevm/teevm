@@ -561,11 +561,71 @@ mod tests {
         let image = transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL).expect("heavy guest transforms");
         let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
         assert_eq!(max_idx, 14);
-        assert!(max_score < 300_000, "expected complexity < 300000, got {max_score}");
+        assert!(max_score < 25_000, "expected complexity < 25000, got {max_score}");
         let code_size = transform::code_section_size(&image.wasm);
         assert!(
             code_size > 0 && code_size < 128 * 1024,
             "unexpected code section size {code_size}"
         );
+    }
+
+    #[test]
+    fn heavy_dynamic_memory_function_stays_well_under_complexity_cap() {
+        let mem = |offset: u64| MemArg {
+            offset,
+            align: 0,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mut func = Function::new([(1, EncValType::I32)]);
+        for i in 0..4_386u32 {
+            let offset = if i % 2 == 0 { 0 } else { u64::from((i % 16) + 1) };
+            func.instruction(&Instruction::LocalGet(0));
+            func.instruction(&Instruction::I32Const(1));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::LocalTee(0));
+            match i % 8 {
+                0 => {
+                    func.instruction(&Instruction::I32Load8U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                1 => {
+                    func.instruction(&Instruction::I32Load16U(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                2 => {
+                    func.instruction(&Instruction::I32Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                3 => {
+                    func.instruction(&Instruction::I64Load(mem(offset)));
+                    func.instruction(&Instruction::Drop);
+                }
+                4 => {
+                    func.instruction(&Instruction::I32Const(1));
+                    func.instruction(&Instruction::I32Store8(mem(offset)));
+                }
+                5 => {
+                    func.instruction(&Instruction::I32Const(2));
+                    func.instruction(&Instruction::I32Store16(mem(offset)));
+                }
+                6 => {
+                    func.instruction(&Instruction::I32Const(4));
+                    func.instruction(&Instruction::I32Store(mem(offset)));
+                }
+                _ => {
+                    func.instruction(&Instruction::I64Const(8));
+                    func.instruction(&Instruction::I64Store(mem(offset)));
+                }
+            }
+        }
+        func.instruction(&Instruction::End);
+
+        let guest = guest_with_functions(vec![func]);
+        let image =
+            transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL).expect("dynamic heavy guest transforms");
+        let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
+        assert_eq!(max_idx, 14);
+        assert!(max_score < 100_000, "expected complexity < 100000, got {max_score}");
     }
 }

@@ -1465,4 +1465,220 @@ mod tests {
             "computed address",
         );
     }
+
+    #[test]
+    fn bounds_check_zero_initial_pages_and_grow() {
+        // `memory_shape` clamps `(memory 0)` to 1 initial page because the shim uses page 0 as scratch.
+        let zero_initial_oob = r#"(module
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (memory (export "memory") 0)
+            (func (export "_start")
+                (if (i32.ne (memory.size) (i32.const 1)) (then unreachable))
+                (if (call $random_get (i32.const 0) (i32.const 16)) (then unreachable))
+                (drop (i32.load8_u (i32.const 65536)))))"#;
+        let err = exec_guest(zero_initial_oob).expect_err("past clamped initial page must trap OOB");
+        assert!(err.contains("out of bounds"), "{err}");
+
+        let zero_grow_ok = r#"(module
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (memory (export "memory") 0)
+            (func (export "_start")
+                (if (i32.ne (memory.size) (i32.const 1)) (then unreachable))
+                (if (i32.ne (memory.grow (i32.const 1)) (i32.const 1)) (then unreachable))
+                (if (i32.ne (memory.size) (i32.const 2)) (then unreachable))
+                (if (call $random_get (i32.const 0) (i32.const 16)) (then unreachable))
+                (i32.store8 (i32.const 131071) (i32.const 77))
+                (if (i32.ne (i32.load8_u (i32.const 131071)) (i32.const 77)) (then unreachable))))"#;
+        exec_guest(zero_grow_ok).expect("grow from clamped zero-page works up to last byte");
+
+        let zero_grow_guard_oob = r#"(module
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (memory (export "memory") 0)
+            (func (export "_start")
+                (drop (memory.grow (i32.const 1)))
+                (if (call $random_get (i32.const 0) (i32.const 16)) (then unreachable))
+                (drop (i32.load8_u (i32.const 131072)))))"#;
+        let err = exec_guest(zero_grow_guard_oob).expect_err("guard page past grown memory must trap OOB");
+        assert!(err.contains("out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn bounds_check_large_offset_past_initial_and_past_max() {
+        let large_offset = |grow: bool, addr: &str| {
+            let grow_op = if grow { "(drop (memory.grow (i32.const 1)))" } else { "" };
+            format!(
+                r#"(module
+                (memory (export "memory") 1)
+                (func (export "_start")
+                    {grow_op}
+                    (drop (i32.load offset=70000 (i32.const {addr})))))"#
+            )
+        };
+        let err = exec_guest(&large_offset(false, "0")).expect_err("offset past initial before grow must trap");
+        assert!(err.contains("out of bounds"), "{err}");
+        exec_guest(&large_offset(true, "0")).expect("offset past initial succeeds after grow");
+        exec_guest(&large_offset(true, "61068")).expect("exact last 4 bytes after grow succeeds");
+        for bad in ["61069", "-1", "-2147483648"] {
+            let err = exec_guest(&large_offset(true, bad)).expect_err("oob/wrap past grown limit must trap");
+            assert!(err.contains("out of bounds"), "addr={bad}: {err}");
+        }
+
+        let past_max = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (drop (i32.load offset=67108864 (i32.const 0)))))"#;
+        let err = exec_guest(past_max).expect_err("offset past max_bytes must trap");
+        assert!(err.contains("out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn bounds_check_fixed_limits_nonzero_offset_and_guard_page() {
+        for grow in [false, true] {
+            let limit = if grow { 131_072 } else { 65_536 };
+            let grow_op = if grow { "(drop (memory.grow (i32.const 1)))" } else { "" };
+            for (op, end) in [
+                ("i32.load8_u offset=0", 1),
+                ("i32.load16_u offset=0", 2),
+                ("i32.load offset=0", 4),
+                ("i32.load offset=4", 8),
+                ("i64.load offset=8", 16),
+                ("i32.load offset=12", 16),
+            ] {
+                let ok_addr = limit - end;
+                let ok_body = format!("{grow_op} (drop ({op} (i32.const {ok_addr})))");
+                run_body_with_guard_page(&ok_body, true)
+                    .unwrap_or_else(|e| panic!("grow={grow} op={op} ok_addr={ok_addr} failed: {e}"));
+
+                let bad_addr = limit - end + 1;
+                let bad_body = format!("{grow_op} (drop ({op} (i32.const {bad_addr})))");
+                let err = run_body_with_guard_page(&bad_body, true)
+                    .expect_err(&format!("grow={grow} op={op} bad_addr={bad_addr} must trap"));
+                assert!(err.contains("out of bounds"), "grow={grow} op={op}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_tracker_dataflow_soundness() {
+        // 1. Mutating a local after pushing its old value onto the stack must invalidate stack tracking.
+        let stack_invalidation = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32)
+                (local.set $p (i32.const 0))
+                (drop (i32.load (local.get $p)))
+                (local.set $p (i32.const 65536))
+                (local.get $p)
+                (local.set $p (i32.const 0))
+                (drop (i32.load (local.get $p)))
+                (i32.const 42)
+                (i32.store)))"#;
+        let err = exec_guest(stack_invalidation).expect_err("stale stack slot must still be bounds-checked");
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // 2. Mutating a checked local inside an `if` branch must force a recheck after `end`.
+        let branch_mutation = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32)
+                (local.set $p (i32.const 0))
+                (drop (i32.load offset=8 (local.get $p)))
+                (if (i32.const 1)
+                    (then (local.set $p (i32.const 65536))))
+                (drop (i32.load (local.get $p)))))"#;
+        let err = exec_guest(branch_mutation).expect_err("branch-mutated local must recheck");
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // 3. Loop backedge mutation must recheck on iteration 2.
+        let loop_mutation = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32) (local $i i32)
+                (local.set $p (i32.const 0))
+                (drop (i32.load (local.get $p)))
+                (loop $l
+                    (drop (i32.load (local.get $p)))
+                    (local.set $p (i32.const 65536))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br_if $l (i32.lt_u (local.get $i) (i32.const 2))))))"#;
+        let err = exec_guest(loop_mutation).expect_err("loop-mutated local must trap on iteration 2");
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // 4. `if`/`else` meet keeps only the minimum checked end across arms.
+        let if_else_meet = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32)
+                (local.set $p (i32.const 65528))
+                (if (i32.const 1)
+                    (then (drop (i32.load offset=0 (local.get $p))))
+                    (else (drop (i32.load offset=12 (local.get $p)))))
+                (drop (i32.load offset=12 (local.get $p)))))"#;
+        let err = exec_guest(if_else_meet).expect_err("meet(4, 16) = 4 must recheck end=16");
+        assert!(err.contains("out of bounds"), "{err}");
+
+        // 5. Straight-line hoisting must NOT cross a non-memory trapping op like `i32.div_u`.
+        let div_before_oob = r#"(module
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (local $p i32) (local $z i32)
+                (local.set $p (i32.const 65532))
+                (local.set $z (i32.const 0))
+                (drop (i32.load offset=0 (local.get $p)))
+                (drop (i32.div_u (i32.const 1) (local.get $z)))
+                (drop (i32.load offset=8 (local.get $p)))))"#;
+        let err = exec_guest(div_before_oob).expect_err("div by zero must trap before later OOB");
+        assert!(
+            err.contains("divide by zero"),
+            "expected integer divide by zero before later OOB, got: {err}"
+        );
+    }
+
+    #[test]
+    fn exit_check_tail_calls_and_active_table_indirect() {
+        let guest = r#"(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (elem (i32.const 0) $via_table)
+            (type $sig (func (param i32) (result i32)))
+            (func $do_exit (param $code i32) (result i32)
+                (call $exit (local.get $code))
+                (unreachable))
+            (func $tail_end (param $code i32) (result i32)
+                (call $do_exit (local.get $code)))
+            (func $tail_ret (param $code i32) (result i32)
+                (return (call $tail_end (local.get $code))))
+            (func $via_table (type $sig)
+                (call $tail_ret (local.get 0)))
+            (func $unused_same_sig (type $sig)
+                (i32.add (local.get 0) (i32.const 1)))
+            (func (export "_start")
+                (drop (call_indirect (type $sig) (i32.const 42) (i32.const 0)))
+                (unreachable)))"#;
+        let reply = exec_guest(guest).expect("tail + call_indirect proc_exit");
+        assert_eq!(parse_reply(&reply), Ok((7, GuestOutput::Exit(42))));
+    }
+
+    #[test]
+    fn memory_size_inline_tracks_grow_and_resets_across_runs() {
+        let guest = r#"(module
+            (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "_start")
+                (i32.store8 (i32.const 64) (memory.size))
+                (if (call $random_get (i32.const 128) (i32.const 8)) (then unreachable))
+                (i32.store8 (i32.const 65) (memory.size))
+                (drop (memory.grow (i32.const 2)))
+                (i32.store8 (i32.const 66) (memory.size))
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 3))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+        let mut session = open(guest).expect("open");
+        for seed in [[1; 32], [2; 32]] {
+            let reply = call(&mut session, &seed, b"").expect("run");
+            assert_eq!(stdout(&reply), &[1, 1, 3]);
+        }
+    }
 }
