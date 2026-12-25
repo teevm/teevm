@@ -18,6 +18,9 @@ use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, Mut
 const MAX_TABLES: usize = 4;
 const MAX_TABLE_ENTRIES: u64 = 65_536;
 const MAX_CODE_SECTION: u32 = 12 * 1024 * 1024;
+// Matches WASM_FUNCTION_COMPLEXITY_LIMIT and wasm_function_complexity in
+// dfinity/ic rs/embedders/src/wasm_utils/validation.rs @ 91557bb73f70a9f98c18613c0e68f4d40c3b6bd8.
+const MAX_FUNCTION_COMPLEXITY: u64 = 1_000_000;
 const WASI: &str = "wasi_snapshot_preview1";
 
 /// Transformed program-canister Wasm image and layout metadata.
@@ -72,7 +75,6 @@ struct Map {
     /// Encoder result types, indexed like the guest type section.
     results: Vec<Vec<ValType>>,
     exited: u32,
-    guest_pages: u32,
 }
 
 pub(super) fn transform(
@@ -108,7 +110,6 @@ pub(super) fn transform(
         funcs,
         results: Vec::new(),
         exited: globals.exited,
-        guest_pages: globals.guest_pages,
     };
     for ty in &guest.types {
         let mut converted = Vec::new();
@@ -145,6 +146,7 @@ pub(super) fn transform(
     let image = assemble(&guest, &mut map, &shim, &extras, &bodies, &prepared, export_memory)?;
     validate_image(&image)?;
     check_code_section(&image)?;
+    check_function_complexity(&image)?;
     let image = ProgramImage {
         wasm: image,
         initial_pages: u32::try_from(initial_pages).unwrap_or(u32::MAX),
@@ -570,14 +572,29 @@ fn type_can_exit(guest: &Guest<'_>, in_set: &[bool], ty: u32) -> bool {
     })
 }
 
-fn needs_memory_guard(body: &FunctionBody<'_>) -> bool {
+fn needs_memory_scratch(body: &FunctionBody<'_>) -> bool {
     let Ok(reader) = body.get_operators_reader() else {
         return false;
     };
     reader
         .into_iter()
         .flatten()
-        .any(|op| is_guarded_memory(&op) || matches!(op, Operator::MemoryInit { .. }))
+        .any(|op| is_guarded_store(&op) || matches!(op, Operator::MemoryInit { .. }))
+}
+
+fn is_guarded_store(op: &Operator<'_>) -> bool {
+    matches!(
+        op,
+        Operator::I32Store { .. }
+            | Operator::I64Store { .. }
+            | Operator::F32Store { .. }
+            | Operator::F64Store { .. }
+            | Operator::I32Store8 { .. }
+            | Operator::I32Store16 { .. }
+            | Operator::I64Store8 { .. }
+            | Operator::I64Store16 { .. }
+            | Operator::I64Store32 { .. }
+    )
 }
 
 fn is_simd_memory(op: &Operator<'_>) -> bool {
@@ -639,40 +656,23 @@ fn is_guarded_memory(op: &Operator<'_>) -> bool {
     )
 }
 
-fn emit_guarded_memory(function: &mut Function, pages: u32, scratch: u32, op: &Operator<'_>) -> Result<(), String> {
-    let addr = scratch;
-    let second = scratch + 1;
-    let third = scratch + 2;
-    let wide = scratch + 3;
-    let float32 = scratch + 4;
-    let float64 = scratch + 5;
+fn emit_guarded_memory(function: &mut Function, funcs: &Funcs, scratch: u32, op: &Operator<'_>) -> Result<(), String> {
+    let i32_local = scratch;
+    let i64_local = scratch + 3;
+    let f32_local = scratch + 4;
+    let f64_local = scratch + 5;
     match op.clone() {
         Operator::MemoryFill { mem } => {
             if mem != 0 {
                 return Err("memory.fill must use memory 0".to_string());
             }
-            function.instruction(&Instruction::LocalSet(third));
-            function.instruction(&Instruction::LocalSet(second));
-            function.instruction(&Instruction::LocalSet(addr));
-            trap_if_dynamic(function, pages, addr, third);
-            function.instruction(&Instruction::LocalGet(addr));
-            function.instruction(&Instruction::LocalGet(second));
-            function.instruction(&Instruction::LocalGet(third));
-            function.instruction(&Instruction::MemoryFill(0));
+            function.instruction(&Instruction::Call(funcs.memory_fill));
         }
         Operator::MemoryCopy { dst_mem, src_mem } => {
             if dst_mem != 0 || src_mem != 0 {
                 return Err("memory.copy must use memory 0".to_string());
             }
-            function.instruction(&Instruction::LocalSet(third));
-            function.instruction(&Instruction::LocalSet(second));
-            function.instruction(&Instruction::LocalSet(addr));
-            trap_if_dynamic(function, pages, addr, third);
-            trap_if_dynamic(function, pages, second, third);
-            function.instruction(&Instruction::LocalGet(addr));
-            function.instruction(&Instruction::LocalGet(second));
-            function.instruction(&Instruction::LocalGet(third));
-            function.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
+            function.instruction(&Instruction::Call(funcs.memory_copy));
         }
         other => {
             let (memarg, size, kind) = memory_access(&other)?;
@@ -680,46 +680,27 @@ fn emit_guarded_memory(function: &mut Function, pages: u32, scratch: u32, op: &O
                 return Err("a guest memory instruction must use memory 0".to_string());
             }
             let offset = i32::try_from(memarg.offset).map_err(|_| "memory offset does not fit in i32".to_string())?;
-            if matches!(kind, Access::Load) {
-                function.instruction(&Instruction::LocalSet(addr));
-            } else {
+            if !matches!(kind, Access::Load) {
                 function.instruction(&Instruction::LocalSet(value_local(
-                    kind, second, wide, float32, float64,
+                    kind, i32_local, i64_local, f32_local, f64_local,
                 )));
-                function.instruction(&Instruction::LocalSet(addr));
             }
             if offset == 0 {
-                trap_if_fixed(function, pages, addr, size);
-                function.instruction(&Instruction::LocalGet(addr));
+                let check = funcs
+                    .check_fixed(size)
+                    .ok_or_else(|| "unsupported guest memory access width".to_string())?;
+                function.instruction(&Instruction::Call(check));
             } else {
-                // `i32.add` wraps, so a negative address plus a small offset can look in range.
-                function.instruction(&Instruction::LocalGet(addr));
-                function.instruction(&Instruction::I32Const(offset));
-                function.instruction(&Instruction::I32Add);
-                function.instruction(&Instruction::LocalTee(third));
-                function.instruction(&Instruction::LocalGet(addr));
-                function.instruction(&Instruction::I32LtU);
-                function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                function.instruction(&Instruction::Unreachable);
-                function.instruction(&Instruction::End);
-                trap_if_fixed(function, pages, third, size);
-                if matches!(kind, Access::Load) {
-                    function.instruction(&Instruction::LocalGet(addr));
-                } else {
-                    function.instruction(&Instruction::LocalGet(third));
-                }
+                let end_offset = (offset as u32).wrapping_add(size as u32) as i32;
+                function.instruction(&Instruction::I32Const(end_offset));
+                function.instruction(&Instruction::Call(funcs.check_range));
             }
             if !matches!(kind, Access::Load) {
                 function.instruction(&Instruction::LocalGet(value_local(
-                    kind, second, wide, float32, float64,
+                    kind, i32_local, i64_local, f32_local, f64_local,
                 )));
             }
-            let store_offset = if offset != 0 && !matches!(kind, Access::Load) {
-                0
-            } else {
-                memarg.offset
-            };
-            function.instruction(&access_insn(&other, store_offset)?);
+            function.instruction(&access_insn(&other, memarg.offset)?);
         }
     }
     Ok(())
@@ -808,66 +789,6 @@ fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, S
     Ok(insn)
 }
 
-fn trap_if_fixed(function: &mut Function, pages: u32, addr: u32, size: i32) {
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::I32LtS);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32Const(size));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32LtU);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32Const(size));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::GlobalGet(pages));
-    function.instruction(&Instruction::I32Const(65_536));
-    function.instruction(&Instruction::I32Mul);
-    function.instruction(&Instruction::I32GtU);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-}
-
-fn trap_if_dynamic(function: &mut Function, pages: u32, addr: u32, len: u32) {
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::I32LtS);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::I32LtS);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::I32LtU);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-    function.instruction(&Instruction::LocalGet(addr));
-    function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::I32Add);
-    function.instruction(&Instruction::GlobalGet(pages));
-    function.instruction(&Instruction::I32Const(65_536));
-    function.instruction(&Instruction::I32Mul);
-    function.instruction(&Instruction::I32GtU);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
-}
-
 fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch: u32) {
     let src = scratch + 1;
     let len = scratch + 2;
@@ -881,32 +802,17 @@ fn emit_memory_init(function: &mut Function, map: &Map, data_index: u32, scratch
     function.instruction(&Instruction::I64And);
     function.instruction(&Instruction::I64Eqz);
     function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    trap_if_dynamic(function, map.guest_pages, scratch, len);
     function.instruction(&Instruction::LocalGet(scratch));
+    function.instruction(&Instruction::LocalGet(len));
+    function.instruction(&Instruction::Call(map.funcs.check_range));
     function.instruction(&Instruction::LocalGet(src));
     function.instruction(&Instruction::LocalGet(len));
     function.instruction(&Instruction::MemoryInit { mem: 0, data_index });
     function.instruction(&Instruction::Else);
-    // A dropped segment is empty. Source 0 and length 0 stay in bounds.
+    function.instruction(&Instruction::LocalGet(scratch));
     function.instruction(&Instruction::LocalGet(src));
-    function.instruction(&Instruction::I32Eqz);
     function.instruction(&Instruction::LocalGet(len));
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::I32And);
-    function.instruction(&Instruction::LocalGet(scratch));
-    function.instruction(&Instruction::I32Const(0));
-    function.instruction(&Instruction::I32GeS);
-    function.instruction(&Instruction::I32And);
-    function.instruction(&Instruction::LocalGet(scratch));
-    function.instruction(&Instruction::GlobalGet(map.guest_pages));
-    function.instruction(&Instruction::I32Const(65_536));
-    function.instruction(&Instruction::I32Mul);
-    function.instruction(&Instruction::I32LeU);
-    function.instruction(&Instruction::I32And);
-    function.instruction(&Instruction::I32Eqz);
-    function.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    function.instruction(&Instruction::Unreachable);
-    function.instruction(&Instruction::End);
+    function.instruction(&Instruction::Call(map.funcs.check_dropped_init));
     function.instruction(&Instruction::End);
 }
 
@@ -922,7 +828,7 @@ fn rewrite_bodies(
         let old = u32::try_from(guest.imports.len() + index).unwrap_or(0);
         let unwind = in_set[old as usize];
         let func_results = map.results_of(old)?;
-        let guards = needs_memory_guard(body);
+        let need_scratch = needs_memory_scratch(body);
         let param_count = guest
             .types
             .get(map.func_types[index] as usize)
@@ -939,7 +845,7 @@ fn rewrite_bodies(
             locals.push((count, map.val_type(ty).map_err(show)?));
         }
         let scratch = param_count.saturating_add(declared);
-        if guards {
+        if need_scratch {
             locals.push((3, ValType::I32));
             locals.push((1, ValType::I64));
             locals.push((1, ValType::F32));
@@ -1010,7 +916,7 @@ fn rewrite_bodies(
                         return Err("simd memory instructions are not allowed".to_string());
                     }
                     if is_guarded_memory(&other) {
-                        emit_guarded_memory(&mut function, map.guest_pages, scratch, &other)?;
+                        emit_guarded_memory(&mut function, &map.funcs, scratch, &other)?;
                     } else {
                         let insn = map.instruction(other).map_err(show)?;
                         function.instruction(&insn);
@@ -1287,6 +1193,211 @@ fn check_code_section(wasm: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn operator_complexity(op: &Operator<'_>) -> u64 {
+    use Operator::*;
+    match op {
+        Block { .. }
+        | Loop { .. }
+        | If { .. }
+        | Br { .. }
+        | BrIf { .. }
+        | BrTable { .. }
+        | Call { .. }
+        | CallIndirect { .. }
+        | MemoryGrow { .. } => 50,
+        TableGet { .. } => 14,
+        RefFunc { .. } => 8,
+        RefIsNull => 6,
+        I32TruncF32S | I32TruncF32U | I32TruncF64S | I32TruncF64U | I64ExtendI32S | I64ExtendI32U | I64TruncF32S
+        | I64TruncF32U | I64TruncF64S | I64TruncF64U | F32ConvertI32S | F32ConvertI32U | F32ConvertI64S
+        | F32ConvertI64U | F32DemoteF64 | F64ConvertI32S | F64ConvertI32U | F64ConvertI64S | F64ConvertI64U => 5,
+        F32Neg | F32Abs | F64Neg | F64Abs | MemoryCopy { .. } => 4,
+        F32Copysign
+        | F64Copysign
+        | F64Eq
+        | I32RemU
+        | I32RemS
+        | I64RemU
+        | I64RemS
+        | I32DivU
+        | I32DivS
+        | I64DivU
+        | I64DivS
+        | MemoryFill { .. }
+        | I32Load { .. }
+        | I64Load { .. }
+        | F32Load { .. }
+        | F64Load { .. }
+        | I32Load8S { .. }
+        | I32Load8U { .. }
+        | I32Load16S { .. }
+        | I32Load16U { .. }
+        | I64Load8S { .. }
+        | I64Load8U { .. }
+        | I64Load16S { .. }
+        | I64Load16U { .. }
+        | I64Load32S { .. }
+        | I64Load32U { .. }
+        | I32TruncSatF32S
+        | I32TruncSatF32U
+        | I32TruncSatF64S
+        | I32TruncSatF64U
+        | I64TruncSatF32S
+        | I64TruncSatF32U
+        | I64TruncSatF64S
+        | I64TruncSatF64U => 3,
+        GlobalGet { .. }
+        | I32Popcnt
+        | I64Popcnt
+        | Select
+        | MemorySize { .. }
+        | I32Store { .. }
+        | I32Store16 { .. }
+        | I32Store8 { .. }
+        | I64Store { .. }
+        | I64Store32 { .. }
+        | I64Store16 { .. }
+        | I64Store8 { .. }
+        | F64Store { .. }
+        | F32Store { .. }
+        | I32Eqz
+        | I32Eq
+        | I32Ne
+        | I32LtS
+        | I32LtU
+        | I32GtS
+        | I32GtU
+        | I32LeS
+        | I32LeU
+        | I32GeS
+        | I32GeU
+        | I64Eqz
+        | I64Eq
+        | I64Ne
+        | I64LtS
+        | I64LtU
+        | I64GtS
+        | I64GtU
+        | I64LeS
+        | I64LeU
+        | I64GeS
+        | I64GeU
+        | F32Eq
+        | F32Ne
+        | F32Lt
+        | F32Gt
+        | F32Le
+        | F32Ge
+        | F64Ne
+        | F64Lt
+        | F64Gt
+        | F64Le
+        | F64Ge
+        | F32Ceil
+        | F64Ceil
+        | F32Floor
+        | F64Floor
+        | F32Sqrt
+        | F64Sqrt
+        | F32Trunc
+        | F64Trunc
+        | I32ReinterpretF32
+        | I64ReinterpretF64
+        | F32ReinterpretI32
+        | F64ReinterpretI64
+        | I32WrapI64
+        | I32Extend8S
+        | I32Extend16S
+        | I64Extend8S
+        | I64Extend16S
+        | I64Extend32S
+        | F64PromoteF32 => 2,
+        _ => 1,
+    }
+}
+
+fn function_complexities(wasm: &[u8]) -> Result<Vec<(u32, u64)>, String> {
+    let mut func_index = 0u32;
+    let mut scores = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+        match payload {
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    if matches!(import.ty, TypeRef::Func(_)) {
+                        func_index = func_index.saturating_add(1);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut score = 0u64;
+                for op in body
+                    .get_operators_reader()
+                    .map_err(|err| format!("transformed Wasm is invalid: {err}"))?
+                {
+                    let op = op.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    score = score.saturating_add(operator_complexity(&op));
+                }
+                scores.push((func_index, score));
+                func_index = func_index.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(scores)
+}
+
+fn check_function_complexity(wasm: &[u8]) -> Result<(), String> {
+    let offenders: Vec<(u32, u64)> = function_complexities(wasm)?
+        .into_iter()
+        .filter(|&(_, score)| score > MAX_FUNCTION_COMPLEXITY)
+        .collect();
+    match offenders.as_slice() {
+        [] => Ok(()),
+        [(index, score)] => Err(format!(
+            "transformed function {index} has complexity {score}, above the {MAX_FUNCTION_COMPLEXITY} IC limit"
+        )),
+        many => {
+            let shown: Vec<String> = many
+                .iter()
+                .take(8)
+                .map(|(index, score)| format!("{index} ({score})"))
+                .collect();
+            let extra = many.len().saturating_sub(8);
+            if extra > 0 {
+                Err(format!(
+                    "transformed functions {} and {extra} more exceed the {MAX_FUNCTION_COMPLEXITY} IC complexity limit",
+                    shown.join(", ")
+                ))
+            } else {
+                Err(format!(
+                    "transformed functions {} exceed the {MAX_FUNCTION_COMPLEXITY} IC complexity limit",
+                    shown.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn max_function_complexity(wasm: &[u8]) -> Result<(u32, u64), String> {
+    Ok(function_complexities(wasm)?
+        .into_iter()
+        .max_by_key(|&(_, score)| score)
+        .unwrap_or((0, 0)))
+}
+
+#[cfg(test)]
+pub(super) fn code_section_size(wasm: &[u8]) -> u32 {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Ok(Payload::CodeSectionStart { size, .. }) = payload {
+            return size;
+        }
+    }
+    0
 }
 
 impl Map {

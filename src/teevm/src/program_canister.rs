@@ -74,7 +74,11 @@ pub(crate) struct GuestCall {
 }
 
 pub(crate) fn prepare(wasm: &[u8]) -> Result<Prepared, Error> {
-    let image = transform_guest(wasm, canister_self().as_slice()).map_err(Error::InvalidModule)?;
+    prepare_with_principal(wasm, canister_self().as_slice())
+}
+
+fn prepare_with_principal(wasm: &[u8], principal: &[u8]) -> Result<Prepared, Error> {
+    let image = transform_guest(wasm, principal).map_err(Error::InvalidModule)?;
     let gzip = gzip_bytes(&image.wasm);
     let memory_bytes = image.wasm.len() as u128 + u128::from(image.initial_pages) * 65_536 + STABLE_STAGING;
     Ok(Prepared {
@@ -616,6 +620,11 @@ fn guard_yield() {
 
 #[cfg(test)]
 mod tests {
+    use wasm_encoder::{
+        BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemorySection,
+        MemoryType, Module, TypeSection,
+    };
+
     use super::*;
 
     #[test]
@@ -712,5 +721,58 @@ mod tests {
         let run = one_run_cycles(13);
         assert_eq!(run_attachment(13), run + run / 8);
         assert!(run > u128::from(MAX_RUN_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn prepare_rejects_over_complex_guest_as_invalid_module() {
+        let target = 1_000_001u64;
+        let pairs = (target - 1) / 51;
+        let nops = (target - 1) % 51;
+        let mut func = Function::new([]);
+        for _ in 0..pairs {
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::End);
+        }
+        for _ in 0..nops {
+            func.instruction(&Instruction::Nop);
+        }
+        func.instruction(&Instruction::End);
+
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.function(&func);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        let wasm = module.finish();
+
+        let err = prepare_with_principal(&wasm, b"aaaaa-aa")
+            .err()
+            .expect("over-complex guest must fail prepare");
+        match err {
+            Error::InvalidModule(msg) => {
+                assert!(msg.contains("function 14"), "{msg}");
+                assert!(msg.contains("1000001"), "{msg}");
+                assert!(msg.contains("1000000"), "{msg}");
+            }
+            other => panic!("expected Error::InvalidModule, got {other:?}"),
+        }
     }
 }

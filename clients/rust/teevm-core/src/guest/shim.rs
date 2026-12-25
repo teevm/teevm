@@ -474,6 +474,14 @@ pub(super) struct Funcs {
     pub base: u32,
     pub memory_size: u32,
     pub memory_grow: u32,
+    pub check_fixed_1: u32,
+    pub check_fixed_2: u32,
+    pub check_fixed_4: u32,
+    pub check_fixed_8: u32,
+    pub check_range: u32,
+    pub memory_fill: u32,
+    pub memory_copy: u32,
+    pub check_dropped_init: u32,
     pub chacha_block: u32,
     pub exec: u32,
     pub inspect: u32,
@@ -484,13 +492,29 @@ impl Funcs {
     pub(super) fn plan(base: u32, chacha_wasm: &[u8]) -> Self {
         let memory_size = base + wasi_len();
         let memory_grow = memory_size + 1;
-        let chacha_block = memory_grow + 1;
+        let check_fixed_1 = memory_grow + 1;
+        let check_fixed_2 = check_fixed_1 + 1;
+        let check_fixed_4 = check_fixed_2 + 1;
+        let check_fixed_8 = check_fixed_4 + 1;
+        let check_range = check_fixed_8 + 1;
+        let memory_fill = check_range + 1;
+        let memory_copy = memory_fill + 1;
+        let check_dropped_init = memory_copy + 1;
+        let chacha_block = check_dropped_init + 1;
         let exec = chacha_block + super::chacha_link::function_count(chacha_wasm);
         let inspect = exec + 1;
         Self {
             base,
             memory_size,
             memory_grow,
+            check_fixed_1,
+            check_fixed_2,
+            check_fixed_4,
+            check_fixed_8,
+            check_range,
+            memory_fill,
+            memory_copy,
+            check_dropped_init,
             chacha_block,
             exec,
             inspect,
@@ -500,6 +524,16 @@ impl Funcs {
 
     pub(super) fn wasi(&self, index: u32) -> u32 {
         self.base + index
+    }
+
+    pub(super) fn check_fixed(&self, size: i32) -> Option<u32> {
+        match size {
+            1 => Some(self.check_fixed_1),
+            2 => Some(self.check_fixed_2),
+            4 => Some(self.check_fixed_4),
+            8 => Some(self.check_fixed_8),
+            _ => None,
+        }
     }
 }
 
@@ -558,6 +592,14 @@ pub(super) fn emit(layout: &Layout, chacha_wasm: &[u8]) -> Result<ShimCode, Stri
     }
     push(&[], &[I32], emit_memory_size(layout));
     push(&[I32], &[I32], emit_memory_grow(layout));
+    push(&[I32], &[I32], emit_check_fixed(layout, 1));
+    push(&[I32], &[I32], emit_check_fixed(layout, 2));
+    push(&[I32], &[I32], emit_check_fixed(layout, 4));
+    push(&[I32], &[I32], emit_check_fixed(layout, 8));
+    push(&[I32, I32], &[I32], emit_check_range(layout));
+    push(&[I32, I32, I32], &[], emit_memory_fill(layout));
+    push(&[I32, I32, I32], &[], emit_memory_copy(layout));
+    push(&[I32, I32, I32], &[], emit_check_dropped_init(layout));
     for func in super::chacha_link::link(
         chacha_wasm,
         layout.funcs.chacha_block,
@@ -937,6 +979,84 @@ fn emit_memory_grow(layout: &Layout) -> Function {
     b.global_get(layout.globals.guest_pages).local_set(2);
     b.local_get(1).global_set(layout.globals.guest_pages);
     b.local_get(2);
+    b.finish()
+}
+
+fn emit_range_trap(b: &mut B, layout: &Layout, addr: u32, len: u32) {
+    b.local_get(addr)
+        .i(Instruction::I64ExtendI32U)
+        .local_get(len)
+        .i(Instruction::I64ExtendI32U)
+        .i(Instruction::I64Add)
+        .global_get(layout.globals.guest_pages)
+        .i(Instruction::I64ExtendI32U)
+        .const_i64(16)
+        .i(Instruction::I64Shl)
+        .i(Instruction::I64GtU);
+    b.i(Instruction::If(BlockType::Empty))
+        .i(Instruction::Unreachable)
+        .i(Instruction::End);
+}
+
+fn emit_check_fixed(layout: &Layout, size: i64) -> Function {
+    let mut b = B::new(&[]);
+    b.local_get(0)
+        .i(Instruction::I64ExtendI32U)
+        .const_i64(size)
+        .i(Instruction::I64Add)
+        .global_get(layout.globals.guest_pages)
+        .i(Instruction::I64ExtendI32U)
+        .const_i64(16)
+        .i(Instruction::I64Shl)
+        .i(Instruction::I64GtU);
+    b.i(Instruction::If(BlockType::Empty))
+        .i(Instruction::Unreachable)
+        .i(Instruction::End);
+    b.local_get(0);
+    b.finish()
+}
+
+fn emit_check_range(layout: &Layout) -> Function {
+    let mut b = B::new(&[]);
+    emit_range_trap(&mut b, layout, 0, 1);
+    b.local_get(0);
+    b.finish()
+}
+
+fn emit_memory_fill(layout: &Layout) -> Function {
+    let mut b = B::new(&[]);
+    emit_range_trap(&mut b, layout, 0, 2);
+    b.local_get(0).local_get(1).local_get(2).i(Instruction::MemoryFill(0));
+    b.finish()
+}
+
+fn emit_memory_copy(layout: &Layout) -> Function {
+    let mut b = B::new(&[]);
+    emit_range_trap(&mut b, layout, 0, 2);
+    emit_range_trap(&mut b, layout, 1, 2);
+    b.local_get(0)
+        .local_get(1)
+        .local_get(2)
+        .i(Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
+    b.finish()
+}
+
+fn emit_check_dropped_init(layout: &Layout) -> Function {
+    let mut b = B::new(&[]);
+    b.local_get(1).local_get(2).i(Instruction::I32Or);
+    b.i(Instruction::If(BlockType::Empty))
+        .i(Instruction::Unreachable)
+        .i(Instruction::End);
+    b.local_get(0)
+        .i(Instruction::I64ExtendI32U)
+        .global_get(layout.globals.guest_pages)
+        .i(Instruction::I64ExtendI32U)
+        .const_i64(16)
+        .i(Instruction::I64Shl)
+        .i(Instruction::I64GtU);
+    b.i(Instruction::If(BlockType::Empty))
+        .i(Instruction::Unreachable)
+        .i(Instruction::End);
     b.finish()
 }
 

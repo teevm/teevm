@@ -538,9 +538,9 @@ mod tests {
     use flate2::write::GzEncoder;
     use teevm_core::{DeployRequest, FALCON_SECRET_KEY_LEN, MAX_WASM_BYTES, signed_message, verify_deploy};
     use wasm_encoder::{
-        CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, HeapType, ImportSection,
-        Instruction, MemorySection, MemoryType, Module, RawSection, RefType, TableSection, TableType, TypeSection,
-        ValType,
+        BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, HeapType,
+        ImportSection, Instruction, MemorySection, MemoryType, Module, RawSection, RefType, TableSection, TableType,
+        TypeSection, ValType,
     };
 
     use super::*;
@@ -1271,6 +1271,24 @@ mod tests {
             ..GuestFixture::default()
         });
         assert!(run_err("huge-mem.wasm", &huge_memory).contains("64 MiB guest limit"));
+
+        let target = 1_000_001u64;
+        let pairs = ((target - 1) / 51) as usize;
+        let nops = ((target - 1) % 51) as usize;
+        let mut complex_insns = Vec::with_capacity(pairs * 2 + nops);
+        for _ in 0..pairs {
+            complex_insns.push(Instruction::Block(BlockType::Empty));
+            complex_insns.push(Instruction::End);
+        }
+        complex_insns.resize_with(complex_insns.len() + nops, || Instruction::Nop);
+        let over_complex = build_guest(GuestFixture {
+            instructions: &complex_insns,
+            ..GuestFixture::default()
+        });
+        let complexity_err = run_err("over-complex.wasm", &over_complex);
+        assert!(complexity_err.contains("function 14"), "{complexity_err}");
+        assert!(complexity_err.contains("1000001"), "{complexity_err}");
+        assert!(complexity_err.contains("1000000"), "{complexity_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
