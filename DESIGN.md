@@ -105,8 +105,8 @@ hash of the Wasm stored at that VK. An equal version replaces the Wasm and the s
 keeps `SS'`, input keys, and stdout signing keys. The README states the signature format, including
 why a null previous hash and a present one cover different bytes, and why `run` does not pin an
 updatable build. Deploying version `0xffffffff`
-freezes the module. A frozen module rejects every later deploy, including another deploy of that
-version. `deploy` returns `vk`. `module_metadata(vk)` is an uncertified query that returns
+freezes the module. A frozen module rejects every later replacement, including a new deploy of that
+version (an exact repeat of the stored signed deploy remains idempotent). `deploy` returns `vk`. `module_metadata(vk)` is an uncertified query that returns
 `Immutable` or `Updatable { version, signature_scheme, public_key, previous_hash, signature }`.
 
 **`attestation_key()`.** Returns the canister-wide Falcon-1024 verifying key and its IC state-tree
@@ -172,9 +172,9 @@ SegWit v0 sighash). When `committed` is provided for any scheme, `run` requires 
 | Node operator on an ordinary subnet | **Yes** | The canister decrypts vetKeys inside its own memory. |
 | Canister controllers | Yes, by upgrading the code | Controllers control canister code and can read stable memory and snapshots. |
 
-- **Subnet placement.** Mainnet teeVM and the ledger run on ICP's public confidential subnet.
-  Consensus prevents a minority of replicas from altering results, while signature confidentiality
-  rests on the subnet TEEs.
+- **Subnet placement.** Mainnet teeVM, the ledger, and the signer run on ICP's public confidential
+  subnet. Consensus prevents a minority of replicas from altering results, while signature
+  confidentiality rests on the subnet TEEs.
 - **Billing and ledger trust.** Ledger controllers can grant credits, configure authorized chargers,
   and withdraw deposited tokens. Each authorized charger can debit any account down to zero. For
   Ethereum purchases, the ledger trusts its configured RPC endpoint and values USDC and USDT at
@@ -212,9 +212,10 @@ call. Success passes `used` equal to the reserved price. Failure passes `used` o
 the reservation back. A failed `settle` leaves the reservation in place. A trap after `charge`
 returns and before `settle` runs strands that reservation; nothing else clears it.
 
-The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is live on mainnet (`v0.2.0`, `330036e0`, module
-hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`) with `InitArgs`, `charge`,
-and `settle` in production; blackholing is still pending. `Error` has these seven variants:
+The signer canister `7rqb7-fqaaa-aaaay-aafsa-cai` is live on mainnet (`v0.3.0`, `3c84df33`, module
+hash `0xbc7af66b2ff1e5dd7cc720af487954769dde754e3de9980719e18bb1790ec3b1`) with `InitArgs`, `charge`,
+and `settle` in production; raising its freezing threshold from `2,592,000` seconds to
+`315,360,000` seconds and blackholing are still pending. `Error` has these seven variants:
 `Unauthorized`, `InvalidArgument`, `NoAccount`, `NotAccepted`, `PaymentFailed`, `NothingToClaim`,
 and `PurchaseTooSmall`. The signer decodes replies with its own copy of those types. Adding a
 variant makes the decode fail. A new error needs a new method or a new type, not a new variant on
@@ -226,4 +227,6 @@ open reservations in stable memories 5 and 6, and the ledger has no upgrade hook
 them. Stop teeVM and let in-flight runs finish before upgrading the ledger.
 
 teeVM keeps an in-flight run's cap in its heap while it waits for the ledger. Upgrading teeVM
-during that call drops the cap, so `settle` is not sent. Stop teeVM before upgrading it.
+during that call drops the cap, so `settle` is not sent. Stop teeVM before upgrading it. Live
+mainnet `teevm`, `ledger`, and `signer` are upgraded in place (`--mode upgrade`) and never
+reinstalled; only per-program canisters may be reinstalled on updatable program updates.

@@ -6,7 +6,7 @@ JS and TS bindings are generated with `jco` and `@bytecodealliance/preview3-shim
 
 ## Trust assumptions
 
-Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus verifying attestations against the build-time pinned mainnet Falcon-1024 attestation key (`api.pinnedAttestationKey()` or `verify.pinnedAttestationKey()`).
+Confidentiality of private inputs and signing keys rests on running teeVM on the ICP confidential subnet, plus verifying attestations against the build-time pinned mainnet Falcon-1024 attestation key (`api.pinnedAttestationKey()` or `verify.pinnedAttestationKey()`).
 
 `open` connects to `https://ic0.app` with the mainnet teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`), the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`), and the mainnet IC root key. `publicKeys` and `run` verify canister attestations directly against `pinnedAttestationKey()` without calling `attestation_key()` at runtime, rejecting unexpected key swaps. `prices` is an uncertified query. Canister controllers can upgrade the canister and read canister memory. See [`DESIGN.md`](../../DESIGN.md#trust-model) for the full trust model.
 
@@ -36,7 +36,7 @@ Open a mainnet session with an identity: `{ tag: "anonymous" }`, `{ tag: "ed2551
 
 `api.deploy(wasm, gzip)` deploys uncompressed Wasm as an immutable module and returns its 32-byte VK (`BLAKE3` of the uncompressed Wasm). Pass `true` for `gzip` to compress the wire payload.
 
-`api.run(vk, plaintext, options?)` draws a fresh prepare nonce, fetches attested public keys, seals `plaintext` to the caller with X-Wing hybrid HPKE (`MLKEM1024-P384`), executes the guest, verifies the IC update certificate, and verifies every requested stdout signature. The default scheme is `"fn-dsa-1024-v0-4-0"` (Falcon-1024), and the default `signingNonce` is 32 zero bytes (`new Uint8Array(32)`). `expectedStdout` is optional on `options`, except `"ecdsa-secp256k1"` requires a 32-byte non-zero `expectedStdout`. When `expectedStdout` is set, stdout must equal those bytes.
+`api.run(vk, plaintext, options?)` draws a fresh prepare nonce, fetches attested public keys, seals `plaintext` to the caller with hybrid HPKE (`MLKEM1024-P384`), executes the guest, verifies the IC update certificate, and verifies every requested stdout signature. The default scheme is `"fn-dsa-1024-v0-4-0"` (Falcon-1024), and the default `signingNonce` is 32 zero bytes (`new Uint8Array(32)`). `expectedStdout` is optional on `options`, except `"ecdsa-secp256k1"` requires a 32-byte non-zero `expectedStdout`. When `expectedStdout` is set, stdout must equal those bytes.
 
 To verify the returned proof offline against the pinned mainnet attestation key, compute `expectedVk` locally as the 32-byte `BLAKE3` hash of the uncompressed `wasm` bytes rather than trusting an unverified VK, call `api.verifyPinnedProof` (omitting `canisterId` selects mainnet `tacke-5iaaa-aaaay-aae4q-cai`), and compare `ran.committed` against `expectedOutput`. Private `stdin` is never revealed or included in the proof, so any public inputs a verifier needs to check must be committed to stdout by the guest and checked in `ran.committed`.
 
@@ -152,6 +152,6 @@ The same `api` functions are available after the bundle loads. Node 26 JSPI is t
 
 ## Rust
 
-The crate also exports `Session`, `Identity`, `PinnedProofRequest`, `GuestInfo`, `check_guest`, `pinned_attestation_key`, `verify_pinned_proof`, `verify_keys`, and `verify_output` for other WASI 0.3 components. `Session::mainnet` opens a mainnet session, and `Session::deploy` deploys immutable modules only. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
+The crate also exports `Session`, `SignerSession`, `Identity`, `PinnedProofRequest`, `GuestInfo`, `check_guest`, `pinned_attestation_key`, `verify_pinned_proof`, `verify_keys`, and `verify_output` for other WASI 0.3 components. `Session::mainnet` opens a mainnet teeVM session, `Session::deploy` deploys immutable modules only, and `SignerSession::mainnet` calls the mainnet remote signer (`7rqb7-fqaaa-aaaay-aafsa-cai`) with `fn_dsa_public_key`, `sign_fn_dsa`, and `sign_program`. `cargo doc --no-deps -p teevm-wasi-p3` documents those items.
 
-PocketIC tests and custom or hedge deployments build a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified key into `PINNED_ATTESTATION_KEY` and restores `open(config)` with URL, canister id, ledger id, and root key.
+PocketIC tests and custom or hedge deployments build a separate component with `--features test-overrides` and `TEEVM_ATTESTATION_KEY=<verified-hex>`. That build bakes the verified key into `PINNED_ATTESTATION_KEY` and restores `open(config)` (and Rust `Session::open(Config)` / `SignerSession::open(SignerConfig)`) with custom URL, canister ids, and root key.

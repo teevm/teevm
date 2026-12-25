@@ -54,7 +54,8 @@ Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-
   replacement can land before the call. Output signatures do not include the Wasm hash. Deploy an
   immutable program when the code must stay fixed.
   An update keeps the VK, the encryption keys, and the signing keys. Version `0xffffffff` freezes
-  the program. A frozen program rejects every later deploy, including a redeploy of that version.
+  the program. A frozen program rejects every later replacement, including a new deploy of that
+  version (an exact repeat of the stored signed deploy remains idempotent).
 
 `module_metadata` is an uncertified query that returns `Immutable` or the stored version, scheme,
 public key, previous Wasm hash, and developer signature for an updatable module. A null
@@ -110,12 +111,12 @@ Install Rust (the pinned toolchain in `rust-toolchain.toml` installs automatical
 ./scripts/test.sh
 
 # Start a local network, deploy teeVM and the ledger, and grant $11 of local credits
-icp network start -d && icp deploy
+icp network start -d && icp deploy teevm ledger
 icp canister call ledger grant "(record { account = principal \"$(icp identity principal)\"; amount = 1_100_000_000 })"
 ```
 
-After a fresh `icp deploy`, provision the operator hedge secret `S` before calling paid methods
-(see [Provisioning S](IMPLEMENTATION.md#provisioning-s)).
+After a fresh `icp deploy teevm ledger`, provision the operator hedge secret `S` before calling paid
+methods (see [Provisioning S](IMPLEMENTATION.md#provisioning-s)).
 
 ## CLI
 
@@ -154,7 +155,8 @@ just test
   `wasi_snapshot_preview1` imports, and offline checking with `teevm check`.
 - [`docs/guest-program-canisters.md`](docs/guest-program-canisters.md) explains how deployed guests
   are transformed into per-program canisters.
-- [`src/teevm/teevm.did`](src/teevm/teevm.did) and [`src/ledger/ledger.did`](src/ledger/ledger.did)
-  define the Candid canister interfaces.
+- [`src/teevm/teevm.did`](src/teevm/teevm.did), [`src/ledger/ledger.did`](src/ledger/ledger.did),
+  and [`src/signer/signer.did`](src/signer/signer.did) define the Candid canister interfaces (see
+  [`src/signer/README.md`](src/signer/README.md) for the remote signer canister).
 - [`clients/README.md`](clients/README.md) lists all teeVM clients (Rust, WASI 0.3 for JS and TS,
   and the CLI) and covers deploying programs, sealed runs, and offline proof verification.

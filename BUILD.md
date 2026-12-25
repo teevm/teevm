@@ -6,7 +6,7 @@ Two hashes matter. The raw hash is the SHA-256 of the release wasm from `cargo b
 
 The metadata is `cargo:version` (the output of `cargo --version`), `template:type` = `rust`, and public `candid:service` from the canister's `.did` file. `ic_cdk::export_candid!` also compiles doc comments on the exported candid types and methods into the raw module, so editing one of those comments changes the raw hash. On toolchain `1.100.1` that cargo line is `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 
-The toolchain is `1.100.1` from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target.
+The toolchain is `1.100.1` from `rust-toolchain.toml`, with the `wasm32-unknown-unknown` target (release deploys use `ic-wasm` 1.0.0 and `icp` 1.3.0).
 
 From the repository root:
 
@@ -40,14 +40,14 @@ The signer is its own Cargo workspace. `src/signer/Cargo.lock` selects its crate
 
 The signer depends on hedge through `src/signer/hedge`, a symlink to `../hedge`, with `path = "hedge"`. A path dependency that leaves the signer workspace puts the absolute checkout path into that crate's metadata, and the signer wasm then differs between directories.
 
-Raw:
+Raw (`v0.3.0`, `3c84df33`):
 
-- teeVM `5c2521d930d60d1f2ba6693096fc4facc6c4cbd6a84fe4b16b0b63e6b3906d4a` (4492867 bytes)
-- ledger `3aac1ae36c433785d236e80612b9a8bfad3141d5eee85198651d89210a90ee91` (1696849 bytes)
-- signer `3acbf64340561b936500ed60add4866d703b1c1e937ab531d5ca8193293472c6` (1881858 bytes)
+- teeVM `8f63f96f6616d4a83164ff78c822a467488cb6abff713a47ed78b9ce3b1c86c8` (4613695 bytes)
+- ledger `0b32283cf55491405a6fb33b40ec97b9899ccbc3e76c077926083ffc2b53a1af` (1699700 bytes)
+- signer `34e825e74a60283b15482e6c511b6586ca39c9ff29332049a90d955afb916b71` (1881079 bytes)
 
 Deployed (`ic-wasm` 1.0.0, `gzip --no-name`):
 
-- teeVM `25d5adb461a71c7910696b82d959c6a6e99ef073c31cc9452210095f576802c3` (1248704 bytes)
-- ledger `f416c5b9d18e6f304bb894658b252ccfa20e3cfbe6720891c8399842b3ad0402` (493861 bytes)
-- signer `997c587e063e534df5e25c71fea4ee644f31a807da8fdec33dabf5bdfdea8682` (575280 bytes)
+- teeVM `acb027e39f97bac6addc79ab947485cd28a87cbfdf9c3bff59329712f44bdf31` (1267515 bytes)
+- ledger `182167664bc61a576673fb2da2cc37074ce8cb74831f3cab5af3f92388b92203` (494059 bytes; byte-identical across `v0.2.0` and `v0.3.0`)
+- signer `bc7af66b2ff1e5dd7cc720af487954769dde754e3de9980719e18bb1790ec3b1` (575290 bytes)

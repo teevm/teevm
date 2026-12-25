@@ -5,10 +5,12 @@ category: runtime
 tags: [wasmi, icp, fuel, instruction-limit, wasi]
 ---
 
-Runs are no longer metered in Wasmi fuel. The instruction limit is the bound, and the price is
-`performance_counter(0)` for the message execution that ran the guest. IMPLEMENTATION.md has the
-ratio that replaced the fuel term.
-What follows is how the old fuel budget was chosen.
+Historical note: teeVM no longer uses Wasmi, and the `before_the_instruction_limit` test below was
+removed with it. Deployed guests now run in dedicated per-program canisters
+([`docs/guest-program-canisters.md`](../../guest-program-canisters.md)) and host-side guest tests
+run on Wasmtime. Runs are bounded by the 40 billion IC instruction limit and billed from summed
+`performance_counter(0)` ([`IMPLEMENTATION.md`](../../../IMPLEMENTATION.md)).
+What follows is the historical record of how the old Wasmi fuel budget was chosen.
 
 ## Symptom
 

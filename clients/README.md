@@ -1,6 +1,6 @@
 # teeVM clients
 
-teeVM clients talk to the teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`) and credit ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) over Internet Computer HTTP, seal private inputs before sending them, and verify run proofs offline against the pinned mainnet Falcon-1024 attestation key.
+teeVM clients talk to the teeVM canister (`tacke-5iaaa-aaaay-aae4q-cai`), the credit ledger (`thdmq-qqaaa-aaaay-aae4a-cai`), and (where supported) the remote signer (`7rqb7-fqaaa-aaaay-aafsa-cai`) over Internet Computer HTTP, seal private inputs before sending them, and verify run proofs offline against the pinned mainnet Falcon-1024 attestation key.
 
 ## Client capabilities
 
@@ -11,7 +11,7 @@ Guest programs are WASI preview 1 command modules (`wasm32-wasip1`), up to 10 Mi
 - **Immutable programs.** The 32-byte verifying key (`vk`) is `BLAKE3(wasm)` of the uncompressed bytes. Anyone with the Wasm binary can recompute `vk` locally.
 - **Updatable programs.** The `vk` is `BLAKE3(scheme_id || developer_public_key)` for one developer verifying key and signature scheme. The first deploy uses version 1 or higher and signs `BLAKE3(u32be(version) || new_hash)`. A replacement signs `BLAKE3(u32be(version) || new_hash || previous_hash)`, where `previous_hash` is `BLAKE3` of the Wasm currently stored at that `vk`. A version equal to the stored version replaces the Wasm, a lower version is rejected, and version `0xffffffff` freezes the module against later changes.
 
-On `main`, [`teevm-core`](rust/teevm-core/README.md) and [`teevm-client`](rust/teevm-client/README.md) build and submit both immutable and developer-signed updatable deploys. [`teevm-wasi-p3`](wasi-p3/README.md) and [`teevm-cli`](cli/README.md) deploy immutable modules only, and can run and verify any already-deployed immutable or updatable `vk`.
+On `main`, [`teevm-core`](rust/teevm-core/README.md) and [`teevm-client`](rust/teevm-client/README.md) build and submit both immutable and developer-signed updatable deploys (including via the remote signer). [`teevm-wasi-p3`](wasi-p3/README.md) and `teevm deploy` in [`teevm-cli`](cli/README.md) submit immutable modules directly, while `teevm sign` builds Candid `DeployRequest` files for immutable and Falcon-1024 updatable deploys (offline or via `--remote-signer`) for `icp canister call ... deploy`; all clients can run and verify any already-deployed immutable or updatable `vk`.
 
 ### Run programs on private input
 
@@ -51,7 +51,7 @@ Full (`prove`) builds include canister transport, Candid encoding, HPKE sealing,
 
 ## Trust assumptions
 
-Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, combined with verifying proofs against the build-time pinned mainnet Falcon-1024 attestation key. Canister controllers can upgrade the canister and read canister memory, and an offline operator hedge secret `S` is mixed into every key. See [DESIGN.md](../DESIGN.md#trust-model) for the full trust model.
+Confidentiality of private inputs and signing keys rests on running teeVM on the ICP confidential subnet, combined with verifying proofs against the build-time pinned mainnet Falcon-1024 attestation key. Canister controllers can upgrade the canister and read canister memory, and an offline operator hedge secret `S` is mixed into every key. See [DESIGN.md](../DESIGN.md#trust-model) for the full trust model.
 
 For updatable programs, `run` takes only `vk` and stdout signatures do not include the Wasm hash. A client cannot pin `run` to one specific build of an updatable module, and `module_metadata` is an uncertified query. Deploy an immutable program when the code must stay fixed.
 
@@ -59,9 +59,9 @@ For updatable programs, `run` takes only `vk` and stdout signatures do not inclu
 
 | Directory | Target and runtime | Capabilities on `main` | When to pick it |
 | --- | --- | --- | --- |
-| [`clients/rust/teevm-core`](rust/teevm-core/README.md) | Rust (`native`, `wasm32-unknown-unknown`, `wasm32-wasip1`) | Immutable and updatable deploy, sealed run, generic `Transport`, verify-only Cargo features | Pick when you bring your own canister transport, target `wasm32`, or need a Rust verify-only dependency. |
-| [`clients/rust/teevm-client`](rust/teevm-client/README.md) | Native Rust (`ic-agent`) | Immutable and updatable deploy, sealed run, PEM and raw keys, offline verification | Pick for native Rust programs calling teeVM over HTTP. |
-| [`clients/wasi-p3`](wasi-p3/README.md) | WASI 0.3 component, Node 26+ and browsers via `jco` (JS and TS), Rust WASI 0.3 | Immutable deploy, sealed run on any deployed `vk`, synchronous zero-import verify-only component | Pick for JavaScript, TypeScript, browser, or WASI 0.3 component hosts, or for browser, Node, Bun, or Worker proof verification. |
-| [`clients/cli`](cli/README.md) | WASI 0.3 CLI (`teevm` and `tvm`) run under Wasmtime 46+ | Immutable deploy, sealed run on any deployed `vk`, `icp` identity loading, offline `verify public-keys` and `verify run` | Pick for shell scripts and terminal workflows. |
+| [`clients/rust/teevm-core`](rust/teevm-core/README.md) | Rust (`native`, `wasm32-unknown-unknown`, `wasm32-wasip1`) | Immutable and updatable deploy, remote signer (`SignerClient`), sealed run, generic `Transport`, verify-only, `sign`, and `check-guest` Cargo features | Pick when you bring your own canister transport, target `wasm32`, or need a Rust verify-only dependency. |
+| [`clients/rust/teevm-client`](rust/teevm-client/README.md) | Native Rust (`ic-agent`) | Immutable and updatable deploy, remote signer (`SignerClient`), sealed run, PEM and raw keys, offline verification, opt-in `check-guest` | Pick for native Rust programs calling teeVM over HTTP. |
+| [`clients/wasi-p3`](wasi-p3/README.md) | WASI 0.3 component, Node 26+ and browsers via `jco` (JS and TS), Rust WASI 0.3 | Immutable deploy, sealed run on any deployed `vk`, `checkGuest`, Rust `SignerSession`, synchronous zero-import verify-only component | Pick for JavaScript, TypeScript, browser, or WASI 0.3 component hosts, or for browser, Node, Bun, or Worker proof verification. |
+| [`clients/cli`](cli/README.md) | WASI 0.3 CLI (`teevm` and `tvm`) run under Wasmtime 46+ | Immutable `deploy`, `sign` (offline and `--remote-signer`), `signer`, sealed `run` on any deployed `vk`, `check`, `keygen`, `vk`, `icp` identity loading, offline `verify` | Pick for shell scripts and terminal workflows. |
 
 [`clients/wasi-e2e`](wasi-e2e/Cargo.toml) is the PocketIC end-to-end test harness crate for `teevm-wasi-p3` and `teevm-cli`, not a standalone client library.

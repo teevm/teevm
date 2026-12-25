@@ -1,6 +1,6 @@
 # signer
 
-Signer is an ICP canister that returns a public key and a signature for one caller, one identifier, and one 32-byte digest. It does not store signing keys. The production canister is `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, running `v0.2.0` (`330036e0`, module hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`). `scripts/deploy.sh` allows upgrade-only deploys (`--mode upgrade signer`) and refuses reinstall.
+Signer is an ICP canister that returns a public key and a signature for one caller, one identifier, and one 32-byte digest. It does not store signing keys. The production canister is `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`, running `v0.3.0` (`3c84df33`, module hash `0xbc7af66b2ff1e5dd7cc720af487954769dde754e3de9980719e18bb1790ec3b1`). `scripts/deploy.sh` allows upgrade-only deploys (`--mode upgrade signer`) and refuses reinstall.
 
 The Candid service is `signer.did`.
 
@@ -58,7 +58,7 @@ Only list origins you control. Each listed origin can ask Internet Identity for 
 
 ## Mainnet state and upgrades
 
-Canister `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` is installed and running `v0.2.0` (`330036e0`, module hash `0xf065f7c87073bb5c621b3fce2a5858daa770351d5acda17eb453e668559079c8`). `hedge_status` is `Ready`, `prices` returns `25000000` microcents for each paid method, `derivation_origin` returns `https://7rqb7-fqaaa-aaaay-aafsa-cai.icp.net`, and the mainnet credit ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) has authorized `7rqb7-fqaaa-aaaay-aafsa-cai` as a charger.
+Canister `7rqb7-fqaaa-aaaay-aafsa-cai` on subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` is installed and running `v0.3.0` (`3c84df33`, module hash `0xbc7af66b2ff1e5dd7cc720af487954769dde754e3de9980719e18bb1790ec3b1`). `hedge_status` is `Ready`, `prices` returns `25000000` microcents for each paid method, `derivation_origin` returns `https://7rqb7-fqaaa-aaaay-aafsa-cai.icp.net`, and the mainnet credit ledger (`thdmq-qqaaa-aaaay-aae4a-cai`) has authorized `7rqb7-fqaaa-aaaay-aafsa-cai` as a charger.
 
 The sole controller is `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae`. Raising the freezing threshold from `2592000` seconds to `315360000` seconds and blackholing (see `SECURITY.md`) are still pending.
 
@@ -74,9 +74,11 @@ Before upgrading, build without `SCHNORR_KEY_NAME` or `VETKD_KEY_NAME` so both n
 
 ## Tests
 
+From `src/signer` (or with `--manifest-path src/signer/Cargo.toml`):
+
 ```text
-cargo test --lib
-cargo test --test pocket -- --test-threads=1
+cargo test --locked --lib
+cargo test --locked --test pocket -- --test-threads=1
 ```
 
 The PocketIC test builds the canister with `dfx_test_key` and `test_key_1`.

@@ -6,7 +6,7 @@ A printed network result has already passed the matching offline check against t
 
 ## Trust assumptions
 
-Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus verifying canister attestations against the build-time pinned mainnet Falcon-1024 attestation key for `tacke-5iaaa-aaaay-aae4q-cai`. `prices` is an uncertified query. Canister controllers can upgrade the canister and read canister memory. See [`DESIGN.md`](../../DESIGN.md#trust-model) for the full trust model.
+Confidentiality of private inputs and signing keys rests on running teeVM on the ICP confidential subnet, plus verifying canister attestations against the build-time pinned mainnet Falcon-1024 attestation key for `tacke-5iaaa-aaaay-aae4q-cai`. `prices` is an uncertified query. Canister controllers can upgrade the canister and read canister memory. See [`DESIGN.md`](../../DESIGN.md#trust-model) for the full trust model.
 
 ## Build
 
@@ -33,7 +33,7 @@ teevm --help
 tvm --help
 ```
 
-The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It also preopens the `icp` identity directory. `ICP_HOME` selects `$ICP_HOME/identity`. Otherwise the wrapper uses `~/.local/share/icp-cli/identity` on Linux, or `~/Library/Application Support/org.dfinity.icp-cli/identity` when that directory exists. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, `--identity`, `--out`, `--pubkey`, `--key`, or `--previous-wasm` path, and for a relative path that walks above the current directory. For `keygen`, the wrapper sets `umask 077` before launching Wasmtime so the key file is created with mode `0600`.
+The wrapper runs Wasmtime with HTTP enabled and preopens `.`. It also preopens the `icp` identity directory. `ICP_HOME` selects `$ICP_HOME/identity`. Otherwise the wrapper uses `~/.local/share/icp-cli/identity` on Linux, or `~/Library/Application Support/org.dfinity.icp-cli/identity` when that directory exists. It adds another `--dir` for an absolute `--wasm`, `--input`, `--root-key`, `--identity`, `--identity-password-file`, `--out`, `--pubkey`, `--key`, or `--previous-wasm` path, and for a relative path that walks above the current directory. For `keygen`, the wrapper sets `umask 077` before launching Wasmtime so the key file is created with mode `0600`.
 
 ## Run
 
@@ -90,7 +90,7 @@ On `main`, `teevm deploy` deploys immutable modules only and does not build or s
 
 To deploy, update, run, and verify an updatable program:
 
-1. Deploy version 1 and any later version updates using [`teevm-client`](../rust/teevm-client/README.md) or [`teevm-core`](../rust/teevm-core/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`). Record the 32-byte updatable VK, which equals `BLAKE3(scheme_id || developer_public_key)`.
+1. Deploy version 1 and any later version updates using [`teevm-client`](../rust/teevm-client/README.md) or [`teevm-core`](../rust/teevm-core/README.md) (`updatable_first` and `updatable_replace` with `deploy_built`, or `SignerClient::sign_program`), or build a Falcon-1024 signed `DeployRequest` with `teevm sign` (offline `--key` or `--remote-signer`, see below) and submit it via `icp canister call <canister> deploy --args-file <FILE> --args-format bin`. Record the 32-byte updatable VK, which equals `BLAKE3(scheme_id || developer_public_key)`.
 2. Run the updatable program with `teevm run`:
 
 ```bash

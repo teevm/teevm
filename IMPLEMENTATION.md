@@ -133,7 +133,8 @@ AAD and `info`:
 "teevm/v0/private-input" || VK || nonce || u32be(len(principal)) || principal
 ```
 
-`principal` is `Principal::as_slice()`. Rust clients seal with `teevm::envelope::seal`. Any failure,
+`principal` is `Principal::as_slice()`. Rust clients seal with `teevm_core::seal` (and the canister
+crate exposes `teevm::envelope::seal`). Any failure,
 including an off-curve P-384 point caught during `decap`, returns `DecryptionFailed`. Because
 prepare nonces are unrecorded, the same immediate caller can submit a ciphertext again and receive
 the same stdout (with identical ECDSA and Ed25519 signatures, and freshly hedged BIP-340 and
@@ -232,8 +233,8 @@ To verify offline:
 **WASI validation and program canister shim.** Modules are validated with `wasmparser` before
 transformation: they must import only functions from the 46-function `wasi_snapshot_preview1` table
 with exact signatures, export `_start: [] -> []` and `memory`, and stay within standard core Wasm
-(multi-memory, custom page sizes, memory64, components, threads, GC, exceptions, and SIMD are
-excluded). Guests are transformed into dedicated program canisters (see
+(multi-memory, custom page sizes, memory64, components, threads, GC, exceptions, SIMD, and wide
+arithmetic are excluded; see [`docs/guest-wasm.md`](docs/guest-wasm.md)). Guests are transformed into dedicated program canisters (see
 `docs/guest-program-canisters.md`) capped at 64 MiB linear memory, 1 memory, and 1 MiB stdout
 (leaving room under the 2 MiB IC reply limit for all four signatures, checked by a compile-time
 assertion). Shim behavior: `argv` is `["guest"]`, environment is empty, stderr is discarded, all
@@ -280,7 +281,7 @@ exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes, ~$0.
 
 | Method | Checked free before `charge` | Paid work |
 | --- | --- | --- |
-| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, and storage write (invalid Wasm or signature stays charged) |
+| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, either an exact repeat of the stored `signed` fields (accepted idempotently even if frozen) or unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, program-canister transformation and install/reinstall, and storage write (invalid Wasm or signature stays charged; a failed new-canister create settles the per-byte remainder with `used = 0`) |
 | `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key |
 | `public_keys` | authenticated caller, 32-byte `vk` and `signing_nonce`, non-empty defined `schemes`, readiness (`DK₀`, `S`, and attestation key), deployed module, `i64` reservation fit | `raw_rand`, local key derivation from `SS'`, Falcon-1024 attestation signing, and settlement |
 | `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module with a program canister, `i64` reservation fit | HPKE open, program canister `exec` call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
@@ -309,24 +310,41 @@ ERC-20 `transfer` (100,000 gas limit), normalizes `s` to low-S, recovers parity 
 broadcasts with `transform_send` treating `"already known"` responses as accepted. Retrying an
 uncertain broadcast with the same Ethereum nonce cannot double-send.
 
-**Mainnet deployment and upgrades.** Production IDs (`tacke-5iaaa-aaaay-aae4q-cai` for teeVM,
-`thdmq-qqaaa-aaaay-aae4a-cai` for ledger) live in `.icp/data/mappings/production.ids.json`.
+**Mainnet deployment and upgrades.** Production IDs live in `.icp/data/mappings/production.ids.json`
+on confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` under sole
+controller `5677n-v4qmr-2ht3n-ldxbg-jwcql-ec5kn-mg7pf-kazuh-rzzad-4ev5h-uae` (see [BUILD.md](BUILD.md)
+for `v0.3.0` / `3c84df33` module hashes):
+
+- `teevm` (`tacke-5iaaa-aaaay-aae4q-cai`): freezing threshold `7,776,000` s (90 days); live deploys
+  receive `--mode upgrade` only and are never reinstalled (only per-program canisters may be
+  reinstalled on updatable program updates).
+- `ledger` (`thdmq-qqaaa-aaaay-aae4a-cai`): freezing threshold `7,776,000` s (90 days); never
+  reinstalled.
+- `signer` (`7rqb7-fqaaa-aaaay-aafsa-cai`): freezing threshold `2,592,000` s (30 days; raising to
+  `315,360,000` s and blackholing are pending); explicit `--mode upgrade signer` only, never
+  reinstalled.
+
 `scripts/deploy.sh` pins `--subnet re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae`
-for new canisters, always refuses reinstalling `ledger`, inspects deployed teeVM's `candid:service`
-metadata to require `--mode reinstall teevm` when upgrading from an incompatible pre-hedge or
-pre-nonce format, and refuses reinstalling a teeVM that already has `provision` and
-`signing_nonce`. Because teeVM holds an in-flight
-run's reservation cap on the heap, stop teeVM and wait for it to reach `stopped` before upgrading
-the ledger or teeVM:
+for new canisters, defaults to `teevm` and `ledger` (leaving `signer` explicit and upgrade-only),
+always refuses reinstalling `ledger` or `signer`, inspects deployed teeVM's `candid:service`
+metadata to require `--mode reinstall teevm` only when migrating from an incompatible pre-hedge or
+pre-nonce format, and refuses reinstalling a teeVM that already has `provision` and `signing_nonce`.
+Because teeVM holds an in-flight run's reservation cap on the heap, stop teeVM and wait for it to
+reach `stopped` before upgrading the ledger or teeVM:
 
 ```bash
 icp canister stop -e production teevm
-./scripts/deploy.sh ledger
-./scripts/deploy.sh teevm
+./scripts/deploy.sh --mode upgrade ledger
+./scripts/deploy.sh --mode upgrade teevm
+icp canister start -e production teevm
+
+# Signer is explicit and upgrade-only (keep a canister snapshot first):
+./scripts/deploy.sh --mode upgrade signer
 ```
 
 **Pinned attestation key.** The mainnet Falcon-1024 attestation verifying key for
-`tacke-5iaaa-aaaay-aae4q-cai` is baked into every mainnet client build as a single compile-time
+`tacke-5iaaa-aaaay-aae4q-cai` (SHA-256
+`d5f3291b6d52a48075aaea2b77225877653afd60168f2fc6fe3e4f809fdf2df4`) is baked into every mainnet client build as a single compile-time
 constant from `clients/rust/teevm-core/src/mainnet_attestation_key.hex` and shared across the Rust,
 WASI/JS, and CLI clients. There are no runtime key lists, runtime overrides, or
 rotation APIs: offline verify-only clients and online mainnet sessions verify `public_keys`
@@ -375,8 +393,10 @@ Memory 5 authorized chargers, and Memory 6 `Reserved(charger, account)`.
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
 `public_key` must decode under `signature_scheme`. With `previous_hash` null, the developer signs
 `BLAKE3(u32be(version) || BLAKE3(new wasm))`. With it present, the preimage appends that previous
-hash. The canister computes the hash from the stored Wasm, not from the stored field. A replacement
-that omits it is rejected before charging. Every scheme signs those 32 bytes.
+hash. For canister-backed updatable records (which clear `wasm`), the canister checks
+`previous_hash` against the stored `code_hash` field (`BLAKE3` of the deployed Wasm, not the prior
+deploy's `previous_hash`); for legacy records without a program canister, it hashes the stored
+`wasm`. A replacement that omits it is rejected before charging. Every scheme signs those 32 bytes.
 `fn-dsa-1024-v0-4-0` uses `fn_dsa::DOMAIN_NONE` (`b""`) and `HASH_ID_RAW`. `signing::sign_deploy`
 takes the signer's `aux_rand` for hedged schemes. ECDSA and Ed25519 ignore it, and verification
 takes only `(public_key, message, signature)`. Immutable deploys do not use this signature.
@@ -386,8 +406,9 @@ updates cannot regress the version or restore a replaced build. A previous-hash 
 before charging. The README states why the previous hash is signed, and why `run` does not pin an
 updatable build.
 
-**Candid verification.** Unit tests in both canisters compare `teevm.did` and `ledger.did` against
-`__export_service()` via `candid_parser::utils::service_equal`.
+**Candid verification.** Unit tests compare `teevm.did` and `ledger.did` against `__export_service()`
+via `candid_parser::utils::service_equal`, and compare `signer.did` directly against
+`__export_service()`.
 
 ## Platform constraints
 

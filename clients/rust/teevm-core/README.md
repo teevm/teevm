@@ -10,7 +10,7 @@ The crate compiles for native targets and for `wasm32-unknown-unknown`. `Client`
 
 ## Trust assumptions
 
-A verified result rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus one Falcon-1024 attestation key baked into the build as [`PINNED_ATTESTATION_KEY`](src/pinned.rs) (bound to the canister at deploy, export, or test-setup time via an IC state-tree certificate under [`RootKey`](src/certificate.rs)).
+A verified result rests on running teeVM on the ICP confidential subnet, plus one Falcon-1024 attestation key baked into the build as [`PINNED_ATTESTATION_KEY`](src/pinned.rs) (bound to the canister at deploy, export, or test-setup time via an IC state-tree certificate under [`RootKey`](src/certificate.rs)).
 
 1. **IC root key (export or setup only).** [`RootKey`](src/certificate.rs) is the DER BLS12-381 public key of the Internet Computer. Mainnet uses [`MAINNET_ROOT_KEY`](src/certificate.rs). A local network uses that network's root key. [`verify_attestation_key`](src/certificate.rs) (behind `ic-cert`) checks the certificate signature against this key when exporting the key or setting up a build.
 2. **Subnet certificate (export or setup only).** The IC certificate is a CBOR state-tree proof checked during key export or build setup. The timestamp must fall within [`CERTIFICATE_MAX_AGE`](src/certificate.rs). A delegated certificate must list canister ranges that contain the teeVM canister id. `/canister/<canister_id>/certified_data` must equal [`attestation_key_hash`](src/signature.rs) of the Falcon-1024 key.
@@ -18,7 +18,7 @@ A verified result rests on running teeVM inside an emulated TEE on the ICP confi
 
 [`Client::prices`](src/client.rs) and [`Client::module_metadata`](src/client.rs) are uncertified queries. Treat those replies as hints.
 
-Confidentiality of the private input needs an emulated TEE on a confidential ICP subnet. Controllers can read canister memory after an upgrade. The repository [`DESIGN.md`](../../../DESIGN.md#trust-model) states the full trust model.
+Confidentiality of the private input needs a confidential ICP subnet. Controllers can read canister memory after an upgrade. The repository [`DESIGN.md`](../../../DESIGN.md#trust-model) states the full trust model.
 
 ## Identifiers
 
@@ -129,12 +129,12 @@ That build drops `Client`, `Transport`, `seal`, the deploy builders, the Candid 
 
 | Features | Adds | Pulls in |
 | --- | --- | --- |
-| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `verify_pinned_proof`, `verify_public_keys`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
+| none (`default-features = false`) | Falcon-1024 `public_keys` attestations and stdout signatures, `MAINNET_ATTESTATION_KEY`, `PINNED_ATTESTATION_KEY`, `MAINNET_TEEVM`, `MAINNET_SIGNER`, `verify_pinned_proof`, `verify_public_keys`, `attestation_key_hash`, and the deploy digests | `blake3`, `fn-dsa`, `ic_principal`, `sha2`, `thiserror` |
 | `ed25519` | Ed25519 stdout and deploy signatures | `ed25519-dalek` |
 | `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
 | `verify` | `ed25519` and `secp256k1` (all four stdout schemes, no `ic-cert`) | the two rows above |
 | `ic-cert` | `RootKey`, `verify_certificate`, and `verify_attestation_key` (used by IC HTTP transport, key export, build or setup, and the captured mainnet certificate test) | `ic-cbor`, `ic-certificate-verification`, `ic-certification`, `ic-verify-bls-signature` |
-| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes` |
+| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `SignerClient`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes`, `zeroize` |
 | `sign` | Falcon-1024 developer key generation and deploy signing (`generate_falcon_keypair`, `sign_deploy_falcon`, and with `prove`, `updatable_sign_falcon`) | `zeroize` |
 | `check-guest` | Offline guest Wasm validation and deploy-time canister transformation (`check_guest`, `GuestInfo`, `GuestCheckError`) | `flate2`, `wasm-encoder`, `wasmparser` |
 | `test-overrides` | Compile-time `TEEVM_ATTESTATION_KEY` override for `PINNED_ATTESTATION_KEY` | none |
