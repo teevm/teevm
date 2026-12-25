@@ -5,6 +5,10 @@ category: runtime
 tags: [wasmi, icp, canister, wasm32, dispatch]
 ---
 
+Historical note: teeVM no longer embeds Wasmi. Deployed guests now run in dedicated per-program
+canisters ([`docs/guest-program-canisters.md`](../../guest-program-canisters.md)), and host-side
+guest tests run on Wasmtime. What follows is the historical Wasmi dispatch decision.
+
 ## Decision
 
 Wasmi 2 can dispatch instructions in several ways. The switch-loop is the one Wasmi 1.0 used.

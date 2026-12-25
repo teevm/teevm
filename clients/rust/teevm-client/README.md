@@ -10,7 +10,7 @@ Use `teevm-client` from a native Rust program that talks to teeVM over HTTP. Use
 
 ## Trust assumptions
 
-Confidentiality of private inputs and signing keys rests on running teeVM inside an emulated TEE on the ICP confidential subnet, plus the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`).
+Confidentiality of private inputs and signing keys rests on running teeVM on the ICP confidential subnet, plus the build-time pinned mainnet Falcon-1024 attestation key (`PINNED_ATTESTATION_KEY`).
 
 `ic-agent` verifies IC update and `read_state` response certificates under `RootKey::mainnet()`. `public_keys` and `run` verify canister attestations directly against `PINNED_ATTESTATION_KEY` (verified once at deploy, export, or test-setup time). Stdout signatures then verify under those attested scheme keys. If a different attestation key is needed (a new mainnet key, a custom canister, a different hedge secret, or PocketIC), compile a separate build with that key baked in.
 

@@ -27,7 +27,7 @@ For a developer-signed replacement on an existing updatable `vk`, teeVM takes th
 
 ### Wasm transform and WASI shim
 
-An IC canister declares at most one Wasm memory and imports only `ic0` functions. The transform merges the guest with a small WASI shim compiled once and embedded in teeVM. See [`docs/guest-wasm.md`](guest-wasm.md) for the supported Wasm feature matrix, numeric limits, full `wasi_snapshot_preview1` import table, and offline `teevm check` usage.
+An IC canister declares at most one Wasm memory and imports only `ic0` functions. The transform links the guest with a generated WASI shim and a small ChaCha20 Wasm module compiled once and embedded in teeVM. See [`docs/guest-wasm.md`](guest-wasm.md) for the supported Wasm feature matrix, numeric limits, full `wasi_snapshot_preview1` import table, and offline `teevm check` usage.
 
 The transform makes eight edits to the guest module:
 
@@ -42,7 +42,7 @@ The transform makes eight edits to the guest module:
 
 The IC has no WebAssembly exception handling, and any trap discards `ic0.msg_reply`. Neither `proc_exit` nor `STDOUT_LIMIT` overflow can trap without losing the reply and instruction counter. Reachability for `proc_exit` and `fd_write` covers direct calls, `call_indirect` sites with matching signatures, and tail calls. The transform inserts an exit-flag check after every reachable non-tail call site so each frame returns dummy zero values until control reaches the shim. Between a guest `start` function and `_start`, `exec` checks `exited` and skips `_start` if already set. Once `exited` is set, shim `fd_write` and `proc_exit` return as no-ops. Real traps such as out-of-bounds access, division by zero, and `unreachable` still trap and reject the call.
 
-Wasm globals hold fixed shim state: `exit_code`, `exited`, `stdout_len`, `stdout_overflow`, `guest_pages`, `stdin_offset`, stdio close flags, and the ChaCha20 key and byte counter. `random_get` calls a Wasm build of the `chacha20` crate, the same generator as `teevm_hedge::ZeroizingChaCha20`. Stable memory stages `stdin`, `stdout`, and overflow drop bitfields when needed. The ChaCha20 scratch page sits one Wasm page above the 64 MiB guest cap.
+Wasm globals hold fixed shim state: `exit_code`, `exited`, `stdout_len`, `stdout_overflow`, `guest_pages`, `stdin_offset`, stdio close flags, and the ChaCha20 key and byte counter. `random_get` calls a Wasm build of the `chacha20` crate, the same generator as `teevm_hedge::ZeroizingChaCha20`. Stable memory stages `stdin` and `stdout` (all drop bitfields live in `i64` globals within the 1,000-global cap). The ChaCha20 scratch page sits one Wasm page above the 64 MiB guest cap.
 
 ### Run and state reset
 
