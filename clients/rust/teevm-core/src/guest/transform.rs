@@ -690,6 +690,13 @@ enum SymVal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum StackSlot {
+    Local { index: u32, clock: u32 },
+    Const(u32),
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     Func,
     Block,
@@ -697,83 +704,34 @@ enum FrameKind {
     If,
 }
 
-#[derive(Clone)]
-struct BlockFrame {
-    kind: FrameKind,
-    op_index: usize,
+#[derive(Clone, Copy)]
+struct StackFrame {
     stack_base: usize,
     param_arity: usize,
     result_arity: usize,
     entry_unreachable: bool,
     unreachable: bool,
-    saw_else: bool,
-    checked: HashMap<u32, u64>,
-    saved_checked: HashMap<u32, u64>,
-    exit_checked: Option<HashMap<u32, u64>>,
 }
 
-fn meet_into(dst: &mut Option<HashMap<u32, u64>>, src: &HashMap<u32, u64>) {
-    match dst {
-        None => *dst = Some(src.clone()),
-        Some(map) => {
-            map.retain(|k, v| {
-                if let Some(&sv) = src.get(k) {
-                    *v = (*v).min(sv);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
+struct SymStack<'a> {
+    local_types: &'a [ValType],
+    write_clock: Vec<u32>,
+    stack: Vec<StackSlot>,
+    frames: Vec<StackFrame>,
 }
 
-struct BoundsTracker {
-    local_types: Vec<ValType>,
-    block_writes: HashMap<usize, HashSet<u32>>,
-    stack: Vec<SymVal>,
-    frames: Vec<BlockFrame>,
-}
-
-impl BoundsTracker {
-    fn new(ops: &[Operator<'_>], local_types: Vec<ValType>) -> Self {
-        let mut block_writes: HashMap<usize, HashSet<u32>> = HashMap::new();
-        let mut open: Vec<usize> = Vec::new();
-        for (idx, op) in ops.iter().enumerate() {
-            match op {
-                Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
-                    open.push(idx);
-                    block_writes.insert(idx, HashSet::new());
-                }
-                Operator::End => {
-                    open.pop();
-                }
-                Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
-                    for &start in &open {
-                        if let Some(set) = block_writes.get_mut(&start) {
-                            set.insert(*local_index);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+impl<'a> SymStack<'a> {
+    fn new(local_types: &'a [ValType]) -> Self {
         Self {
             local_types,
-            block_writes,
+            write_clock: vec![0; local_types.len()],
             stack: Vec::new(),
-            frames: vec![BlockFrame {
-                kind: FrameKind::Func,
-                op_index: usize::MAX,
+            frames: vec![StackFrame {
                 stack_base: 0,
                 param_arity: 0,
                 result_arity: 0,
                 entry_unreachable: false,
                 unreachable: false,
-                saw_else: false,
-                checked: HashMap::new(),
-                saved_checked: HashMap::new(),
-                exit_checked: None,
             }],
         }
     }
@@ -788,9 +746,18 @@ impl BoundsTracker {
 
     fn pop(&mut self) -> SymVal {
         if self.is_unreachable() || self.stack.len() <= self.stack_base() {
-            SymVal::Unknown
-        } else {
-            self.stack.pop().unwrap_or(SymVal::Unknown)
+            return SymVal::Unknown;
+        }
+        match self.stack.pop().unwrap_or(StackSlot::Unknown) {
+            StackSlot::Local { index, clock } => {
+                if self.write_clock.get(index as usize).copied() == Some(clock) {
+                    SymVal::Local(index)
+                } else {
+                    SymVal::Unknown
+                }
+            }
+            StackSlot::Const(c) => SymVal::Const(c),
+            StackSlot::Unknown => SymVal::Unknown,
         }
     }
 
@@ -800,50 +767,36 @@ impl BoundsTracker {
         }
     }
 
-    fn push(&mut self, val: SymVal) {
+    fn push_slot(&mut self, slot: StackSlot) {
         if !self.is_unreachable() {
-            self.stack.push(val);
+            self.stack.push(slot);
+        }
+    }
+
+    fn push_local(&mut self, local_index: u32) {
+        let idx = local_index as usize;
+        if self.local_types.get(idx) == Some(&ValType::I32) {
+            let clock = self.write_clock.get(idx).copied().unwrap_or(0);
+            self.push_slot(StackSlot::Local {
+                index: local_index,
+                clock,
+            });
+        } else {
+            self.push_slot(StackSlot::Unknown);
         }
     }
 
     fn push_unknown(&mut self, n: usize) {
         if !self.is_unreachable() {
             for _ in 0..n {
-                self.stack.push(SymVal::Unknown);
+                self.stack.push(StackSlot::Unknown);
             }
         }
     }
 
-    fn invalidate_local(&mut self, local_index: u32) {
-        if let Some(frame) = self.frames.last_mut() {
-            frame.checked.remove(&local_index);
-        }
-        for slot in &mut self.stack {
-            if *slot == SymVal::Local(local_index) {
-                *slot = SymVal::Unknown;
-            }
-        }
-    }
-
-    fn checked(&self, local_index: u32) -> u64 {
-        if self.is_unreachable() {
-            return 0;
-        }
-        self.frames
-            .last()
-            .and_then(|f| f.checked.get(&local_index).copied())
-            .unwrap_or(0)
-    }
-
-    fn record_checked(&mut self, local_index: u32, end: u64) {
-        if self.is_unreachable() {
-            return;
-        }
-        if let Some(frame) = self.frames.last_mut() {
-            let entry = frame.checked.entry(local_index).or_insert(0);
-            if end > *entry {
-                *entry = end;
-            }
+    fn bump_write_clock(&mut self, local_index: u32) {
+        if let Some(clock) = self.write_clock.get_mut(local_index as usize) {
+            *clock = clock.wrapping_add(1);
         }
     }
 
@@ -858,72 +811,19 @@ impl BoundsTracker {
         }
     }
 
-    fn branch_to(&mut self, relative_depth: u32) {
-        if self.is_unreachable() {
-            return;
-        }
-        let Some(target_idx) = self.frames.len().checked_sub(1 + relative_depth as usize) else {
-            return;
-        };
-        if target_idx == 0 || self.frames[target_idx].kind == FrameKind::Loop {
-            return;
-        }
-        let cur = self.frames.last().unwrap().checked.clone();
-        meet_into(&mut self.frames[target_idx].exit_checked, &cur);
-    }
-
-    fn step(&mut self, op_index: usize, op: &Operator<'_>, guest: &Guest<'_>) {
+    fn step(&mut self, op: &Operator<'_>, guest: &Guest<'_>) {
         match op {
-            Operator::Block { blockty } => {
+            Operator::Block { blockty } | Operator::Loop { blockty } => {
                 let (params, results) = Self::block_arity(guest, *blockty);
                 self.pop_n(params);
                 let stack_base = self.stack.len();
-                let (parent_unreach, parent_checked) = self
-                    .frames
-                    .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
-                self.frames.push(BlockFrame {
-                    kind: FrameKind::Block,
-                    op_index,
+                let parent_unreach = self.is_unreachable();
+                self.frames.push(StackFrame {
                     stack_base,
                     param_arity: params,
                     result_arity: results,
                     entry_unreachable: parent_unreach,
                     unreachable: parent_unreach,
-                    saw_else: false,
-                    checked: parent_checked,
-                    saved_checked: HashMap::new(),
-                    exit_checked: None,
-                });
-                self.push_unknown(params);
-            }
-            Operator::Loop { blockty } => {
-                let (params, results) = Self::block_arity(guest, *blockty);
-                self.pop_n(params);
-                let stack_base = self.stack.len();
-                let (parent_unreach, mut child_checked) = self
-                    .frames
-                    .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
-                if let Some(writes) = self.block_writes.get(&op_index) {
-                    for local in writes {
-                        child_checked.remove(local);
-                    }
-                }
-                self.frames.push(BlockFrame {
-                    kind: FrameKind::Loop,
-                    op_index,
-                    stack_base,
-                    param_arity: params,
-                    result_arity: results,
-                    entry_unreachable: parent_unreach,
-                    unreachable: parent_unreach,
-                    saw_else: false,
-                    checked: child_checked,
-                    saved_checked: HashMap::new(),
-                    exit_checked: None,
                 });
                 self.push_unknown(params);
             }
@@ -932,101 +832,34 @@ impl BoundsTracker {
                 let (params, results) = Self::block_arity(guest, *blockty);
                 self.pop_n(params);
                 let stack_base = self.stack.len();
-                let (parent_unreach, parent_checked) = self
-                    .frames
-                    .last()
-                    .map(|f| (f.unreachable, f.checked.clone()))
-                    .unwrap_or_default();
-                self.frames.push(BlockFrame {
-                    kind: FrameKind::If,
-                    op_index,
+                let parent_unreach = self.is_unreachable();
+                self.frames.push(StackFrame {
                     stack_base,
                     param_arity: params,
                     result_arity: results,
                     entry_unreachable: parent_unreach,
                     unreachable: parent_unreach,
-                    saw_else: false,
-                    checked: parent_checked.clone(),
-                    saved_checked: parent_checked,
-                    exit_checked: None,
                 });
                 self.push_unknown(params);
             }
             Operator::Else => {
                 if let Some(frame) = self.frames.last_mut() {
-                    if !frame.unreachable {
-                        meet_into(&mut frame.exit_checked, &frame.checked);
-                    }
                     let base = frame.stack_base;
                     let params = frame.param_arity;
-                    frame.saw_else = true;
                     frame.unreachable = frame.entry_unreachable;
-                    frame.checked = frame.saved_checked.clone();
                     self.stack.truncate(base);
                     self.push_unknown(params);
                 }
             }
             Operator::End => {
                 if self.frames.len() > 1 {
-                    let mut frame = self.frames.pop().unwrap();
+                    let frame = self.frames.pop().unwrap();
                     self.stack.truncate(frame.stack_base);
-                    let merged = if frame.kind == FrameKind::Loop {
-                        if !frame.unreachable { Some(frame.checked) } else { None }
-                    } else {
-                        if frame.kind == FrameKind::If && !frame.saw_else && !frame.entry_unreachable {
-                            meet_into(&mut frame.exit_checked, &frame.saved_checked);
-                        }
-                        if !frame.unreachable {
-                            meet_into(&mut frame.exit_checked, &frame.checked);
-                        }
-                        frame.exit_checked
-                    };
-                    if let Some(parent) = self.frames.last_mut() {
-                        match merged {
-                            Some(m) => parent.checked = m,
-                            None => {
-                                parent.checked.clear();
-                                parent.unreachable = true;
-                            }
-                        }
-                    }
-                    if let Some(writes) = self.block_writes.get(&frame.op_index) {
-                        for slot in &mut self.stack {
-                            if let SymVal::Local(l) = *slot
-                                && writes.contains(&l)
-                            {
-                                *slot = SymVal::Unknown;
-                            }
-                        }
-                    }
                     self.push_unknown(frame.result_arity);
                 }
             }
-            Operator::Br { relative_depth } => {
-                self.branch_to(*relative_depth);
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.unreachable = true;
-                    let base = frame.stack_base;
-                    self.stack.truncate(base);
-                }
-            }
-            Operator::BrIf { relative_depth } => {
-                self.pop();
-                self.branch_to(*relative_depth);
-            }
-            Operator::BrTable { targets } => {
-                self.pop();
-                for target in targets.targets().flatten() {
-                    self.branch_to(target);
-                }
-                self.branch_to(targets.default());
-                if let Some(frame) = self.frames.last_mut() {
-                    frame.unreachable = true;
-                    let base = frame.stack_base;
-                    self.stack.truncate(base);
-                }
-            }
-            Operator::Unreachable
+            Operator::Br { .. }
+            | Operator::Unreachable
             | Operator::Return
             | Operator::ReturnCall { .. }
             | Operator::ReturnCallIndirect { .. } => {
@@ -1036,28 +869,31 @@ impl BoundsTracker {
                     self.stack.truncate(base);
                 }
             }
-            Operator::LocalGet { local_index } => {
-                if self.local_types.get(*local_index as usize) == Some(&ValType::I32) {
-                    self.push(SymVal::Local(*local_index));
-                } else {
-                    self.push(SymVal::Unknown);
+            Operator::BrIf { .. } => {
+                self.pop();
+            }
+            Operator::BrTable { .. } => {
+                self.pop();
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                    let base = frame.stack_base;
+                    self.stack.truncate(base);
                 }
+            }
+            Operator::LocalGet { local_index } => {
+                self.push_local(*local_index);
             }
             Operator::LocalSet { local_index } => {
                 self.pop();
-                self.invalidate_local(*local_index);
+                self.bump_write_clock(*local_index);
             }
             Operator::LocalTee { local_index } => {
                 self.pop();
-                self.invalidate_local(*local_index);
-                if self.local_types.get(*local_index as usize) == Some(&ValType::I32) {
-                    self.push(SymVal::Local(*local_index));
-                } else {
-                    self.push(SymVal::Unknown);
-                }
+                self.bump_write_clock(*local_index);
+                self.push_local(*local_index);
             }
             Operator::I32Const { value } => {
-                self.push(SymVal::Const(*value as u32));
+                self.push_slot(StackSlot::Const(*value as u32));
             }
             Operator::Call { function_index } => {
                 let ty_idx = if (*function_index as usize) < guest.imports.len() {
@@ -1088,6 +924,294 @@ impl BoundsTracker {
                     self.stack.clear();
                 }
             }
+        }
+    }
+}
+
+// Cap per-frame tracked locals so cloning/meeting checked maps across many blocks stays O(1) bounded.
+const MAX_TRACKED_LOCALS: usize = 256;
+
+#[derive(Clone)]
+struct BlockFrame {
+    kind: FrameKind,
+    entry_unreachable: bool,
+    unreachable: bool,
+    saw_else: bool,
+    checked: HashMap<u32, u64>,
+    saved_checked: HashMap<u32, u64>,
+    exit_checked: Option<HashMap<u32, u64>>,
+}
+
+fn meet_into(dst: &mut Option<HashMap<u32, u64>>, src: &HashMap<u32, u64>) {
+    match dst {
+        None => *dst = Some(src.clone()),
+        Some(map) => {
+            map.retain(|k, v| {
+                if let Some(&sv) = src.get(k) {
+                    *v = (*v).min(sv);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+struct BoundsTracker<'a> {
+    sym: SymStack<'a>,
+    loop_writes: HashMap<usize, HashSet<u32>>,
+    frames: Vec<BlockFrame>,
+}
+
+impl<'a> BoundsTracker<'a> {
+    fn new(ops: &[Operator<'_>], local_types: &'a [ValType]) -> Self {
+        let mut loop_writes: HashMap<usize, HashSet<u32>> = HashMap::new();
+        let mut open_kinds: Vec<(bool, usize)> = Vec::new();
+        let mut open_loops: Vec<usize> = Vec::new();
+        for (idx, op) in ops.iter().enumerate() {
+            match op {
+                Operator::Loop { .. } => {
+                    open_kinds.push((true, idx));
+                    open_loops.push(idx);
+                    loop_writes.insert(idx, HashSet::new());
+                }
+                Operator::Block { .. } | Operator::If { .. } => {
+                    open_kinds.push((false, idx));
+                }
+                Operator::End => {
+                    if let Some((true, loop_idx)) = open_kinds.pop() {
+                        open_loops.pop();
+                        if let Some(&parent_loop) = open_loops.last() {
+                            let child = loop_writes.get(&loop_idx).cloned().unwrap_or_default();
+                            if let Some(parent_set) = loop_writes.get_mut(&parent_loop) {
+                                parent_set.extend(child);
+                            }
+                        }
+                    }
+                }
+                Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                    if let Some(&inner_loop) = open_loops.last()
+                        && let Some(set) = loop_writes.get_mut(&inner_loop)
+                    {
+                        set.insert(*local_index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            sym: SymStack::new(local_types),
+            loop_writes,
+            frames: vec![BlockFrame {
+                kind: FrameKind::Func,
+                entry_unreachable: false,
+                unreachable: false,
+                saw_else: false,
+                checked: HashMap::new(),
+                saved_checked: HashMap::new(),
+                exit_checked: None,
+            }],
+        }
+    }
+
+    fn is_unreachable(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.unreachable)
+    }
+
+    fn pop(&mut self) -> SymVal {
+        self.sym.pop()
+    }
+
+    fn pop_n(&mut self, n: usize) {
+        self.sym.pop_n(n);
+    }
+
+    fn push_unknown(&mut self, n: usize) {
+        self.sym.push_unknown(n);
+    }
+
+    fn checked(&self, local_index: u32) -> u64 {
+        if self.is_unreachable() {
+            return 0;
+        }
+        self.frames
+            .last()
+            .and_then(|f| f.checked.get(&local_index).copied())
+            .unwrap_or(0)
+    }
+
+    fn record_checked(&mut self, local_index: u32, end: u64) {
+        if self.is_unreachable() {
+            return;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            if let Some(existing) = frame.checked.get_mut(&local_index) {
+                if end > *existing {
+                    *existing = end;
+                }
+            } else if frame.checked.len() < MAX_TRACKED_LOCALS {
+                frame.checked.insert(local_index, end);
+            }
+        }
+    }
+
+    fn branch_to(&mut self, relative_depth: u32) {
+        if self.is_unreachable() {
+            return;
+        }
+        let Some(target_idx) = self.frames.len().checked_sub(1 + relative_depth as usize) else {
+            return;
+        };
+        if target_idx == 0 || self.frames[target_idx].kind == FrameKind::Loop {
+            return;
+        }
+        let last_idx = self.frames.len() - 1;
+        if target_idx == last_idx {
+            let frame = &mut self.frames[last_idx];
+            let mut exit = frame.exit_checked.take();
+            meet_into(&mut exit, &frame.checked);
+            frame.exit_checked = exit;
+        } else {
+            let (left, right) = self.frames.split_at_mut(target_idx + 1);
+            meet_into(&mut left[target_idx].exit_checked, &right.last().unwrap().checked);
+        }
+    }
+
+    fn step(&mut self, op_index: usize, op: &Operator<'_>, guest: &Guest<'_>) {
+        self.sym.step(op, guest);
+        match op {
+            Operator::Block { .. } => {
+                let (parent_unreach, parent_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, f.checked.clone()))
+                    .unwrap_or_default();
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::Block,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: parent_checked,
+                    saved_checked: HashMap::new(),
+                    exit_checked: None,
+                });
+            }
+            Operator::Loop { .. } => {
+                let (parent_unreach, mut child_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, f.checked.clone()))
+                    .unwrap_or_default();
+                if let Some(writes) = self.loop_writes.get(&op_index) {
+                    for local in writes {
+                        child_checked.remove(local);
+                    }
+                }
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::Loop,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: child_checked,
+                    saved_checked: HashMap::new(),
+                    exit_checked: None,
+                });
+            }
+            Operator::If { .. } => {
+                let (parent_unreach, parent_checked) = self
+                    .frames
+                    .last()
+                    .map(|f| (f.unreachable, f.checked.clone()))
+                    .unwrap_or_default();
+                self.frames.push(BlockFrame {
+                    kind: FrameKind::If,
+                    entry_unreachable: parent_unreach,
+                    unreachable: parent_unreach,
+                    saw_else: false,
+                    checked: parent_checked.clone(),
+                    saved_checked: parent_checked,
+                    exit_checked: None,
+                });
+            }
+            Operator::Else => {
+                if let Some(frame) = self.frames.last_mut() {
+                    if !frame.unreachable {
+                        meet_into(&mut frame.exit_checked, &frame.checked);
+                    }
+                    frame.saw_else = true;
+                    frame.unreachable = frame.entry_unreachable;
+                    frame.checked = frame.saved_checked.clone();
+                }
+            }
+            Operator::End => {
+                if self.frames.len() > 1 {
+                    let mut frame = self.frames.pop().unwrap();
+                    let merged = if frame.kind == FrameKind::Loop {
+                        if !frame.unreachable { Some(frame.checked) } else { None }
+                    } else {
+                        if frame.kind == FrameKind::If && !frame.saw_else && !frame.entry_unreachable {
+                            meet_into(&mut frame.exit_checked, &frame.saved_checked);
+                        }
+                        if !frame.unreachable {
+                            meet_into(&mut frame.exit_checked, &frame.checked);
+                        }
+                        frame.exit_checked
+                    };
+                    if let Some(parent) = self.frames.last_mut() {
+                        match merged {
+                            Some(m) => parent.checked = m,
+                            None => {
+                                parent.checked.clear();
+                                parent.unreachable = true;
+                                if let Some(sym_frame) = self.sym.frames.last_mut() {
+                                    sym_frame.unreachable = true;
+                                    let base = sym_frame.stack_base;
+                                    self.sym.stack.truncate(base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Operator::Br { relative_depth } => {
+                self.branch_to(*relative_depth);
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::BrIf { relative_depth } => {
+                self.branch_to(*relative_depth);
+            }
+            Operator::BrTable { targets } => {
+                let mut seen = HashSet::new();
+                for target in targets.targets().flatten() {
+                    if seen.insert(target) {
+                        self.branch_to(target);
+                    }
+                }
+                let default = targets.default();
+                if seen.insert(default) {
+                    self.branch_to(default);
+                }
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::Unreachable
+            | Operator::Return
+            | Operator::ReturnCall { .. }
+            | Operator::ReturnCallIndirect { .. } => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.unreachable = true;
+                }
+            }
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.checked.remove(local_index);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1212,118 +1336,115 @@ struct AccessSite {
     addr: SymVal,
     offset: i32,
     size: i32,
-    next_idx: usize,
-    extra_push_unknown: bool,
+    hoisted_end: u64,
 }
 
-impl BoundsTracker {
-    fn straight_line_max_end(
-        &self,
-        ops: &[Operator<'_>],
-        next_idx: usize,
-        base_local: u32,
-        cur_end: u64,
-        cap_bytes: u64,
-        extra_push_unknown: bool,
-    ) -> u64 {
-        let mut best = cur_end;
-        let mut sim: Vec<SymVal> = self.stack[self.stack_base()..].to_vec();
-        if extra_push_unknown {
-            sim.push(SymVal::Unknown);
-        }
-        for op in &ops[next_idx..] {
-            if is_non_memory_trap(op) {
-                break;
-            }
-            match op {
-                Operator::Block { .. }
-                | Operator::Loop { .. }
-                | Operator::If { .. }
-                | Operator::Else
-                | Operator::End
-                | Operator::Br { .. }
-                | Operator::BrIf { .. }
-                | Operator::BrTable { .. }
-                | Operator::Return
-                | Operator::Unreachable
-                | Operator::Call { .. }
-                | Operator::CallIndirect { .. }
-                | Operator::ReturnCall { .. }
-                | Operator::ReturnCallIndirect { .. }
-                | Operator::MemoryGrow { .. }
-                | Operator::MemoryFill { .. }
-                | Operator::MemoryCopy { .. }
-                | Operator::MemoryInit { .. } => break,
-                Operator::LocalSet { local_index } => {
-                    if *local_index == base_local {
-                        break;
-                    }
-                    sim.pop();
-                    for s in &mut sim {
-                        if *s == SymVal::Local(*local_index) {
-                            *s = SymVal::Unknown;
-                        }
-                    }
-                }
-                Operator::LocalTee { local_index } => {
-                    if *local_index == base_local {
-                        break;
-                    }
-                    sim.pop();
-                    for s in &mut sim {
-                        if *s == SymVal::Local(*local_index) {
-                            *s = SymVal::Unknown;
-                        }
-                    }
-                    if self.local_types.get(*local_index as usize) == Some(&ValType::I32) {
-                        sim.push(SymVal::Local(*local_index));
-                    } else {
-                        sim.push(SymVal::Unknown);
-                    }
-                }
-                Operator::LocalGet { local_index } => {
-                    if self.local_types.get(*local_index as usize) == Some(&ValType::I32) {
-                        sim.push(SymVal::Local(*local_index));
-                    } else {
-                        sim.push(SymVal::Unknown);
-                    }
-                }
-                Operator::I32Const { value } => sim.push(SymVal::Const(*value as u32)),
-                other if is_guarded_memory(other) => {
-                    let Ok((memarg, size, kind)) = memory_access(other) else {
-                        break;
-                    };
-                    let addr = if matches!(kind, Access::Load) {
-                        let a = sim.pop().unwrap_or(SymVal::Unknown);
-                        sim.push(SymVal::Unknown);
-                        a
-                    } else {
-                        let _v = sim.pop();
-                        sim.pop().unwrap_or(SymVal::Unknown)
-                    };
-                    if addr == SymVal::Local(base_local) {
-                        let end = memarg.offset.saturating_add(size as u64);
-                        if end <= cap_bytes && end > best {
-                            best = end;
-                        }
-                    }
-                }
-                other => {
-                    if let Some((pops, pushes)) = simple_stack_effect(other) {
-                        for _ in 0..pops {
-                            sim.pop();
-                        }
-                        for _ in 0..pushes {
-                            sim.push(SymVal::Unknown);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        best
+fn is_straight_line_barrier(op: &Operator<'_>) -> bool {
+    if is_non_memory_trap(op) {
+        return true;
     }
+    match op {
+        Operator::Block { .. }
+        | Operator::Loop { .. }
+        | Operator::If { .. }
+        | Operator::Else
+        | Operator::End
+        | Operator::Br { .. }
+        | Operator::BrIf { .. }
+        | Operator::BrTable { .. }
+        | Operator::Return
+        | Operator::Unreachable
+        | Operator::Call { .. }
+        | Operator::CallIndirect { .. }
+        | Operator::ReturnCall { .. }
+        | Operator::ReturnCallIndirect { .. }
+        | Operator::MemoryGrow { .. }
+        | Operator::MemoryFill { .. }
+        | Operator::MemoryCopy { .. }
+        | Operator::MemoryInit { .. } => true,
+        Operator::LocalGet { .. }
+        | Operator::LocalSet { .. }
+        | Operator::LocalTee { .. }
+        | Operator::I32Const { .. } => false,
+        other if is_guarded_memory(other) => false,
+        other => simple_stack_effect(other).is_none(),
+    }
+}
+
+fn precompute_straight_line_hoist(
+    ops: &[Operator<'_>],
+    local_types: &[ValType],
+    guest: &Guest<'_>,
+    bounds: MemoryBounds,
+) -> Vec<u64> {
+    let mut sym = SymStack::new(local_types);
+    let mut accesses: Vec<Option<(u32, u64)>> = vec![None; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        if is_guarded_memory(op) {
+            match op {
+                Operator::MemoryFill { .. } | Operator::MemoryCopy { .. } => sym.pop_n(3),
+                other => {
+                    if let Ok((memarg, size, kind)) = memory_access(other) {
+                        let addr = if matches!(kind, Access::Load) {
+                            let a = sym.pop();
+                            sym.push_unknown(1);
+                            a
+                        } else {
+                            let _v = sym.pop();
+                            sym.pop()
+                        };
+                        let end = memarg.offset.saturating_add(size as u64);
+                        if !sym.is_unreachable()
+                            && end <= bounds.max_bytes
+                            && let SymVal::Local(b) = addr
+                        {
+                            accesses[idx] = Some((b, end));
+                        }
+                    } else {
+                        sym.stack.clear();
+                    }
+                }
+            }
+        } else {
+            sym.step(op, guest);
+        }
+    }
+
+    let mut hoisted = vec![0u64; ops.len()];
+    let mut state: Vec<(u32, u64, u64)> = vec![(0, 0, 0); local_types.len()];
+    let mut epoch: u32 = 1;
+    for (i, op) in ops.iter().enumerate().rev() {
+        if is_straight_line_barrier(op) {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                state.fill((0, 0, 0));
+                epoch = 1;
+            }
+            continue;
+        }
+        match op {
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
+                if let Some(slot) = state.get_mut(*local_index as usize) {
+                    slot.0 = 0;
+                }
+            }
+            _ => {
+                if let Some((b, end)) = accesses[i]
+                    && let Some(slot) = state.get_mut(b as usize)
+                {
+                    if slot.0 != epoch {
+                        *slot = (epoch, 0, 0);
+                    }
+                    slot.2 = slot.2.max(end);
+                    if end <= bounds.initial_bytes {
+                        slot.1 = slot.1.max(end);
+                    }
+                    hoisted[i] = if end <= bounds.initial_bytes { slot.1 } else { slot.2 };
+                }
+            }
+        }
+    }
+    hoisted
 }
 
 struct FuncBuf<'a> {
@@ -1422,8 +1543,7 @@ fn emit_checked_or_elided_bounds<'a>(
     function: &mut FuncBuf<'a>,
     map: &Map,
     bounds: MemoryBounds,
-    tracker: &mut BoundsTracker,
-    ops: &[Operator<'_>],
+    tracker: &mut BoundsTracker<'_>,
     site: AccessSite,
 ) -> Result<(), String> {
     let end = (site.offset as u32 as u64) + (site.size as u64);
@@ -1455,19 +1575,12 @@ fn emit_checked_or_elided_bounds<'a>(
     let mut check_size = site.size;
     if !tracker.is_unreachable()
         && end <= bounds.max_bytes
-        && let SymVal::Local(b) = site.addr
+        && matches!(site.addr, SymVal::Local(_))
+        && site.hoisted_end > end
     {
-        let cap = if end <= bounds.initial_bytes {
-            bounds.initial_bytes
-        } else {
-            bounds.max_bytes
-        };
-        let hoisted = tracker.straight_line_max_end(ops, site.next_idx, b, end, cap, site.extra_push_unknown);
-        if hoisted > end {
-            check_end = hoisted;
-            check_offset = (hoisted - 1) as i32;
-            check_size = 1;
-        }
+        check_end = site.hoisted_end;
+        check_offset = (site.hoisted_end - 1) as i32;
+        check_size = 1;
     }
     emit_bounds_check(function, map, known, check_offset, check_size, bounds)?;
     if !tracker.is_unreachable()
@@ -1556,28 +1669,27 @@ fn emit_guarded_memory<'a>(
     function: &mut FuncBuf<'a>,
     map: &Map,
     op: &Operator<'_>,
-    tracker: &mut BoundsTracker,
-    ops: &[Operator<'_>],
-    op_idx: usize,
+    tracker: &mut BoundsTracker<'_>,
+    hoisted_end: u64,
     bounds: MemoryBounds,
 ) -> Result<(), String> {
-    match op.clone() {
+    match op {
         Operator::MemoryFill { mem } => {
-            if mem != 0 {
+            if *mem != 0 {
                 return Err("memory.fill must use memory 0".to_string());
             }
             tracker.pop_n(3);
             function.instruction(Instruction::Call(map.funcs.memory_fill));
         }
         Operator::MemoryCopy { dst_mem, src_mem } => {
-            if dst_mem != 0 || src_mem != 0 {
+            if *dst_mem != 0 || *src_mem != 0 {
                 return Err("memory.copy must use memory 0".to_string());
             }
             tracker.pop_n(3);
             function.instruction(Instruction::Call(map.funcs.memory_copy));
         }
         other => {
-            let (memarg, size, kind) = memory_access(&other)?;
+            let (memarg, size, kind) = memory_access(other)?;
             if memarg.target != wasmparser::MemArgTarget::Memory(0) || memarg.ordering.is_some() {
                 return Err("a guest memory instruction must use memory 0".to_string());
             }
@@ -1590,17 +1702,15 @@ fn emit_guarded_memory<'a>(
                     map,
                     bounds,
                     tracker,
-                    ops,
                     AccessSite {
                         addr,
                         offset,
                         size,
-                        next_idx: op_idx + 1,
-                        extra_push_unknown: true,
+                        hoisted_end,
                     },
                 )?;
-                function.instruction(access_insn(&other, memarg.offset)?);
-                tracker.push(SymVal::Unknown);
+                function.instruction(access_insn(other, memarg.offset)?);
+                tracker.push_unknown(1);
             } else {
                 let _val = tracker.pop();
                 let addr = tracker.pop();
@@ -1618,18 +1728,16 @@ fn emit_guarded_memory<'a>(
                         map,
                         bounds,
                         tracker,
-                        ops,
                         AccessSite {
                             addr,
                             offset,
                             size,
-                            next_idx: op_idx + 1,
-                            extra_push_unknown: false,
+                            hoisted_end,
                         },
                     )?;
                     function.instruction(Instruction::LocalGet(vl));
                 }
-                function.instruction(access_insn(&other, memarg.offset)?);
+                function.instruction(access_insn(other, memarg.offset)?);
             }
         }
     }
@@ -1646,8 +1754,8 @@ enum Access {
 }
 
 fn memory_access(op: &Operator<'_>) -> Result<(wasmparser::MemArg, i32, Access), String> {
-    let load = |memarg, size| Ok((memarg, size, Access::Load));
-    match op.clone() {
+    let load = |memarg: &wasmparser::MemArg, size| Ok((*memarg, size, Access::Load));
+    match op {
         Operator::I32Load { memarg }
         | Operator::F32Load { memarg }
         | Operator::I64Load32S { memarg }
@@ -1661,27 +1769,27 @@ fn memory_access(op: &Operator<'_>) -> Result<(wasmparser::MemArg, i32, Access),
         | Operator::I32Load16U { memarg }
         | Operator::I64Load16S { memarg }
         | Operator::I64Load16U { memarg } => load(memarg, 2),
-        Operator::I32Store { memarg } => Ok((memarg, 4, Access::StoreI32)),
-        Operator::I32Store8 { memarg } => Ok((memarg, 1, Access::StoreI32)),
-        Operator::I32Store16 { memarg } => Ok((memarg, 2, Access::StoreI32)),
-        Operator::I64Store { memarg } => Ok((memarg, 8, Access::StoreI64)),
-        Operator::I64Store8 { memarg } => Ok((memarg, 1, Access::StoreI64)),
-        Operator::I64Store16 { memarg } => Ok((memarg, 2, Access::StoreI64)),
-        Operator::I64Store32 { memarg } => Ok((memarg, 4, Access::StoreI64)),
-        Operator::F32Store { memarg } => Ok((memarg, 4, Access::StoreF32)),
-        Operator::F64Store { memarg } => Ok((memarg, 8, Access::StoreF64)),
+        Operator::I32Store { memarg } => Ok((*memarg, 4, Access::StoreI32)),
+        Operator::I32Store8 { memarg } => Ok((*memarg, 1, Access::StoreI32)),
+        Operator::I32Store16 { memarg } => Ok((*memarg, 2, Access::StoreI32)),
+        Operator::I64Store { memarg } => Ok((*memarg, 8, Access::StoreI64)),
+        Operator::I64Store8 { memarg } => Ok((*memarg, 1, Access::StoreI64)),
+        Operator::I64Store16 { memarg } => Ok((*memarg, 2, Access::StoreI64)),
+        Operator::I64Store32 { memarg } => Ok((*memarg, 4, Access::StoreI64)),
+        Operator::F32Store { memarg } => Ok((*memarg, 4, Access::StoreF32)),
+        Operator::F64Store { memarg } => Ok((*memarg, 8, Access::StoreF64)),
         _ => Err("unsupported guest memory instruction".to_string()),
     }
 }
 
 fn access_insn(op: &Operator<'_>, offset: u64) -> Result<Instruction<'static>, String> {
-    let arg = |memarg: wasmparser::MemArg| MemArg {
+    let arg = |memarg: &wasmparser::MemArg| MemArg {
         offset,
         align: u32::from(memarg.align),
         target: wasm_encoder::MemArgTarget::Memory(0),
         ordering: None,
     };
-    let insn = match op.clone() {
+    let insn = match op {
         Operator::I32Load { memarg } => Instruction::I32Load(arg(memarg)),
         Operator::I64Load { memarg } => Instruction::I64Load(arg(memarg)),
         Operator::F32Load { memarg } => Instruction::F32Load(arg(memarg)),
@@ -1781,7 +1889,8 @@ fn rewrite_bodies(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| format!("invalid instruction: {err}"))?;
         let mut function = FuncBuf::new(locals, scratch);
-        let mut tracker = BoundsTracker::new(&ops, local_types);
+        let hoisted_ends = precompute_straight_line_hoist(&ops, &local_types, guest, bounds);
+        let mut tracker = BoundsTracker::new(&ops, &local_types);
         let mut i = 0usize;
         while i < ops.len() {
             if is_pure_store_value(&ops[i]) && i + 1 < ops.len() && is_scalar_store(&ops[i + 1]) {
@@ -1798,13 +1907,11 @@ fn rewrite_bodies(
                     map,
                     bounds,
                     &mut tracker,
-                    &ops,
                     AccessSite {
                         addr,
                         offset,
                         size,
-                        next_idx: i + 2,
-                        extra_push_unknown: false,
+                        hoisted_end: hoisted_ends[i + 1],
                     },
                 )?;
                 let val_insn = map.instruction(ops[i].clone()).map_err(show)?;
@@ -1899,7 +2006,7 @@ fn rewrite_bodies(
                         return Err("simd memory instructions are not allowed".to_string());
                     }
                     if is_guarded_memory(&other) {
-                        emit_guarded_memory(&mut function, map, &other, &mut tracker, &ops, i, bounds)?;
+                        emit_guarded_memory(&mut function, map, &other, &mut tracker, hoisted_ends[i], bounds)?;
                     } else {
                         let insn = map.instruction(other).map_err(show)?;
                         function.instruction(insn);

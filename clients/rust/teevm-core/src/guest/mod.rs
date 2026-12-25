@@ -235,6 +235,7 @@ pub mod internal {
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
+    use std::time::{Duration, Instant};
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -627,5 +628,88 @@ mod tests {
         let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
         assert_eq!(max_idx, 14);
         assert!(max_score < 100_000, "expected complexity < 100000, got {max_score}");
+    }
+
+    #[test]
+    fn many_distinct_locals_in_one_block_transforms_in_linear_time() {
+        let mem = MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mut func = Function::new([(9_990, EncValType::I32)]);
+        for local in 0..9_990u32 {
+            func.instruction(&Instruction::LocalGet(local));
+            func.instruction(&Instruction::I32Load(mem));
+            func.instruction(&Instruction::Drop);
+        }
+        // Also follow with many blocks to verify tracked-local maps stay bounded across control flow.
+        for _ in 0..1_000 {
+            func.instruction(&Instruction::Block(BlockType::Empty));
+            func.instruction(&Instruction::End);
+        }
+        func.instruction(&Instruction::End);
+
+        let guest = guest_with_functions(vec![func]);
+        let start = Instant::now();
+        let image = transform::transform_guest(&guest, OFFLINE_CHECK_PRINCIPAL)
+            .expect("9990 distinct locals transform cleanly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected linear-time transform for 9,990 distinct locals, took {elapsed:?}"
+        );
+        let (max_idx, max_score) = transform::max_function_complexity(&image.wasm).expect("complexity");
+        assert_eq!(max_idx, 14);
+        assert!(max_score < 200_000, "expected complexity < 200000, got {max_score}");
+    }
+
+    #[test]
+    fn crafted_100k_straight_line_loads_stays_linear_on_deploy_path() {
+        let mem = |offset: u64| MemArg {
+            offset,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        // Shape A: 100,000 `local.get $p; i32.load; drop` on one local with increasing offsets.
+        let mut single_local = Function::new([(1, EncValType::I32)]);
+        for i in 0..100_000u32 {
+            single_local.instruction(&Instruction::LocalGet(0));
+            single_local.instruction(&Instruction::I32Load(mem(u64::from(i % 1024) * 4)));
+            single_local.instruction(&Instruction::Drop);
+        }
+        single_local.instruction(&Instruction::End);
+        let guest_a = guest_with_functions(vec![single_local]);
+        let start_a = Instant::now();
+        let image_a = transform::transform_guest(&guest_a, OFFLINE_CHECK_PRINCIPAL)
+            .expect("100k hoisted single-local loads stay within complexity cap");
+        assert!(
+            start_a.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 100k single-local loads, took {:?}",
+            start_a.elapsed()
+        );
+        let (_, score_a) = transform::max_function_complexity(&image_a.wasm).expect("complexity");
+        // Single hoisted check covers all 100,000 loads (500,000 base + 11 for one check).
+        assert!(score_a < 500_100, "expected hoisted complexity < 500100, got {score_a}");
+
+        // Shape B: 100,000 loads rotating across 1,000 distinct locals and increasing offsets.
+        let mut many_locals = Function::new([(1_000, EncValType::I32)]);
+        for i in 0..100_000u32 {
+            many_locals.instruction(&Instruction::LocalGet(i % 1_000));
+            many_locals.instruction(&Instruction::I32Load(mem(u64::from(i % 1024) * 4)));
+            many_locals.instruction(&Instruction::Drop);
+        }
+        many_locals.instruction(&Instruction::End);
+        let guest_b = guest_with_functions(vec![many_locals]);
+        let start_b = Instant::now();
+        let result_b = transform::transform_guest(&guest_b, OFFLINE_CHECK_PRINCIPAL);
+        assert!(
+            start_b.elapsed() < Duration::from_secs(5),
+            "expected linear-time transform for 100k multi-local loads, took {:?}",
+            start_b.elapsed()
+        );
+        assert!(result_b.is_ok() || result_b.unwrap_err().contains("complexity"));
     }
 }
