@@ -782,4 +782,199 @@ mod tests {
         transform::transform_guest(&guest_c, OFFLINE_CHECK_PRINCIPAL)
             .expect("bulk-only memory function transforms cleanly");
     }
+
+    #[test]
+    fn active_element_bounds_are_enforced_during_transform() {
+        let build = |table_initial: u64, offset: i32, count: usize| {
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            let mut functions = FunctionSection::new();
+            functions.function(0);
+            functions.function(0);
+            let mut tables = wasm_encoder::TableSection::new();
+            tables.table(wasm_encoder::TableType {
+                element_type: wasm_encoder::RefType::FUNCREF,
+                minimum: table_initial,
+                maximum: None,
+                table64: false,
+                shared: false,
+            });
+            let mut memories = MemorySection::new();
+            memories.memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            let mut exports = ExportSection::new();
+            exports.export("memory", ExportKind::Memory, 0);
+            exports.export("_start", ExportKind::Func, 0);
+            let mut elements = wasm_encoder::ElementSection::new();
+            let funcs = vec![1u32; count];
+            elements.active(
+                Some(0),
+                &wasm_encoder::ConstExpr::i32_const(offset),
+                wasm_encoder::Elements::Functions(funcs.into()),
+            );
+            let mut code = CodeSection::new();
+            for _ in 0..2 {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::End);
+                code.function(&f);
+            }
+            let mut module = Module::new();
+            module.section(&types);
+            module.section(&functions);
+            module.section(&tables);
+            module.section(&memories);
+            module.section(&exports);
+            module.section(&elements);
+            module.section(&code);
+            module.finish()
+        };
+
+        // In-bounds active element and empty segment at exact table end succeed.
+        check_guest(&build(1, 0, 1)).expect("offset 0 count 1 in size 1 table");
+        check_guest(&build(1, 1, 0)).expect("empty segment at offset == table initial");
+
+        // Out-of-bounds active elements fail before canister creation.
+        for (size, offset, count) in [(1, 1, 1), (1, 2, 0), (1, -1, 1), (2, 1, 2)] {
+            let err = check_guest(&build(size, offset, count))
+                .expect_err(&format!("size={size} offset={offset} count={count} must be rejected"));
+            assert!(err.to_string().contains("active element"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn too_many_functions_is_rejected_before_install() {
+        let mut empty = Function::new([]);
+        empty.instruction(&Instruction::End);
+        let guest = guest_with_functions(vec![empty; 50_000]);
+        let err = check_guest(&guest).expect_err("50,000 guest funcs plus shim exceeds IC 50,000 cap");
+        assert!(err.to_string().contains("50000"), "{err}");
+    }
+
+    #[test]
+    fn function_local_count_and_body_size_limits_are_enforced_before_install() {
+        // Exact 10,000 locals without scratch locals succeeds.
+        let mut at_local_cap = Function::new([(10_000, EncValType::I32)]);
+        at_local_cap.instruction(&Instruction::End);
+        check_guest(&guest_with_functions(vec![at_local_cap])).expect("10,000 locals passes");
+
+        // 10,001 declared locals fails.
+        let mut over_local_cap = Function::new([(10_001, EncValType::I32)]);
+        over_local_cap.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![over_local_cap])).expect_err("10,001 locals fails");
+        assert!(err.to_string().contains("10001 locals"), "{err}");
+        assert!(err.to_string().contains("10000"), "{err}");
+
+        // 10,000 declared locals plus a dynamic store (which allocates a transform scratch local) fails.
+        let mut scratch_overflow = Function::new([(10_000, EncValType::I32)]);
+        scratch_overflow.instruction(&Instruction::LocalGet(0));
+        scratch_overflow.instruction(&Instruction::I32Const(1));
+        scratch_overflow.instruction(&Instruction::I32Add);
+        scratch_overflow.instruction(&Instruction::I32Const(1));
+        scratch_overflow.instruction(&Instruction::I32Store(MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        scratch_overflow.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![scratch_overflow]))
+            .expect_err("10,000 locals + transform scratch local exceeds 10,000");
+        assert!(err.to_string().contains("locals"), "{err}");
+        assert!(err.to_string().contains("10000"), "{err}");
+
+        // Exact 1,000,000 instructions (999,999 `nop`s + `end`) succeeds.
+        let mut at_insn_cap = Function::new([]);
+        for _ in 0..999_999 {
+            at_insn_cap.instruction(&Instruction::Nop);
+        }
+        at_insn_cap.instruction(&Instruction::End);
+        check_guest(&guest_with_functions(vec![at_insn_cap])).expect("1,000,000 instructions passes");
+
+        // 1,000,001 instructions (1,000,000 `nop`s + `end`) fails.
+        let mut over_insn_cap = Function::new([]);
+        for _ in 0..1_000_000 {
+            over_insn_cap.instruction(&Instruction::Nop);
+        }
+        over_insn_cap.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![over_insn_cap])).expect_err("1,000,001 instructions fails");
+        assert!(err.to_string().contains("1000001 instructions"), "{err}");
+        assert!(err.to_string().contains("1000000"), "{err}");
+
+        // Valid wide-encoding function: 400,000 `i64.const 128; drop` pairs (~800,001 instructions,
+        // > 1,000,000 encoded bytes) must not be falsely rejected.
+        let mut wide_valid = Function::new([]);
+        for _ in 0..400_000 {
+            wide_valid.instruction(&Instruction::I64Const(128));
+            wide_valid.instruction(&Instruction::Drop);
+        }
+        wide_valid.instruction(&Instruction::End);
+        let wide_guest = guest_with_functions(vec![wide_valid]);
+        assert!(
+            wide_guest.len() > 1_000_000,
+            "wide valid guest should exceed 1,000,000 encoded bytes, got {}",
+            wide_guest.len()
+        );
+        check_guest(&wide_guest).expect("800,001 instructions with >1,000,000 encoded bytes passes");
+    }
+
+    #[test]
+    fn reference_type_globals_are_rejected_before_install() {
+        for (vt, heap) in [
+            (EncValType::FUNCREF, wasm_encoder::HeapType::FUNC),
+            (EncValType::EXTERNREF, wasm_encoder::HeapType::EXTERN),
+        ] {
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            let mut functions = FunctionSection::new();
+            functions.function(0);
+            let mut memories = MemorySection::new();
+            memories.memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            let mut globals = wasm_encoder::GlobalSection::new();
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: vt,
+                    mutable: false,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::ref_null(heap),
+            );
+            let mut exports = ExportSection::new();
+            exports.export("memory", ExportKind::Memory, 0);
+            exports.export("_start", ExportKind::Func, 0);
+            let mut code = CodeSection::new();
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::End);
+            code.function(&f);
+            let mut module = Module::new();
+            module.section(&types);
+            module.section(&functions);
+            module.section(&memories);
+            module.section(&globals);
+            module.section(&exports);
+            module.section(&code);
+            let wasm = module.finish();
+
+            let err = check_guest(&wasm).expect_err(&format!("{vt:?} global must be rejected"));
+            if vt == EncValType::FUNCREF {
+                assert!(err.to_string().contains("unsupported global type"), "{vt:?}: {err}");
+            }
+            let transform_err = transform::transform_guest(&wasm, OFFLINE_CHECK_PRINCIPAL)
+                .expect_err(&format!("{vt:?} global must be rejected by transform"));
+            assert!(
+                transform_err.contains("unsupported global type"),
+                "{vt:?}: {transform_err}"
+            );
+        }
+    }
 }

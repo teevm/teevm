@@ -249,7 +249,7 @@ pub const MESSAGE_INSTRUCTION_LIMIT: u64 = 40_000_000_000;
 pub const MAX_RUN_INSTRUCTIONS: u64 = MESSAGE_INSTRUCTION_LIMIT;
 
 /// What each paid method costs, in microcents ($10⁻⁸).
-#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prices {
     pub deploy_base: u64,
     /// Per byte of raw Wasm. 100 is $1.00 per MB of 10⁶ bytes, and 50 is $0.50.
@@ -257,32 +257,43 @@ pub struct Prices {
     pub prepare: u64,
     pub public_key: u64,
     pub run_base: u64,
+    /// Guest instructions included in `run_base` before per-instruction billing starts.
+    pub run_included_instructions: u64,
     /// Numerator of the instruction price, in microcents. The term is
-    /// `ceil(instructions * numerator / denominator)`.
+    /// `ceil(billable_instructions * numerator / denominator)`.
     pub run_instruction_numerator: u64,
-    /// Denominator of the instruction price. 1,000,000 instructions is one megacycle.
+    /// Denominator of the instruction price, in instructions (1,000,000 = one million instructions).
     pub run_instruction_denominator: u64,
+    /// Upfront ledger reservation for `run`, in microcents. Settled usage is capped at this value.
+    pub run_reservation: u64,
 }
 
-/// The prices teeVM charges. Only a new build changes them.
+pub type SetPricesResult = Result<Prices, Error>;
+
+/// Default prices teeVM charges before a controller updates them via `set_prices`.
 pub const PRICES: Prices = Prices {
     deploy_base: 70 * CENT,
     deploy_per_byte: DOLLAR / 1_000_000,
-    prepare: CENT,
+    prepare: 0,
     public_key: CENT,
     run_base: 10 * CENT,
+    run_included_instructions: 400_000_000,
     run_instruction_numerator: 25_000,
     run_instruction_denominator: 1_000_000,
+    run_reservation: DOLLAR,
 };
 
-const _: () = assert!(PRICES.run_instruction_denominator > 0);
-const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == PRICES.run_base + 10 * DOLLAR);
+const _: () = assert!(PRICES.validate(crate::MAX_DECOMPRESSED_WASM_BYTES).is_ok());
+const _: () = assert!(PRICES.run(0) == 10 * CENT);
+const _: () = assert!(PRICES.run(400_000_000) == 10 * CENT);
+const _: () = assert!(PRICES.run(4_000_000_000) == DOLLAR);
+const _: () = assert!(PRICES.run(MAX_RUN_INSTRUCTIONS) == 10 * DOLLAR);
 const _: () = assert!(PRICES.public_keys(MAX_RUN_INSTRUCTIONS) == 10 * DOLLAR);
 
 impl Prices {
     pub const fn deploy(&self, wasm_len: usize) -> u64 {
         let total = self.deploy_base as u128 + self.deploy_per_byte as u128 * wasm_len as u128;
-        fit_u64(total)
+        saturating_u64(total)
     }
 
     /// The instruction term `ceil(instructions * numerator / denominator)`, rounded up so a
@@ -290,13 +301,15 @@ impl Prices {
     pub const fn instruction_term(&self, instructions: u64) -> u64 {
         let term = (self.run_instruction_numerator as u128 * instructions as u128)
             .div_ceil(self.run_instruction_denominator as u128);
-        fit_u64(term)
+        saturating_u64(term)
     }
 
-    /// The base plus the instruction term, rounded up so a fraction of a microcent is not free.
-    /// `numerator * instructions` is computed in 128 bits, then the price is returned as `u64`.
+    /// The base plus the instruction term for instructions strictly above
+    /// `run_included_instructions`, rounded up so a fraction of a microcent is not free.
+    /// `numerator * billable_instructions` is computed in 128 bits.
     pub const fn run(&self, instructions: u64) -> u64 {
-        fit_u64(self.run_base as u128 + self.instruction_term(instructions) as u128)
+        let billable = instructions.saturating_sub(self.run_included_instructions);
+        saturating_u64(self.run_base as u128 + self.instruction_term(billable) as u128)
     }
 
     /// The `public_keys` price for `instructions`: the instruction term with a floor of
@@ -306,23 +319,77 @@ impl Prices {
         if term > self.public_key { term } else { self.public_key }
     }
 
-    /// `run(instructions)` when that price fits in the ledger's `i64` balance, otherwise `None`.
-    pub const fn reservation(&self, instructions: u64) -> Option<u64> {
-        let cap = self.run(instructions);
-        if cap > i64::MAX as u64 { None } else { Some(cap) }
+    /// `run_reservation` when it fits in the ledger's `i64` balance, otherwise `None`.
+    pub const fn reservation(&self) -> Option<u64> {
+        if self.run_reservation > i64::MAX as u64 {
+            None
+        } else {
+            Some(self.run_reservation)
+        }
     }
 
     /// `public_keys(instructions)` when that price fits in the ledger's `i64` balance, otherwise
     /// `None`.
     pub const fn public_keys_reservation(&self, instructions: u64) -> Option<u64> {
-        let cap = self.public_keys(instructions);
-        if cap > i64::MAX as u64 { None } else { Some(cap) }
+        if self.run_instruction_denominator == 0 {
+            return None;
+        }
+        let term = (self.run_instruction_numerator as u128 * instructions as u128)
+            .div_ceil(self.run_instruction_denominator as u128);
+        let cap = if term > self.public_key as u128 {
+            term
+        } else {
+            self.public_key as u128
+        };
+        if cap > i64::MAX as u64 as u128 {
+            None
+        } else {
+            Some(cap as u64)
+        }
+    }
+
+    /// Validates that `self` has a positive instruction denominator and every fee and reservation
+    /// fits within the ledger's `i64` balance.
+    pub const fn validate(&self, max_deploy_bytes: usize) -> Result<(), &'static str> {
+        let max_i64 = i64::MAX as u64 as u128;
+        if self.run_instruction_denominator == 0 {
+            return Err("run_instruction_denominator must be positive");
+        }
+        if self.deploy_base as u128 > max_i64 {
+            return Err("deploy_base does not fit in a 64-bit balance");
+        }
+        let max_deploy = self.deploy_base as u128 + self.deploy_per_byte as u128 * max_deploy_bytes as u128;
+        if max_deploy > max_i64 {
+            return Err("deploy price at max Wasm size does not fit in a 64-bit balance");
+        }
+        if self.prepare as u128 > max_i64 {
+            return Err("prepare price does not fit in a 64-bit balance");
+        }
+        if self.public_key as u128 > max_i64 {
+            return Err("public_key price does not fit in a 64-bit balance");
+        }
+        if self.run_base as u128 > max_i64 {
+            return Err("run_base price does not fit in a 64-bit balance");
+        }
+        if self.run_reservation as u128 > max_i64 {
+            return Err("run_reservation does not fit in a 64-bit balance");
+        }
+        if self.run_reservation < self.run_base {
+            return Err("run_reservation must be at least run_base");
+        }
+        if self.public_keys_reservation(MAX_RUN_INSTRUCTIONS).is_none() {
+            return Err("public_keys reservation does not fit in a 64-bit balance");
+        }
+        Ok(())
     }
 }
 
-const fn fit_u64(total: u128) -> u64 {
-    assert!(total <= u64::MAX as u128, "price fits in u64");
-    total as u64
+const fn saturating_u64(total: u128) -> u64 {
+    if total > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        total as u64
+    }
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -335,15 +402,17 @@ pub enum Error {
     NotReady,
     KeyDerivationFailed(String),
     /// The private input did not decrypt for this caller, VK, and nonce. `run` charges the
-    /// reservation first and credits back the unused part, so the caller pays the base fee plus
-    /// the instructions used. `provision` returns it when the sealed hedge secret does not open.
+    /// reservation first and settles `prices.run_base` (clamped to the reservation) for spam
+    /// deterrence, refunding the remainder. `provision` returns it when the sealed hedge secret does
+    /// not open.
     DecryptionFailed,
     GuestFailed(String),
     OutputTooLarge,
     /// The guest's stdout does not meet a requested scheme's requirement (e.g. ECDSA requires
     /// exactly 32 bytes).
     InvalidOutput(String),
-    /// Paid methods refuse the anonymous principal. The hedge methods refuse every non-controller.
+    /// Paid methods refuse the anonymous principal. Controller-only methods (`set_prices` and the
+    /// hedge methods) refuse every non-controller.
     Unauthorized(String),
     /// The ledger has no account for the caller. The caller must buy credits or be granted them.
     NoCreditAccount,
@@ -396,11 +465,13 @@ mod tests {
             Prices {
                 deploy_base: 70_000_000,
                 deploy_per_byte: 100,
-                prepare: 1_000_000,
+                prepare: 0,
                 public_key: 1_000_000,
                 run_base: 10_000_000,
+                run_included_instructions: 400_000_000,
                 run_instruction_numerator: 25_000,
                 run_instruction_denominator: 1_000_000,
+                run_reservation: 100_000_000,
             }
         );
         assert_eq!(MAX_RUN_INSTRUCTIONS, 40_000_000_000);
@@ -415,18 +486,41 @@ mod tests {
         assert_eq!(prices.deploy(1), cents(70) + 100);
         assert_eq!(prices.deploy(1_000_000), cents(170));
         assert_eq!(prices.deploy(1_234_567), cents(70) + 1_234_567 * 100);
-        assert_eq!(prices.prepare, cents(1));
+        assert_eq!(prices.prepare, 0);
         assert_eq!(prices.public_key, cents(1));
         assert_eq!(prices.run(0), cents(10), "the base stands with no instructions");
-        assert_eq!(prices.run(1), cents(10) + 1, "a fraction of a microcent rounds up");
-        assert_eq!(prices.run(40), cents(10) + 1, "40 instructions are one microcent");
-        assert_eq!(prices.run(41), cents(10) + 2);
         assert_eq!(
-            prices.run(1_000_000),
-            cents(10) + 25_000,
-            "$0.000250 per million instructions"
+            prices.run(400_000_000),
+            cents(10),
+            "0.4B guest instructions are included in run_base"
         );
-        assert_eq!(prices.reservation(MAX_RUN_INSTRUCTIONS), Some(1_010_000_000));
+        assert_eq!(
+            prices.run(400_000_001),
+            cents(10) + 1,
+            "a fraction of a microcent above 0.4B rounds up"
+        );
+        assert_eq!(
+            prices.run(400_000_040),
+            cents(10) + 1,
+            "40 instructions above 0.4B are one microcent"
+        );
+        assert_eq!(prices.run(400_000_041), cents(10) + 2);
+        assert_eq!(
+            prices.run(401_000_000),
+            cents(10) + 25_000,
+            "$0.000250 per million instructions above 0.4B"
+        );
+        assert_eq!(
+            prices.run(1_400_000_000),
+            cents(35),
+            "1B instructions above 0.4B costs $0.10 + $0.25"
+        );
+        assert_eq!(
+            prices.run(4_000_000_000),
+            DOLLAR,
+            "4B guest instructions hits the $1.00 reservation"
+        );
+        assert_eq!(prices.reservation(), Some(DOLLAR));
         assert_eq!(prices.public_keys(0), cents(1), "public_keys floor applies at zero");
         assert_eq!(
             prices.public_keys(40_000_000),
@@ -448,6 +542,7 @@ mod tests {
     fn a_part_of_a_microcent_of_instructions_is_rounded_up() {
         let prices = Prices {
             run_base: 7,
+            run_included_instructions: 0,
             run_instruction_numerator: 3,
             run_instruction_denominator: 10,
             ..PRICES
@@ -463,24 +558,47 @@ mod tests {
     #[test]
     fn a_reservation_above_i64_max_is_refused() {
         let prices = Prices {
-            run_base: 0,
-            run_instruction_numerator: u64::MAX,
-            run_instruction_denominator: 1,
+            run_reservation: i64::MAX as u64 + 1,
             ..PRICES
         };
-        assert_eq!(prices.reservation(0), Some(0));
-        assert_eq!(prices.reservation(1), None, "u64::MAX does not fit in an i64 balance");
+        assert_eq!(
+            prices.reservation(),
+            None,
+            "above i64::MAX does not fit in an i64 balance"
+        );
+        assert!(prices.validate(crate::MAX_DECOMPRESSED_WASM_BYTES).is_err());
+
+        let zero_denom = Prices {
+            run_instruction_denominator: 0,
+            ..PRICES
+        };
+        assert_eq!(zero_denom.public_keys_reservation(MAX_RUN_INSTRUCTIONS), None);
+        assert!(zero_denom.validate(crate::MAX_DECOMPRESSED_WASM_BYTES).is_err());
+
+        let cap_under_base = Prices {
+            run_base: 10 * CENT,
+            run_reservation: 10 * CENT - 1,
+            ..PRICES
+        };
+        assert!(cap_under_base.validate(crate::MAX_DECOMPRESSED_WASM_BYTES).is_err());
+
+        let huge_deploy = Prices {
+            deploy_per_byte: u64::MAX,
+            ..PRICES
+        };
+        assert!(huge_deploy.validate(crate::MAX_DECOMPRESSED_WASM_BYTES).is_err());
     }
 
     #[test]
     fn the_instruction_product_is_widened_before_it_is_divided() {
         let prices = Prices {
             run_base: 0,
+            run_included_instructions: 0,
             run_instruction_numerator: 1 << 32,
             run_instruction_denominator: 1 << 32,
             ..PRICES
         };
         assert_eq!(prices.run(1 << 32), 1 << 32);
-        assert_eq!(prices.reservation(1 << 32), Some(1 << 32));
+        assert_eq!(prices.public_keys_reservation(1 << 32), Some(1 << 32));
     }
 }

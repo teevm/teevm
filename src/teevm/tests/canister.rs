@@ -27,7 +27,7 @@ use teevm::{
         HedgeStatus, HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest,
         ModuleMetadataResult, PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices,
         ProvisionResult, ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
-        RunResponse, RunResult, SignatureScheme, Signed,
+        RunResponse, RunResult, SetPricesResult, SignatureScheme, Signed,
     },
     envelope, hedge, module_hash,
     program::{self, FROZEN_VERSION},
@@ -110,13 +110,6 @@ const XOR_PAD: &str = r#"(module
 /// A WASI command that never exits.
 const SPIN: &str = r#"(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))"#;
 
-/// A WASI command that counts down from two million and prints nothing.
-const COUNTDOWN: &str = r#"(module
-    (memory (export "memory") 1)
-    (func (export "_start") (local $n i32)
-        (local.set $n (i32.const 2000000))
-        (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))"#;
-
 fn artifact(env: &str, relative: &str) -> Vec<u8> {
     let path = std::env::var_os(env).map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -170,10 +163,23 @@ fn cents(n: i128) -> i128 {
     n * i128::from(CENT)
 }
 
-/// The reservation taken before a guest starts: the base plus the instruction term at
-/// [`MAX_RUN_INSTRUCTIONS`].
+/// A WASI command that counts down from `iterations`, optionally trapping at the end.
+fn burn_guest(iterations: u32, trap_after: bool) -> Vec<u8> {
+    let tail = if trap_after { "unreachable" } else { "" };
+    let wat = format!(
+        r#"(module
+    (memory (export "memory") 1)
+    (func (export "_start") (local $n i32)
+        (local.set $n (i32.const {iterations}))
+        (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+        {tail}))"#
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+/// The reservation taken before a guest starts: `PRICES.run_reservation` ($1.00).
 fn run_cap() -> i128 {
-    i128::from(PRICES.run(MAX_RUN_INSTRUCTIONS))
+    i128::from(PRICES.reservation().expect("default run_reservation fits in i64"))
 }
 
 fn reservation() -> u64 {
@@ -375,6 +381,16 @@ impl TeeVm {
 
     fn prices(&self) -> Prices {
         query_candid::<_, (Prices,)>(&self.pic, self.id, "prices", ())
+            .unwrap()
+            .0
+    }
+
+    fn set_prices(&self, prices: Prices) -> SetPricesResult {
+        self.set_prices_as(self.controller, prices)
+    }
+
+    fn set_prices_as(&self, sender: Principal, prices: Prices) -> SetPricesResult {
+        update_candid_as::<_, (SetPricesResult,)>(&self.pic, self.id, sender, "set_prices", (prices,))
             .unwrap()
             .0
     }
@@ -1050,9 +1066,10 @@ fn signing_nonce_selects_the_key_and_ecdsa_must_precommit() {
             "{check_scheme:?} must reject a mismatched committed"
         );
         let paid = before - teevm.credits(teevm.user).unwrap();
-        assert!(
-            paid > cents(10) && paid < run_cap(),
-            "{check_scheme:?} mismatch is charged and refunded ({paid})"
+        assert_eq!(
+            paid,
+            cents(10),
+            "{check_scheme:?} mismatch pays the $0.10 base fee and refunds the rest ({paid})"
         );
     }
 
@@ -1542,35 +1559,64 @@ fn a_guest_that_loops_until_the_instruction_limit_is_charged_the_cap_and_release
     let request = teevm.sealed_request(&vk, &[8; 32], b"", SignatureScheme::Ed25519);
 
     let prepared = teevm.credits(teevm.user).unwrap();
-    assert_eq!(prepared, before - cents(1));
+    assert_eq!(prepared, before, "default prepare is folded into run at $0");
     teevm.assert_nothing_reserved(teevm.user);
     assert_guest_hit_instruction_limit(teevm.run_raw(teevm.user, request).unwrap());
     assert_eq!(
         teevm.credits(teevm.user),
         Some(prepared - run_cap()),
-        "the caller pays the whole cap"
+        "a 40B instruction-limit hit pays up to the $1.00 reservation cap"
     );
     teevm.assert_nothing_reserved(teevm.user);
 }
 
 #[test]
-fn a_guest_that_traps_is_charged_the_cap_and_releases_the_reservation() {
+fn a_guest_that_traps_bills_inferred_instructions_and_releases_the_reservation() {
     let teevm = TeeVm::install();
-    let trap = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
-    let vk = deployed_vk(&teevm, &trap);
-    let request = teevm.sealed_request(&vk, &[0x21; 32], b"x", SignatureScheme::Ed25519);
-    let before = teevm.credits(teevm.user).unwrap();
+    let fast_trap =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
+    let fast_vk = deployed_vk(&teevm, &fast_trap);
+    let fast_request = teevm.sealed_request(&fast_vk, &[0x21; 32], b"x", SignatureScheme::Ed25519);
+    let before_fast = teevm.credits(teevm.user).unwrap();
     teevm.assert_nothing_reserved(teevm.user);
 
-    let result = teevm.run(request);
+    let result = teevm.run(fast_request);
     assert!(
         matches!(result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
         "{result:?}"
     );
+    let fast_count = recorded_run_instructions(&teevm);
     assert_eq!(
         teevm.credits(teevm.user),
-        Some(before - run_cap()),
-        "a trapped guest pays the whole cap"
+        Some(before_fast - i128::from(PRICES.run(fast_count))),
+        "fast trap bills inferred instructions ({fast_count})"
+    );
+    assert_eq!(
+        before_fast - teevm.credits(teevm.user).unwrap(),
+        cents(10),
+        "a fast trap stays within the 0.4B included allowance and pays $0.10"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+
+    let heavy_trap = burn_guest(350_000_000, true);
+    let heavy_vk = deployed_vk(&teevm, &heavy_trap);
+    let heavy_request = teevm.sealed_request(&heavy_vk, &[0x23; 32], b"x", SignatureScheme::Ed25519);
+    let before_heavy = teevm.credits(teevm.user).unwrap();
+    let heavy_result = teevm.run(heavy_request);
+    assert!(
+        matches!(heavy_result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
+        "{heavy_result:?}"
+    );
+    let heavy_count = recorded_run_instructions(&teevm);
+    let heavy_paid = before_heavy - teevm.credits(teevm.user).unwrap();
+    assert_eq!(
+        heavy_paid,
+        i128::from(PRICES.run(heavy_count).min(reservation())),
+        "heavy trap bills inferred instructions ({heavy_count})"
+    );
+    assert!(
+        heavy_paid > cents(10) && heavy_paid < run_cap(),
+        "a heavy trap above 0.4B bills proportionally between $0.10 and $1.00 ({heavy_paid}, count {heavy_count})"
     );
     teevm.assert_nothing_reserved(teevm.user);
 }
@@ -1587,8 +1633,33 @@ fn a_normal_run_settles_the_instructions_it_used_and_releases_the_reservation() 
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
     let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(teevm.user).unwrap();
-    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
-    assert!(paid > cents(10) && paid < run_cap(), "{paid}");
+    assert!(count > 0 && count <= PRICES.run_included_instructions, "count {count}");
+    assert_eq!(paid, cents(10), "under 0.4B guest instructions pays $0.10 flat");
+    teevm.assert_nothing_reserved(teevm.user);
+
+    let mid_vk = deployed_vk(&teevm, &burn_guest(150_000_000, false));
+    let mid_request = teevm.sealed_request(&mid_vk, &[0x24; 32], b"", SignatureScheme::Ed25519);
+    let before_mid = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(mid_request).unwrap().committed.as_slice(), b"");
+    let mid_count = recorded_run_instructions(&teevm);
+    let mid_paid = before_mid - teevm.credits(teevm.user).unwrap();
+    assert!(mid_count > PRICES.run_included_instructions, "mid_count {mid_count}");
+    assert_eq!(mid_paid, i128::from(PRICES.run(mid_count)), "mid_count {mid_count}");
+    assert!(mid_paid > cents(10) && mid_paid < run_cap(), "{mid_paid}");
+    teevm.assert_nothing_reserved(teevm.user);
+
+    let high_vk = deployed_vk(&teevm, &burn_guest(900_000_000, false));
+    let high_request = teevm.sealed_request(&high_vk, &[0x25; 32], b"", SignatureScheme::Ed25519);
+    let before_high = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(high_request).unwrap().committed.as_slice(), b"");
+    let high_count = recorded_run_instructions(&teevm);
+    let high_paid = before_high - teevm.credits(teevm.user).unwrap();
+    assert!(PRICES.run(high_count) > reservation(), "high_count {high_count}");
+    assert_eq!(
+        high_paid,
+        run_cap(),
+        "a successful run above 4B instructions caps at the $1.00 reservation"
+    );
     teevm.assert_nothing_reserved(teevm.user);
 }
 
@@ -2095,14 +2166,28 @@ fn callers_need_credits_from_a_controller() {
         Err(Error::ModuleNotFound),
         "a refused deploy stores nothing"
     );
-    assert_eq!(
-        teevm.prepare_as(stranger, &vk, &nonce),
-        Err(PrepareError {
-            error: Error::NoCreditAccount,
-            encryption_key: None
-        })
+    assert!(
+        matches!(
+            teevm.prepare_as(stranger, &vk, &nonce),
+            Err(PrepareError {
+                error: Error::ModuleNotFound,
+                encryption_key: Some(_),
+            })
+        ),
+        "default prepare skips the ledger when prepare == 0"
+    );
+    assert!(
+        matches!(
+            teevm.prepare_as(Principal::anonymous(), &vk, &nonce),
+            Err(PrepareError {
+                error: Error::Unauthorized(_),
+                encryption_key: None,
+            })
+        ),
+        "prepare still refuses the anonymous caller even when price is 0"
     );
     teevm.deploy(&guest).unwrap();
+    assert!(teevm.prepare_as(stranger, &vk, &nonce).is_ok());
     let request = teevm.sealed_request_as(stranger, &vk, &nonce, SECRET, scheme);
     assert_eq!(teevm.public_key_as(stranger, &vk, scheme), Err(Error::NoCreditAccount));
     assert_eq!(teevm.run_as(stranger, request.clone()), Err(Error::NoCreditAccount));
@@ -2122,9 +2207,10 @@ fn callers_need_credits_from_a_controller() {
     let response = teevm.run_as(stranger, request).unwrap();
     assert_eq!(response.committed.as_slice(), Sha256::digest(SECRET).as_slice());
     let paid = i128::from(reservation()) - teevm.credits(stranger).unwrap();
-    assert!(
-        paid > cents(10) && paid < run_cap(),
-        "the base plus the instructions this call had used, not the reservation ({paid})"
+    assert_eq!(
+        paid,
+        cents(10),
+        "a small run within 0.4B guest instructions pays $0.10 flat, not the $1.00 reservation ({paid})"
     );
 }
 
@@ -2160,7 +2246,7 @@ fn each_paid_method_charges_its_price() {
     let scheme = SignatureScheme::Ed25519;
     assert_eq!(charged(), 0, "the user paid for that deploy");
     let encryption_key = teevm.prepare_as(alice, &vk, &nonce).unwrap().encryption_key;
-    assert_eq!(charged(), cents(1));
+    assert_eq!(charged(), 0, "default prepare is folded into run");
     teevm.public_key_as(alice, &vk, scheme).unwrap();
     let ed25519_count = recorded_instructions(&teevm, "public_keys");
     let ed25519_paid = charged();
@@ -2225,24 +2311,26 @@ fn each_paid_method_charges_its_price() {
         teevm.run_as(alice, request(SECRET)).unwrap().committed.as_slice(),
         SECRET
     );
-    let variable = charged() - cents(10);
-    assert!(
-        variable > 0 && cents(10) + variable < run_cap(),
-        "the base plus this call's instructions, under the reservation ({variable})"
-    );
-    teevm.run_as(alice, request(SECRET)).unwrap();
-    let again = charged();
-    assert!(
-        (again - (cents(10) + variable)).abs() < 100_000,
-        "the same inputs cost the same, aside from canister bookkeeping ({again} vs {})",
-        cents(10) + variable
+    assert_eq!(
+        charged(),
+        cents(10),
+        "CAT stays within the 0.4B guest instruction allowance and pays $0.10 flat"
     );
     let longer = SECRET.repeat(100);
     assert_eq!(
         teevm.run_as(alice, request(&longer)).unwrap().committed.as_slice(),
         longer
     );
-    assert!(charged() > cents(10) + variable, "copying more input costs more");
+    assert_eq!(charged(), cents(10), "still within the 0.4B included allowance");
+
+    let mid = deployed_vk(&teevm, &burn_guest(150_000_000, false));
+    let mid_req = teevm.sealed_request_as(alice, &mid, &nonce, b"", scheme);
+    assert_eq!(teevm.run_as(alice, mid_req).unwrap().committed.as_slice(), b"");
+    let mid_paid = charged();
+    assert!(
+        mid_paid > cents(10) && mid_paid < run_cap(),
+        "guest work above 0.4B bills above $0.10 and under the $1.00 reservation ({mid_paid})"
+    );
 
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     charged();
@@ -2266,6 +2354,19 @@ fn a_prepare_that_would_go_negative_writes_nothing() {
     let request = teevm.sealed_request_as(alice, &vk, &nonce, SECRET, SignatureScheme::Ed25519);
 
     teevm.grant(alice, 1).unwrap();
+    assert!(
+        teevm.prepare_as(alice, &vk, &nonce).is_ok(),
+        "default prepare == 0 succeeds without debiting"
+    );
+    assert_eq!(teevm.credits(alice), Some(1));
+
+    // When a controller configures a non-zero prepare fee, ledger balance checks apply.
+    teevm
+        .set_prices(Prices {
+            prepare: CENT,
+            ..PRICES
+        })
+        .unwrap();
     assert!(matches!(
         teevm.prepare_as(alice, &vk, &nonce),
         Err(PrepareError {
@@ -2306,6 +2407,12 @@ fn a_prepare_that_would_go_negative_writes_nothing() {
 #[test]
 fn overlapping_prepares_stop_when_another_charge_would_go_negative() {
     let teevm = TeeVm::install();
+    teevm
+        .set_prices(Prices {
+            prepare: CENT,
+            ..PRICES
+        })
+        .unwrap();
     let alice = principal(0x63);
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     teevm.grant(alice, 2 * CENT + 1).unwrap();
@@ -2353,7 +2460,7 @@ fn overlapping_paid_calls_from_one_caller_are_all_charged() {
     let nonce = [34; 32];
     let alice_request = teevm.sealed_request_as(alice, &spin, &nonce, b"", SignatureScheme::Ed25519);
     let bob_request = teevm.sealed_request_as(bob, &spin, &nonce, b"", SignatureScheme::Ed25519);
-    let price = 2 * run_cap() + cents(1);
+    let price = 2 * run_cap();
     teevm.grant(alice, u64::try_from(price).unwrap()).unwrap();
     teevm.grant(bob, reservation() - 1).unwrap();
 
@@ -2436,21 +2543,14 @@ fn a_run_reservation_that_does_not_fit_does_not_start() {
         "a reservation that lands on zero still refunds after the guest returns"
     );
 
-    teevm.grant(alice, CENT).unwrap();
-    teevm.prepare_as(alice, &vk, &nonce).unwrap();
-    assert_eq!(teevm.credits(alice), Some(0));
-    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
-    assert_eq!(teevm.credits(alice), Some(0), "a zero balance is not charged");
-
     teevm.grant(alice, 1).unwrap();
-    assert!(matches!(
-        teevm.prepare_as(alice, &vk, &[39; 32]),
-        Err(PrepareError {
-            error: Error::BillingFailed(_),
-            ..
-        })
-    ));
-    assert_eq!(teevm.credits(alice), Some(1), "one microcent does not pay for prepare");
+    assert_eq!(teevm.credits(alice), Some(1));
+    assert_eq!(teevm.run_as(alice, request.clone()), Err(uncovered()));
+    assert_eq!(
+        teevm.credits(alice),
+        Some(1),
+        "a balance below reservation is not charged"
+    );
 
     let short = run_cap() - 1;
     teevm.grant(alice, u64::try_from(short - 1).unwrap()).unwrap();
@@ -2485,7 +2585,7 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         .grant(alice, u64::try_from(3 * run_cap()).unwrap() + 2 * junk_fee)
         .unwrap();
     let cat = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let countdown = deployed_vk(&teevm, &wat::parse_str(COUNTDOWN).unwrap());
+    let heavy = deployed_vk(&teevm, &burn_guest(150_000_000, false));
     let spin = deployed_vk(&teevm, &wat::parse_str(SPIN).unwrap());
     let scheme = SignatureScheme::Ed25519;
     let nonce = [35; 32];
@@ -2554,16 +2654,11 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         ..request(&cat)
     };
     assert_eq!(teevm.run_as(alice, wrong_nonce), Err(Error::DecryptionFailed));
-    let decrypt_fail_count = recorded_run_instructions(&teevm);
     let decrypt_fail_paid = charged();
     assert_eq!(
         decrypt_fail_paid,
-        i128::from(PRICES.run(decrypt_fail_count)),
-        "count {decrypt_fail_count}"
-    );
-    assert!(
-        decrypt_fail_paid > cents(10) && decrypt_fail_paid < run_cap(),
-        "{decrypt_fail_paid}"
+        i128::from(PRICES.run_base),
+        "DecryptionFailed bills the $0.10 base fee only"
     );
     let bad_ecdsa_len = RunRequest {
         schemes: BTreeSet::from([SignatureScheme::Ecdsa_Secp256k1]),
@@ -2581,56 +2676,99 @@ fn checks_before_the_charge_are_free_and_a_failed_guest_is_charged() {
         i128::from(PRICES.run(bad_ecdsa_count)),
         "count {bad_ecdsa_count}"
     );
-    let cat_variable = bad_ecdsa_paid - cents(10);
-    assert!(
-        cat_variable > 0 && cents(10) + cat_variable < run_cap(),
-        "{cat_variable}"
-    );
-    assert_eq!(
-        teevm.run_as(alice, request(&countdown)).unwrap().committed.as_slice(),
-        b""
-    );
-    let countdown_variable = charged() - cents(10);
-    assert!(
-        countdown_variable > cat_variable && cents(10) + countdown_variable < run_cap(),
-        "{countdown_variable}"
-    );
+    assert_eq!(bad_ecdsa_paid, cents(10));
+    assert_eq!(teevm.run_as(alice, request(&heavy)).unwrap().committed.as_slice(), b"");
+    let heavy_paid = charged();
+    assert!(heavy_paid > bad_ecdsa_paid && heavy_paid < run_cap(), "{heavy_paid}");
     assert_guest_hit_instruction_limit(teevm.run_raw(alice, request(&spin)).unwrap());
     assert_eq!(charged(), run_cap());
     teevm.assert_nothing_reserved(alice);
 }
 
 #[test]
-fn prices_are_constants_that_no_caller_can_change() {
+fn set_prices_is_controller_only_validated_and_persists_across_upgrades() {
     let teevm = TeeVm::install();
     assert_eq!(teevm.prices(), PRICES);
-    for (method, call) in [
-        (
-            "set_prices",
-            teevm
-                .pic
-                .update_call(teevm.id, teevm.controller, "set_prices", encode_one(PRICES).unwrap()),
-        ),
-        (
-            "get_prices",
-            teevm
-                .pic
-                .query_call(teevm.id, teevm.controller, "get_prices", encode_args(()).unwrap()),
-        ),
-    ] {
-        assert!(call.is_err(), "teeVM has no {method} method");
+    assert!(
+        teevm
+            .pic
+            .query_call(teevm.id, teevm.controller, "get_prices", encode_args(()).unwrap())
+            .is_err(),
+        "teeVM has no get_prices method"
+    );
+
+    for caller in [teevm.user, Principal::anonymous()] {
+        assert!(
+            matches!(teevm.set_prices_as(caller, PRICES), Err(Error::Unauthorized(_))),
+            "non-controller {caller} cannot call set_prices"
+        );
     }
 
-    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    for bad in [
+        Prices {
+            run_instruction_denominator: 0,
+            ..PRICES
+        },
+        Prices {
+            run_reservation: i64::MAX as u64 + 1,
+            ..PRICES
+        },
+        Prices {
+            run_base: 20 * CENT,
+            run_reservation: 10 * CENT,
+            ..PRICES
+        },
+        Prices {
+            deploy_per_byte: u64::MAX,
+            ..PRICES
+        },
+        Prices {
+            run_instruction_numerator: u64::MAX,
+            run_instruction_denominator: 1,
+            ..PRICES
+        },
+    ] {
+        assert!(
+            matches!(teevm.set_prices(bad), Err(Error::InvalidArgument(_))),
+            "invalid prices rejected: {bad:?}"
+        );
+    }
     assert_eq!(teevm.prices(), PRICES);
+
+    let custom = Prices {
+        deploy_base: 50 * CENT,
+        deploy_per_byte: 50,
+        prepare: 2 * CENT,
+        public_key: 3 * CENT,
+        run_base: 15 * CENT,
+        run_included_instructions: 500_000_000,
+        run_instruction_numerator: 50_000,
+        run_instruction_denominator: 1_000_000,
+        run_reservation: 2 * DOLLAR,
+    };
+    assert_eq!(teevm.set_prices(custom), Ok(custom));
+    assert_eq!(teevm.prices(), custom);
+
+    teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
+    assert_eq!(teevm.prices(), custom, "custom prices survive canister upgrades");
 
     let cat = wat::parse_str(CAT).unwrap();
     let before = teevm.credits(teevm.user).unwrap();
     let vk = deployed_vk(&teevm, &cat);
-    let deploy_price = cents(70) + cat.len() as i128 * 100;
+    let deploy_price = i128::from(custom.deploy(cat.len()));
     assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price));
     teevm.prepare(&vk, &[37; 32]).unwrap();
-    assert_eq!(teevm.credits(teevm.user), Some(before - deploy_price - cents(1)));
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before - deploy_price - i128::from(custom.prepare))
+    );
+    let req = teevm.sealed_request(&vk, &[38; 32], SECRET, SignatureScheme::Ed25519);
+    let before_run = teevm.credits(teevm.user).unwrap();
+    assert_eq!(teevm.run(req).unwrap().committed.as_slice(), SECRET);
+    assert_eq!(
+        before_run - teevm.credits(teevm.user).unwrap(),
+        i128::from(custom.run_base)
+    );
 }
 
 #[test]
@@ -2756,26 +2894,26 @@ fn recorded_run_instructions(teevm: &TeeVm) -> u64 {
 #[test]
 fn a_finished_run_charges_exactly_the_recorded_instruction_count() {
     let teevm = TeeVm::install();
-    let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
-    let request = teevm.sealed_request(&vk, &[44; 32], SECRET, SignatureScheme::Ed25519);
+    let vk = deployed_vk(&teevm, &burn_guest(150_000_000, false));
+    let request = teevm.sealed_request(&vk, &[44; 32], b"", SignatureScheme::Ed25519);
     let before = teevm.credits(teevm.user).unwrap();
-    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), SECRET);
+    assert_eq!(teevm.run(request).unwrap().committed.as_slice(), b"");
 
     let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(teevm.user).unwrap();
     let price = i128::from(PRICES.run(count));
     assert_eq!(paid, price, "count {count}");
-    assert!(count > 0, "{count}");
+    assert!(count > PRICES.run_included_instructions, "{count}");
     assert_ne!(
         paid,
-        cents(10) + i128::from(count),
-        "instructions are priced at 25,000 microcents per million, not one each"
+        cents(10) + i128::from(count - PRICES.run_included_instructions),
+        "instructions above 0.4B are priced at 25,000 microcents per million, not one each"
     );
-    assert!(price < run_cap());
+    assert!(price > cents(10) && price < run_cap());
 }
 
 #[test]
-fn run_bills_key_derivation_and_signing_instructions() {
+fn run_meters_guest_instructions_only_excluding_host_signing() {
     let teevm = TeeVm::install();
     let vk = deployed_vk(&teevm, &wat::parse_str(CAT).unwrap());
     let nonce = [47; 32];
@@ -2798,6 +2936,7 @@ fn run_bills_key_derivation_and_signing_instructions() {
     let no_sign_count = recorded_run_instructions(&teevm);
     let no_sign_paid = before_no_sign - teevm.credits(teevm.user).unwrap();
     assert_eq!(no_sign_paid, i128::from(PRICES.run(no_sign_count)));
+    assert_eq!(no_sign_paid, cents(10));
 
     let before_ed25519 = teevm.credits(teevm.user).unwrap();
     assert_eq!(
@@ -2810,12 +2949,11 @@ fn run_bills_key_derivation_and_signing_instructions() {
     );
     let ed25519_count = recorded_run_instructions(&teevm);
     let ed25519_paid = before_ed25519 - teevm.credits(teevm.user).unwrap();
-    assert_eq!(ed25519_paid, i128::from(PRICES.run(ed25519_count)));
+    assert_eq!(ed25519_paid, cents(10));
     assert!(
-        ed25519_count > no_sign_count,
-        "signing run must count derivation and signing instructions ({ed25519_count} vs {no_sign_count})"
+        ed25519_count.abs_diff(no_sign_count) < 10_000,
+        "Ed25519 host signing must not add to guest instruction count ({ed25519_count} vs {no_sign_count})"
     );
-    assert!(ed25519_paid > no_sign_paid);
 
     let before_falcon = teevm.credits(teevm.user).unwrap();
     let falcon_response = teevm
@@ -2824,14 +2962,10 @@ fn run_bills_key_derivation_and_signing_instructions() {
     assert_eq!(falcon_response.committed.as_slice(), SECRET);
     let falcon_count = recorded_run_instructions(&teevm);
     let falcon_paid = before_falcon - teevm.credits(teevm.user).unwrap();
-    assert_eq!(falcon_paid, i128::from(PRICES.run(falcon_count)));
-    assert!(
-        falcon_count > ed25519_count + 400_000_000,
-        "Falcon-1024 derive+sign must be counted inside the run instruction bill ({falcon_count} vs {ed25519_count})"
-    );
-    assert!(
-        falcon_paid > ed25519_paid + cents(10) && falcon_paid < run_cap(),
-        "Falcon-1024 signing adds >$0.10 to the run bill ({falcon_paid} vs {ed25519_paid})"
+    assert_eq!(falcon_paid, cents(10));
+    assert_eq!(
+        falcon_count, ed25519_count,
+        "Falcon-1024 host derivation and signing must not add to guest instruction count"
     );
 }
 
@@ -2975,18 +3109,18 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
     assert_eq!(teevm.run_as(alice, bad_request), Err(Error::DecryptionFailed));
     assert_logged(&teevm, "run loading", false);
 
-    let count = recorded_run_instructions(&teevm);
     let paid = before - teevm.credits(alice).unwrap();
-    assert_eq!(paid, i128::from(PRICES.run(count)), "count {count}");
-    assert!(count > 0, "{count}");
-    assert!(
-        paid > cents(10) && paid < run_cap(),
-        "decrypt failure pays base fee plus instructions used, not the reservation ({paid})"
+    assert_eq!(
+        paid,
+        i128::from(PRICES.run_base),
+        "decrypt failure charges the $0.10 base fee only, not host instructions ({paid})"
     );
-    assert!(
-        teevm.credits(alice).unwrap() > 0,
+    assert_eq!(
+        teevm.credits(alice),
+        Some(run_cap() - i128::from(PRICES.run_base)),
         "unused part of the reservation is refunded after decrypt failure"
     );
+    teevm.assert_nothing_reserved(alice);
 
     let bob = principal(0x92);
     teevm.grant(alice, 100 * DOLLAR).unwrap();
@@ -2994,12 +3128,11 @@ fn decryption_failure_charges_and_refunds_unused_reservation() {
     let alice_request = teevm.sealed_request_as(alice, &vk, &[0x91; 32], SECRET, SignatureScheme::Ed25519);
     let bob_before = teevm.credits(bob).unwrap();
     assert_eq!(teevm.run_as(bob, alice_request.clone()), Err(Error::DecryptionFailed));
-    let bob_count = recorded_run_instructions(&teevm);
     let bob_paid = bob_before - teevm.credits(bob).unwrap();
-    assert_eq!(bob_paid, i128::from(PRICES.run(bob_count)), "count {bob_count}");
-    assert!(
-        bob_paid > cents(10) && bob_paid < run_cap(),
-        "a ciphertext sealed for another caller is charged base plus instructions and refunded ({bob_paid})"
+    assert_eq!(
+        bob_paid,
+        i128::from(PRICES.run_base),
+        "a ciphertext sealed for another caller charges the $0.10 base fee and refunds the rest ({bob_paid})"
     );
     assert_eq!(teevm.run_as(alice, alice_request).unwrap().committed.as_slice(), SECRET);
 }
@@ -3122,9 +3255,9 @@ fn run_skips_raw_rand_unless_an_aux_scheme_is_about_to_sign() {
     );
     assert_logged(&teevm, "run raw_rand", true);
     let signed_count = recorded_run_instructions(&teevm);
-    assert!(
-        signed_count > guest_count,
-        "a hedged run bills the guest execution and signing ({signed_count} vs {guest_count})"
+    assert_eq!(
+        signed_count, guest_count,
+        "a hedged run meters guest instructions only, excluding raw_rand and signing ({signed_count} vs {guest_count})"
     );
 }
 
@@ -3279,11 +3412,10 @@ fn deploy_rejects_corrupt_truncated_trailing_and_oversized_gzip_cleanly() {
 
     assert_eq!(teevm.deploy_as(stranger, &big_bomb), Err(Error::NoCreditAccount));
 
-    teevm.grant(broke, PRICES.prepare).unwrap();
-    let _ = teevm.prepare_as(broke, &[0x75; 32], &[0x75; 32]);
-    assert_eq!(teevm.credits(broke), Some(0));
+    teevm.grant(broke, 1).unwrap();
+    assert_eq!(teevm.credits(broke), Some(1));
     assert_eq!(teevm.deploy_as(broke, &big_bomb), Err(uncovered()));
-    assert_eq!(teevm.credits(broke), Some(0));
+    assert_eq!(teevm.credits(broke), Some(1));
 
     let short_balance = PRICES.deploy(raw.len()) - 1;
     teevm.grant(partial, short_balance).unwrap();
@@ -3839,7 +3971,7 @@ fn deploy_deposits_a_92_day_idle_horizon_and_runs_add_a_margin() {
 }
 
 #[test]
-fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
+fn a_rejected_create_releases_the_full_deploy_fee_for_raw_and_gzip() {
     // Enough to install teeVM and derive the signing seed, not to attach the opening deposit.
     let teevm = TeeVm::install_with_cycle_budget(500_000_000_000);
     let credits = teevm.credits(teevm.user).unwrap();
@@ -3850,8 +3982,11 @@ fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
         matches!(raw_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
         "{raw_result:?}"
     );
-    let base = i128::from(PRICES.deploy_base);
-    assert_eq!(teevm.credits(teevm.user), Some(credits - base));
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(credits),
+        "platform-side create_canister failure refunds the full deploy_base + byte_fee"
+    );
     teevm.assert_nothing_reserved(teevm.user);
 
     let gzip_raw = print_guest("gzip");
@@ -3860,12 +3995,16 @@ fn a_rejected_create_releases_the_deploy_fee_for_raw_and_gzip() {
         matches!(gzip_result, Err(Error::BillingFailed(ref reason)) if reason.contains("create_canister")),
         "{gzip_result:?}"
     );
-    assert_eq!(teevm.credits(teevm.user), Some(credits - 2 * base));
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(credits),
+        "gzip platform-side create_canister failure refunds the full deploy_base + byte_fee"
+    );
     teevm.assert_nothing_reserved(teevm.user);
 }
 
 #[test]
-fn a_failed_reinstall_keeps_the_deploy_fee() {
+fn a_failed_reinstall_refunds_the_full_deploy_fee() {
     let teevm = TeeVm::install();
     let developer = signer(SignatureScheme::Ed25519, 0x51);
     let before = print_guest("before");
@@ -3888,7 +4027,8 @@ fn a_failed_reinstall_keeps_the_deploy_fee() {
     assert!(matches!(result, Err(Error::BillingFailed(_))), "{result:?}");
     assert_eq!(
         teevm.credits(teevm.user),
-        Some(credits - i128::from(PRICES.deploy(after.len())))
+        Some(credits),
+        "platform-side reinstall failure refunds the full deploy_base + byte_fee"
     );
     teevm.assert_nothing_reserved(teevm.user);
     match module_metadata(&teevm, &vk) {
@@ -3898,22 +4038,24 @@ fn a_failed_reinstall_keeps_the_deploy_fee() {
 }
 
 #[test]
-fn a_trap_does_not_refill_the_program_canister() {
+fn repeated_traps_replenish_the_program_canister() {
     let teevm = TeeVm::install();
-    let trap = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#).unwrap();
+    let trap = burn_guest(350_000_000, true);
     let vk = deployed_vk(&teevm, &trap);
     let id = *program_canister_ids(&teevm).last().expect("program canister");
     let before = teevm.pic.cycle_balance(id);
-    let request = teevm.sealed_request(&vk, &[0x21; 32], b"x", SignatureScheme::Ed25519);
-    let result = teevm.run(request);
-    assert!(
-        matches!(result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
-        "{result:?}"
-    );
+    for i in 0..3u8 {
+        let request = teevm.sealed_request(&vk, &[0x21 + i; 32], b"x", SignatureScheme::Ed25519);
+        let result = teevm.run(request);
+        assert!(
+            matches!(result, Err(Error::GuestFailed(ref reason)) if reason.contains("trap")),
+            "{result:?}"
+        );
+    }
     let after = teevm.pic.cycle_balance(id);
     assert!(
-        after < before,
-        "a trap burns cycles and is not topped up ({before} -> {after})"
+        after >= before,
+        "repeated traps replenish spent cycles so they cannot drain the program canister ({before} -> {after})"
     );
 }
 
@@ -4610,6 +4752,11 @@ fn upgrade_from_c320f92_keeps_programs_and_a_replacement_needs_the_current_hash(
 
     teevm.upgrade(encode_one(init_args()).unwrap()).unwrap();
 
+    assert_eq!(
+        teevm.prices(),
+        PRICES,
+        "upgrading from c320f92 adopts the new default prices without migration"
+    );
     assert_eq!(teevm.hedge_status(), Ok(test_secret_ready()));
     assert_eq!(
         teevm.public_keys(&alice_vk, &[SignatureScheme::Ed25519]).unwrap().keys,
@@ -5272,4 +5419,238 @@ fn outlined_heavy_guest_installs_and_over_complex_guest_fails_before_create() {
     assert_eq!(program_canister_ids(&teevm).len(), before_canisters.len() + 1);
     let run = teevm.prove(&vk, &[7; 32], b"", SignatureScheme::Ed25519).unwrap();
     assert!(run.committed.is_empty());
+}
+
+#[test]
+fn oob_active_element_is_rejected_before_canister_creation_and_billed() {
+    let oob_elem = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (func $f)
+            (func (export "_start"))
+            (elem (i32.const 1) $f))"#,
+    )
+    .unwrap();
+
+    let teevm = TeeVm::install();
+    let before_canisters = program_canister_ids(&teevm);
+    let before_credits = teevm.credits(teevm.user).unwrap();
+
+    let err = teevm
+        .deploy(&oob_elem)
+        .expect_err("out-of-bounds active element must fail deploy");
+    assert!(
+        matches!(err, Error::InvalidModule(ref msg) if msg.contains("active element")),
+        "expected Error::InvalidModule for active element bounds, got {err:?}"
+    );
+    assert_eq!(
+        program_canister_ids(&teevm),
+        before_canisters,
+        "rejected module must not create or delete a program canister"
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before_credits - i128::from(PRICES.deploy(oob_elem.len()))),
+        "caller-caused invalid module must be billed, not refunded"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn ic_wasm_limit_bypasses_are_rejected_before_canister_creation_and_billed() {
+    let build_single_func = |func: Function, extra_global: Option<wasm_encoder::ValType>| {
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.function(&func);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        if let Some(vt) = extra_global {
+            let mut globals = wasm_encoder::GlobalSection::new();
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: vt,
+                    mutable: false,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::ref_null(wasm_encoder::HeapType::FUNC),
+            );
+            module.section(&globals);
+        }
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    };
+
+    // 1. 10,001 i32 locals (exceeds IC MAX_WASM_FUNCTION_NUM_LOCALS = 10,000).
+    let mut too_many_locals_fn = Function::new([(10_001, wasm_encoder::ValType::I32)]);
+    too_many_locals_fn.instruction(&Instruction::End);
+    let too_many_locals = build_single_func(too_many_locals_fn, None);
+
+    // 2. 1,000,001 instructions (1,000,000 `nop`s + `end`, exceeds IC WASM_FUNCTION_SIZE_LIMIT = 1,000,000).
+    let mut too_many_insns_fn = Function::new([]);
+    for _ in 0..1_000_000 {
+        too_many_insns_fn.instruction(&Instruction::Nop);
+    }
+    too_many_insns_fn.instruction(&Instruction::End);
+    let too_many_insns = build_single_func(too_many_insns_fn, None);
+
+    // 3. Reference-type global (rejected by IC validate_global_section).
+    let mut ref_global_fn = Function::new([]);
+    ref_global_fn.instruction(&Instruction::End);
+    let ref_global = build_single_func(ref_global_fn, Some(wasm_encoder::ValType::FUNCREF));
+
+    // 4. Valid wide-encoding function: 400,000 `i64.const 128; drop` pairs (~800,001 instructions,
+    // > 1,000,000 encoded bytes) must be accepted rather than falsely rejected by a byte-length cap.
+    let mut wide_valid_fn = Function::new([]);
+    for _ in 0..400_000 {
+        wide_valid_fn.instruction(&Instruction::I64Const(128));
+        wide_valid_fn.instruction(&Instruction::Drop);
+    }
+    wide_valid_fn.instruction(&Instruction::End);
+    let wide_valid = build_single_func(wide_valid_fn, None);
+    assert!(
+        wide_valid.len() > 1_000_000,
+        "wide valid guest should exceed 1,000,000 encoded bytes, got {}",
+        wide_valid.len()
+    );
+
+    let teevm = TeeVm::install();
+    teevm.grant(teevm.user, PRICES.deploy(wide_valid.len()) * 2).unwrap();
+    for (name, wasm, needle) in [
+        ("10,001 locals", too_many_locals, "10000"),
+        ("1,000,001 instructions", too_many_insns, "instructions"),
+        ("funcref global", ref_global, "global"),
+    ] {
+        let before_canisters = program_canister_ids(&teevm);
+        let before_credits = teevm.credits(teevm.user).unwrap();
+        let err = teevm.deploy(&wasm).expect_err(&format!("{name} must fail deploy"));
+        assert!(
+            matches!(err, Error::InvalidModule(ref msg) if msg.contains(needle)),
+            "{name}: expected Error::InvalidModule containing `{needle}`, got {err:?}"
+        );
+        assert_eq!(
+            program_canister_ids(&teevm),
+            before_canisters,
+            "{name}: must not create a program canister"
+        );
+        assert_eq!(
+            teevm.credits(teevm.user),
+            Some(before_credits - i128::from(PRICES.deploy(wasm.len()))),
+            "{name}: caller must be billed, not refunded"
+        );
+        teevm.assert_nothing_reserved(teevm.user);
+    }
+
+    let before_credits = teevm.credits(teevm.user).unwrap();
+    teevm
+        .deploy(&wide_valid)
+        .expect("800,001-instruction function with >1,000,000 encoded bytes must deploy");
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before_credits - i128::from(PRICES.deploy(wide_valid.len()))),
+        "valid wide-encoding deploy must be billed normally"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn concurrent_replacement_funding_does_not_hide_trapped_run_instructions() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x77);
+    let runner = principal(0x78);
+    teevm.grant(runner, 10 * reservation()).unwrap();
+
+    // Burns ~2B guest instructions then traps (~$0.50, well above the $0.10 run_base floor).
+    let trap_v1 = burn_guest(400_000_000, true);
+    let vk = vk_of(&deploy_signed(&teevm, &developer, &trap_v1, 1).unwrap());
+
+    // Baseline cost of running trap_v1 with no concurrent replacement.
+    let baseline_before = teevm.credits(runner).unwrap();
+    let baseline_req = teevm.sealed_request_as(runner, &vk, &[0x90; 32], b"", SignatureScheme::Ed25519);
+    let baseline_res = teevm.run_as(runner, baseline_req);
+    assert!(
+        matches!(baseline_res, Err(Error::GuestFailed(ref msg)) if msg.contains("trap")),
+        "{baseline_res:?}"
+    );
+    let baseline_cost = baseline_before - teevm.credits(runner).unwrap();
+    assert!(
+        baseline_cost > i128::from(PRICES.run_base) + cents(20),
+        "baseline trap must burn well above run_base, got {baseline_cost}"
+    );
+
+    // Advance time so idle burn drops the program canister below `pre_install_balance`
+    // (still well above `one_run_cycles`), forcing `fund_for_install` to deposit cycles
+    // during replacement. Interleave `run` and replacement `deploy` at staggered tick
+    // offsets so a deposit lands between `run`'s `before` and `after` balance reads
+    // unless replacements hold `guard_canister`.
+    let mut prev_hash = module_hash(&trap_v1);
+    for (idx, run_delay_ticks) in [0usize, 1, 2, 3, 4].into_iter().enumerate() {
+        // Burn ~140B idle cycles on the program canister so `fund_for_install` always deposits
+        // well above the trapped run's cycle cost while keeping the canister well funded for `run`.
+        teevm.pic.advance_time(Duration::from_secs(45 * 24 * 60 * 60));
+        teevm.pic.tick();
+        teevm.pic.add_cycles(teevm.id, 10_000_000_000_000);
+        let version = (idx as u32) + 2;
+        let replacement = wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 512)
+                (func (export "_start") (local $n i32)
+                    (local.set $n (i32.const 400000000))
+                    (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                    (drop (i32.const {version}))
+                    unreachable))"#
+        ))
+        .unwrap();
+        let next_hash = module_hash(&replacement);
+        let signature = developer_signature(&developer, version, &next_hash, Some(&prev_hash));
+        let deploy_req = signed_request(&developer, &vk, &replacement, version, Some(&prev_hash), signature);
+        let run_req = teevm.sealed_request_as(runner, &vk, &[0x91 + idx as u8; 32], b"", SignatureScheme::Ed25519);
+
+        let before = teevm.credits(runner).unwrap();
+        let deploy_id = teevm
+            .pic
+            .submit_call(teevm.id, teevm.user, "deploy", encode_one(deploy_req).unwrap())
+            .unwrap();
+        for _ in 0..run_delay_ticks {
+            teevm.pic.tick();
+        }
+        let run_id = teevm
+            .pic
+            .submit_call(teevm.id, runner, "run", encode_one(run_req).unwrap())
+            .unwrap();
+
+        let deploy_raw = teevm.pic.await_call(deploy_id).unwrap();
+        let run_raw = teevm.pic.await_call(run_id).unwrap();
+        let deploy_res: DeployResult = decode_one(&deploy_raw).unwrap();
+        let run_res: RunResult = decode_one(&run_raw).unwrap();
+        deploy_res.expect("replacement deploy must succeed");
+        assert!(
+            matches!(run_res, Err(Error::GuestFailed(ref msg)) if msg.contains("trap")),
+            "trapped run must still report trap, got {run_res:?}"
+        );
+        let charged = before - teevm.credits(runner).unwrap();
+        assert!(
+            charged >= baseline_cost - cents(5),
+            "offset {idx}: concurrent replacement hid trapped-run cycles (charged {charged}, baseline {baseline_cost})"
+        );
+        teevm.assert_nothing_reserved(runner);
+        prev_hash = next_hash;
+    }
 }

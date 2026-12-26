@@ -253,38 +253,41 @@ with `InvalidModule` before charging and are not auto-migrated. After `charge` a
 `run` calls `canister_update exec` on the module's program canister (trapping unless
 `ic0.msg_caller` is teeVM) with an unbounded wait. An unbounded wait avoids deadline-triggered
 `SysUnknown` rejects while a legal guest runs up to the 40 billion instruction subnet limit. The
-plaintext input crosses only same-subnet inter-canister queues on the confidential subnet. A guest
-trap rejects the call, and teeVM settles the full reservation and returns `GuestFailed` (or settles
-`used = 0` on a `SysTransient` reject where the guest never ran). On a reply, `run` sums
-`performance_counter(0)` across teeVM's setup, the program canister's returned counter, and
-post-reply signing (plus the slice before `raw_rand` when hedged). Signing in `run` and derivation
-plus attestation signing in `public_keys` each stay under about 1 billion instructions. A trap
-before `settle` leaves the reservation in place.
+plaintext input crosses only same-subnet inter-canister queues on the confidential subnet. On a
+guest trap, instruction-limit abort, or `SysUnknown` reject, teeVM infers burned guest instructions
+from the program canister's cycle drop under the per-canister guard, replenishes the program
+canister's spent cycles, settles `prices.run(inferred).min(reserved)`, and returns `GuestFailed`
+(falling back to `prices.run(MAX_RUN_INSTRUCTIONS).min(reserved)` if `canister_status` fails, or
+settling `used = 0` on a `SysTransient` reject where the guest never ran). On a reply, `run` meters
+only the guest instructions returned by `exec` (`ic0.performance_counter(0)` inside the program
+canister), excluding teeVM's own host slices for HPKE decrypt, guard, replenish, `raw_rand`, and
+signing. A trap before `settle` leaves the reservation in place.
 
 ## Billing, ledger, and Ethereum purchases
 
 **Microcent arithmetic and prices.** Ledger balances are signed `i64` microcents ($10⁻⁸ USD, up to
-about $92 billion). `PRICES` are compile-time constants returned by `prices`:
+about $92 billion). Active prices live in stable memory (defaulting to `PRICES`), are returned by
+`prices`, and can be updated at runtime by controllers via `set_prices`:
 
-| Method | Price |
+| Method | Default price |
 | --- | --- |
 | `deploy` | $0.70 (`deploy_base`) + $1.00 per 10⁶ bytes (`100` microcents per raw Wasm byte) |
-| `prepare` | $0.01 |
+| `prepare` | $0.00 (folded into `run`; skips ledger when `0`) |
 | `public_keys` | `max($0.01, ceil(instructions × 25,000 / 1,000,000))` microcents ($10.00 reservation) |
-| `run` | $0.10 + `ceil(instructions × 25,000 / 1,000,000)` microcents ($10.10 reservation) |
+| `run` | $0.10 flat including `0.4B` guest instructions, plus `ceil(max(0, instructions - 400,000,000) × 25,000 / 1,000,000)` microcents ($1.00 reservation) |
 
-Instruction pricing multiplies `numerator * instructions` in 128 bits and rounds up (`div_ceil`).
-Because Falcon-1024 attestation signing takes ~128M wasm32 instructions, every `public_keys` call
-exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes, ~$0.14 with
-`Fn_Dsa_1024_V0_4_0`). A `run` whose summed count exceeds the 40B-instruction reservation settles
+Instruction pricing multiplies `numerator * billable_instructions` in 128 bits and rounds up
+(`div_ceil`). Because Falcon-1024 attestation signing takes ~128M wasm32 instructions, every
+`public_keys` call exceeds the 40M-instruction $0.01 floor (~$0.033 for EC or Ed25519 schemes,
+~$0.14 with `Fn_Dsa_1024_V0_4_0`). A `run` whose computed price exceeds `run_reservation` settles
 `used = reserved` with no extra debit.
 
 | Method | Checked free before `charge` | Paid work |
 | --- | --- | --- |
-| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, either an exact repeat of the stored `signed` fields (skipping the pre-charge frozen and stale-update checks; identical Wasm is verified after charging) or unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, program-canister transformation and install/reinstall, and storage write (invalid Wasm, a different Wasm with repeated `signed` fields, or a bad signature stays charged; a failed new-canister create settles the per-byte remainder with `used = 0`) |
-| `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key |
+| `deploy` | authenticated caller, 32-byte `vk`, immutable versus updatable kind conflict, readiness (`DK₀` and `S` on immutable and first updatable deploys). For `signed` `Some`, also decodable `public_key` and `previous_hash`. On first deploy, matching `vk`, `version >= 1`, and no `previous_hash`. On update, either an exact repeat of the stored `signed` fields (skipping the pre-charge frozen and stale-update checks; identical Wasm is verified after charging) or unfrozen (`< 0xffffffff`), matching scheme and key, `version >= current`, and `previous_hash` equal to BLAKE3 of the stored Wasm. Omitting it, or sending one on a first deploy, is rejected before charging | gzip decompression up to 10 MiB (`deploy_base` charged before decompression, remaining raw-byte fee after, with both held in the reservation until install succeeds), WASI validation, `vk` hash check or developer signature verification, one-time vetKD seed derivation, program-canister transformation and install/reinstall, and storage write (invalid Wasm, gzip-bomb/corrupt gzip, a different Wasm with repeated `signed` fields, or a bad signature stays charged; platform-side create/install/reinstall or vetKD failures settle the full reservation with `used = 0`) |
+| `prepare` | authenticated caller, 32-byte `vk` and `nonce`, readiness (`DK₀` and `S`) | deriving the 1665-byte HPKE public key (charges `prices.prepare` only when non-zero) |
 | `public_keys` | authenticated caller, 32-byte `vk` and `signing_nonce`, non-empty defined `schemes`, readiness (`DK₀`, `S`, and attestation key), deployed module, `i64` reservation fit | `raw_rand`, local key derivation from `SS'`, Falcon-1024 attestation signing, and settlement |
-| `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module with a program canister, `i64` reservation fit | HPKE open, program canister `exec` call, output checks, optional `raw_rand`, local signing from `SS'`, and settlement |
+| `run` | authenticated caller, 32-byte `vk`, `nonce`, and `signing_nonce`, non-empty defined `schemes`, `committed` rules (32 bytes and != 0 mod `n` for ECDSA, at most 1 MiB otherwise), readiness (`DK'` held), deployed module with a program canister, `i64` reservation fit | HPKE open (`DecryptionFailed` settles `prices.run_base`), program canister `exec` call (traps/aborts settle inferred guest usage and replenish cycles), output checks, optional `raw_rand`, local signing from `SS'`, and settlement against guest instructions |
 
 **Ledger chargers and settlement.** `icp deploy` wires `PUBLIC_CANISTER_ID:ledger` and
 `PUBLIC_CANISTER_ID:teevm` as canister environment variables. Paid methods call ledger `charge`

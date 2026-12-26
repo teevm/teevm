@@ -11,7 +11,7 @@ use ic_stable_structures::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::api::SignatureScheme;
+use crate::api::{PRICES, Prices, SignatureScheme};
 
 /// Module id. Immutable modules use BLAKE3 of the Wasm. Updatable modules use
 /// `BLAKE3(scheme_id || public_key)`.
@@ -23,6 +23,7 @@ const MODULES_MEMORY: MemoryId = MemoryId::new(0);
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const HEDGE_MEMORY: MemoryId = MemoryId::new(3);
 const ATTESTATION_KEY_MEMORY: MemoryId = MemoryId::new(4);
+const PRICES_MEMORY: MemoryId = MemoryId::new(5);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DeployedModule {
@@ -87,6 +88,13 @@ pub enum AttestationKeyRecord {
     V0(SealedAttestationKey),
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PricesRecord {
+    #[default]
+    Default,
+    V0(Prices),
+}
+
 /// Current stable-memory schema version written by `init` and enforced by `post_upgrade`.
 pub const STABLE_FORMAT_VERSION: u32 = 1;
 
@@ -132,6 +140,7 @@ macro_rules! cbor_storable {
 cbor_storable!(DeployedModule);
 cbor_storable!(Config);
 cbor_storable!(AttestationKeyRecord);
+cbor_storable!(PricesRecord);
 
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 struct StoredHedgeRecord {
@@ -190,6 +199,22 @@ thread_local! {
         MEMORY_MANAGER.with_borrow(|m| m.get(ATTESTATION_KEY_MEMORY)),
         AttestationKeyRecord::default(),
     ));
+
+    static STORED_PRICES: RefCell<Cell<PricesRecord, Memory>> = RefCell::new(Cell::init(
+        MEMORY_MANAGER.with_borrow(|m| m.get(PRICES_MEMORY)),
+        PricesRecord::default(),
+    ));
+}
+
+pub fn prices() -> Prices {
+    STORED_PRICES.with_borrow(|cell| match *cell.get() {
+        PricesRecord::Default => PRICES,
+        PricesRecord::V0(prices) => prices,
+    })
+}
+
+pub fn set_prices(prices: Prices) {
+    STORED_PRICES.with_borrow_mut(|cell| cell.set(PricesRecord::V0(prices)));
 }
 
 pub fn attestation_key() -> Option<SealedAttestationKey> {
@@ -541,5 +566,31 @@ mod tests {
         assert_eq!(attestation_key(), Some(first.clone()));
         assert_eq!(set_attestation_key_if_absent(second), first);
         assert_eq!(attestation_key(), Some(first));
+    }
+
+    #[test]
+    fn prices_record_cbor_roundtrip_and_default_fallback() {
+        assert_eq!(
+            PricesRecord::from_bytes(PricesRecord::Default.to_bytes()),
+            PricesRecord::Default
+        );
+
+        let custom = Prices {
+            prepare: 500_000,
+            run_base: 20_000_000,
+            run_included_instructions: 500_000_000,
+            run_reservation: 200_000_000,
+            ..PRICES
+        };
+        let record = PricesRecord::V0(custom);
+        let bytes = record.to_bytes().into_owned();
+        assert_eq!(PricesRecord::from_bytes(Cow::Owned(bytes.clone())), record);
+        assert_eq!(record.into_bytes(), bytes);
+
+        assert_eq!(prices(), PRICES);
+        set_prices(custom);
+        assert_eq!(prices(), custom);
+        // Reset for any subsequent tests sharing the thread.
+        set_prices(PRICES);
     }
 }

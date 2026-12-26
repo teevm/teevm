@@ -82,8 +82,10 @@ impl Guest for Component {
             prepare: prices.prepare,
             public_key: prices.public_key,
             run_base: prices.run_base,
+            run_included_instructions: prices.run_included_instructions,
             run_instruction_numerator: prices.run_instruction_numerator,
             run_instruction_denominator: prices.run_instruction_denominator,
+            run_reservation: prices.run_reservation,
         })
     }
 

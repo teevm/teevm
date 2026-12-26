@@ -19,9 +19,12 @@ use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, Mut
 
 const MAX_TABLES: usize = 4;
 const MAX_TABLE_ENTRIES: u64 = 65_536;
+const MAX_FUNCTIONS: usize = 50_000;
 const MAX_CODE_SECTION: u32 = 12 * 1024 * 1024;
-// Matches WASM_FUNCTION_COMPLEXITY_LIMIT and wasm_function_complexity in
-// dfinity/ic rs/embedders/src/wasm_utils/validation.rs @ 91557bb73f70a9f98c18613c0e68f4d40c3b6bd8.
+// Matches WASM_FUNCTION_SIZE_LIMIT, MAX_WASM_FUNCTION_NUM_LOCALS, WASM_FUNCTION_COMPLEXITY_LIMIT,
+// and wasm_function_complexity in dfinity/ic rs/embedders/src/wasm_utils/validation.rs.
+const MAX_FUNCTION_SIZE: u64 = 1_000_000;
+const MAX_FUNCTION_LOCALS: u64 = 10_000;
 const MAX_FUNCTION_COMPLEXITY: u64 = 1_000_000;
 const WASI: &str = "wasi_snapshot_preview1";
 
@@ -145,6 +148,15 @@ pub(super) fn transform(
         },
         chacha_wasm,
     )?;
+    let total_functions = usize::try_from(ic0.count)
+        .unwrap_or(usize::MAX)
+        .saturating_add(guest.func_types.len())
+        .saturating_add(shim.bodies.len());
+    if total_functions > MAX_FUNCTIONS {
+        return Err(format!(
+            "transformed module has {total_functions} functions, above the {MAX_FUNCTIONS} IC limit"
+        ));
+    }
     let extra_base = u32::try_from(guest.types.len() + ic0.count as usize + shim.sigs.len())
         .map_err(|_| "too many types".to_string())?;
     let bodies = rewrite_bodies(
@@ -162,6 +174,7 @@ pub(super) fn transform(
     let image = assemble(&guest, &mut map, &shim, &extras, &bodies, &prepared, export_memory)?;
     validate_image(&image)?;
     check_code_section(&image)?;
+    check_function_locals_and_size(&image)?;
     check_function_complexity(&image)?;
     let image = ProgramImage {
         wasm: image,
@@ -193,6 +206,15 @@ struct OwnedElem {
 enum OwnedItems {
     Functions(Vec<u32>),
     Expressions(Vec<ConstExpr>),
+}
+
+impl OwnedItems {
+    fn len(&self) -> usize {
+        match self {
+            OwnedItems::Functions(items) => items.len(),
+            OwnedItems::Expressions(items) => items.len(),
+        }
+    }
 }
 
 fn parse(wasm: &[u8]) -> Result<Guest<'_>, String> {
@@ -344,6 +366,12 @@ fn validate_guest(guest: &Guest<'_>) -> Result<(), String> {
         if global.ty.shared {
             return Err("shared globals are not supported".to_string());
         }
+        if !matches!(
+            global.ty.content_type,
+            wasmparser::ValType::I32 | wasmparser::ValType::I64 | wasmparser::ValType::F32 | wasmparser::ValType::F64
+        ) {
+            return Err(format!("unsupported global type: {:?}", global.ty.content_type));
+        }
     }
     Ok(())
 }
@@ -400,11 +428,12 @@ fn prepare_segments(guest: &Guest<'_>, map: &mut Map) -> Result<Prepared, String
             ElementKind::Active {
                 table_index,
                 offset_expr,
-            } => (
-                false,
-                own_items(map, element.items)?,
-                Some((table_index.unwrap_or(0), encode_expr(map, &offset_expr)?)),
-            ),
+            } => {
+                let table_index = table_index.unwrap_or(0);
+                let items = own_items(map, element.items)?;
+                check_active_elem_bounds(guest, table_index, &offset_expr, items.len())?;
+                (false, items, Some((table_index, encode_expr(map, &offset_expr)?)))
+            }
         };
         elements.push(OwnedElem {
             declared,
@@ -431,6 +460,31 @@ fn prepare_segments(guest: &Guest<'_>, map: &mut Map) -> Result<Prepared, String
         elements,
         global_inits,
     })
+}
+
+fn check_active_elem_bounds(
+    guest: &Guest<'_>,
+    table_index: u32,
+    offset_expr: &wasmparser::ConstExpr<'_>,
+    item_count: usize,
+) -> Result<(), String> {
+    let table = guest
+        .tables
+        .get(table_index as usize)
+        .ok_or_else(|| format!("active element references missing table {table_index}"))?;
+    let mut reader = offset_expr.get_operators_reader();
+    let offset = match (reader.read(), reader.read()) {
+        (Ok(Operator::I32Const { value }), Ok(Operator::End)) if reader.eof() => u64::from(value as u32),
+        _ => return Err("active element offset must be an i32 constant".to_string()),
+    };
+    let count = u64::try_from(item_count).unwrap_or(u64::MAX);
+    if offset.checked_add(count).is_none_or(|end| end > table.initial) {
+        return Err(format!(
+            "active element segment at offset {offset} with {count} entries exceeds table {table_index} initial size {}",
+            table.initial
+        ));
+    }
+    Ok(())
 }
 
 fn own_items(map: &mut Map, items: ElementItems<'_>) -> Result<OwnedItems, String> {
@@ -2424,6 +2478,54 @@ fn check_code_section(wasm: &[u8]) -> Result<(), String> {
             return Err(format!(
                 "transformed code section is {size} bytes, above the {MAX_CODE_SECTION} byte IC limit"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn check_function_locals_and_size(wasm: &[u8]) -> Result<(), String> {
+    let mut func_index = 0u32;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+        match payload {
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    if matches!(import.ty, TypeRef::Func(_)) {
+                        func_index = func_index.saturating_add(1);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut num_locals = 0u64;
+                for local in body
+                    .get_locals_reader()
+                    .map_err(|err| format!("transformed Wasm is invalid: {err}"))?
+                {
+                    let (count, _) = local.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    num_locals = num_locals.saturating_add(u64::from(count));
+                }
+                if num_locals > MAX_FUNCTION_LOCALS {
+                    return Err(format!(
+                        "transformed function {func_index} has {num_locals} locals, above the {MAX_FUNCTION_LOCALS} IC limit"
+                    ));
+                }
+                let mut num_instructions = 0u64;
+                for op in body
+                    .get_operators_reader()
+                    .map_err(|err| format!("transformed Wasm is invalid: {err}"))?
+                {
+                    op.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    num_instructions = num_instructions.saturating_add(1);
+                }
+                if num_instructions > MAX_FUNCTION_SIZE {
+                    return Err(format!(
+                        "transformed function {func_index} has {num_instructions} instructions, above the {MAX_FUNCTION_SIZE} IC limit"
+                    ));
+                }
+                func_index = func_index.saturating_add(1);
+            }
+            _ => {}
         }
     }
     Ok(())

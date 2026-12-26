@@ -281,14 +281,18 @@ pub struct Prices {
     pub deploy_per_byte: u64,
     /// Fixed `prepare` charge.
     pub prepare: u64,
-    /// Charge for one `public_keys` scheme.
+    /// Minimum `public_keys` charge floor.
     pub public_key: u64,
     /// Fixed `run` charge.
     pub run_base: u64,
+    /// Guest instructions included in `run_base` before per-instruction billing starts.
+    pub run_included_instructions: u64,
     /// Numerator of the `run` instruction price.
     pub run_instruction_numerator: u64,
-    /// Denominator of the `run` instruction price.
+    /// Denominator of the `run` instruction price, in instructions.
     pub run_instruction_denominator: u64,
+    /// Upfront ledger reservation for `run`, in microcents.
+    pub run_reservation: u64,
 }
 
 /// teeVM canister error.

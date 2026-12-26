@@ -34,14 +34,18 @@ interface types {
         deploy-per-byte: u64,
         /// Fixed prepare charge.
         prepare: u64,
-        /// Fixed charge for one `public-keys` scheme.
+        /// Minimum `public-keys` charge floor.
         public-key: u64,
         /// Fixed run charge.
         run-base: u64,
+        /// Guest instructions included in `run-base` before per-instruction billing starts.
+        run-included-instructions: u64,
         /// Numerator of the per-instruction run price.
         run-instruction-numerator: u64,
-        /// Denominator of the per-instruction run price.
+        /// Denominator of the per-instruction run price, in instructions.
         run-instruction-denominator: u64,
+        /// Upfront ledger reservation for `run`, in microcents.
+        run-reservation: u64,
     }
 
     /// One scheme and its bytes.

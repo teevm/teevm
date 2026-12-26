@@ -273,6 +273,9 @@ fn run_cli(fixture: &Fixture) {
     );
     let prices = String::from_utf8(output.stdout).unwrap();
     assert!(prices.contains("deploy-base 70000000"), "{prices}");
+    assert!(prices.contains("prepare 0"), "{prices}");
+    assert!(prices.contains("run-included-instructions 400000000"), "{prices}");
+    assert!(prices.contains("run-reservation 100000000"), "{prices}");
 
     let deploy = Command::new(&wasmtime)
         .args([

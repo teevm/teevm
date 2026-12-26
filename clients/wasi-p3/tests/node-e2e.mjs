@@ -60,6 +60,15 @@ const prices = await api.prices();
 if (prices.deployBase !== 70000000n) {
   throw new Error(`unexpected deploy base ${prices.deployBase}`);
 }
+if (prices.prepare !== 0n) {
+  throw new Error(`unexpected prepare price ${prices.prepare}`);
+}
+if (prices.runIncludedInstructions !== 400000000n) {
+  throw new Error(`unexpected run included instructions ${prices.runIncludedInstructions}`);
+}
+if (prices.runReservation !== 100000000n) {
+  throw new Error(`unexpected run reservation ${prices.runReservation}`);
+}
 
 const vk = await api.deploy(guest, false);
 if (hex(vk) !== hex(guestInfo.vk)) {
