@@ -4634,7 +4634,7 @@ dependencies = [
 
 [[package]]
 name = "teevm-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "candid",
  "flate2",
@@ -4653,7 +4653,7 @@ dependencies = [
 
 [[package]]
 name = "teevm-client"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "candid",
  "ed25519-dalek",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "teevm-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "candid",
@@ -4709,7 +4709,7 @@ dependencies = [
 
 [[package]]
 name = "teevm-hedge"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "candid",
@@ -4778,7 +4778,7 @@ dependencies = [
 
 [[package]]
 name = "teevm-wasi-p3"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bytes",
  "candid",
