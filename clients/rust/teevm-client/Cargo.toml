@@ -1,6 +1,6 @@
 [package]
 name = "teevm-client"
-version = "0.3.0"
+version = "0.4.0"
 description = "Native teeVM client backed by ic-agent"
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,7 @@ getrandom = "0.4"
 ic-agent = { version = "0.51.0", default-features = false, features = ["pem"] }
 k256 = { version = "0.14.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
-teevm-core = { version = "0.3.0", path = "../teevm-core" }
+teevm-core = { version = "0.4.0", path = "../teevm-core" }
 thiserror = "2"
 url = "2"
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
