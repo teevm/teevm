@@ -172,7 +172,7 @@ assert!(verify_stdout(
 Enable the opt-in `check-guest` feature to validate and transform raw or gzipped guest Wasm modules offline before deploying (see [`docs/guest-wasm.md`](../../../docs/guest-wasm.md)):
 
 ```toml
-teevm-client = { version = "0.4.0", features = ["check-guest"] }
+teevm-client = { version = "0.4.1", features = ["check-guest"] }
 ```
 
 ```rust

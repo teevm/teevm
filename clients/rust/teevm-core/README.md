@@ -122,7 +122,7 @@ These checks need no network, no IC certificate, no IC root key, and no wall clo
 If you only verify proofs, turn off default features and enable `verify`:
 
 ```toml
-teevm-core = { version = "0.4.0", default-features = false, features = ["verify"] }
+teevm-core = { version = "0.4.1", default-features = false, features = ["verify"] }
 ```
 
 That build drops `Client`, `Transport`, `seal`, the deploy builders, the Candid types, and IC certificate verification (`ic-certificate-verification`, `ic-cbor`, BLS12-381, and wall-clock checks). The verify-only build of the WASI component uses this feature set and verifies against the build-time constant [`PINNED_ATTESTATION_KEY`](src/pinned.rs).
