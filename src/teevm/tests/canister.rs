@@ -5458,6 +5458,94 @@ fn oob_active_element_is_rejected_before_canister_creation_and_billed() {
 }
 
 #[test]
+fn ic_wasm_limit_bypasses_are_rejected_before_canister_creation_and_billed() {
+    let build_single_func = |func: Function, extra_global: Option<wasm_encoder::ValType>| {
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        code.function(&func);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        if let Some(vt) = extra_global {
+            let mut globals = wasm_encoder::GlobalSection::new();
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: vt,
+                    mutable: false,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::ref_null(wasm_encoder::HeapType::FUNC),
+            );
+            module.section(&globals);
+        }
+        module.section(&exports);
+        module.section(&code);
+        module.finish()
+    };
+
+    // 1. 10,001 i32 locals (exceeds IC MAX_WASM_FUNCTION_NUM_LOCALS = 10,000).
+    let mut too_many_locals_fn = Function::new([(10_001, wasm_encoder::ValType::I32)]);
+    too_many_locals_fn.instruction(&Instruction::End);
+    let too_many_locals = build_single_func(too_many_locals_fn, None);
+
+    // 2. 400,000 `i64.const 128; drop` pairs: ~1.2 MB body (exceeds 1,000,000-byte cap while staying
+    // under the 1,000,000 complexity cap).
+    let mut oversized_body_fn = Function::new([]);
+    for _ in 0..400_000 {
+        oversized_body_fn.instruction(&Instruction::I64Const(128));
+        oversized_body_fn.instruction(&Instruction::Drop);
+    }
+    oversized_body_fn.instruction(&Instruction::End);
+    let oversized_body = build_single_func(oversized_body_fn, None);
+
+    // 3. Reference-type global (rejected by IC validate_global_section).
+    let mut ref_global_fn = Function::new([]);
+    ref_global_fn.instruction(&Instruction::End);
+    let ref_global = build_single_func(ref_global_fn, Some(wasm_encoder::ValType::FUNCREF));
+
+    let teevm = TeeVm::install();
+    for (name, wasm, needle) in [
+        ("10,001 locals", too_many_locals, "10000"),
+        ("1.2 MB function body", oversized_body, "1000000"),
+        ("funcref global", ref_global, "global"),
+    ] {
+        let before_canisters = program_canister_ids(&teevm);
+        let before_credits = teevm.credits(teevm.user).unwrap();
+        let err = teevm.deploy(&wasm).expect_err(&format!("{name} must fail deploy"));
+        assert!(
+            matches!(err, Error::InvalidModule(ref msg) if msg.contains(needle)),
+            "{name}: expected Error::InvalidModule containing `{needle}`, got {err:?}"
+        );
+        assert_eq!(
+            program_canister_ids(&teevm),
+            before_canisters,
+            "{name}: must not create a program canister"
+        );
+        assert_eq!(
+            teevm.credits(teevm.user),
+            Some(before_credits - i128::from(PRICES.deploy(wasm.len()))),
+            "{name}: caller must be billed, not refunded"
+        );
+        teevm.assert_nothing_reserved(teevm.user);
+    }
+}
+
+#[test]
 fn concurrent_replacement_funding_does_not_hide_trapped_run_instructions() {
     let teevm = TeeVm::install();
     let developer = signer(SignatureScheme::Ed25519, 0x77);

@@ -555,6 +555,8 @@ fn is_wasm_rejection_message(message: &str) -> bool {
         return false;
     }
     lower.contains("invalid wasm")
+        || lower.contains("wasm module is not valid")
+        || lower.contains("could not instrument wasm module")
         || lower.contains("wasm engine error")
         || lower.contains("failed to instantiate")
         || lower.contains("wasm trap")
@@ -794,6 +796,15 @@ mod tests {
         ));
         assert!(is_wasm_rejection_message(
             "Canister has invalid Wasm module: function count exceeds limit"
+        ));
+        assert!(is_wasm_rejection_message(
+            "Canister's Wasm module is not valid: Wasm module contains a function at index 14 with 10001 locals that exceeds the maximum allowed number of locals 10000."
+        ));
+        assert!(is_wasm_rejection_message(
+            "Could not instrument wasm module of canister: complex initialization expressions for data segments are not supported!"
+        ));
+        assert!(is_wasm_rejection_message(
+            "COULD NOT INSTRUMENT WASM MODULE OF CANISTER: serialize error"
         ));
         assert!(!is_wasm_rejection_message(
             "Canister is unable to process request because it is below its freezing threshold"

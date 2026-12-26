@@ -21,8 +21,10 @@ const MAX_TABLES: usize = 4;
 const MAX_TABLE_ENTRIES: u64 = 65_536;
 const MAX_FUNCTIONS: usize = 50_000;
 const MAX_CODE_SECTION: u32 = 12 * 1024 * 1024;
-// Matches WASM_FUNCTION_COMPLEXITY_LIMIT and wasm_function_complexity in
-// dfinity/ic rs/embedders/src/wasm_utils/validation.rs @ 91557bb73f70a9f98c18613c0e68f4d40c3b6bd8.
+// Matches WASM_FUNCTION_SIZE_LIMIT, MAX_WASM_FUNCTION_NUM_LOCALS, WASM_FUNCTION_COMPLEXITY_LIMIT,
+// and wasm_function_complexity in dfinity/ic rs/embedders/src/wasm_utils/validation.rs.
+const MAX_FUNCTION_SIZE: u64 = 1_000_000;
+const MAX_FUNCTION_LOCALS: u64 = 10_000;
 const MAX_FUNCTION_COMPLEXITY: u64 = 1_000_000;
 const WASI: &str = "wasi_snapshot_preview1";
 
@@ -173,6 +175,7 @@ pub(super) fn transform(
     validate_image(&image)?;
     check_code_section(&image)?;
     check_function_complexity(&image)?;
+    check_function_locals_and_size(&image)?;
     let image = ProgramImage {
         wasm: image,
         initial_pages: u32::try_from(initial_pages).unwrap_or(u32::MAX),
@@ -362,6 +365,12 @@ fn validate_guest(guest: &Guest<'_>) -> Result<(), String> {
     for global in &guest.globals {
         if global.ty.shared {
             return Err("shared globals are not supported".to_string());
+        }
+        if !matches!(
+            global.ty.content_type,
+            wasmparser::ValType::I32 | wasmparser::ValType::I64 | wasmparser::ValType::F32 | wasmparser::ValType::F64
+        ) {
+            return Err(format!("unsupported global type: {:?}", global.ty.content_type));
         }
     }
     Ok(())
@@ -2469,6 +2478,48 @@ fn check_code_section(wasm: &[u8]) -> Result<(), String> {
             return Err(format!(
                 "transformed code section is {size} bytes, above the {MAX_CODE_SECTION} byte IC limit"
             ));
+        }
+    }
+    Ok(())
+}
+
+fn check_function_locals_and_size(wasm: &[u8]) -> Result<(), String> {
+    let mut func_index = 0u32;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+        match payload {
+            Payload::ImportSection(section) => {
+                for import in section.into_imports() {
+                    let import = import.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    if matches!(import.ty, TypeRef::Func(_)) {
+                        func_index = func_index.saturating_add(1);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let mut num_locals = 0u64;
+                for local in body
+                    .get_locals_reader()
+                    .map_err(|err| format!("transformed Wasm is invalid: {err}"))?
+                {
+                    let (count, _) = local.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    num_locals = num_locals.saturating_add(u64::from(count));
+                }
+                if num_locals > MAX_FUNCTION_LOCALS {
+                    return Err(format!(
+                        "transformed function {func_index} has {num_locals} locals, above the {MAX_FUNCTION_LOCALS} IC limit"
+                    ));
+                }
+                let range = body.range();
+                let body_size = range.end.saturating_sub(range.start);
+                if body_size > MAX_FUNCTION_SIZE {
+                    return Err(format!(
+                        "transformed function {func_index} body is {body_size} bytes, above the {MAX_FUNCTION_SIZE} byte IC limit"
+                    ));
+                }
+                func_index = func_index.saturating_add(1);
+            }
+            _ => {}
         }
     }
     Ok(())

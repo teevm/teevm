@@ -854,4 +854,104 @@ mod tests {
         let err = check_guest(&guest).expect_err("50,000 guest funcs plus shim exceeds IC 50,000 cap");
         assert!(err.to_string().contains("50000"), "{err}");
     }
+
+    #[test]
+    fn function_local_count_and_body_size_limits_are_enforced_before_install() {
+        // Exact 10,000 locals without scratch locals succeeds.
+        let mut at_local_cap = Function::new([(10_000, EncValType::I32)]);
+        at_local_cap.instruction(&Instruction::End);
+        check_guest(&guest_with_functions(vec![at_local_cap])).expect("10,000 locals passes");
+
+        // 10,001 declared locals fails.
+        let mut over_local_cap = Function::new([(10_001, EncValType::I32)]);
+        over_local_cap.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![over_local_cap])).expect_err("10,001 locals fails");
+        assert!(err.to_string().contains("10001 locals"), "{err}");
+        assert!(err.to_string().contains("10000"), "{err}");
+
+        // 10,000 declared locals plus a dynamic store (which allocates a transform scratch local) fails.
+        let mut scratch_overflow = Function::new([(10_000, EncValType::I32)]);
+        scratch_overflow.instruction(&Instruction::LocalGet(0));
+        scratch_overflow.instruction(&Instruction::I32Const(1));
+        scratch_overflow.instruction(&Instruction::I32Add);
+        scratch_overflow.instruction(&Instruction::I32Const(1));
+        scratch_overflow.instruction(&Instruction::I32Store(MemArg {
+            offset: 0,
+            align: 2,
+            target: wasm_encoder::MemArgTarget::Memory(0),
+            ordering: None,
+        }));
+        scratch_overflow.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![scratch_overflow]))
+            .expect_err("10,000 locals + transform scratch local exceeds 10,000");
+        assert!(err.to_string().contains("locals"), "{err}");
+        assert!(err.to_string().contains("10000"), "{err}");
+
+        // 400,000 `i64.const 0; drop` pairs (~1.2 MB body, under 1,000,000 complexity cap) fails.
+        let mut oversized_body = Function::new([]);
+        for _ in 0..400_000 {
+            oversized_body.instruction(&Instruction::I64Const(0));
+            oversized_body.instruction(&Instruction::Drop);
+        }
+        oversized_body.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![oversized_body])).expect_err("1.2 MB function body fails");
+        assert!(err.to_string().contains("body is"), "{err}");
+        assert!(err.to_string().contains("1000000"), "{err}");
+    }
+
+    #[test]
+    fn reference_type_globals_are_rejected_before_install() {
+        for (vt, heap) in [
+            (EncValType::FUNCREF, wasm_encoder::HeapType::FUNC),
+            (EncValType::EXTERNREF, wasm_encoder::HeapType::EXTERN),
+        ] {
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            let mut functions = FunctionSection::new();
+            functions.function(0);
+            let mut memories = MemorySection::new();
+            memories.memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            let mut globals = wasm_encoder::GlobalSection::new();
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: vt,
+                    mutable: false,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::ref_null(heap),
+            );
+            let mut exports = ExportSection::new();
+            exports.export("memory", ExportKind::Memory, 0);
+            exports.export("_start", ExportKind::Func, 0);
+            let mut code = CodeSection::new();
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::End);
+            code.function(&f);
+            let mut module = Module::new();
+            module.section(&types);
+            module.section(&functions);
+            module.section(&memories);
+            module.section(&globals);
+            module.section(&exports);
+            module.section(&code);
+            let wasm = module.finish();
+
+            let err = check_guest(&wasm).expect_err(&format!("{vt:?} global must be rejected"));
+            if vt == EncValType::FUNCREF {
+                assert!(err.to_string().contains("unsupported global type"), "{vt:?}: {err}");
+            }
+            let transform_err = transform::transform_guest(&wasm, OFFLINE_CHECK_PRINCIPAL)
+                .expect_err(&format!("{vt:?} global must be rejected by transform"));
+            assert!(
+                transform_err.contains("unsupported global type"),
+                "{vt:?}: {transform_err}"
+            );
+        }
+    }
 }
