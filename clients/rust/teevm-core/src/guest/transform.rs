@@ -19,6 +19,7 @@ use super::shim::{self, ActiveData, ActiveElem, Funcs, Globals, Ic0, Layout, Mut
 
 const MAX_TABLES: usize = 4;
 const MAX_TABLE_ENTRIES: u64 = 65_536;
+const MAX_FUNCTIONS: usize = 50_000;
 const MAX_CODE_SECTION: u32 = 12 * 1024 * 1024;
 // Matches WASM_FUNCTION_COMPLEXITY_LIMIT and wasm_function_complexity in
 // dfinity/ic rs/embedders/src/wasm_utils/validation.rs @ 91557bb73f70a9f98c18613c0e68f4d40c3b6bd8.
@@ -145,6 +146,15 @@ pub(super) fn transform(
         },
         chacha_wasm,
     )?;
+    let total_functions = usize::try_from(ic0.count)
+        .unwrap_or(usize::MAX)
+        .saturating_add(guest.func_types.len())
+        .saturating_add(shim.bodies.len());
+    if total_functions > MAX_FUNCTIONS {
+        return Err(format!(
+            "transformed module has {total_functions} functions, above the {MAX_FUNCTIONS} IC limit"
+        ));
+    }
     let extra_base = u32::try_from(guest.types.len() + ic0.count as usize + shim.sigs.len())
         .map_err(|_| "too many types".to_string())?;
     let bodies = rewrite_bodies(
@@ -193,6 +203,15 @@ struct OwnedElem {
 enum OwnedItems {
     Functions(Vec<u32>),
     Expressions(Vec<ConstExpr>),
+}
+
+impl OwnedItems {
+    fn len(&self) -> usize {
+        match self {
+            OwnedItems::Functions(items) => items.len(),
+            OwnedItems::Expressions(items) => items.len(),
+        }
+    }
 }
 
 fn parse(wasm: &[u8]) -> Result<Guest<'_>, String> {
@@ -400,11 +419,12 @@ fn prepare_segments(guest: &Guest<'_>, map: &mut Map) -> Result<Prepared, String
             ElementKind::Active {
                 table_index,
                 offset_expr,
-            } => (
-                false,
-                own_items(map, element.items)?,
-                Some((table_index.unwrap_or(0), encode_expr(map, &offset_expr)?)),
-            ),
+            } => {
+                let table_index = table_index.unwrap_or(0);
+                let items = own_items(map, element.items)?;
+                check_active_elem_bounds(guest, table_index, &offset_expr, items.len())?;
+                (false, items, Some((table_index, encode_expr(map, &offset_expr)?)))
+            }
         };
         elements.push(OwnedElem {
             declared,
@@ -431,6 +451,31 @@ fn prepare_segments(guest: &Guest<'_>, map: &mut Map) -> Result<Prepared, String
         elements,
         global_inits,
     })
+}
+
+fn check_active_elem_bounds(
+    guest: &Guest<'_>,
+    table_index: u32,
+    offset_expr: &wasmparser::ConstExpr<'_>,
+    item_count: usize,
+) -> Result<(), String> {
+    let table = guest
+        .tables
+        .get(table_index as usize)
+        .ok_or_else(|| format!("active element references missing table {table_index}"))?;
+    let mut reader = offset_expr.get_operators_reader();
+    let offset = match (reader.read(), reader.read()) {
+        (Ok(Operator::I32Const { value }), Ok(Operator::End)) if reader.eof() => u64::from(value as u32),
+        _ => return Err("active element offset must be an i32 constant".to_string()),
+    };
+    let count = u64::try_from(item_count).unwrap_or(u64::MAX);
+    if offset.checked_add(count).is_none_or(|end| end > table.initial) {
+        return Err(format!(
+            "active element segment at offset {offset} with {count} entries exceeds table {table_index} initial size {}",
+            table.initial
+        ));
+    }
+    Ok(())
 }
 
 fn own_items(map: &mut Map, items: ElementItems<'_>) -> Result<OwnedItems, String> {

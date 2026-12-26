@@ -49,6 +49,14 @@ pub(crate) enum InstallMode {
     Replace,
 }
 
+#[derive(Debug)]
+pub(crate) enum InstallError {
+    /// IC `install_code` rejected the submitted Wasm module itself; caller stays billed.
+    Module(Error),
+    /// Platform-side failure (creation, funding, settings, chunk upload, cycles, transient IC error).
+    Platform(Error),
+}
+
 pub(crate) struct Prepared {
     gzip: Vec<u8>,
     hash: [u8; 32],
@@ -91,9 +99,17 @@ pub(crate) async fn install(
     existing: Option<PrincipalId>,
     prepared: &Prepared,
     mode: InstallMode,
-) -> Result<PrincipalId, Error> {
+) -> Result<PrincipalId, InstallError> {
     if let Some(id) = existing {
-        match lookup(id).await? {
+        // Serialize replacements against concurrent `run` calls on the same program canister so
+        // `fund_for_install` / `fund_horizon` deposits cannot overlap a run's `before`/`after`
+        // cycle-balance window (lock order: callers hold `guard_vk`, then acquire `guard_canister`).
+        let canister_guard = if matches!(mode, InstallMode::Replace) {
+            Some(guard_canister(id).await.0)
+        } else {
+            None
+        };
+        match lookup(id).await.map_err(InstallError::Platform)? {
             Presence::Present if matches!(mode, InstallMode::Keep) => return Ok(id),
             Presence::Present => {
                 reinstall(id, prepared).await?;
@@ -102,7 +118,7 @@ pub(crate) async fn install(
                 }
                 return Ok(id);
             }
-            Presence::Deleted => {}
+            Presence::Deleted => drop(canister_guard),
         }
     }
     create(prepared).await
@@ -330,7 +346,7 @@ async fn lookup(id: PrincipalId) -> Result<Presence, Error> {
     }
 }
 
-async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
+async fn create(prepared: &Prepared) -> Result<PrincipalId, InstallError> {
     let estimate = opening_deposit(subnet_self_node_count(), prepared.memory_bytes, prepared.gzip.len());
     let settings = CanisterSettings {
         controllers: Some(vec![canister_self()]),
@@ -345,13 +361,13 @@ async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
         estimate,
     )
     .await
-    .map_err(|error| failed("create_canister", &error))?;
+    .map_err(|error| InstallError::Platform(failed("create_canister", &error)))?;
     let id = created.canister_id;
     // Install rejects while the canister is under the default 30-day freezing threshold.
     // Put the low threshold and the idle deposit in place before installing.
     if let Err(error) = prepare_balance(id, estimate).await {
         discard(id).await;
-        return Err(error);
+        return Err(InstallError::Platform(error));
     }
     if let Err(error) = install_module(id, prepared, CanisterInstallMode::Install, false).await {
         discard(id).await;
@@ -359,14 +375,14 @@ async fn create(prepared: &Prepared) -> Result<PrincipalId, Error> {
     }
     if let Err(error) = fund_horizon(id, prepared).await {
         discard(id).await;
-        return Err(error);
+        return Err(InstallError::Platform(error));
     }
     ic_cdk::println!("program canister {id}");
     Ok(id)
 }
 
-async fn reinstall(id: PrincipalId, prepared: &Prepared) -> Result<(), Error> {
-    fund_for_install(id, prepared).await?;
+async fn reinstall(id: PrincipalId, prepared: &Prepared) -> Result<(), InstallError> {
+    fund_for_install(id, prepared).await.map_err(InstallError::Platform)?;
     install_module(id, prepared, CanisterInstallMode::Reinstall, true).await
 }
 
@@ -375,7 +391,7 @@ async fn install_module(
     prepared: &Prepared,
     mode: CanisterInstallMode,
     reconcile: bool,
-) -> Result<(), Error> {
+) -> Result<(), InstallError> {
     let chunked = chunk_count(prepared.gzip.len()) > 0;
     for attempt in 0..REINSTALL_ATTEMPTS {
         match send_module(id, prepared, mode).await {
@@ -396,13 +412,22 @@ async fn install_module(
                     return Ok(());
                 }
                 if attempt + 1 == REINSTALL_ATTEMPTS {
-                    return Err(failed("reinstall", &error));
+                    return Err(InstallError::Platform(failed("reinstall", &error)));
                 }
             }
-            Err(error) => return Err(failed("install", &error)),
+            Err(error) => {
+                if is_wasm_rejection(&error) {
+                    return Err(InstallError::Module(Error::InvalidModule(format!(
+                        "install rejected module: {error}"
+                    ))));
+                }
+                return Err(InstallError::Platform(failed("install", &error)));
+            }
         }
     }
-    Err(Error::BillingFailed("reinstall did not converge".to_string()))
+    Err(InstallError::Platform(Error::BillingFailed(
+        "reinstall did not converge".to_string(),
+    )))
 }
 
 async fn send_module(id: PrincipalId, prepared: &Prepared, mode: CanisterInstallMode) -> Result<(), CallError> {
@@ -514,6 +539,25 @@ async fn discard(id: PrincipalId) {
 
 fn is_sys_unknown(error: &CallError) -> bool {
     matches!(error, CallError::CallRejected(rejected) if rejected.raw_reject_code() == RejectCode::SysUnknown as u32)
+}
+
+fn is_wasm_rejection(error: &CallError) -> bool {
+    let CallError::CallRejected(rejected) = error else {
+        return false;
+    };
+    rejected.raw_reject_code() == RejectCode::CanisterError as u32
+        && is_wasm_rejection_message(rejected.reject_message())
+}
+
+fn is_wasm_rejection_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("out of cycles") || lower.contains("freezing threshold") {
+        return false;
+    }
+    lower.contains("invalid wasm")
+        || lower.contains("wasm engine error")
+        || lower.contains("failed to instantiate")
+        || lower.contains("wasm trap")
 }
 
 fn failed(context: &str, error: &impl std::fmt::Display) -> Error {
@@ -741,6 +785,20 @@ mod tests {
             infer_instructions(14, 10_000_000 + 2 * u128::from(MAX_RUN_INSTRUCTIONS)),
             MAX_RUN_INSTRUCTIONS
         );
+    }
+
+    #[test]
+    fn wasm_rejection_messages_distinguish_module_errors_from_platform_errors() {
+        assert!(is_wasm_rejection_message(
+            "Canister encountered a Wasm engine error: Failed to instantiate module: wasm trap: out of bounds table access"
+        ));
+        assert!(is_wasm_rejection_message(
+            "Canister has invalid Wasm module: function count exceeds limit"
+        ));
+        assert!(!is_wasm_rejection_message(
+            "Canister is unable to process request because it is below its freezing threshold"
+        ));
+        assert!(!is_wasm_rejection_message("Canister is out of cycles: please top up"));
     }
 
     #[test]

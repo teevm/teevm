@@ -624,7 +624,7 @@ async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Res
     }
     let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
         .await
-        .map_err(Settle::Unused)?;
+        .map_err(settle_install)?;
     let stored = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
@@ -665,7 +665,7 @@ async fn keep_immutable(
                 program_canister::InstallMode::Keep,
             )
             .await
-            .map_err(Settle::Unused)?;
+            .map_err(settle_install)?;
             if module.canister.as_slice() != id.as_slice() {
                 let mut module = module;
                 module.canister = id.as_slice().to_vec();
@@ -762,7 +762,7 @@ async fn deploy_signed_charged(
             program_canister::InstallMode::Replace,
         )
         .await
-        .map_err(Settle::Unused)?;
+        .map_err(settle_install)?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -817,7 +817,7 @@ async fn deploy_signed_charged(
         }
         let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
             .await
-            .map_err(Settle::Unused)?;
+            .map_err(settle_install)?;
         let stored = store::insert_module_if_absent(
             vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -896,7 +896,7 @@ async fn keep_updatable(
         program_canister::InstallMode::Keep,
     )
     .await
-    .map_err(Settle::Unused)?;
+    .map_err(settle_install)?;
     if module.canister.as_slice() != id.as_slice() {
         let mut module = module;
         if module.code_hash.is_empty() {
@@ -933,6 +933,13 @@ enum Settle {
 impl From<Error> for Settle {
     fn from(error: Error) -> Self {
         Settle::Bill(error)
+    }
+}
+
+fn settle_install(error: program_canister::InstallError) -> Settle {
+    match error {
+        program_canister::InstallError::Module(error) => Settle::Bill(error),
+        program_canister::InstallError::Platform(error) => Settle::Unused(error),
     }
 }
 

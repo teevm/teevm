@@ -782,4 +782,76 @@ mod tests {
         transform::transform_guest(&guest_c, OFFLINE_CHECK_PRINCIPAL)
             .expect("bulk-only memory function transforms cleanly");
     }
+
+    #[test]
+    fn active_element_bounds_are_enforced_during_transform() {
+        let build = |table_initial: u64, offset: i32, count: usize| {
+            let mut types = TypeSection::new();
+            types.ty().function([], []);
+            let mut functions = FunctionSection::new();
+            functions.function(0);
+            functions.function(0);
+            let mut tables = wasm_encoder::TableSection::new();
+            tables.table(wasm_encoder::TableType {
+                element_type: wasm_encoder::RefType::FUNCREF,
+                minimum: table_initial,
+                maximum: None,
+                table64: false,
+                shared: false,
+            });
+            let mut memories = MemorySection::new();
+            memories.memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            });
+            let mut exports = ExportSection::new();
+            exports.export("memory", ExportKind::Memory, 0);
+            exports.export("_start", ExportKind::Func, 0);
+            let mut elements = wasm_encoder::ElementSection::new();
+            let funcs = vec![1u32; count];
+            elements.active(
+                Some(0),
+                &wasm_encoder::ConstExpr::i32_const(offset),
+                wasm_encoder::Elements::Functions(funcs.into()),
+            );
+            let mut code = CodeSection::new();
+            for _ in 0..2 {
+                let mut f = Function::new([]);
+                f.instruction(&Instruction::End);
+                code.function(&f);
+            }
+            let mut module = Module::new();
+            module.section(&types);
+            module.section(&functions);
+            module.section(&tables);
+            module.section(&memories);
+            module.section(&exports);
+            module.section(&elements);
+            module.section(&code);
+            module.finish()
+        };
+
+        // In-bounds active element and empty segment at exact table end succeed.
+        check_guest(&build(1, 0, 1)).expect("offset 0 count 1 in size 1 table");
+        check_guest(&build(1, 1, 0)).expect("empty segment at offset == table initial");
+
+        // Out-of-bounds active elements fail before canister creation.
+        for (size, offset, count) in [(1, 1, 1), (1, 2, 0), (1, -1, 1), (2, 1, 2)] {
+            let err = check_guest(&build(size, offset, count))
+                .expect_err(&format!("size={size} offset={offset} count={count} must be rejected"));
+            assert!(err.to_string().contains("active element"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn too_many_functions_is_rejected_before_install() {
+        let mut empty = Function::new([]);
+        empty.instruction(&Instruction::End);
+        let guest = guest_with_functions(vec![empty; 50_000]);
+        let err = check_guest(&guest).expect_err("50,000 guest funcs plus shim exceeds IC 50,000 cap");
+        assert!(err.to_string().contains("50000"), "{err}");
+    }
 }

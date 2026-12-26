@@ -5420,3 +5420,124 @@ fn outlined_heavy_guest_installs_and_over_complex_guest_fails_before_create() {
     let run = teevm.prove(&vk, &[7; 32], b"", SignatureScheme::Ed25519).unwrap();
     assert!(run.committed.is_empty());
 }
+
+#[test]
+fn oob_active_element_is_rejected_before_canister_creation_and_billed() {
+    let oob_elem = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (func $f)
+            (func (export "_start"))
+            (elem (i32.const 1) $f))"#,
+    )
+    .unwrap();
+
+    let teevm = TeeVm::install();
+    let before_canisters = program_canister_ids(&teevm);
+    let before_credits = teevm.credits(teevm.user).unwrap();
+
+    let err = teevm
+        .deploy(&oob_elem)
+        .expect_err("out-of-bounds active element must fail deploy");
+    assert!(
+        matches!(err, Error::InvalidModule(ref msg) if msg.contains("active element")),
+        "expected Error::InvalidModule for active element bounds, got {err:?}"
+    );
+    assert_eq!(
+        program_canister_ids(&teevm),
+        before_canisters,
+        "rejected module must not create or delete a program canister"
+    );
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before_credits - i128::from(PRICES.deploy(oob_elem.len()))),
+        "caller-caused invalid module must be billed, not refunded"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
+}
+
+#[test]
+fn concurrent_replacement_funding_does_not_hide_trapped_run_instructions() {
+    let teevm = TeeVm::install();
+    let developer = signer(SignatureScheme::Ed25519, 0x77);
+    let runner = principal(0x78);
+    teevm.grant(runner, 10 * reservation()).unwrap();
+
+    // Burns ~2B guest instructions then traps (~$0.50, well above the $0.10 run_base floor).
+    let trap_v1 = burn_guest(400_000_000, true);
+    let vk = vk_of(&deploy_signed(&teevm, &developer, &trap_v1, 1).unwrap());
+
+    // Baseline cost of running trap_v1 with no concurrent replacement.
+    let baseline_before = teevm.credits(runner).unwrap();
+    let baseline_req = teevm.sealed_request_as(runner, &vk, &[0x90; 32], b"", SignatureScheme::Ed25519);
+    let baseline_res = teevm.run_as(runner, baseline_req);
+    assert!(
+        matches!(baseline_res, Err(Error::GuestFailed(ref msg)) if msg.contains("trap")),
+        "{baseline_res:?}"
+    );
+    let baseline_cost = baseline_before - teevm.credits(runner).unwrap();
+    assert!(
+        baseline_cost > i128::from(PRICES.run_base) + cents(20),
+        "baseline trap must burn well above run_base, got {baseline_cost}"
+    );
+
+    // Advance time so idle burn drops the program canister below `pre_install_balance`
+    // (still well above `one_run_cycles`), forcing `fund_for_install` to deposit cycles
+    // during replacement. Interleave `run` and replacement `deploy` at staggered tick
+    // offsets so a deposit lands between `run`'s `before` and `after` balance reads
+    // unless replacements hold `guard_canister`.
+    let mut prev_hash = module_hash(&trap_v1);
+    for (idx, run_delay_ticks) in [0usize, 1, 2, 3, 4].into_iter().enumerate() {
+        // Burn ~140B idle cycles on the program canister so `fund_for_install` always deposits
+        // well above the trapped run's cycle cost while keeping the canister well funded for `run`.
+        teevm.pic.advance_time(Duration::from_secs(45 * 24 * 60 * 60));
+        teevm.pic.tick();
+        teevm.pic.add_cycles(teevm.id, 10_000_000_000_000);
+        let version = (idx as u32) + 2;
+        let replacement = wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 512)
+                (func (export "_start") (local $n i32)
+                    (local.set $n (i32.const 400000000))
+                    (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                    (drop (i32.const {version}))
+                    unreachable))"#
+        ))
+        .unwrap();
+        let next_hash = module_hash(&replacement);
+        let signature = developer_signature(&developer, version, &next_hash, Some(&prev_hash));
+        let deploy_req = signed_request(&developer, &vk, &replacement, version, Some(&prev_hash), signature);
+        let run_req = teevm.sealed_request_as(runner, &vk, &[0x91 + idx as u8; 32], b"", SignatureScheme::Ed25519);
+
+        let before = teevm.credits(runner).unwrap();
+        let deploy_id = teevm
+            .pic
+            .submit_call(teevm.id, teevm.user, "deploy", encode_one(deploy_req).unwrap())
+            .unwrap();
+        for _ in 0..run_delay_ticks {
+            teevm.pic.tick();
+        }
+        let run_id = teevm
+            .pic
+            .submit_call(teevm.id, runner, "run", encode_one(run_req).unwrap())
+            .unwrap();
+
+        let deploy_raw = teevm.pic.await_call(deploy_id).unwrap();
+        let run_raw = teevm.pic.await_call(run_id).unwrap();
+        let deploy_res: DeployResult = decode_one(&deploy_raw).unwrap();
+        let run_res: RunResult = decode_one(&run_raw).unwrap();
+        deploy_res.expect("replacement deploy must succeed");
+        assert!(
+            matches!(run_res, Err(Error::GuestFailed(ref msg)) if msg.contains("trap")),
+            "trapped run must still report trap, got {run_res:?}"
+        );
+        let charged = before - teevm.credits(runner).unwrap();
+        assert!(
+            charged >= baseline_cost - cents(5),
+            "offset {idx}: concurrent replacement hid trapped-run cycles (charged {charged}, baseline {baseline_cost})"
+        );
+        teevm.assert_nothing_reserved(runner);
+        prev_hash = next_hash;
+    }
+}
