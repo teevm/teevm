@@ -427,11 +427,11 @@ fn prepare_wire_wasm_auto_selects_xz_when_gzip_exceeds_ingress_budget() {
     let mut bank = Vec::with_capacity(16);
     for _ in 0..16 {
         let mut page = vec![0u8; 40_960];
-        for chunk in page.chunks_exact_mut(8) {
+        for chunk in page.as_chunks_mut::<8>().0 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            chunk.copy_from_slice(&(state ^ (state >> 33)).to_le_bytes());
+            *chunk = (state ^ (state >> 33)).to_le_bytes();
         }
         bank.push(page);
     }

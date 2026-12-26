@@ -3822,7 +3822,7 @@ fn realistic_6_mib_guest() -> Vec<u8> {
             func.instruction(&wasm_encoder::Instruction::LocalGet(step % 4));
             func.instruction(&wasm_encoder::Instruction::I32Const(k));
             func.instruction(&wasm_encoder::Instruction::I32Xor);
-            if step % 16 == 0 {
+            if step.is_multiple_of(16) {
                 func.instruction(&wasm_encoder::Instruction::I32Const(0));
                 func.instruction(&wasm_encoder::Instruction::I32Load(mem));
                 func.instruction(&wasm_encoder::Instruction::I32Add);
