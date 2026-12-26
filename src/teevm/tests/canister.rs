@@ -10,6 +10,7 @@ use flate2::{Compression, write::GzEncoder};
 use ic_cdk_management_canister::{
     CanisterInstallMode as ManagementInstallMode, ChunkHash, ClearChunkStoreArgs, UploadChunkArgs, UploadChunkResult,
 };
+use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzWriter};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, RejectResponse, query_candid, query_candid_as,
     update_candid_as,
@@ -3267,6 +3268,80 @@ fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn xz_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut options = XzOptions::with_preset(6);
+    options.lzma_options.dict_size = u32::try_from(bytes.len())
+        .unwrap_or(u32::MAX)
+        .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size);
+    let mut encoder = XzWriter::new(Vec::new(), options).unwrap();
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn xz_stream_with_dict_prop(payload: &[u8], dict_size_prop: u8) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_vli(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    assert!(!payload.is_empty() && payload.len() <= 65_536);
+    let flags = [0x00, 0x01];
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&flags).to_le_bytes());
+
+    let block_header = [0x02, 0x00, 0x21, 0x01, dict_size_prop, 0x00, 0x00, 0x00];
+    out.extend_from_slice(&block_header);
+    out.extend_from_slice(&crc32(&block_header).to_le_bytes());
+
+    let chunk_len = u16::try_from(payload.len() - 1).unwrap();
+    out.push(0x01);
+    out.extend_from_slice(&chunk_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    out.push(0x00);
+
+    let compressed_len = 3 + payload.len() + 1;
+    let block_pad = (4 - (compressed_len % 4)) % 4;
+    out.resize(out.len() + block_pad, 0);
+    out.extend_from_slice(&crc32(payload).to_le_bytes());
+
+    let unpadded_size = (12 + compressed_len + 4) as u64;
+    let mut index = vec![0x00, 0x01];
+    push_vli(&mut index, unpadded_size);
+    push_vli(&mut index, payload.len() as u64);
+    while !index.len().is_multiple_of(4) {
+        index.push(0);
+    }
+    let index_crc = crc32(&index);
+    index.extend_from_slice(&index_crc.to_le_bytes());
+    let backward_size = u32::try_from((index.len() / 4) - 1).unwrap();
+    out.extend_from_slice(&index);
+
+    let mut footer_body = [0u8; 6];
+    footer_body[..4].copy_from_slice(&backward_size.to_le_bytes());
+    footer_body[4..].copy_from_slice(&flags);
+    out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    out.extend_from_slice(&footer_body);
+    out.extend_from_slice(b"YZ");
+    out
+}
+
 #[test]
 fn deploy_gzipped_wasm_matches_raw_vk_price_and_execution() {
     let teevm = TeeVm::install();
@@ -3541,6 +3616,394 @@ fn deploy_and_run_gzipped_wasm_larger_than_2_mib() {
             sig
         ));
     }
+}
+
+#[test]
+fn deploy_xz_wasm_matches_raw_vk_price_and_execution() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x77);
+    let raw = sha256_guest();
+    let gzipped = gzip_bytes(&raw);
+    let xzed = xz_bytes(&raw);
+    assert!(
+        xzed.len() < gzipped.len(),
+        "xz {} should be smaller than gzip {}",
+        xzed.len(),
+        gzipped.len()
+    );
+    let raw_price = i128::from(PRICES.deploy(raw.len()));
+    let cat_raw = wat::parse_str(CAT).unwrap();
+    let cat_xz = xz_bytes(&cat_raw);
+    let cat_price = i128::from(PRICES.deploy(cat_raw.len()));
+    teevm
+        .grant(alice, u64::try_from(4 * raw_price + 2 * cat_price).unwrap())
+        .unwrap();
+
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    let from_xz = teevm.deploy_with_vk(alice, &xzed, &module_hash(&raw)).unwrap();
+    assert_eq!(charged(), raw_price, "xz deploy charges per raw byte");
+    let vk = vk_of(&from_xz);
+    let xz_vk = module_hash(&xzed);
+    assert_eq!(vk, module_hash(&raw));
+    assert_ne!(vk, xz_vk);
+
+    let from_raw = teevm.deploy_as(alice, &raw).unwrap();
+    assert_eq!(from_raw, from_xz);
+    assert_eq!(charged(), raw_price);
+
+    let from_gzip = teevm.deploy_with_vk(alice, &gzipped, &module_hash(&raw)).unwrap();
+    assert_eq!(from_gzip, from_xz);
+    assert_eq!(charged(), raw_price);
+
+    let mid = raw.len() / 2;
+    let mut multi = xz_bytes(&raw[..mid]);
+    multi.extend_from_slice(&xz_bytes(&raw[mid..]));
+    assert_eq!(
+        teevm.deploy_with_vk(alice, &multi, &module_hash(&raw)).unwrap(),
+        from_xz
+    );
+    assert_eq!(charged(), raw_price);
+
+    let expected_digest = Sha256::digest(SECRET);
+    let run_response = teevm
+        .prove_with_precommit(
+            &vk,
+            &[0x77; 32],
+            SECRET,
+            &SignatureScheme::ALL,
+            Some(expected_digest.as_slice()),
+        )
+        .unwrap();
+    assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
+    for (&scheme, sig) in &run_response.signatures {
+        assert!(signing::verify(
+            scheme,
+            &scheme_key(&teevm, &vk, scheme),
+            &run_response.committed,
+            sig
+        ));
+    }
+
+    let cat_from_raw = teevm.deploy_as(alice, &cat_raw).unwrap();
+    assert_eq!(charged(), cat_price);
+    let cat_from_xz = teevm.deploy_with_vk(alice, &cat_xz, &module_hash(&cat_raw)).unwrap();
+    assert_eq!(cat_from_xz, cat_from_raw);
+    assert_eq!(charged(), cat_price);
+}
+
+#[test]
+fn deploy_rejects_corrupt_truncated_trailing_oversized_and_high_dict_xz_cleanly() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x78);
+    let raw = sha256_guest();
+    let valid = xz_bytes(&raw);
+    let bad_wasm = b"not wasm";
+    let base_fee = i128::from(PRICES.deploy_base);
+    let bad_wasm_fee = i128::from(PRICES.deploy(bad_wasm.len()));
+
+    let mut corrupt_body = valid.clone();
+    corrupt_body[24] ^= 0xff;
+
+    let mut corrupt_footer = valid.clone();
+    let len = corrupt_footer.len();
+    corrupt_footer[len - 12] ^= 0xff;
+
+    let mut trailing_byte = valid.clone();
+    trailing_byte.push(0xaa);
+
+    let over_cap = xz_bytes(&vec![0u8; MAX_DECOMPRESSED_WASM_BYTES + 1]);
+    let one_mib_zeros = xz_bytes(&vec![0u8; 1024 * 1024]);
+    let mut big_bomb = Vec::new();
+    for _ in 0..32 {
+        big_bomb.extend_from_slice(&one_mib_zeros);
+    }
+    assert!(over_cap.len() < 64 * 1024);
+    assert!(big_bomb.len() < 64 * 1024);
+
+    let cat_raw = wat::parse_str(CAT).unwrap();
+    let cases = [
+        ("magic only", vec![0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
+        ("truncated", valid[..valid.len() - 4].to_vec()),
+        ("corrupt body", corrupt_body),
+        ("corrupt footer", corrupt_footer),
+        ("trailing byte", trailing_byte),
+        ("over cap", over_cap),
+        ("32 MiB bomb", big_bomb),
+        ("empty xz", xz_bytes(b"")),
+    ];
+    let dict_cases = [
+        (
+            "16 MiB dict exceeds 16 MiB mem cap",
+            xz_stream_with_dict_prop(&cat_raw, 24),
+        ),
+        ("32 MiB dict header", xz_stream_with_dict_prop(&cat_raw, 26)),
+        ("64 MiB dict header", xz_stream_with_dict_prop(&cat_raw, 28)),
+        ("4 GiB dict header", xz_stream_with_dict_prop(&cat_raw, 40)),
+    ];
+    let total_grant = base_fee * i128::try_from(cases.len() + dict_cases.len()).unwrap()
+        + bad_wasm_fee
+        + i128::from(PRICES.deploy(cat_raw.len()))
+        + i128::from(PRICES.deploy(raw.len()));
+    teevm.grant(alice, u64::try_from(total_grant).unwrap()).unwrap();
+    let mut balance = teevm.credits(alice).unwrap();
+    let mut charged = || {
+        let now = teevm.credits(alice).unwrap();
+        std::mem::replace(&mut balance, now) - now
+    };
+
+    for (label, payload) in cases {
+        let result = teevm.deploy_as(alice, &payload);
+        assert!(matches!(result, Err(Error::InvalidModule(_))), "{label}: {result:?}");
+        assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
+    }
+
+    for (label, payload) in dict_cases {
+        let result = teevm.deploy_as(alice, &payload);
+        assert!(
+            matches!(result, Err(Error::InvalidModule(ref msg)) if msg.contains("needed memory too big for mem_limit_kb")),
+            "{label}: {result:?}"
+        );
+        assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
+    }
+
+    let cat_12_mib_dict = xz_stream_with_dict_prop(&cat_raw, 23);
+    let cat_deployed = teevm
+        .deploy_with_vk(alice, &cat_12_mib_dict, &module_hash(&cat_raw))
+        .unwrap();
+    assert_eq!(vk_of(&cat_deployed), module_hash(&cat_raw));
+    assert_eq!(charged(), i128::from(PRICES.deploy(cat_raw.len())));
+
+    let xz_junk = xz_bytes(bad_wasm);
+    assert!(matches!(teevm.deploy_as(alice, &xz_junk), Err(Error::InvalidModule(_))));
+    assert_eq!(charged(), bad_wasm_fee);
+
+    let deployed = teevm.deploy_with_vk(alice, &valid, &module_hash(&raw)).unwrap();
+    assert_eq!(vk_of(&deployed), module_hash(&raw));
+    assert_eq!(charged(), i128::from(PRICES.deploy(raw.len())));
+    assert_eq!(teevm.credits(alice), Some(0));
+}
+
+fn realistic_6_mib_guest() -> Vec<u8> {
+    let base = sha256_guest();
+    let mut rng = ChaCha20Rng::from_seed([0x6b; 32]);
+
+    let mut page_bank = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let mut page = vec![0u8; 40_960];
+        rng.fill_bytes(&mut page);
+        page_bank.push(page);
+    }
+
+    let mut data_blob = Vec::with_capacity(4_600_000);
+    for block in 0..112usize {
+        let mut chunk = page_bank[block % page_bank.len()].clone();
+        for pos in (0..chunk.len()).step_by(48) {
+            chunk[pos] ^= (block as u8).wrapping_mul(31).wrapping_add((pos >> 8) as u8);
+        }
+        data_blob.extend_from_slice(&chunk);
+    }
+
+    let mut extra_funcs = Vec::new();
+    let mem = wasm_encoder::MemArg {
+        offset: 0,
+        align: 2,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
+    };
+    for idx in 0..320u32 {
+        let mut func = wasm_encoder::Function::new([(4, wasm_encoder::ValType::I32)]);
+        for step in 0..640u32 {
+            let k = ((idx.wrapping_mul(2654435761) ^ step.wrapping_mul(2246822519)) & 0x3fff) as i32;
+            func.instruction(&wasm_encoder::Instruction::LocalGet(step % 4));
+            func.instruction(&wasm_encoder::Instruction::I32Const(k));
+            func.instruction(&wasm_encoder::Instruction::I32Xor);
+            if step.is_multiple_of(16) {
+                func.instruction(&wasm_encoder::Instruction::I32Const(0));
+                func.instruction(&wasm_encoder::Instruction::I32Load(mem));
+                func.instruction(&wasm_encoder::Instruction::I32Add);
+            }
+            func.instruction(&wasm_encoder::Instruction::LocalSet((step + 1) % 4));
+        }
+        func.instruction(&wasm_encoder::Instruction::End);
+        extra_funcs.push(func);
+    }
+
+    let mut types = wasm_encoder::TypeSection::new();
+    let mut type_count = 0u32;
+    let mut void_type_idx = None;
+    let mut functions = wasm_encoder::FunctionSection::new();
+    let mut code = wasm_encoder::CodeSection::new();
+    let mut data = wasm_encoder::DataSection::new();
+    let mut module = wasm_encoder::Module::new();
+    let mut saw_data = false;
+
+    for payload in wasmparser::Parser::new(0).parse_all(&base) {
+        match payload.unwrap() {
+            wasmparser::Payload::Version { .. } | wasmparser::Payload::End(_) => {}
+            wasmparser::Payload::TypeSection(reader) => {
+                for ty in reader.into_iter_err_on_gc_types() {
+                    let ty = ty.unwrap();
+                    let params: Vec<_> = ty
+                        .params()
+                        .iter()
+                        .map(|v| match v {
+                            wasmparser::ValType::I32 => wasm_encoder::ValType::I32,
+                            wasmparser::ValType::I64 => wasm_encoder::ValType::I64,
+                            wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
+                            wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
+                            other => panic!("unexpected val type {other:?}"),
+                        })
+                        .collect();
+                    let results: Vec<_> = ty
+                        .results()
+                        .iter()
+                        .map(|v| match v {
+                            wasmparser::ValType::I32 => wasm_encoder::ValType::I32,
+                            wasmparser::ValType::I64 => wasm_encoder::ValType::I64,
+                            wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
+                            wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
+                            other => panic!("unexpected val type {other:?}"),
+                        })
+                        .collect();
+                    if params.is_empty() && results.is_empty() {
+                        void_type_idx = Some(type_count);
+                    }
+                    types.ty().function(params, results);
+                    type_count += 1;
+                }
+                if void_type_idx.is_none() {
+                    void_type_idx = Some(type_count);
+                    types.ty().function([], []);
+                }
+                module.section(&types);
+            }
+            wasmparser::Payload::FunctionSection(reader) => {
+                for func_ty in reader {
+                    functions.function(func_ty.unwrap());
+                }
+                let void_ty = void_type_idx.unwrap();
+                for _ in &extra_funcs {
+                    functions.function(void_ty);
+                }
+                module.section(&functions);
+            }
+            wasmparser::Payload::CodeSectionStart { .. } => {}
+            wasmparser::Payload::CodeSectionEntry(body) => {
+                code.raw(body.as_bytes());
+            }
+            wasmparser::Payload::DataSection(reader) => {
+                for func in &extra_funcs {
+                    code.function(func);
+                }
+                module.section(&code);
+                saw_data = true;
+                for seg in reader {
+                    let seg = seg.unwrap();
+                    match seg.kind {
+                        wasmparser::DataKind::Active {
+                            memory_index,
+                            offset_expr,
+                        } => {
+                            let mut op_reader = offset_expr.get_operators_reader();
+                            let offset = match op_reader.read().unwrap() {
+                                wasmparser::Operator::I32Const { value } => value,
+                                other => panic!("unexpected offset op {other:?}"),
+                            };
+                            data.active(
+                                memory_index,
+                                &wasm_encoder::ConstExpr::i32_const(offset),
+                                seg.data.iter().copied(),
+                            );
+                        }
+                        wasmparser::DataKind::Passive => {
+                            data.passive(seg.data.iter().copied());
+                        }
+                    }
+                }
+                data.passive(data_blob.iter().copied());
+                module.section(&data);
+            }
+            other => {
+                if let Some((id, range)) = other.as_section() {
+                    module.section(&wasm_encoder::RawSection {
+                        id,
+                        data: &base[range.start as usize..range.end as usize],
+                    });
+                }
+            }
+        }
+    }
+    assert!(saw_data);
+    module.finish()
+}
+
+#[test]
+fn deploy_and_run_realistic_6_mib_xz_wasm_fits_instruction_budget() {
+    let teevm = TeeVm::install();
+    let alice = principal(0x79);
+    let ingress_arg_limit = 2 * 1024 * 1024 - 4 * 1024;
+    let raw = realistic_6_mib_guest();
+    let mut gz_best = GzEncoder::new(Vec::new(), Compression::best());
+    gz_best.write_all(&raw).unwrap();
+    let gzipped = gz_best.finish().unwrap();
+    let xzed = xz_bytes(&raw);
+
+    eprintln!(
+        "realistic guest: raw={} ({:.2} MiB), gzip-9={} ({:.2} MiB), xz-6={} ({:.2} MiB)",
+        raw.len(),
+        raw.len() as f64 / 1_048_576.0,
+        gzipped.len(),
+        gzipped.len() as f64 / 1_048_576.0,
+        xzed.len(),
+        xzed.len() as f64 / 1_048_576.0,
+    );
+    assert!(raw.len() >= 5_800_000 && raw.len() <= MAX_DECOMPRESSED_WASM_BYTES);
+    assert!(
+        gzipped.len() > ingress_arg_limit,
+        "gzip-9 {} should exceed 2 MiB ingress budget",
+        gzipped.len()
+    );
+    assert!(
+        xzed.len() < ingress_arg_limit,
+        "xz-6 {} must fit under 2 MiB ingress budget",
+        xzed.len()
+    );
+
+    let raw_price = PRICES.deploy(raw.len());
+    teevm.grant(alice, raw_price).unwrap();
+
+    let deployed = teevm.deploy_with_vk(alice, &xzed, &module_hash(&raw)).unwrap();
+    let decode_instructions = recorded_instructions(&teevm, "deploy decode");
+    let prepare_instructions = recorded_instructions(&teevm, "deploy prepare");
+    eprintln!(
+        "PocketIC 6 MiB xz deploy: decode_instructions={} ({:.2}% of 40B), prepare_instructions={} ({:.2}% of 40B)",
+        decode_instructions,
+        decode_instructions as f64 / 40_000_000_000.0 * 100.0,
+        prepare_instructions,
+        prepare_instructions as f64 / 40_000_000_000.0 * 100.0,
+    );
+    assert!(decode_instructions < 40_000_000_000);
+    assert!(prepare_instructions < 40_000_000_000);
+    assert_eq!(teevm.credits(alice), Some(0));
+    let vk = vk_of(&deployed);
+    assert_eq!(vk, module_hash(&raw));
+
+    let expected_digest = Sha256::digest(SECRET);
+    let run_response = teevm
+        .prove_with_precommit(
+            &vk,
+            &[0x79; 32],
+            SECRET,
+            &SignatureScheme::ALL,
+            Some(expected_digest.as_slice()),
+        )
+        .unwrap();
+    assert_eq!(run_response.committed.as_slice(), expected_digest.as_slice());
 }
 
 /// Looks up a path in an IC CBOR `HashTree` (`[0]` empty, `[1, l, r]` fork, `[2, label, sub]`

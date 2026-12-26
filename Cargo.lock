@@ -2915,6 +2915,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4602,6 +4611,7 @@ dependencies = [
  "ic-stable-structures",
  "ic-vetkeys",
  "k256",
+ "lzma-rust2",
  "p384",
  "pocket-ic",
  "primeorder",
@@ -4629,6 +4639,7 @@ dependencies = [
  "candid",
  "flate2",
  "getrandom 0.4.4",
+ "lzma-rust2",
  "pkcs8",
  "sec1",
  "serde",
@@ -4682,6 +4693,7 @@ dependencies = [
  "ic-verify-bls-signature",
  "ic_principal",
  "k256",
+ "lzma-rust2",
  "ml-kem",
  "pollster",
  "rand_chacha 0.10.1",

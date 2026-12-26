@@ -4,12 +4,13 @@ use ed25519_dalek::Signer as _;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzReader, XzWriter};
 use serde_bytes::ByteBuf;
 use std::io::{Read as _, Write as _};
 use teevm_core::{
-    ArgumentError, DeployRequest, MAX_WASM_BYTES, ModuleMetadata, SignatureScheme, check_against_stored,
-    decode_wasm_module, immutable, immutable_auto, module_hash, prepare_wire_wasm, signed_message, updatable_first,
-    updatable_replace, updatable_vk, verify_stdout,
+    ArgumentError, DeployRequest, MAX_INGRESS_ARG_BYTES, MAX_WASM_BYTES, MAX_XZ_MEMORY_KIB, ModuleMetadata,
+    SignatureScheme, check_against_stored, decode_wasm_module, immutable, immutable_auto, immutable_xz, module_hash,
+    prepare_wire_wasm, signed_message, updatable_first, updatable_replace, updatable_vk, verify_stdout,
 };
 
 fn ed_key() -> ed25519_dalek::SigningKey {
@@ -200,6 +201,80 @@ fn gzip_bytes(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn xz_bytes(data: &[u8]) -> Vec<u8> {
+    let mut options = XzOptions::with_preset(6);
+    options.lzma_options.dict_size = u32::try_from(data.len())
+        .unwrap_or(u32::MAX)
+        .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size);
+    let mut encoder = XzWriter::new(Vec::new(), options).unwrap();
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn xz_stream_with_dict_prop(payload: &[u8], dict_size_prop: u8) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_vli(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    assert!(!payload.is_empty() && payload.len() <= 65_536);
+    let flags = [0x00, 0x01];
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&flags).to_le_bytes());
+
+    let block_header = [0x02, 0x00, 0x21, 0x01, dict_size_prop, 0x00, 0x00, 0x00];
+    out.extend_from_slice(&block_header);
+    out.extend_from_slice(&crc32(&block_header).to_le_bytes());
+
+    let chunk_len = u16::try_from(payload.len() - 1).unwrap();
+    out.push(0x01);
+    out.extend_from_slice(&chunk_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    out.push(0x00);
+
+    let compressed_len = 3 + payload.len() + 1;
+    let block_pad = (4 - (compressed_len % 4)) % 4;
+    out.resize(out.len() + block_pad, 0);
+    out.extend_from_slice(&crc32(payload).to_le_bytes());
+
+    let unpadded_size = (12 + compressed_len + 4) as u64;
+    let mut index = vec![0x00, 0x01];
+    push_vli(&mut index, unpadded_size);
+    push_vli(&mut index, payload.len() as u64);
+    while !index.len().is_multiple_of(4) {
+        index.push(0);
+    }
+    let index_crc = crc32(&index);
+    index.extend_from_slice(&index_crc.to_le_bytes());
+    let backward_size = u32::try_from((index.len() / 4) - 1).unwrap();
+    out.extend_from_slice(&index);
+
+    let mut footer_body = [0u8; 6];
+    footer_body[..4].copy_from_slice(&backward_size.to_le_bytes());
+    footer_body[4..].copy_from_slice(&flags);
+    out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    out.extend_from_slice(&footer_body);
+    out.extend_from_slice(b"YZ");
+    out
+}
+
 #[test]
 fn decode_and_prepare_wire_wasm_checks_magic_gzip_and_limits() {
     let tiny = b"\0asm\x01\0\0\0";
@@ -255,6 +330,120 @@ fn decode_and_prepare_wire_wasm_checks_magic_gzip_and_limits() {
         decode_wasm_module(&gzip_bytes(&over)).unwrap_err(),
         ArgumentError::WasmTooLarge { .. }
     ));
+    assert!(matches!(
+        decode_wasm_module(&xz_bytes(&over)).unwrap_err(),
+        ArgumentError::WasmTooLarge { .. }
+    ));
+}
+
+#[test]
+fn decode_prepare_and_immutable_xz_handle_valid_precompressed_corrupt_and_high_dict() {
+    let mut raw = b"\0asm\x01\0\0\0".to_vec();
+    for i in 0..8192u32 {
+        raw.extend_from_slice(&i.to_le_bytes());
+    }
+    let raw_gz = gzip_bytes(&raw);
+    let raw_xz = xz_bytes(&raw);
+    assert!(raw_xz.len() < raw_gz.len());
+
+    assert_eq!(decode_wasm_module(&raw_xz).unwrap(), raw);
+
+    let (decompressed, wire) = prepare_wire_wasm(&raw_xz).unwrap();
+    assert_eq!(decompressed, raw);
+    assert_eq!(wire, raw_xz, "pre-compressed xz is preserved when smaller than gzip");
+
+    let built_auto = immutable_auto(&raw_xz).unwrap();
+    assert_eq!(built_auto.vk().as_bytes(), &module_hash(&raw));
+    assert_eq!(built_auto.request().wasm_module.as_slice(), raw_xz.as_slice());
+
+    let built_xz = immutable_xz(&raw).unwrap();
+    assert_eq!(built_xz.vk().as_bytes(), &module_hash(&raw));
+    assert_eq!(
+        &built_xz.request().wasm_module[..6],
+        &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]
+    );
+    let mut decoded = Vec::new();
+    XzReader::new_mem_limit(built_xz.request().wasm_module.as_slice(), true, MAX_XZ_MEMORY_KIB)
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, raw);
+
+    let built_xz_from_xz = immutable_xz(&raw_xz).unwrap();
+    assert_eq!(built_xz_from_xz.vk(), built_xz.vk());
+    assert_eq!(built_xz_from_xz.request().wasm_module.as_slice(), raw_xz.as_slice());
+
+    let built_xz_from_gz = immutable_xz(&raw_gz).unwrap();
+    assert_eq!(built_xz_from_gz.vk(), built_xz.vk());
+    assert_eq!(
+        &built_xz_from_gz.request().wasm_module[..6],
+        &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]
+    );
+
+    let mut trailing = raw_xz.clone();
+    trailing.push(0xaa);
+    assert_eq!(decode_wasm_module(&trailing).unwrap_err(), ArgumentError::InvalidXz);
+    assert_eq!(
+        decode_wasm_module(&raw_xz[..raw_xz.len() - 4]).unwrap_err(),
+        ArgumentError::InvalidXz
+    );
+    assert_eq!(
+        decode_wasm_module(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]).unwrap_err(),
+        ArgumentError::InvalidXz
+    );
+    assert_eq!(
+        decode_wasm_module(&xz_bytes(b"not-wasm")).unwrap_err(),
+        ArgumentError::InvalidWasmMagic
+    );
+
+    let tiny = b"\0asm\x01\0\0\0";
+    assert_eq!(decode_wasm_module(&xz_stream_with_dict_prop(tiny, 22)).unwrap(), tiny);
+    assert_eq!(decode_wasm_module(&xz_stream_with_dict_prop(tiny, 23)).unwrap(), tiny);
+
+    let stream_16_mib = xz_stream_with_dict_prop(tiny, 24);
+    let mut unlimited_decoded = Vec::new();
+    XzReader::new(stream_16_mib.as_slice(), true)
+        .read_to_end(&mut unlimited_decoded)
+        .unwrap();
+    assert_eq!(unlimited_decoded, tiny);
+
+    for prop in [24u8, 26, 28, 40] {
+        let stream = xz_stream_with_dict_prop(tiny, prop);
+        assert_eq!(
+            decode_wasm_module(&stream).unwrap_err(),
+            ArgumentError::InvalidXz,
+            "dict prop {prop} must exceed 16 MiB cap"
+        );
+    }
+
+    let tiny_xz = xz_bytes(tiny);
+    let (dec_tiny, wire_tiny) = prepare_wire_wasm(&tiny_xz).unwrap();
+    assert_eq!(dec_tiny, tiny);
+    assert_eq!(wire_tiny, tiny);
+}
+
+#[test]
+fn prepare_wire_wasm_auto_selects_xz_when_gzip_exceeds_ingress_budget() {
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    let mut bank = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let mut page = vec![0u8; 40_960];
+        for chunk in page.as_chunks_mut::<8>().0 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *chunk = (state ^ (state >> 33)).to_le_bytes();
+        }
+        bank.push(page);
+    }
+    let mut large_raw = b"\0asm\x01\0\0\0".to_vec();
+    for block in 0..64usize {
+        large_raw.extend_from_slice(&bank[block % bank.len()]);
+    }
+    assert!(gzip_bytes(&large_raw).len() > MAX_INGRESS_ARG_BYTES);
+    let (decompressed, wire) = prepare_wire_wasm(&large_raw).unwrap();
+    assert_eq!(decompressed, large_raw);
+    assert_eq!(&wire[..6], &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+    assert!(wire.len() < MAX_INGRESS_ARG_BYTES);
 }
 
 #[cfg(feature = "sign")]

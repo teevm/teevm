@@ -422,8 +422,8 @@ via `candid_parser::utils::service_equal`, and compare `signer.did` directly aga
   (`draft-irtf-cfrg-hybrid-kems`, `draft-ietf-hpke-pq`) and is unaudited. `fn-dsa = "=0.4.0"` is an
   unaudited pre-1.0 FN-DSA draft whose constant-time properties are best-effort under Wasm.
 - **IC message limits.** 2 MiB ingress cap (bounding compressed deploys and private inputs), 10 MiB
-  decompressed gzip cap (`MAX_DECOMPRESSED_WASM_BYTES`), and 40 billion instructions per message
-  execution.
+  decompressed Wasm cap (`MAX_DECOMPRESSED_WASM_BYTES`, for gzip and xz), 16 MiB per-block XZ
+  decoder memory cap (`MAX_XZ_MEMORY_KIB`), and 40 billion instructions per message execution.
 - **Manual operations.** Withdrawals move one token from one deposit address at a time after funding
   ETH gas. Deployed modules remain stored permanently, and `vetkd_key_name` stays fixed for the life
   of an install.

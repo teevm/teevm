@@ -190,7 +190,8 @@ where
 
     /// Deploys `wasm` as an immutable module and returns the VK.
     ///
-    /// The wire payload is uncompressed. Use [`Self::deploy_gzip`] to gzip it.
+    /// The wire payload is uncompressed. Use [`Self::deploy_gzip`], [`Self::deploy_xz`], or
+    /// [`Self::deploy_auto`] to send compressed wire bytes.
     pub async fn deploy(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
         let built = crate::deploy::immutable(wasm, false)?;
         self.deploy_built(&built).await
@@ -199,6 +200,21 @@ where
     /// Deploys gzipped `wasm` as an immutable module and returns the VK.
     pub async fn deploy_gzip(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
         let built = crate::deploy::immutable(wasm, true)?;
+        self.deploy_built(&built).await
+    }
+
+    /// Deploys xz-compressed `wasm` as an immutable module and returns the VK.
+    ///
+    /// Accepts raw, gzip-compressed, or xz-compressed input.
+    pub async fn deploy_xz(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        let built = crate::deploy::immutable_xz(wasm)?;
+        self.deploy_built(&built).await
+    }
+
+    /// Deploys raw, gzip-compressed, or xz-compressed `wasm` as an immutable module and returns
+    /// the VK, selecting wire compression via [`crate::prepare_wire_wasm`].
+    pub async fn deploy_auto(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        let built = crate::deploy::immutable_auto(wasm)?;
         self.deploy_built(&built).await
     }
 

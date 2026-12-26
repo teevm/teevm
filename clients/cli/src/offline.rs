@@ -536,6 +536,7 @@ mod tests {
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzWriter};
     use teevm_core::{DeployRequest, FALCON_SECRET_KEY_LEN, MAX_WASM_BYTES, signed_message, verify_deploy};
     use wasm_encoder::{
         BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, HeapType,
@@ -555,6 +556,16 @@ mod tests {
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn xz(bytes: &[u8]) -> Vec<u8> {
+        let mut options = XzOptions::with_preset(6);
+        options.lzma_options.dict_size = u32::try_from(bytes.len())
+            .unwrap_or(u32::MAX)
+            .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size);
+        let mut encoder = XzWriter::new(Vec::new(), options).unwrap();
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()
     }
@@ -1434,6 +1445,97 @@ mod tests {
             .unwrap()
             .contains("at least 1")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_vk_check_and_sign_handle_raw_gzip_and_xz_inputs() {
+        let dir = temp_dir("xz-offline");
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1,
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("_start", ExportKind::Func, 0);
+        let mut code = CodeSection::new();
+        let mut func = Function::new([]);
+        func.instruction(&Instruction::End);
+        code.function(&func);
+        let mut payload = Vec::new();
+        for i in 0..4096u32 {
+            payload.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut custom = Vec::new();
+        custom.push(4);
+        custom.extend_from_slice(b"data");
+        custom.extend_from_slice(&payload);
+        let mut module = Module::new();
+        module.section(&types);
+        module.section(&functions);
+        module.section(&memories);
+        module.section(&exports);
+        module.section(&code);
+        module.section(&RawSection { id: 0, data: &custom });
+        let raw = module.finish();
+        let gz_bytes = gzip(&raw);
+        let xz_bytes = xz(&raw);
+        assert!(xz_bytes.len() < gz_bytes.len());
+
+        let raw_path = dir.join("app.wasm");
+        let gz_path = dir.join("app.wasm.gz");
+        let xz_path = dir.join("app.wasm.xz");
+        let bad_xz_path = dir.join("corrupt.wasm.xz");
+        let key_path = dir.join("dev.json");
+        std::fs::write(&raw_path, &raw).unwrap();
+        std::fs::write(&gz_path, &gz_bytes).unwrap();
+        std::fs::write(&xz_path, &xz_bytes).unwrap();
+        std::fs::write(&bad_xz_path, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00]).unwrap();
+
+        let vk_raw = vk_from_wasm_file(&raw_path).unwrap();
+        assert_eq!(vk_from_wasm_file(&gz_path).unwrap(), vk_raw);
+        assert_eq!(vk_from_wasm_file(&xz_path).unwrap(), vk_raw);
+        assert!(vk_from_wasm_file(&bad_xz_path).unwrap_err().contains("invalid xz"));
+
+        let info_raw = check_wasm_file(&raw_path).unwrap();
+        assert_eq!(check_wasm_file(&gz_path).unwrap(), info_raw);
+        assert_eq!(check_wasm_file(&xz_path).unwrap(), info_raw);
+        assert!(check_wasm_file(&bad_xz_path).unwrap_err().contains("invalid xz"));
+
+        let imm_out = dir.join("imm.deploy.bin");
+        let imm = sign_deploy(&xz_path, None, Some(&imm_out), false).unwrap();
+        assert_eq!(imm.vk, vk_raw);
+        let (imm_req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&imm_out).unwrap()).unwrap();
+        assert_eq!(imm_req.wasm_module.as_slice(), xz_bytes.as_slice());
+
+        let dev_vk = keygen(&key_path).unwrap();
+        let signed_out = dir.join("signed.deploy.bin");
+        let signed_spec = SignDeployKey {
+            source: SignDeploySource::KeyFile(key_path.to_string_lossy().into_owned()),
+            version: 2,
+            previous: Some(PreviousModule::Wasm(xz_path.to_string_lossy().into_owned())),
+        };
+        let signed = sign_deploy(&xz_path, Some(&signed_spec), Some(&signed_out), false).unwrap();
+        assert_eq!(signed.vk, dev_vk);
+        let (signed_req,): (DeployRequest,) = candid::decode_args(&std::fs::read(&signed_out).unwrap()).unwrap();
+        assert_eq!(signed_req.wasm_module.as_slice(), xz_bytes.as_slice());
+        let meta = signed_req.signed.as_ref().unwrap();
+        assert_eq!(meta.previous_hash.as_ref().unwrap().as_slice(), &module_hash(&raw));
+        assert!(verify_deploy(
+            SignatureScheme::Fn_Dsa_1024_V0_4_0,
+            meta.public_key.as_slice(),
+            &signed_message(2, &module_hash(&raw), Some(&module_hash(&raw))),
+            meta.signature.as_slice(),
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

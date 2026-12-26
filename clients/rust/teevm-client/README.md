@@ -35,7 +35,7 @@ let client = TeevmClient::mainnet(from_pem)?;
 
 ## Immutable programs
 
-`TeevmClient::deploy` takes uncompressed Wasm and deploys an immutable module whose VK is `BLAKE3` of those bytes. Use `deploy_gzip` to gzip the wire payload while keeping the same VK.
+`TeevmClient::deploy` takes uncompressed Wasm and deploys an immutable module whose VK is `BLAKE3` of those bytes. Use `deploy_gzip` to gzip the wire payload, `deploy_xz` to xz-compress it, or `deploy_auto` to accept raw, gzip, or xz input while keeping the same VK.
 
 `TeevmClient::run` draws OS randomness for the prepare nonce, uses `SigningNonce::zeros()` (32 zero bytes), and requests `SignatureScheme::Fn_Dsa_1024_V0_4_0` (Falcon-1024). It loads attested public keys, prepares, seals the plaintext to the caller principal (`client.caller()`), runs the guest, and checks each signature.
 

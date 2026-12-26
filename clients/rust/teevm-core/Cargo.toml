@@ -25,6 +25,8 @@ prove = [
     "dep:candid",
     "dep:flate2",
     "dep:hpke",
+    "dep:lzma-rust2",
+    "lzma-rust2/encoder",
     "dep:ml-kem",
     "dep:serde",
     "dep:serde_bytes",
@@ -34,6 +36,7 @@ prove = [
 sign = ["dep:zeroize"]
 check-guest = [
     "dep:flate2",
+    "dep:lzma-rust2",
     "dep:wasm-encoder",
     "dep:wasmparser",
 ]
@@ -52,6 +55,7 @@ ic-certification = { version = "4.0.2", default-features = false, optional = tru
 ic-verify-bls-signature = { version = "0.6.0", default-features = false, features = ["alloc"], optional = true }
 ic_principal = { version = "0.1.5", default-features = false, features = ["convert"] }
 k256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "schnorr"], optional = true }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"], optional = true }
 ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"], optional = true }
 serde = { version = "1.0.230", features = ["derive"], optional = true }
 serde_bytes = { version = "0.11.19", optional = true }

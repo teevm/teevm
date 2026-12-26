@@ -46,6 +46,7 @@ use flate2::bufread::MultiGzDecoder;
 use ic_cdk::call::{CallRejected, RejectCode};
 use ic_cdk::{init, post_upgrade, query, update};
 use ic_cdk_management_canister::raw_rand;
+use lzma_rust2::XzReader;
 use serde_bytes::ByteBuf;
 use zeroize::Zeroizing;
 
@@ -78,24 +79,28 @@ pub fn transform_guest_for_host(wasm: &[u8], caller: &[u8]) -> Result<Vec<u8>, S
 /// Gzip magic header (RFC 1952). Valid Wasm begins with `\0asm`, so this never collides.
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+/// XZ magic header (`\xfd7zXZ\0`). Valid Wasm begins with `\0asm`, so this never collides.
+const XZ_MAGIC: [u8; 6] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+
 /// Maximum decompressed Wasm module size accepted by `deploy` (10 MiB).
 ///
-/// Aligns with the IC single-message Wasm limit: allows gzipped WASI modules larger than the 2 MiB
-/// ingress limit while bounding heap allocation and instruction cost against gzip bombs.
+/// Aligns with the IC single-message Wasm limit: allows compressed WASI modules larger than the
+/// 2 MiB ingress limit while bounding heap allocation and instruction cost against bombs.
 pub const MAX_DECOMPRESSED_WASM_BYTES: usize = 10 * 1024 * 1024;
 
-/// Returns raw Wasm bytes, streaming-decompressing RFC 1952 gzip input up to `limit` bytes.
-fn decode_wasm_module(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
-    if !bytes.starts_with(&GZIP_MAGIC) {
-        return Ok(bytes);
-    }
-    let mut decoder = MultiGzDecoder::new(bytes.as_slice());
+/// Maximum per-block LZMA2 decoder memory budget for XZ decompression (16 MiB).
+///
+/// Supports `xz -6` (8 MiB dictionary) while rejecting oversized dictionary headers before
+/// allocation.
+pub const MAX_XZ_MEMORY_KIB: u32 = 16 * 1024;
+
+fn read_bounded_wasm<R: Read>(mut decoder: R, limit: usize, error_prefix: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let n = decoder
             .read(&mut chunk)
-            .map_err(|error| format!("invalid gzipped Wasm: {error}"))?;
+            .map_err(|error| format!("{error_prefix}: {error}"))?;
         if n == 0 {
             return Ok(out);
         }
@@ -103,6 +108,21 @@ fn decode_wasm_module(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
             return Err(format!("decompressed Wasm exceeds {limit} bytes"));
         }
         out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Returns raw Wasm bytes, streaming-decompressing RFC 1952 gzip or XZ input up to `limit` bytes.
+fn decode_wasm_module(bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>, String> {
+    if bytes.starts_with(&GZIP_MAGIC) {
+        read_bounded_wasm(MultiGzDecoder::new(bytes.as_slice()), limit, "invalid gzipped Wasm")
+    } else if bytes.starts_with(&XZ_MAGIC) {
+        read_bounded_wasm(
+            XzReader::new_mem_limit(bytes.as_slice(), true, MAX_XZ_MEMORY_KIB),
+            limit,
+            "invalid xz-compressed Wasm",
+        )
+    } else {
+        Ok(bytes)
     }
 }
 
@@ -600,6 +620,8 @@ async fn deploy_immutable(caller: Principal, prices: Prices, vk: Vk, bytes: Vec<
 }
 
 async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Result<DeployResponse, Settle> {
+    #[cfg(target_family = "wasm")]
+    let before_prepare = execution_instructions();
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     if module_hash(&wasm) != vk {
         return Err(Settle::Bill(Error::InvalidArgument(
@@ -607,6 +629,11 @@ async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Res
         )));
     }
     let prepared = program_canister::prepare(&wasm)?;
+    #[cfg(target_family = "wasm")]
+    ic_cdk::println!(
+        "deploy prepare instructions {}",
+        execution_instructions().saturating_sub(before_prepare)
+    );
     let response = DeployResponse {
         vk: ByteBuf::from(vk.to_vec()),
     };
@@ -730,9 +757,16 @@ async fn deploy_signed_charged(
 ) -> Result<DeployResponse, Settle> {
     let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
+    #[cfg(target_family = "wasm")]
+    let before_prepare = execution_instructions();
     guest::validate(&wasm).map_err(Error::InvalidModule)?;
     let code_hash = module_hash(&wasm);
     let prepared = program_canister::prepare(&wasm)?;
+    #[cfg(target_family = "wasm")]
+    ic_cdk::println!(
+        "deploy prepare instructions {}",
+        execution_instructions().saturating_sub(before_prepare)
+    );
     if exact_fields && updatable_wasm_matches(store::get_module(&vk).as_ref(), &wasm) {
         return keep_updatable(vk, &wasm, &signed, previous_hash, &prepared).await;
     }
@@ -971,9 +1005,18 @@ async fn charge_wasm_bytes(
     if prices.deploy_base > 0 {
         billing::charge(caller, prices.deploy_base).await?;
     }
-    let wasm = if bytes.starts_with(&GZIP_MAGIC) {
+    let wasm = if bytes.starts_with(&GZIP_MAGIC) || bytes.starts_with(&XZ_MAGIC) {
+        #[cfg(target_family = "wasm")]
+        let before_decode = execution_instructions();
         match decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule) {
-            Ok(wasm) => wasm,
+            Ok(wasm) => {
+                #[cfg(target_family = "wasm")]
+                ic_cdk::println!(
+                    "deploy decode instructions {}",
+                    execution_instructions().saturating_sub(before_decode)
+                );
+                wasm
+            }
             Err(error) => {
                 settle_spent(caller, prices.deploy_base).await;
                 return Err(error);
@@ -1753,6 +1796,7 @@ mod tests {
     use flate2::{Compression, GzBuilder, write::GzEncoder};
     use fn_dsa::{DOMAIN_NONE, DomainContext, HASH_ID_RAW, VerifyingKey as _, VerifyingKey1024};
     use hedge::canister::{HedgeError, HedgeSlot as _};
+    use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzWriter};
     use sha2::{Digest, Sha256};
 
     use super::*;
@@ -2928,6 +2972,228 @@ mod tests {
         );
 
         let chunk = gzip(&vec![0u8; 1024 * 1024]);
+        let mut bomb = Vec::new();
+        for _ in 0..16 {
+            bomb.extend_from_slice(&chunk);
+        }
+        assert!(bomb.len() < 64 * 1024, "compressed bomb is tiny ({} bytes)", bomb.len());
+        assert_eq!(
+            decode_wasm_module(bomb, MAX_DECOMPRESSED_WASM_BYTES),
+            Err(format!("decompressed Wasm exceeds {MAX_DECOMPRESSED_WASM_BYTES} bytes"))
+        );
+    }
+
+    fn xz_with_dict(bytes: &[u8], preset: u32, dict_size: Option<u32>) -> Vec<u8> {
+        let mut options = XzOptions::with_preset(preset);
+        options.lzma_options.dict_size = dict_size.unwrap_or_else(|| {
+            u32::try_from(bytes.len())
+                .unwrap_or(u32::MAX)
+                .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size)
+        });
+        let mut encoder = XzWriter::new(Vec::new(), options).unwrap();
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn xz(bytes: &[u8]) -> Vec<u8> {
+        xz_with_dict(bytes, 6, None)
+    }
+
+    fn xz_stream_with_dict_prop(payload: &[u8], dict_size_prop: u8) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn push_vli(out: &mut Vec<u8>, mut value: u64) {
+            while value >= 0x80 {
+                out.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            out.push(value as u8);
+        }
+
+        assert!(!payload.is_empty() && payload.len() <= 65_536);
+        let flags = [0x00, 0x01];
+        let mut out = Vec::new();
+        out.extend_from_slice(&XZ_MAGIC);
+        out.extend_from_slice(&flags);
+        out.extend_from_slice(&crc32(&flags).to_le_bytes());
+
+        let block_header = [0x02, 0x00, 0x21, 0x01, dict_size_prop, 0x00, 0x00, 0x00];
+        out.extend_from_slice(&block_header);
+        out.extend_from_slice(&crc32(&block_header).to_le_bytes());
+
+        let chunk_len = u16::try_from(payload.len() - 1).unwrap();
+        out.push(0x01);
+        out.extend_from_slice(&chunk_len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out.push(0x00);
+
+        let compressed_len = 3 + payload.len() + 1;
+        let block_pad = (4 - (compressed_len % 4)) % 4;
+        out.resize(out.len() + block_pad, 0);
+        out.extend_from_slice(&crc32(payload).to_le_bytes());
+
+        let unpadded_size = (12 + compressed_len + 4) as u64;
+        let mut index = vec![0x00, 0x01];
+        push_vli(&mut index, unpadded_size);
+        push_vli(&mut index, payload.len() as u64);
+        while !index.len().is_multiple_of(4) {
+            index.push(0);
+        }
+        let index_crc = crc32(&index);
+        index.extend_from_slice(&index_crc.to_le_bytes());
+        let backward_size = u32::try_from((index.len() / 4) - 1).unwrap();
+        out.extend_from_slice(&index);
+
+        let mut footer_body = [0u8; 6];
+        footer_body[..4].copy_from_slice(&backward_size.to_le_bytes());
+        footer_body[4..].copy_from_slice(&flags);
+        out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+        out.extend_from_slice(&footer_body);
+        out.extend_from_slice(b"YZ");
+        out
+    }
+
+    #[test]
+    fn decode_wasm_module_decompresses_single_and_multi_stream_xz() {
+        let raw = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#).unwrap();
+        let single = xz(&raw);
+        assert!(single.starts_with(&XZ_MAGIC));
+        let decoded = decode_wasm_module(single, MAX_DECOMPRESSED_WASM_BYTES).unwrap();
+        assert_eq!(decoded, raw);
+        assert_eq!(module_hash(&decoded), module_hash(&raw));
+
+        let with_8_mib_dict = xz_with_dict(&raw, 6, Some(8 * 1024 * 1024));
+        assert_eq!(
+            decode_wasm_module(with_8_mib_dict, MAX_DECOMPRESSED_WASM_BYTES),
+            Ok(raw.clone())
+        );
+
+        let mid = raw.len() / 2;
+        let mut multi = xz(&raw[..mid]);
+        multi.extend_from_slice(&xz(&raw[mid..]));
+        assert_eq!(decode_wasm_module(multi, MAX_DECOMPRESSED_WASM_BYTES), Ok(raw));
+
+        assert_eq!(decode_wasm_module(xz(b""), MAX_DECOMPRESSED_WASM_BYTES), Ok(vec![]));
+    }
+
+    #[test]
+    fn decode_wasm_module_rejects_corrupt_truncated_trailing_and_oversized_dict_xz() {
+        let raw = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#).unwrap();
+        let valid = xz(&raw);
+
+        let mut bad_header_crc = valid.clone();
+        bad_header_crc[8] ^= 0xff;
+
+        let mut bad_body = valid.clone();
+        bad_body[24] ^= 0xff;
+
+        let mut bad_footer_crc = valid.clone();
+        let len = bad_footer_crc.len();
+        bad_footer_crc[len - 12] ^= 0xff;
+
+        let mut bad_footer_magic = valid.clone();
+        bad_footer_magic[len - 1] ^= 0x01;
+
+        let mut trailing_zero = valid.clone();
+        trailing_zero.push(0x00);
+
+        let mut trailing_byte = valid.clone();
+        trailing_byte.push(0xaa);
+
+        let mut trailing_text = valid.clone();
+        trailing_text.extend_from_slice(b"trailing non-xz bytes");
+
+        let mut trailing_truncated_stream = valid.clone();
+        trailing_truncated_stream.extend_from_slice(&XZ_MAGIC[..4]);
+
+        let mut trailing_magic_only = valid.clone();
+        trailing_magic_only.extend_from_slice(&XZ_MAGIC);
+
+        for (label, input) in [
+            ("magic only", XZ_MAGIC.to_vec()),
+            ("truncated header", valid[..10].to_vec()),
+            ("truncated body", valid[..valid.len() - 20].to_vec()),
+            ("truncated footer", valid[..valid.len() - 1].to_vec()),
+            ("bad header crc", bad_header_crc),
+            ("corrupt lzma2 body", bad_body),
+            ("bad footer crc", bad_footer_crc),
+            ("bad footer magic", bad_footer_magic),
+            ("trailing zero byte", trailing_zero),
+            ("trailing non-zero byte", trailing_byte),
+            ("trailing text", trailing_text),
+            ("trailing truncated stream", trailing_truncated_stream),
+            ("trailing magic only", trailing_magic_only),
+        ] {
+            let err = decode_wasm_module(input, MAX_DECOMPRESSED_WASM_BYTES).unwrap_err();
+            assert!(err.starts_with("invalid xz-compressed Wasm:"), "{label}: {err}");
+        }
+
+        assert_eq!(
+            decode_wasm_module(xz_stream_with_dict_prop(&raw, 22), MAX_DECOMPRESSED_WASM_BYTES),
+            Ok(raw.clone())
+        );
+        assert_eq!(
+            decode_wasm_module(xz_stream_with_dict_prop(&raw, 23), MAX_DECOMPRESSED_WASM_BYTES),
+            Ok(raw.clone())
+        );
+
+        let stream_16_mib = xz_stream_with_dict_prop(&raw, 24);
+        let mut unlimited_decoded = Vec::new();
+        XzReader::new(stream_16_mib.as_slice(), true)
+            .read_to_end(&mut unlimited_decoded)
+            .unwrap();
+        assert_eq!(unlimited_decoded, raw);
+
+        for (label, input) in [
+            ("16 MiB dict exceeds 16 MiB mem cap", stream_16_mib),
+            ("32 MiB dict bomb", xz_stream_with_dict_prop(&raw, 26)),
+            ("64 MiB dict bomb", xz_stream_with_dict_prop(&raw, 28)),
+            ("4 GiB dict bomb", xz_stream_with_dict_prop(&raw, 40)),
+        ] {
+            let err = decode_wasm_module(input, MAX_DECOMPRESSED_WASM_BYTES).unwrap_err();
+            assert!(err.starts_with("invalid xz-compressed Wasm:"), "{label}: {err}");
+            assert!(err.contains("needed memory too big for mem_limit_kb"), "{label}: {err}");
+        }
+    }
+
+    #[test]
+    fn decode_wasm_module_enforces_xz_decompressed_size_limit() {
+        let limit = 64 * 1024;
+        let exact = vec![0x5a; limit];
+        assert_eq!(decode_wasm_module(xz(&exact), limit), Ok(exact.clone()));
+
+        let over = vec![0x5a; limit + 1];
+        assert_eq!(
+            decode_wasm_module(xz(&over), limit),
+            Err(format!("decompressed Wasm exceeds {limit} bytes"))
+        );
+
+        let mut exact_with_trailing = xz(&exact);
+        exact_with_trailing.push(0xaa);
+        assert!(decode_wasm_module(exact_with_trailing, limit).is_err());
+
+        let mut exact_plus_empty = xz(&exact);
+        exact_plus_empty.extend_from_slice(&xz(b""));
+        assert_eq!(decode_wasm_module(exact_plus_empty, limit), Ok(exact.clone()));
+
+        let mut exact_plus_one = xz(&exact);
+        exact_plus_one.extend_from_slice(&xz(b"x"));
+        assert_eq!(
+            decode_wasm_module(exact_plus_one, limit),
+            Err(format!("decompressed Wasm exceeds {limit} bytes"))
+        );
+
+        let chunk = xz(&vec![0u8; 1024 * 1024]);
         let mut bomb = Vec::new();
         for _ in 0..16 {
             bomb.extend_from_slice(&chunk);

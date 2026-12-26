@@ -74,6 +74,10 @@ const vk = await api.deploy(guest, false);
 if (hex(vk) !== hex(guestInfo.vk)) {
   throw new Error(`deploy vk ${hex(vk)} did not match checkGuest vk ${hex(guestInfo.vk)}`);
 }
+const vkXz = await api.deployXz(guest);
+if (hex(vkXz) !== hex(vk)) {
+  throw new Error(`deployXz vk ${hex(vkXz)} did not match deploy vk ${hex(vk)}`);
+}
 
 const signingNonce = bytes("51".repeat(32));
 const keys = await api.publicKeys(vk, signingNonce, schemes);

@@ -103,7 +103,7 @@ pub fn verify_pinned_proof(request: &PinnedProofRequest<'_>) -> Result<VerifiedR
     })?)
 }
 
-/// Offline guest Wasm validation and canister transformation check (raw or gzipped).
+/// Offline guest Wasm validation and canister transformation check (raw, gzipped, or xz-compressed).
 #[cfg(feature = "prove")]
 pub fn check_guest(wasm: &[u8]) -> Result<teevm_core::GuestInfo, Error> {
     teevm_core::check_guest(wasm).map_err(|error| Error::new(error.to_string()))

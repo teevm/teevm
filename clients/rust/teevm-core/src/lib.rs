@@ -16,7 +16,7 @@
 //!
 //! - `prove` (default): `verify`, `ic-cert`, plus Candid types, `Client`, `seal`,
 //!   and the deploy builders. It pulls in `candid`, `hpke`, `ml-kem`, `serde`,
-//!   and `flate2`.
+//!   `flate2`, and `lzma-rust2`.
 //! - `verify`: `ed25519` and `secp256k1` (all four teeVM stdout signature schemes
 //!   plus Falcon-1024 pinned attestation verification). Verify-only clients enable
 //!   it without pulling in IC certificate verification, CBOR, BLS12-381, or wall
@@ -101,7 +101,7 @@ pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
 pub use deploy::{
     BuiltDeploy, MAX_INGRESS_ARG_BYTES, MAX_INGRESS_BYTES, check_against_stored, encoded_signed_deploy_len, immutable,
-    immutable_auto, prepare_wire_wasm, updatable_first, updatable_replace,
+    immutable_auto, immutable_xz, prepare_wire_wasm, updatable_first, updatable_replace,
 };
 #[cfg(feature = "prove")]
 pub use error::SealError;
@@ -146,4 +146,4 @@ pub use types::{
 pub use verified::VerifiedAttestationKey;
 pub use verified::{VerifiedPublicKeys, VerifiedRun};
 #[cfg(any(feature = "prove", feature = "check-guest"))]
-pub use wasm::{MAX_WASM_BYTES, WASM_MAGIC, decode_wasm_module};
+pub use wasm::{MAX_WASM_BYTES, MAX_XZ_MEMORY_KIB, WASM_MAGIC, decode_wasm_module};

@@ -3,6 +3,7 @@ use std::io::Write as _;
 use candid::encode_args;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzWriter};
 use serde_bytes::ByteBuf;
 
 use crate::error::{ArgumentError, ClientError};
@@ -11,7 +12,7 @@ use crate::signature::{
     module_hash, public_key_decodes, public_key_len, signature_len, signed_message, updatable_vk, verify_deploy,
 };
 use crate::types::{DeployRequest, ModuleMetadata, SignatureScheme, Signed};
-use crate::wasm::{GZIP_MAGIC, check_len, decode_wasm_module};
+use crate::wasm::{GZIP_MAGIC, XZ_MAGIC, check_len, decode_wasm_module};
 
 /// ICP ingress message size limit, in bytes.
 pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
@@ -19,6 +20,8 @@ pub const MAX_INGRESS_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum Candid argument size for an ICP ingress call, reserving 4 KiB for the CBOR envelope
 /// (sender, canister id, method name, expiry, nonce, signature, and optional delegation).
 pub const MAX_INGRESS_ARG_BYTES: usize = MAX_INGRESS_BYTES - 4 * 1024;
+
+const WIRE_XZ_THRESHOLD: usize = MAX_INGRESS_ARG_BYTES - 4 * 1024;
 
 /// A deploy request whose VK, signature, and `previous_hash` shape have been checked.
 #[derive(Clone, Debug)]
@@ -44,22 +47,29 @@ impl BuiltDeploy {
     }
 }
 
-/// Decodes `input` via [`decode_wasm_module`] and selects gzip wire bytes only when strictly
-/// smaller than the decompressed module. Returns `(decompressed, wire)`.
+/// Decodes `input` via [`decode_wasm_module`] and selects wire bytes.
+///
+/// Pre-compressed `.gz` and `.xz` inputs are preserved when strictly smaller than both the
+/// decompressed module and re-compressed output. When the best candidate still exceeds the
+/// ingress wire budget, xz compression is attempted automatically. Returns `(decompressed, wire)`.
 pub fn prepare_wire_wasm(input: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ArgumentError> {
-    let input_is_gzip = input.starts_with(&GZIP_MAGIC);
+    let input_is_compressed = input.starts_with(&GZIP_MAGIC) || input.starts_with(&XZ_MAGIC);
     let decompressed = decode_wasm_module(input)?;
-    let compressed = wire_wasm(&decompressed, true)?;
-    let best_gzip = if input_is_gzip && input.len() < compressed.len() {
-        input.to_vec()
-    } else {
-        compressed
-    };
-    let wire = if best_gzip.len() < decompressed.len() {
-        best_gzip
+    let gzipped = wire_wasm(&decompressed, true)?;
+    let mut wire = if gzipped.len() < decompressed.len() {
+        gzipped
     } else {
         decompressed.clone()
     };
+    if input_is_compressed && input.len() < wire.len() {
+        wire = input.to_vec();
+    }
+    if wire.len() > WIRE_XZ_THRESHOLD {
+        let xzed = xz_wasm(&decompressed)?;
+        if xzed.len() < wire.len() {
+            wire = xzed;
+        }
+    }
     Ok((decompressed, wire))
 }
 
@@ -87,8 +97,9 @@ pub fn encoded_signed_deploy_len(
         .map_err(|_| ClientError::Decode)
 }
 
-/// Immutable deploy from raw or gzip-compressed Wasm, checking [`crate::MAX_WASM_BYTES`] and
-/// [`crate::WASM_MAGIC`] and emitting gzipped wire bytes only when strictly smaller than raw.
+/// Immutable deploy from raw, gzip-compressed, or xz-compressed Wasm, checking
+/// [`crate::MAX_WASM_BYTES`] and [`crate::WASM_MAGIC`] and selecting compressed wire bytes via
+/// [`prepare_wire_wasm`].
 pub fn immutable_auto(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
     let (decompressed, wire) = prepare_wire_wasm(input)?;
     let vk = Vk::new(module_hash(&decompressed));
@@ -102,11 +113,40 @@ pub fn immutable_auto(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
     })
 }
 
-/// Builds and signs a Falcon-1024 updatable deploy from raw or gzip-compressed Wasm.
+/// Immutable deploy compressed with XZ. The VK is BLAKE3 of the uncompressed bytes.
 ///
-/// Checks [`crate::MAX_WASM_BYTES`] and [`crate::WASM_MAGIC`], emits gzipped wire bytes only when strictly
-/// smaller than raw, signs [`signed_message`] under `DOMAIN_NONE` and `HASH_ID_RAW`, and verifies
-/// the signature before returning.
+/// Accepts raw, gzip-compressed, or xz-compressed input. Pre-compressed `.xz` input is validated
+/// and preserved without re-compressing.
+pub fn immutable_xz(input: &[u8]) -> Result<BuiltDeploy, ArgumentError> {
+    let input_is_xz = input.starts_with(&XZ_MAGIC);
+    let decompressed = if input.starts_with(&GZIP_MAGIC) || input_is_xz {
+        decode_wasm_module(input)?
+    } else {
+        check_len(input)?;
+        input.to_vec()
+    };
+    let wire = if input_is_xz {
+        input.to_vec()
+    } else {
+        xz_wasm(&decompressed)?
+    };
+    let vk = Vk::new(module_hash(&decompressed));
+    Ok(BuiltDeploy {
+        vk,
+        request: DeployRequest {
+            wasm_module: ByteBuf::from(wire),
+            vk: bytes32(vk.as_bytes()),
+            signed: None,
+        },
+    })
+}
+
+/// Builds and signs a Falcon-1024 updatable deploy from raw, gzip-compressed, or xz-compressed
+/// Wasm.
+///
+/// Checks [`crate::MAX_WASM_BYTES`] and [`crate::WASM_MAGIC`], selects compressed wire bytes via
+/// [`prepare_wire_wasm`], signs [`signed_message`] under `DOMAIN_NONE` and `HASH_ID_RAW`, and
+/// verifies the signature before returning.
 #[cfg(feature = "sign")]
 pub fn updatable_sign_falcon<R: crate::sign::FnDsaCryptoRng + crate::sign::FnDsaRngCore>(
     input: &[u8],
@@ -334,6 +374,16 @@ fn wire_wasm(wasm: &[u8], gzip: bool) -> Result<Vec<u8>, ArgumentError> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(wasm).map_err(|_| ArgumentError::Gzip)?;
     encoder.finish().map_err(|_| ArgumentError::Gzip)
+}
+
+fn xz_wasm(wasm: &[u8]) -> Result<Vec<u8>, ArgumentError> {
+    let mut options = XzOptions::with_preset(6);
+    options.lzma_options.dict_size = u32::try_from(wasm.len())
+        .unwrap_or(u32::MAX)
+        .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size);
+    let mut encoder = XzWriter::new(Vec::new(), options).map_err(|_| ArgumentError::Xz)?;
+    encoder.write_all(wasm).map_err(|_| ArgumentError::Xz)?;
+    encoder.finish().map_err(|_| ArgumentError::Xz)
 }
 
 fn bytes32(bytes: &[u8]) -> ByteBuf {

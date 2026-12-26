@@ -10,7 +10,7 @@ seeing the private input.
 
 Programs are ordinary command-line programs compiled to WASI preview 1 (`wasm32-wasip1`).
 
-1. **Deploy** the program as raw or gzipped Wasm. teeVM checks that it is a valid WASI command
+1. **Deploy** the program as raw, gzipped, or xz-compressed Wasm. teeVM checks that it is a valid WASI command
    module, derives a signing seed bound to the module's **VK**, and returns that VK. Call
    `public_keys` with the VK, a `signing_nonce`, and the schemes you want to get the program's
    public keys for that nonce together with a canister attestation from `attestation_key`. The same

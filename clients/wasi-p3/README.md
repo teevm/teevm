@@ -34,7 +34,7 @@ Node 26 or later is required because the bindings use WebAssembly JSPI.
 
 Open a mainnet session with an identity: `{ tag: "anonymous" }`, `{ tag: "ed25519", val }` (32-byte seed), or `{ tag: "secp256k1", val }` (32-byte secret). Paid methods reject the anonymous principal. `ledgerBalance` returns the caller's ledger balance in microcents, and `prices` reads the uncertified prices query.
 
-`api.deploy(wasm, gzip)` deploys uncompressed Wasm as an immutable module and returns its 32-byte VK (`BLAKE3` of the uncompressed Wasm). Pass `true` for `gzip` to compress the wire payload.
+`api.deploy(wasm, gzip)` deploys raw, gzipped, or xz-compressed Wasm as an immutable module and returns its 32-byte VK (`BLAKE3` of the uncompressed Wasm). Pass `true` for `gzip` to gzip-compress the wire payload, or use `api.deployXz(wasm)` to xz-compress it.
 
 `api.run(vk, plaintext, options?)` draws a fresh prepare nonce, fetches attested public keys, seals `plaintext` to the caller with hybrid HPKE (`MLKEM1024-P384`), executes the guest, verifies the IC update certificate, and verifies every requested stdout signature. The default scheme is `"fn-dsa-1024-v0-4-0"` (Falcon-1024), and the default `signingNonce` is 32 zero bytes (`new Uint8Array(32)`). `expectedStdout` is optional on `options`, except `"ecdsa-secp256k1"` requires a 32-byte non-zero `expectedStdout`. When `expectedStdout` is set, stdout must equal those bytes.
 

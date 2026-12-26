@@ -49,10 +49,12 @@ pub enum Command {
     LedgerBalance,
     /// Deploy an immutable module.
     Deploy {
-        /// Wasm path.
+        /// Wasm path (raw, gzipped, or xz-compressed).
         wasm: String,
         /// Gzip the module before deploy.
         gzip: bool,
+        /// XZ-compress the module before deploy.
+        xz: bool,
     },
     /// Prepare a run.
     Prepare {
@@ -90,7 +92,7 @@ pub enum Command {
     },
     /// Build a Candid-encoded `DeployRequest` offline or via the remote signer.
     SignDeploy {
-        /// Wasm module path (raw or gzipped).
+        /// Wasm module path (raw, gzipped, or xz-compressed).
         wasm: String,
         /// Developer signing options. `None` builds an immutable deploy.
         signed: Option<SignDeployKey>,
@@ -103,7 +105,7 @@ pub enum Command {
     Signer(SignerCommand),
     /// Validate and transform a guest Wasm module offline.
     Check {
-        /// Wasm module path (raw or gzipped).
+        /// Wasm module path (raw, gzipped, or xz-compressed).
         wasm: String,
     },
 }
@@ -113,14 +115,14 @@ pub enum Command {
 pub enum VkSource {
     /// Developer-key JSON file or raw hex public key file.
     Pubkey(String),
-    /// Raw or gzipped Wasm module.
+    /// Raw, gzipped, or xz-compressed Wasm module.
     Wasm(String),
 }
 
 /// Previous module reference for an updatable `sign` replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviousModule {
-    /// Path to the previous raw or gzipped Wasm module.
+    /// Path to the previous raw, gzipped, or xz-compressed Wasm module.
     Wasm(String),
     /// 64-character hex BLAKE3 hash of the previous decompressed Wasm module.
     Hash(String),
@@ -293,10 +295,16 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             })
         }
         "deploy" => {
-            expect_flags(&args[1..], &["--wasm"], &["--gzip"])?;
+            expect_flags(&args[1..], &["--wasm"], &["--gzip", "--xz"])?;
+            let gzip = args.iter().any(|arg| arg == "--gzip");
+            let xz = args.iter().any(|arg| arg == "--xz");
+            if gzip && xz {
+                return Err("--gzip and --xz cannot both be set".to_string());
+            }
             Ok(Command::Deploy {
                 wasm: required(args, "--wasm")?,
-                gzip: args.iter().any(|arg| arg == "--gzip"),
+                gzip,
+                xz,
             })
         }
         "prepare" => {
@@ -698,10 +706,11 @@ Prints the caller's ledger balance in microcents.
 ";
 
 const HELP_DEPLOY: &str = "\
-teevm deploy --wasm PATH [--gzip]
+teevm deploy --wasm PATH [--gzip | --xz]
 
-Reads a WASI preview 1 module, deploys it as an immutable program, and prints the VK.
-Wasmtime must preopen the directory that contains PATH.
+Reads a raw, gzipped, or xz-compressed WASI preview 1 module, deploys it as an
+immutable program, and prints the VK. Pass `--gzip` or `--xz` to compress the
+wire payload. Wasmtime must preopen the directory that contains PATH.
 ";
 
 const HELP_PREPARE: &str = "\
@@ -740,7 +749,7 @@ teevm vk (--pubkey PATH | --wasm PATH)
 
 Computes a 32-byte module VK offline and prints it as lowercase hex.
 `--pubkey` accepts a developer-key JSON file or a raw hex public key file.
-`--wasm` accepts a raw or gzipped Wasm module, checks the \\0asm magic header, and hashes the decompressed bytes.
+`--wasm` accepts a raw, gzipped, or xz-compressed Wasm module, checks the \\0asm magic header, and hashes the decompressed bytes.
 ";
 
 const HELP_SIGN_DEPLOY: &str = "\
@@ -768,7 +777,7 @@ Identifiers are at most 128 bytes. Both commands require a non-anonymous identit
 const HELP_CHECK: &str = "\
 teevm check --wasm PATH
 
-Validates a raw or gzipped WASI preview 1 guest module and runs the deploy-time
+Validates a raw, gzipped, or xz-compressed WASI preview 1 guest module and runs the deploy-time
 program-canister transform offline (using dummy canister id `aaaaa-aa`).
 Prints `ok` plus module metadata on success and exits non-zero on failure.
 ";
@@ -1248,5 +1257,45 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown command ledger-balance")
         );
+    }
+
+    #[test]
+    fn deploy_compression_flag_parsing() {
+        assert_eq!(
+            parse(&argv(&["teevm", "deploy", "--wasm", "app.wasm"]))
+                .unwrap()
+                .command,
+            Command::Deploy {
+                wasm: "app.wasm".to_string(),
+                gzip: false,
+                xz: false,
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "deploy", "--wasm", "app.wasm", "--gzip"]))
+                .unwrap()
+                .command,
+            Command::Deploy {
+                wasm: "app.wasm".to_string(),
+                gzip: true,
+                xz: false,
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "deploy", "--wasm", "app.wasm", "--xz"]))
+                .unwrap()
+                .command,
+            Command::Deploy {
+                wasm: "app.wasm".to_string(),
+                gzip: false,
+                xz: true,
+            }
+        );
+        assert!(
+            parse(&argv(&["teevm", "deploy", "--wasm", "app.wasm", "--gzip", "--xz"]))
+                .unwrap_err()
+                .contains("cannot both be set")
+        );
+        assert!(help(Some("deploy")).contains("--xz"));
     }
 }
