@@ -174,8 +174,8 @@ pub(super) fn transform(
     let image = assemble(&guest, &mut map, &shim, &extras, &bodies, &prepared, export_memory)?;
     validate_image(&image)?;
     check_code_section(&image)?;
-    check_function_complexity(&image)?;
     check_function_locals_and_size(&image)?;
+    check_function_complexity(&image)?;
     let image = ProgramImage {
         wasm: image,
         initial_pages: u32::try_from(initial_pages).unwrap_or(u32::MAX),
@@ -2510,11 +2510,17 @@ fn check_function_locals_and_size(wasm: &[u8]) -> Result<(), String> {
                         "transformed function {func_index} has {num_locals} locals, above the {MAX_FUNCTION_LOCALS} IC limit"
                     ));
                 }
-                let range = body.range();
-                let body_size = range.end.saturating_sub(range.start);
-                if body_size > MAX_FUNCTION_SIZE {
+                let mut num_instructions = 0u64;
+                for op in body
+                    .get_operators_reader()
+                    .map_err(|err| format!("transformed Wasm is invalid: {err}"))?
+                {
+                    op.map_err(|err| format!("transformed Wasm is invalid: {err}"))?;
+                    num_instructions = num_instructions.saturating_add(1);
+                }
+                if num_instructions > MAX_FUNCTION_SIZE {
                     return Err(format!(
-                        "transformed function {func_index} body is {body_size} bytes, above the {MAX_FUNCTION_SIZE} byte IC limit"
+                        "transformed function {func_index} has {num_instructions} instructions, above the {MAX_FUNCTION_SIZE} IC limit"
                     ));
                 }
                 func_index = func_index.saturating_add(1);

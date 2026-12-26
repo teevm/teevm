@@ -887,16 +887,39 @@ mod tests {
         assert!(err.to_string().contains("locals"), "{err}");
         assert!(err.to_string().contains("10000"), "{err}");
 
-        // 400,000 `i64.const 0; drop` pairs (~1.2 MB body, under 1,000,000 complexity cap) fails.
-        let mut oversized_body = Function::new([]);
-        for _ in 0..400_000 {
-            oversized_body.instruction(&Instruction::I64Const(0));
-            oversized_body.instruction(&Instruction::Drop);
+        // Exact 1,000,000 instructions (999,999 `nop`s + `end`) succeeds.
+        let mut at_insn_cap = Function::new([]);
+        for _ in 0..999_999 {
+            at_insn_cap.instruction(&Instruction::Nop);
         }
-        oversized_body.instruction(&Instruction::End);
-        let err = check_guest(&guest_with_functions(vec![oversized_body])).expect_err("1.2 MB function body fails");
-        assert!(err.to_string().contains("body is"), "{err}");
+        at_insn_cap.instruction(&Instruction::End);
+        check_guest(&guest_with_functions(vec![at_insn_cap])).expect("1,000,000 instructions passes");
+
+        // 1,000,001 instructions (1,000,000 `nop`s + `end`) fails.
+        let mut over_insn_cap = Function::new([]);
+        for _ in 0..1_000_000 {
+            over_insn_cap.instruction(&Instruction::Nop);
+        }
+        over_insn_cap.instruction(&Instruction::End);
+        let err = check_guest(&guest_with_functions(vec![over_insn_cap])).expect_err("1,000,001 instructions fails");
+        assert!(err.to_string().contains("1000001 instructions"), "{err}");
         assert!(err.to_string().contains("1000000"), "{err}");
+
+        // Valid wide-encoding function: 400,000 `i64.const 128; drop` pairs (~800,001 instructions,
+        // > 1,000,000 encoded bytes) must not be falsely rejected.
+        let mut wide_valid = Function::new([]);
+        for _ in 0..400_000 {
+            wide_valid.instruction(&Instruction::I64Const(128));
+            wide_valid.instruction(&Instruction::Drop);
+        }
+        wide_valid.instruction(&Instruction::End);
+        let wide_guest = guest_with_functions(vec![wide_valid]);
+        assert!(
+            wide_guest.len() > 1_000_000,
+            "wide valid guest should exceed 1,000,000 encoded bytes, got {}",
+            wide_guest.len()
+        );
+        check_guest(&wide_guest).expect("800,001 instructions with >1,000,000 encoded bytes passes");
     }
 
     #[test]

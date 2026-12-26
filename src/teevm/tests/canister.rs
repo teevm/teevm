@@ -5503,25 +5503,39 @@ fn ic_wasm_limit_bypasses_are_rejected_before_canister_creation_and_billed() {
     too_many_locals_fn.instruction(&Instruction::End);
     let too_many_locals = build_single_func(too_many_locals_fn, None);
 
-    // 2. 400,000 `i64.const 128; drop` pairs: ~1.2 MB body (exceeds 1,000,000-byte cap while staying
-    // under the 1,000,000 complexity cap).
-    let mut oversized_body_fn = Function::new([]);
-    for _ in 0..400_000 {
-        oversized_body_fn.instruction(&Instruction::I64Const(128));
-        oversized_body_fn.instruction(&Instruction::Drop);
+    // 2. 1,000,001 instructions (1,000,000 `nop`s + `end`, exceeds IC WASM_FUNCTION_SIZE_LIMIT = 1,000,000).
+    let mut too_many_insns_fn = Function::new([]);
+    for _ in 0..1_000_000 {
+        too_many_insns_fn.instruction(&Instruction::Nop);
     }
-    oversized_body_fn.instruction(&Instruction::End);
-    let oversized_body = build_single_func(oversized_body_fn, None);
+    too_many_insns_fn.instruction(&Instruction::End);
+    let too_many_insns = build_single_func(too_many_insns_fn, None);
 
     // 3. Reference-type global (rejected by IC validate_global_section).
     let mut ref_global_fn = Function::new([]);
     ref_global_fn.instruction(&Instruction::End);
     let ref_global = build_single_func(ref_global_fn, Some(wasm_encoder::ValType::FUNCREF));
 
+    // 4. Valid wide-encoding function: 400,000 `i64.const 128; drop` pairs (~800,001 instructions,
+    // > 1,000,000 encoded bytes) must be accepted rather than falsely rejected by a byte-length cap.
+    let mut wide_valid_fn = Function::new([]);
+    for _ in 0..400_000 {
+        wide_valid_fn.instruction(&Instruction::I64Const(128));
+        wide_valid_fn.instruction(&Instruction::Drop);
+    }
+    wide_valid_fn.instruction(&Instruction::End);
+    let wide_valid = build_single_func(wide_valid_fn, None);
+    assert!(
+        wide_valid.len() > 1_000_000,
+        "wide valid guest should exceed 1,000,000 encoded bytes, got {}",
+        wide_valid.len()
+    );
+
     let teevm = TeeVm::install();
+    teevm.grant(teevm.user, PRICES.deploy(wide_valid.len()) * 2).unwrap();
     for (name, wasm, needle) in [
         ("10,001 locals", too_many_locals, "10000"),
-        ("1.2 MB function body", oversized_body, "1000000"),
+        ("1,000,001 instructions", too_many_insns, "instructions"),
         ("funcref global", ref_global, "global"),
     ] {
         let before_canisters = program_canister_ids(&teevm);
@@ -5543,6 +5557,17 @@ fn ic_wasm_limit_bypasses_are_rejected_before_canister_creation_and_billed() {
         );
         teevm.assert_nothing_reserved(teevm.user);
     }
+
+    let before_credits = teevm.credits(teevm.user).unwrap();
+    teevm
+        .deploy(&wide_valid)
+        .expect("800,001-instruction function with >1,000,000 encoded bytes must deploy");
+    assert_eq!(
+        teevm.credits(teevm.user),
+        Some(before_credits - i128::from(PRICES.deploy(wide_valid.len()))),
+        "valid wide-encoding deploy must be billed normally"
+    );
+    teevm.assert_nothing_reserved(teevm.user);
 }
 
 #[test]
