@@ -115,6 +115,12 @@ pub enum ArgumentError {
     /// Input started with the gzip magic header but did not decompress cleanly.
     #[error("invalid gzipped Wasm")]
     InvalidGzip,
+    /// XZ encoding of the Wasm failed.
+    #[error("xz encode failed")]
+    Xz,
+    /// Input started with the XZ magic header but did not decompress cleanly.
+    #[error("invalid xz-compressed Wasm")]
+    InvalidXz,
     /// Decompressed module did not start with the `\0asm` Wasm magic header.
     #[error("invalid Wasm magic header")]
     InvalidWasmMagic,

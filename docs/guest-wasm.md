@@ -41,7 +41,7 @@ The table below matches `wasm_features()` in [`clients/rust/teevm-core/src/guest
 
 Every guest module must satisfy all of the following structural rules:
 
-- **Core binary module:** Raw or RFC 1952 gzip-compressed Wasm whose decompressed bytes begin with `\0asm` and decode as `Encoding::Module` (WebAssembly components are rejected).
+- **Core binary module:** Raw, RFC 1952 gzip-compressed (`1f 8b`), or XZ-compressed (`fd 37 7a 58 5a 00`, per-block decoder memory capped at 16 MiB, supporting `xz -6` 8 MiB dictionaries) Wasm whose decompressed bytes begin with `\0asm` and decode as `Encoding::Module` (WebAssembly components are rejected).
 - **Entry point:** Exports a function named `_start` with signature `[] -> []`. An optional Wasm `start` section is supported (removed from the canister module and invoked by `exec` before `_start`).
 - **Linear memory:** Declares and exports a single 32-bit, non-shared linear memory named `memory` with the default 64 KiB page size and `minimum <= maximum`. If the guest declares `minimum = 0`, the transform raises it to 1 page (64 KiB) so `exec` has scratch space on page 0 before guest init and after guest wipe.
 - **Imports:** Function imports only, and only from module `"wasi_snapshot_preview1"`. Each imported function must appear in the preview 1 table below with the exact matching Wasm signature. Non-function imports (memories, tables, globals, tags) and imports from any other namespace (such as `"env"`) are rejected.
@@ -54,8 +54,8 @@ All limits below are enforced directly in teeVM's validator, transformer, shim, 
 
 | Resource | Limit | Source constant / check |
 | --- | --- | --- |
-| Decompressed guest Wasm | **10 MiB** (10,485,760 bytes) | `MAX_DECOMPRESSED_WASM_BYTES` (`src/teevm/src/lib.rs`) / `MAX_WASM_BYTES` (`clients/rust/teevm-core/src/wasm.rs`) |
-| ICP ingress message (deploy wire payload) | **2 MiB** (2,097,152 bytes); **2,093,056 bytes** Candid argument budget (4 KiB envelope reserve) | `MAX_INGRESS_BYTES` / `MAX_INGRESS_ARG_BYTES` (`clients/rust/teevm-core/src/deploy.rs`); use gzip (`--gzip` or `sign`) for larger modules |
+| Decompressed guest Wasm | **10 MiB** (10,485,760 bytes) | `MAX_DECOMPRESSED_WASM_BYTES` (`src/teevm/src/lib.rs`) / `MAX_WASM_BYTES` (`clients/rust/teevm-core/src/wasm.rs`); XZ decoder memory capped at **16 MiB** (`MAX_XZ_MEMORY_KIB`) |
+| ICP ingress message (deploy wire payload) | **2 MiB** (2,097,152 bytes); **2,093,056 bytes** Candid argument budget (4 KiB envelope reserve) | `MAX_INGRESS_BYTES` / `MAX_INGRESS_ARG_BYTES` (`clients/rust/teevm-core/src/deploy.rs`); use gzip (`--gzip`), xz (`--xz`), or `sign` for larger modules |
 | Guest linear memory | **64 MiB** (67,108,864 bytes = **1,024** 64 KiB pages) | `GUEST_MEMORY_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`); canister `wasm_memory_limit` adds 1 extra 64 KiB guard page for ChaCha20 |
 | Guest `stdin` (private input) | **2 MiB** (2,097,152 bytes) | `STDIN_MAX` (`clients/rust/teevm-core/src/guest/shim.rs`) |
 | Guest `stdout` (`committed` output) | **1 MiB** (1,048,576 bytes) | `GUEST_STDOUT_LIMIT` / `STDOUT_LIMIT` (`clients/rust/teevm-core/src/guest/mod.rs`, `shim.rs`, `client.rs`; leaves room under the 2 MiB IC `RESPONSE_LIMIT` for signatures) |
@@ -122,12 +122,13 @@ All 46 standard `wasi_snapshot_preview1` functions from `wasi_table()` in [`clie
 
 ### CLI (`teevm check`)
 
-`teevm check --wasm <FILE>` runs completely offline with no network call and no `--identity`. It accepts raw or gzipped Wasm, enforces the 10 MiB decompressed limit, validates the module, and runs `transform_guest` with dummy canister id `aaaaa-aa`:
+`teevm check --wasm <FILE>` runs completely offline with no network call and no `--identity`. It accepts raw, gzipped, or xz-compressed Wasm, enforces the 10 MiB decompressed limit (and 16 MiB XZ decoder memory cap), validates the module, and runs `transform_guest` with dummy canister id `aaaaa-aa`:
 
 ```bash
-# Check a raw or gzipped guest Wasm module
+# Check a raw, gzipped, or xz-compressed guest Wasm module
 teevm check --wasm guest.wasm
 teevm check --wasm guest.wasm.gz
+teevm check --wasm guest.wasm.xz
 ```
 
 On success, it exits `0` and prints a script-friendly summary:

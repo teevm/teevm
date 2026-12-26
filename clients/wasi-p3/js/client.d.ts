@@ -188,10 +188,15 @@ export function ledgerBalance(): Promise<bigint>;
 export function prepare(vk: Uint8Array, nonce: Uint8Array): Promise<Uint8Array>;
 
 /**
- * Deploys an immutable module and returns the VK.
+ * Deploys an immutable module (raw, gzip, or xz) and returns the VK.
  * @param gzip Whether to gzip the module on the wire.
  */
 export function deploy(wasm: Uint8Array, gzip: boolean): Promise<Uint8Array>;
+
+/**
+ * Deploys an immutable module (raw, gzip, or xz) with xz wire compression and returns the VK.
+ */
+export function deployXz(wasm: Uint8Array): Promise<Uint8Array>;
 
 /**
  * Seals `plaintext`, runs the guest, and verifies stdout signatures.
@@ -222,7 +227,7 @@ export function verifyRun(request: VerifyRunRequest): void;
 export function verifyPinnedProof(request: VerifyPinnedProofRequest): void;
 
 /**
- * Offline guest Wasm validation and canister transformation check (raw or gzipped). Does not open a session.
+ * Offline guest Wasm validation and canister transformation check (raw, gzipped, or xz-compressed). Does not open a session.
  * @throws Error when decompression, validation, or transformation fails.
  */
 export function checkGuest(wasm: Uint8Array): GuestInfo;

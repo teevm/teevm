@@ -183,8 +183,11 @@ interface api {
     /// Prepare nonce. Returns the 1665-byte HPKE public key.
     prepare: async func(vk: list<u8>, nonce: list<u8>) -> result<list<u8>, string>;
 
-    /// Deploys an immutable module and returns the 32-byte VK.
+    /// Deploys an immutable module (raw, gzip, or xz) and returns the 32-byte VK.
     deploy: async func(wasm: list<u8>, gzip: bool) -> result<list<u8>, string>;
+
+    /// Deploys an immutable module (raw, gzip, or xz) with xz wire compression and returns the 32-byte VK.
+    deploy-xz: async func(wasm: list<u8>) -> result<list<u8>, string>;
 
     /// Loads attested keys, prepares, seals `plaintext`, runs, and verifies stdout signatures.
     run: async func(vk: list<u8>, plaintext: list<u8>, options: option<run-options>) -> result<run-output, string>;
@@ -198,7 +201,7 @@ interface api {
     /// Offline check of a run under this build's pinned attestation key. Does not open a session.
     verify-pinned-proof: func(request: verify-pinned-proof-request) -> result<_, string>;
 
-    /// Offline guest Wasm validation and canister transformation check (raw or gzipped). Does not open a session.
+    /// Offline guest Wasm validation and canister transformation check (raw, gzipped, or xz-compressed). Does not open a session.
     check-guest: func(wasm: list<u8>) -> result<guest-info, string>;
 }
 

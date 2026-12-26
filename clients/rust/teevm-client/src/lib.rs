@@ -38,9 +38,9 @@ pub use teevm_core::{
     MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
     MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedRun, Prices, Principal, RootKey,
     RunOptions, SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure,
-    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, mainnet_signer,
-    mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk, verify_deploy,
-    verify_pinned_proof, verify_public_keys, verify_stdout,
+    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, immutable_auto,
+    immutable_xz, mainnet_signer, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace,
+    updatable_vk, verify_deploy, verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 #[cfg(feature = "check-guest")]
 pub use teevm_core::{GuestCheckError, GuestInfo, check_guest};
@@ -227,6 +227,17 @@ impl TeevmClient {
     /// Deploys gzipped `wasm` as an immutable module and returns the VK.
     pub async fn deploy_gzip(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
         self.inner.deploy_gzip(wasm).await
+    }
+
+    /// Deploys xz-compressed `wasm` as an immutable module and returns the VK.
+    pub async fn deploy_xz(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        self.inner.deploy_xz(wasm).await
+    }
+
+    /// Deploys raw, gzip-compressed, or xz-compressed `wasm` as an immutable module and returns
+    /// the VK, selecting wire compression automatically.
+    pub async fn deploy_auto(&self, wasm: &[u8]) -> Result<Vk, ClientError> {
+        self.inner.deploy_auto(wasm).await
     }
 
     /// Deploys `built` and returns the VK.

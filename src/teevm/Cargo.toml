@@ -25,6 +25,7 @@ blake3 = { version = "1.8.9", default-features = false }
 ciborium = "0.2.2"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 hex = "0.4.3"
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 
@@ -60,6 +61,7 @@ bitcoinconsensus = "0.106.0"
 candid_parser = "0.4.4"
 # `x25519` is test-only, for the old-format ciphertext rejection test.
 hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "mlkem", "nistp", "chacha", "x25519"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "xz", "encoder"] }
 # `arithmetic` only. `precomputed-tables` stays on the wasm target, so native tests
 # take the no-table path.
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic"] }

@@ -26,9 +26,9 @@ check_cargo_tree() {
 }
 
 check_core() {
-    local no_features_forbidden="candid hpke ml-kem flate2 serde serde_bytes ${ic_cert_crates} ed25519-dalek k256 getrandom rand"
-    local verify_forbidden="candid hpke ml-kem flate2 serde serde_bytes ${ic_cert_crates} getrandom rand"
-    local ic_cert_verify_forbidden="hpke ml-kem flate2"
+    local no_features_forbidden="candid hpke ml-kem flate2 lzma-rust2 serde serde_bytes ${ic_cert_crates} ed25519-dalek k256 getrandom rand"
+    local verify_forbidden="candid hpke ml-kem flate2 lzma-rust2 serde serde_bytes ${ic_cert_crates} getrandom rand"
+    local ic_cert_verify_forbidden="hpke ml-kem flate2 lzma-rust2"
     local target
     for target in native wasm32-unknown-unknown wasm32-wasip1; do
         local args=(-p teevm-core --no-default-features)
@@ -52,7 +52,7 @@ check_core() {
 }
 
 check_wasi() {
-    local forbidden="${ic_cert_crates} wasip3 ic-transport-types http http-body-util ciborium hpke ml-kem flate2"
+    local forbidden="${ic_cert_crates} wasip3 ic-transport-types http http-body-util ciborium hpke ml-kem flate2 lzma-rust2"
     check_cargo_tree "teevm-wasi-p3 (wasm32-unknown-unknown, verify-only)" "$runtime_edges" "$forbidden" \
         -p teevm-wasi-p3 --no-default-features --features component --target wasm32-unknown-unknown
     check_cargo_tree "teevm-wasi-p3 (wasm32-wasip3, verify-only)" "$runtime_edges" "$forbidden" \

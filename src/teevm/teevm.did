@@ -15,7 +15,8 @@ type Signed = record {
   signature : blob;
 };
 type DeployRequest = record {
-  // WASI preview 1 command module, raw or gzipped (magic 0x1f 0x8b, up to 10 MiB decompressed).
+  // WASI preview 1 command module, raw, gzipped (magic 0x1f 0x8b), or xz-compressed
+  // (magic 0xfd 0x37 0x7a 0x58 0x5a 0x00), up to 10 MiB decompressed.
   wasm_module : blob;
   // 32-byte module identifier: BLAKE3(decompressed wasm) when immutable, or
   // BLAKE3(scheme_id || public_key) when updatable.

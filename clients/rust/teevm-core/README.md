@@ -32,7 +32,7 @@ let vk = Vk::parse_id("ab".repeat(32))?;
 
 ## Immutable programs
 
-`Client::deploy` takes uncompressed Wasm and binds the VK to `BLAKE3` of those bytes. `Client::deploy_gzip` gzips the wire payload while keeping the same VK. `Client::deploy` reads `module_metadata`, checks the request against stored metadata, calls `deploy`, and returns the VK only when the canister reply matches the expected VK.
+`Client::deploy` takes uncompressed Wasm and binds the VK to `BLAKE3` of those bytes. `Client::deploy_gzip` gzips the wire payload, `Client::deploy_xz` xz-compresses it, and `Client::deploy_auto` accepts raw, gzip, or xz input while keeping the same VK. `Client::deploy` reads `module_metadata`, checks the request against stored metadata, calls `deploy`, and returns the VK only when the canister reply matches the expected VK.
 
 `Client::run` draws a prepare nonce from `rng`, uses `SigningNonce::zeros()` (32 zero bytes), and requests `SignatureScheme::Fn_Dsa_1024_V0_4_0` (Falcon-1024). It loads attested public keys (verified against `PINNED_ATTESTATION_KEY`), calls `prepare`, seals `plaintext` to the caller, calls `run`, and verifies every requested signature over stdout.
 
@@ -134,9 +134,9 @@ That build drops `Client`, `Transport`, `seal`, the deploy builders, the Candid 
 | `secp256k1` | ECDSA and BIP-340 Schnorr stdout and deploy signatures | `k256` |
 | `verify` | `ed25519` and `secp256k1` (all four stdout schemes, no `ic-cert`) | the two rows above |
 | `ic-cert` | `RootKey`, `verify_certificate`, and `verify_attestation_key` (used by IC HTTP transport, key export, build or setup, and the captured mainnet certificate test) | `ic-cbor`, `ic-certificate-verification`, `ic-certification`, `ic-verify-bls-signature` |
-| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `SignerClient`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `serde`, `serde_bytes`, `zeroize` |
+| `prove` (default) | `verify`, `ic-cert`, plus `Client`, `SignerClient`, `seal`, the deploy builders, and the Candid types | `candid`, `hpke`, `ml-kem`, `flate2`, `lzma-rust2`, `serde`, `serde_bytes`, `zeroize` |
 | `sign` | Falcon-1024 developer key generation and deploy signing (`generate_falcon_keypair`, `sign_deploy_falcon`, and with `prove`, `updatable_sign_falcon`) | `zeroize` |
-| `check-guest` | Offline guest Wasm validation and deploy-time canister transformation (`check_guest`, `GuestInfo`, `GuestCheckError`) | `flate2`, `wasm-encoder`, `wasmparser` |
+| `check-guest` | Offline guest Wasm validation and deploy-time canister transformation (`check_guest`, `GuestInfo`, `GuestCheckError`) | `flate2`, `lzma-rust2`, `wasm-encoder`, `wasmparser` |
 | `test-overrides` | Compile-time `TEEVM_ATTESTATION_KEY` override for `PINNED_ATTESTATION_KEY` | none |
 
 The builds with no features and with `verify` compile for native targets, `wasm32-unknown-unknown`, and `wasm32-wasip1`.

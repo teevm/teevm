@@ -126,9 +126,13 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;
             println!("balance {balance}");
         }
-        Command::Deploy { wasm, gzip } => {
+        Command::Deploy { wasm, gzip, xz } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;
-            let vk = session.deploy(&bytes, gzip).await.map_err(|error| error.to_string())?;
+            let vk = if xz {
+                session.deploy_xz(&bytes).await.map_err(|error| error.to_string())?
+            } else {
+                session.deploy(&bytes, gzip).await.map_err(|error| error.to_string())?
+            };
             println!("vk {}", hex(&vk));
         }
         Command::Prepare { vk, nonce } => {

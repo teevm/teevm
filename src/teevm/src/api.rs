@@ -103,8 +103,9 @@ pub struct Signed {
 
 #[derive(CandidType, Deserialize, Clone, Debug)]
 pub struct DeployRequest {
-    /// WASI preview 1 command module, raw or gzipped (magic `0x1f 0x8b`, up to
-    /// [`crate::MAX_DECOMPRESSED_WASM_BYTES`] decompressed).
+    /// WASI preview 1 command module, raw, gzipped (magic `0x1f 0x8b`), or xz-compressed
+    /// (magic `0xfd 0x37 0x7a 0x58 0x5a 0x00`), up to [`crate::MAX_DECOMPRESSED_WASM_BYTES`]
+    /// decompressed.
     pub wasm_module: ByteBuf,
     /// 32-byte module identifier: `BLAKE3(decompressed wasm)` when immutable, or
     /// `BLAKE3(scheme_id || public_key)` when updatable.

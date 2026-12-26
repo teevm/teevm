@@ -181,9 +181,9 @@ pub fn validate(wasm: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates and transforms a raw or gzipped WASI preview 1 guest module offline.
+/// Validates and transforms a raw, gzipped, or xz-compressed WASI preview 1 guest module offline.
 ///
-/// Decompresses gzip input under the same 10 MiB limit as `deploy`, validates Wasm features,
+/// Decompresses gzip or xz input under the same 10 MiB limit as `deploy`, validates Wasm features,
 /// imports, signatures, `_start`, and `memory`, then runs the exact deploy-time program-canister
 /// transform against dummy canister id `aaaaa-aa`. Does not execute the guest or talk to the network.
 pub fn check_guest(wasm: &[u8]) -> Result<GuestInfo, GuestCheckError> {
@@ -236,6 +236,8 @@ mod tests {
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    #[cfg(feature = "prove")]
+    use lzma_rust2::{DICT_SIZE_MIN, XzOptions, XzWriter};
     use wasm_encoder::{
         BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, MemArg,
         MemorySection, MemoryType, Module, RawSection, TypeSection,
@@ -361,6 +363,24 @@ mod tests {
         assert_eq!(raw_info.decompressed_bytes, wasm.len());
         assert!(raw_info.transformed_bytes > raw_info.decompressed_bytes);
         assert_eq!(raw_info.initial_pages, 1);
+
+        #[cfg(feature = "prove")]
+        {
+            let mut options = XzOptions::with_preset(6);
+            options.lzma_options.dict_size = u32::try_from(wasm.len())
+                .unwrap_or(u32::MAX)
+                .clamp(DICT_SIZE_MIN, options.lzma_options.dict_size);
+            let mut encoder = XzWriter::new(Vec::new(), options).unwrap();
+            encoder.write_all(&wasm).unwrap();
+            let xz_wasm = encoder.finish().unwrap();
+            let xz_info = check_guest(&xz_wasm).expect("xz guest");
+            assert_eq!(raw_info, xz_info);
+        }
+
+        assert!(matches!(
+            check_guest(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
+            Err(GuestCheckError::Decode(ArgumentError::InvalidXz))
+        ));
     }
 
     #[test]

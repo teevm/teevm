@@ -110,6 +110,13 @@ impl Guest for Component {
         result
     }
 
+    async fn deploy_xz(wasm: Vec<u8>) -> Result<Vec<u8>, String> {
+        let session = take_session()?;
+        let result = session.deploy_xz(&wasm).await.map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
     async fn run(
         vk: Vec<u8>,
         plaintext: Vec<u8>,

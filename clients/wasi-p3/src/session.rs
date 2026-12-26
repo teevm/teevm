@@ -149,12 +149,31 @@ impl Session {
     }
 
     /// Deploys an immutable module and returns the VK.
+    ///
+    /// Accepts raw, gzip-compressed, or xz-compressed Wasm. When `gzip` is `true`, the wire
+    /// payload is gzip-compressed. When `gzip` is `false`, pre-compressed inputs are decoded to
+    /// compute the VK and sent with automatic compression selection.
     pub async fn deploy(&self, wasm: &[u8], gzip: bool) -> Result<Vec<u8>, Error> {
         let vk = if gzip {
-            self.client.deploy_gzip(wasm).await?
+            if is_compressed_wasm(wasm) {
+                let raw = teevm_core::decode_wasm_module(wasm)?;
+                self.client.deploy_gzip(&raw).await?
+            } else {
+                self.client.deploy_gzip(wasm).await?
+            }
+        } else if is_compressed_wasm(wasm) {
+            self.client.deploy_auto(wasm).await?
         } else {
             self.client.deploy(wasm).await?
         };
+        Ok(vk.as_bytes().to_vec())
+    }
+
+    /// Deploys an immutable module with xz wire compression and returns the VK.
+    ///
+    /// Accepts raw, gzip-compressed, or xz-compressed Wasm.
+    pub async fn deploy_xz(&self, wasm: &[u8]) -> Result<Vec<u8>, Error> {
+        let vk = self.client.deploy_xz(wasm).await?;
         Ok(vk.as_bytes().to_vec())
     }
 
@@ -168,6 +187,10 @@ impl Session {
             attestation: verified.attestation().to_vec(),
         })
     }
+}
+
+fn is_compressed_wasm(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b]) || bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
 }
 
 fn scheme_set(schemes: &[SignatureScheme]) -> Result<BTreeSet<SignatureScheme>, Error> {

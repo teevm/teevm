@@ -71,6 +71,8 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal) {
         ModuleMetadata::Immutable
     ));
     assert_eq!(client.deploy_gzip(guest).await.unwrap(), vk);
+    assert_eq!(client.deploy_xz(guest).await.unwrap(), vk);
+    assert_eq!(client.deploy_auto(guest).await.unwrap(), vk);
 
     let developer = ed25519_dalek::SigningKey::from_bytes(&[0x44; 32]);
     let public = developer.verifying_key().to_bytes().to_vec();
