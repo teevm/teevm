@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::RwLock;
 
 use candid::{CandidType, Nat, Principal, decode_one, encode_args, encode_one};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, query_candid_as, update_candid_as};
@@ -120,6 +121,8 @@ fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec
     (pic, teevm, ledger, user, root, attestation_key)
 }
 
+static WASI_ARTIFACT_LOCK: RwLock<()> = RwLock::new(());
+
 #[test]
 fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     if std::env::var_os("TEEVM_WASI_E2E").is_none() {
@@ -129,9 +132,10 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     let (mut pic, teevm, ledger, _user, root, attestation_key) = setup_pocket_ic();
     let attestation_key_hex = hex(&attestation_key);
 
-    // Rebuild the test WASI and CLI components with PocketIC's verified attestation key
-    // baked into PINNED_ATTESTATION_KEY before calling make_live.
-    build_wasi_test_components(&attestation_key_hex);
+    {
+        let _guard = WASI_ARTIFACT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        build_wasi_test_components(&attestation_key_hex);
+    }
 
     let url = pic.make_live(None);
     let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
@@ -143,6 +147,7 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
         attestation_key_hex,
         guest,
     };
+    let _guard = WASI_ARTIFACT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     run_node(&fixture);
     run_cli(&fixture);
 }
@@ -155,6 +160,7 @@ fn wasi_cli_offline_deploy_against_pocketic() {
     }
     let (pic, teevm, _ledger, user, _root, _attestation_key) = setup_pocket_ic();
     let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
+    let _guard = WASI_ARTIFACT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     run_cli_offline_deploy_against_canister(&pic, teevm, user, &guest);
 }
 
@@ -164,6 +170,7 @@ fn wasi_cli_remote_signer_against_pocketic() {
         eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
         return;
     }
+    let _guard = WASI_ARTIFACT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     run_cli_remote_signer_against_pocketic();
 }
 
