@@ -24,21 +24,24 @@ and its Candid service. The signer keeps its own stable page, its own Candid ser
 FN-DSA domain `teevm/signer/v0/fn-dsa-1024-v0-4-0/hedge`. Scheme key generation stays in each
 canister.
 
-- **API layer.** Four paid update methods: `deploy`, `prepare`, `public_keys`, and `run`. Their
-  prices are constants in the build, and the `prices` query returns them. One free public certified
-  query, `attestation_key`, returns the canister-wide Falcon-1024 verifying key and its IC
-  state-tree certificate. Three free update
-  methods, `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S.
-  Only controllers can call them. One free uncertified query, `module_metadata`, reports whether a
+- **API layer.** Four update methods for callers (`deploy`, `prepare`, `public_keys`, and `run`,
+  with `prepare` folded into `run` at a default price of `$0.00`). Their active prices live in
+  stable memory, are returned by the `prices` query, and can be updated by controllers via
+  `set_prices`. One free public certified query, `attestation_key`, returns the canister-wide
+  Falcon-1024 verifying key and its IC state-tree certificate. Three free update methods,
+  `provisioning_key`, `provision`, and `hedge_status`, take the operator's hedge secret S. Only
+  controllers can call them. One free uncertified query, `module_metadata`, reports whether a
   deployed VK is immutable or updatable and returns the stored developer signature record for an
   updatable module.
-- **Billing.** Each paid method charges the authenticated caller's principal through the separate
-  ledger canister before doing paid work. Fixed-cost methods (`deploy` and `prepare`) charge their
-  exact price. Variable-cost methods (`public_keys` and `run`) reserve the maximum instruction cost
-  up front and settle back to the instructions actually executed. The ledger holds one USD balance
-  per principal, accepts charges from teeVM and controller-authorized charger canisters, tracks open
-  reservations per `(charger, account)`, credits verified Ethereum USDC and USDT deposits, and lets
-  controllers grant credits or withdraw deposited tokens.
+- **Billing.** Paid methods charge the authenticated caller's principal through the separate ledger
+  canister before doing paid work (skipping the ledger when a method's configured price is `0`,
+  such as default `prepare`). `deploy` reserves `deploy_base + byte_fee` and settles spent on
+  success or caller-caused rejection, refunding the full reservation on platform-side install/create
+  failures. Variable-cost methods (`public_keys` and `run`) reserve their cap up front and settle
+  back to actual usage. The ledger holds one USD balance per principal, accepts charges from teeVM
+  and controller-authorized charger canisters, tracks open reservations per `(charger, account)`,
+  credits verified Ethereum USDC and USDT deposits, and lets controllers grant credits or withdraw
+  deposited tokens.
 - **Guest runtime.** Each deployed WASI preview 1 module is transformed with a WASI shim and
   installed in a dedicated program canister on teeVM's confidential subnet (see
   `docs/guest-program-canisters.md`). The shim provides stdin, stdout, fixed `argv`, zero-frozen
@@ -46,8 +49,8 @@ canister.
   holding no keys.
 - **Key material.** Every canister key combines an ICP vetKD secret with the operator's 32-byte
   hedge secret `S`.
-- **Stable storage.** Persists deployed modules, their sealed signing seeds, `S`, and the canister
-  attestation key across upgrades.
+- **Stable storage.** Persists deployed modules, their sealed signing seeds, `S`, the canister
+  attestation key, and controller-configured prices across upgrades.
 
 ## Keys
 
@@ -119,22 +122,26 @@ nonce-scoped public keys locally from `SS'`, signs the canonical key list with t
 attestation key, settles the reservation down to actual instructions used, and returns
 `{ keys, attestation }`.
 
-**`prepare(vk, nonce)`.** Charges the flat fee and returns the hybrid HPKE public key for
-`(vk, nonce)`. When no module is stored at `vk`, `prepare` returns `ModuleNotFound` together with
-the encryption key so clients can seal input before deployment.
+**`prepare(vk, nonce)`.** Requires an authenticated caller, charges `prices.prepare` when non-zero
+(default `$0.00`, skipping the ledger), and returns the hybrid HPKE public key for `(vk, nonce)`.
+When no module is stored at `vk`, `prepare` returns `ModuleNotFound` together with the encryption
+key so clients can seal input before deployment.
 
 **`run(vk, nonce, encrypted_input, schemes, signing_nonce, committed?)`.** Validates arguments and
-checks that the module exists with a deployed program canister, then reserves the maximum run price
-on the ledger. After the reservation succeeds, `run` decrypts the private input for the immediate
-caller and calls `exec` on the module's program canister. If decryption fails, `run` settles to the
-instructions used and returns `DecryptionFailed`. If the program canister call is rejected (from a
-trap or the subnet instruction limit), `run` settles the full reservation and returns `GuestFailed`
-(or settles `used = 0` on a `SysTransient` reject where the guest never ran). When `exec` returns,
-`run` checks exit status, stdout length, and `committed` before touching `SS'`. For requests
-including a hedged scheme (`Schnorr_Secp256k1` or `Fn_Dsa_1024_V0_4_0`), `run` draws one consensus
-`raw_rand`. `run` then unseals `SS'`, derives the requested `(signing_nonce, scheme)` keys locally,
-signs raw stdout, drops all secrets, settles the reservation to the summed instruction count across
-teeVM and the program canister `exec` call, and returns `{ committed, signatures }`.
+checks that the module exists with a deployed program canister, then reserves `prices.run_reservation`
+(default `$1.00`) on the ledger. After the reservation succeeds, `run` decrypts the private input for
+the immediate caller and calls `exec` on the module's program canister. If decryption fails, `run`
+settles `prices.run_base` (`$0.10`, clamped to the reservation) for spam deterrence and returns
+`DecryptionFailed`. If the program canister call is rejected (from a trap or the subnet instruction
+limit), `run` infers burned guest instructions from the program canister's cycle delta, replenishes
+the program canister's spent cycles, settles `prices.run(inferred).min(reserved)`, and returns
+`GuestFailed` (or settles `used = 0` and tops up one run on a `SysTransient` reject where the guest
+never ran). When `exec` returns, `run` checks exit status, stdout length, and `committed` before
+touching `SS'`. For requests including a hedged scheme (`Schnorr_Secp256k1` or
+`Fn_Dsa_1024_V0_4_0`), `run` draws one consensus `raw_rand`. `run` then unseals `SS'`, derives the
+requested `(signing_nonce, scheme)` keys locally, signs raw stdout, drops all secrets, settles the
+reservation against the guest instructions reported by `exec` (capped at `reserved`), and returns
+`{ committed, signatures }`.
 
 ## Signatures
 

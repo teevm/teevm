@@ -4,7 +4,7 @@ use std::{cell::RefCell, collections::BTreeSet, io::Write};
 
 use candid::Nat;
 use flate2::{Compression, GzBuilder};
-use ic_cdk::api::{PerformanceCounterType, canister_self, performance_counter, subnet_self_node_count};
+use ic_cdk::api::{canister_self, subnet_self_node_count};
 use ic_cdk::call::{Call, CallFailed, Error as CallError, RejectCode};
 use ic_cdk_management_canister::{
     CanisterInstallMode, CanisterSettings, CanisterStatusArgs, ChunkHash, ClearChunkStoreArgs, CreateCanisterArgs,
@@ -68,7 +68,6 @@ pub(crate) enum GuestOutput {
 }
 
 pub(crate) struct GuestCall {
-    pub setup: u64,
     pub result: Result<GuestReply, Error>,
     pub never_ran: bool,
 }
@@ -88,49 +87,25 @@ fn prepare_with_principal(wasm: &[u8], principal: &[u8]) -> Result<Prepared, Err
     })
 }
 
-pub(crate) enum CanisterFate {
-    CreateFailed,
-    UpdateFailed,
-}
-
-pub(crate) struct InstallFailure {
-    pub fate: CanisterFate,
-    pub error: Error,
-}
-
 pub(crate) async fn install(
     existing: Option<PrincipalId>,
     prepared: &Prepared,
     mode: InstallMode,
-) -> Result<PrincipalId, InstallFailure> {
+) -> Result<PrincipalId, Error> {
     if let Some(id) = existing {
-        match lookup(id).await {
-            Ok(Presence::Present) if matches!(mode, InstallMode::Keep) => return Ok(id),
-            Ok(Presence::Present) => {
-                if let Err(error) = reinstall(id, prepared).await {
-                    return Err(InstallFailure {
-                        fate: CanisterFate::UpdateFailed,
-                        error,
-                    });
-                }
+        match lookup(id).await? {
+            Presence::Present if matches!(mode, InstallMode::Keep) => return Ok(id),
+            Presence::Present => {
+                reinstall(id, prepared).await?;
                 if let Err(error) = fund_horizon(id, prepared).await {
                     ic_cdk::println!("teevm: program canister top-up failed: {error:?}");
                 }
                 return Ok(id);
             }
-            Ok(Presence::Deleted) => {}
-            Err(error) => {
-                return Err(InstallFailure {
-                    fate: CanisterFate::UpdateFailed,
-                    error,
-                });
-            }
+            Presence::Deleted => {}
         }
     }
-    create(prepared).await.map_err(|error| InstallFailure {
-        fate: CanisterFate::CreateFailed,
-        error,
-    })
+    create(prepared).await
 }
 
 pub(crate) async fn call_exec(canister: PrincipalId, random_seed: &[u8; 32], stdin: &[u8]) -> GuestCall {
@@ -141,29 +116,24 @@ pub(crate) async fn call_exec(canister: PrincipalId, random_seed: &[u8; 32], std
     let pending = Call::unbounded_wait(canister, "exec")
         .with_raw_args(&args)
         .with_cycles(cycles);
-    let setup = performance_counter(PerformanceCounterType::InstructionCounter);
     let outcome = pending.await;
     args.fill(0);
     match outcome {
         Ok(response) => match parse_reply(&response.into_bytes()) {
             Ok((instructions, output)) => GuestCall {
-                setup,
                 result: Ok(GuestReply { instructions, output }),
                 never_ran: false,
             },
             Err(error) => GuestCall {
-                setup,
                 result: Err(error),
                 never_ran: false,
             },
         },
         Err(CallFailed::CallRejected(rejected)) => GuestCall {
-            setup,
             never_ran: rejected.raw_reject_code() == RejectCode::SysTransient as u32,
             result: Err(super::guest_rejection(&rejected)),
         },
         Err(_) => GuestCall {
-            setup,
             never_ran: false,
             result: Err(Error::GuestFailed("the guest call was not performed".to_string())),
         },
@@ -198,26 +168,55 @@ pub(crate) async fn cycle_balance(canister: PrincipalId) -> Option<u128> {
 }
 
 /// Deposits what this exec removed, plus one eighth, and never more than one run.
-/// Returns instruction counts for slices that have already ended. The caller counts the current slice.
-pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128, instructions: u64) -> u64 {
-    let before_status = performance_counter(PerformanceCounterType::InstructionCounter);
+pub(crate) async fn replenish_spent(canister: PrincipalId, before: u128, instructions: u64) {
     let Ok(status) = canister_status(&CanisterStatusArgs { canister_id: canister }).await else {
-        return before_status;
+        return;
     };
     let now = nat_u128(&status.cycles);
     let observed = before.saturating_sub(now);
     let priced = call_cost(subnet_self_node_count(), instructions);
     let spent = observed.min(priced);
     if spent == 0 {
-        return before_status;
+        return;
     }
-    let before_deposit = performance_counter(PerformanceCounterType::InstructionCounter);
     let _ = deposit_cycles(
         &DepositCyclesArgs { canister_id: canister },
         spent.saturating_add(spent / 8),
     )
     .await;
-    before_status.saturating_add(before_deposit)
+}
+
+/// Infers burned guest instructions from the program canister's cycle drop on a trapped or
+/// rejected `exec`, and replenishes the spent cycles (plus one eighth) so repeated traps cannot
+/// drain the program canister. Must be called while holding `guard_canister(canister)`.
+pub(crate) async fn settle_trap_cycles(canister: PrincipalId, before: Option<u128>) -> Option<u64> {
+    let before = before?;
+    let status = canister_status(&CanisterStatusArgs { canister_id: canister })
+        .await
+        .ok()?;
+    let after = nat_u128(&status.cycles);
+    let observed = before.saturating_sub(after);
+    let nodes = subnet_self_node_count();
+    let inferred = infer_instructions(nodes, observed);
+    let spent = observed.min(one_run_cycles(nodes));
+    if spent > 0 {
+        let _ = deposit_cycles(
+            &DepositCyclesArgs { canister_id: canister },
+            spent.saturating_add(spent / 8),
+        )
+        .await;
+    }
+    Some(inferred)
+}
+
+/// Inverts confidential-subnet execution cycle billing (`sev(UPDATE_BASE_13, nodes)` plus
+/// `CYCLES_PER_INSTRUCTION_13 * nodes / 7` per instruction), capped at [`MAX_RUN_INSTRUCTIONS`].
+pub(crate) fn infer_instructions(nodes: u32, observed_cycles: u128) -> u64 {
+    let base = sev(UPDATE_BASE_13, nodes);
+    let exec_cycles = observed_cycles.saturating_sub(base);
+    let denom = CYCLES_PER_INSTRUCTION_13.saturating_mul(u128::from(nodes.max(1)));
+    let inferred = exec_cycles.saturating_mul(7) / denom;
+    u64::try_from(inferred).unwrap_or(u64::MAX).min(MAX_RUN_INSTRUCTIONS)
 }
 
 pub(crate) fn uploaded_hash(bytes: &[u8]) -> [u8; 32] {
@@ -721,6 +720,27 @@ mod tests {
         let run = one_run_cycles(13);
         assert_eq!(run_attachment(13), run + run / 8);
         assert!(run > u128::from(MAX_RUN_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn infer_instructions_inverts_base_fee_and_node_scaling_and_caps() {
+        // 7-node confidential subnet: exact 1 cycle/instruction above 5M base fee.
+        assert_eq!(infer_instructions(7, 0), 0);
+        assert_eq!(infer_instructions(7, 5_000_000), 0);
+        assert_eq!(infer_instructions(7, 5_000_000 + 1_000_000_000), 1_000_000_000);
+        assert_eq!(
+            infer_instructions(7, 5_000_000 + u128::from(MAX_RUN_INSTRUCTIONS)),
+            MAX_RUN_INSTRUCTIONS
+        );
+        assert_eq!(infer_instructions(7, u128::MAX), MAX_RUN_INSTRUCTIONS);
+
+        // 14-node confidential subnet: 2 cycles/instruction above 10M base fee.
+        assert_eq!(infer_instructions(14, 10_000_000), 0);
+        assert_eq!(infer_instructions(14, 10_000_000 + 2_000_000_000), 1_000_000_000);
+        assert_eq!(
+            infer_instructions(14, 10_000_000 + 2 * u128::from(MAX_RUN_INSTRUCTIONS)),
+            MAX_RUN_INSTRUCTIONS
+        );
     }
 
     #[test]

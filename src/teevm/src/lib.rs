@@ -53,9 +53,9 @@ use crate::{
     api::{
         AttestationKeyResponse, AttestationKeyResult, DeployRequest, DeployResponse, DeployResult, Error,
         HedgeStatusResult, InitArgs, MAX_RUN_INSTRUCTIONS, ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult,
-        PRICES, PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, ProvisionResult,
-        ProvisioningKeyResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse,
-        RunResult, SignatureScheme, Signed,
+        PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, ProvisionResult, ProvisioningKeyResult,
+        PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest, RunResponse, RunResult, SetPricesResult,
+        SignatureScheme, Signed,
     },
     secrets::{DecryptionKey, RawDecryptionKey},
     store::{Config, DeployedModule, ModuleV0, SealedAttestationKey, UpdatableModule, Vk},
@@ -561,27 +561,41 @@ fn parse_bytes32(field: &str, bytes: &ByteBuf) -> Result<[u8; 32], Error> {
 
 #[query]
 fn prices() -> Prices {
-    PRICES
+    store::prices()
+}
+
+/// Updates the active prices persisted in stable memory. Controller-only and uncharged.
+#[update]
+fn set_prices(prices: Prices) -> SetPricesResult {
+    if !ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
+        return Err(Error::Unauthorized("only a controller can set prices".to_string()));
+    }
+    if let Err(message) = prices.validate(MAX_DECOMPRESSED_WASM_BYTES) {
+        return Err(Error::InvalidArgument(message.to_string()));
+    }
+    store::set_prices(prices);
+    Ok(prices)
 }
 
 #[update]
 async fn deploy(request: DeployRequest) -> DeployResult {
     let caller = billing::caller()?;
     let vk = parse_bytes32("vk", &request.vk)?;
+    let prices = store::prices();
     match request.signed {
-        None => deploy_immutable(caller, vk, request.wasm_module.into_vec()).await,
-        Some(signed) => deploy_signed(caller, vk, request.wasm_module.into_vec(), signed).await,
+        None => deploy_immutable(caller, prices, vk, request.wasm_module.into_vec()).await,
+        Some(signed) => deploy_signed(caller, prices, vk, request.wasm_module.into_vec(), signed).await,
     }
 }
 
 /// Deploys an immutable module: charges and decompresses `bytes`, validates WASI compliance,
 /// checks `vk == BLAKE3(wasm)`, and derives and seals `SS'` once via vetKD if `vk` is new.
-async fn deploy_immutable(caller: Principal, vk: Vk, bytes: Vec<u8>) -> DeployResult {
+async fn deploy_immutable(caller: Principal, prices: Prices, vk: Vk, bytes: Vec<u8>) -> DeployResult {
     if matches!(store::get_module(&vk), Some(DeployedModule::Updatable(_))) {
         return Err(signed_required());
     }
     let keys = ready_keys().await?;
-    let (wasm, charge) = charge_wasm_bytes(caller, bytes).await?;
+    let (wasm, charge) = charge_wasm_bytes(caller, prices, bytes).await?;
     charge.finish(deploy_immutable_charged(vk, wasm, keys).await).await
 }
 
@@ -599,7 +613,9 @@ async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Res
     if store::contains_module(&vk) {
         return keep_immutable(vk, &wasm, &prepared, response).await;
     }
-    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk).await?;
+    let sealed_signing_seed = derive_sealed_signing_seed(&keys.decryption_key, &vk)
+        .await
+        .map_err(Settle::Unused)?;
     let _guard = program_canister::guard_vk(&vk).await;
     if store::contains_module(&vk) {
         drop(sealed_signing_seed);
@@ -608,7 +624,7 @@ async fn deploy_immutable_charged(vk: Vk, wasm: Vec<u8>, keys: ReadyKeys) -> Res
     }
     let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
         .await
-        .map_err(settle_fate)?;
+        .map_err(Settle::Unused)?;
     let stored = store::insert_module_if_absent(
         vk,
         DeployedModule::V0(ModuleV0 {
@@ -649,7 +665,7 @@ async fn keep_immutable(
                 program_canister::InstallMode::Keep,
             )
             .await
-            .map_err(settle_fate)?;
+            .map_err(Settle::Unused)?;
             if module.canister.as_slice() != id.as_slice() {
                 let mut module = module;
                 module.canister = id.as_slice().to_vec();
@@ -664,7 +680,7 @@ async fn keep_immutable(
     }
 }
 
-async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
+async fn deploy_signed(caller: Principal, prices: Prices, vk: Vk, bytes: Vec<u8>, signed: Signed) -> DeployResult {
     let scheme = signed.signature_scheme;
     let public_key = signed.public_key.as_slice();
     program::validate_public_key(scheme, public_key).map_err(Error::InvalidArgument)?;
@@ -697,7 +713,7 @@ async fn deploy_signed(caller: Principal, vk: Vk, bytes: Vec<u8>, signed: Signed
         }
     };
     let ready = if updating { None } else { Some(ready_keys().await?) };
-    let (wasm, charge) = charge_wasm_bytes(caller, bytes).await?;
+    let (wasm, charge) = charge_wasm_bytes(caller, prices, bytes).await?;
     charge
         .finish(deploy_signed_charged(vk, wasm, signed, previous_hash, exact_fields, updating, ready).await)
         .await
@@ -746,7 +762,7 @@ async fn deploy_signed_charged(
             program_canister::InstallMode::Replace,
         )
         .await
-        .map_err(settle_fate)?;
+        .map_err(Settle::Unused)?;
         let replaced = store::replace_module(
             &vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -778,7 +794,9 @@ async fn deploy_signed_charged(
             previous_hash.as_ref(),
             signed.signature.as_slice(),
         )?;
-        let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk).await?;
+        let sealed_signing_seed = derive_sealed_signing_seed(&ready.decryption_key, &vk)
+            .await
+            .map_err(Settle::Unused)?;
         let _guard = program_canister::guard_vk(&vk).await;
         match store::get_module(&vk) {
             None => {}
@@ -799,7 +817,7 @@ async fn deploy_signed_charged(
         }
         let id = program_canister::install(None, &prepared, program_canister::InstallMode::Keep)
             .await
-            .map_err(settle_fate)?;
+            .map_err(Settle::Unused)?;
         let stored = store::insert_module_if_absent(
             vk,
             DeployedModule::Updatable(UpdatableModule {
@@ -878,7 +896,7 @@ async fn keep_updatable(
         program_canister::InstallMode::Keep,
     )
     .await
-    .map_err(settle_fate)?;
+    .map_err(Settle::Unused)?;
     if module.canister.as_slice() != id.as_slice() {
         let mut module = module;
         if module.code_hash.is_empty() {
@@ -938,58 +956,38 @@ impl DeployCharge {
     }
 }
 
-fn settle_fate(failure: program_canister::InstallFailure) -> Settle {
-    match failure.fate {
-        program_canister::CanisterFate::CreateFailed => Settle::Unused(failure.error),
-        program_canister::CanisterFate::UpdateFailed => Settle::Bill(failure.error),
+async fn charge_wasm_bytes(
+    caller: Principal,
+    prices: Prices,
+    bytes: Vec<u8>,
+) -> Result<(Vec<u8>, DeployCharge), Error> {
+    if prices.deploy_base > 0 {
+        billing::charge(caller, prices.deploy_base).await?;
     }
-}
-
-#[cfg(test)]
-mod deploy_charge_tests {
-    use super::*;
-
-    #[test]
-    fn a_discarded_canister_releases_the_fee_and_a_kept_one_does_not() {
-        let absent = program_canister::InstallFailure {
-            fate: program_canister::CanisterFate::CreateFailed,
-            error: Error::BillingFailed("install".to_string()),
-        };
-        assert!(matches!(settle_fate(absent), Settle::Unused(Error::BillingFailed(_))));
-        let retained = program_canister::InstallFailure {
-            fate: program_canister::CanisterFate::UpdateFailed,
-            error: Error::BillingFailed("reinstall".to_string()),
-        };
-        assert!(matches!(settle_fate(retained), Settle::Bill(Error::BillingFailed(_))));
-    }
-}
-
-async fn charge_wasm_bytes(caller: Principal, bytes: Vec<u8>) -> Result<(Vec<u8>, DeployCharge), Error> {
-    billing::charge(caller, PRICES.deploy_base).await?;
     let wasm = if bytes.starts_with(&GZIP_MAGIC) {
         match decode_wasm_module(bytes, MAX_DECOMPRESSED_WASM_BYTES).map_err(Error::InvalidModule) {
             Ok(wasm) => wasm,
             Err(error) => {
-                settle_spent(caller, PRICES.deploy_base).await;
+                settle_spent(caller, prices.deploy_base).await;
                 return Err(error);
             }
         }
     } else {
         bytes
     };
-    let byte_fee = PRICES.deploy(wasm.len()).saturating_sub(PRICES.deploy_base);
+    let total = prices.deploy(wasm.len());
+    let byte_fee = total.saturating_sub(prices.deploy_base);
     if byte_fee > 0
         && let Err(error) = billing::charge(caller, byte_fee).await
     {
-        settle_spent(caller, PRICES.deploy_base).await;
+        settle_spent(caller, prices.deploy_base).await;
         return Err(error);
     }
-    settle_spent(caller, PRICES.deploy_base).await;
     Ok((
         wasm,
         DeployCharge {
             caller,
-            reserved: byte_fee,
+            reserved: total,
         },
     ))
 }
@@ -1120,13 +1118,16 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         DeployedModule::Updatable(module) => module.sealed_signing_seed,
     };
 
-    let Some(cap) = PRICES.public_keys_reservation(MAX_RUN_INSTRUCTIONS) else {
+    let prices = store::prices();
+    let Some(cap) = prices.public_keys_reservation(MAX_RUN_INSTRUCTIONS) else {
         return Err(Error::BillingFailed(
             "the public_keys price does not fit in a 64-bit balance".to_string(),
         ));
     };
     let attestation_key = store::attestation_key().ok_or(Error::NotReady)?;
-    billing::charge(caller, cap).await?;
+    if cap > 0 {
+        billing::charge(caller, cap).await?;
+    }
     let signing_rand = match consensus_signing_rand().await {
         Ok(tape) => tape,
         Err(error) => {
@@ -1134,7 +1135,7 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
                 caller,
                 cap,
                 "public_keys",
-                |n| PRICES.public_keys(n),
+                |n| prices.public_keys(n),
                 PriorInstructions::NONE,
             )
             .await;
@@ -1164,15 +1165,16 @@ async fn public_keys(request: PublicKeyRequest) -> PublicKeyResult {
         caller,
         cap,
         "public_keys",
-        |n| PRICES.public_keys(n),
+        |n| prices.public_keys(n),
         PriorInstructions::NONE,
     )
     .await;
     Ok(response)
 }
 
-/// Charges the flat `prepare` fee and returns the HPKE public key for `(vk, nonce)`, carrying the
-/// key inside `PrepareError` when `vk` is not deployed yet.
+/// Returns the HPKE public key for `(vk, nonce)`, carrying the key inside `PrepareError` when
+/// `vk` is not deployed yet. Charges `prices.prepare` when non-zero; with the default `0` price,
+/// skips calling the ledger while still requiring an authenticated caller.
 #[update]
 async fn prepare(request: PrepareRequest) -> PrepareResult {
     let without_key = |error| PrepareError {
@@ -1183,9 +1185,12 @@ async fn prepare(request: PrepareRequest) -> PrepareResult {
     let vk = parse_bytes32("vk", &request.vk).map_err(without_key)?;
     let nonce = parse_bytes32("nonce", &request.nonce).map_err(without_key)?;
     let key = ready_keys().await.map_err(without_key)?.decryption_key;
+    let prices = store::prices();
 
-    billing::charge(caller, PRICES.prepare).await.map_err(without_key)?;
-    settle_spent(caller, PRICES.prepare).await;
+    if prices.prepare > 0 {
+        billing::charge(caller, prices.prepare).await.map_err(without_key)?;
+        settle_spent(caller, prices.prepare).await;
+    }
     let encryption_key = ByteBuf::from(key.input_encryption_key(&vk, &nonce));
     if store::contains_module(&vk) {
         Ok(PrepareResponse { encryption_key })
@@ -1255,9 +1260,9 @@ fn module_sealed_signing_seed(module: DeployedModule) -> Vec<u8> {
     }
 }
 
-/// Reserves the maximum run price, decrypts the caller's private input, executes the deployed Wasm
-/// module in its program canister, signs raw stdout under `(vk, signing_nonce, scheme)`, and
-/// settles the reservation.
+/// Reserves `prices.run_reservation`, decrypts the caller's private input, executes the deployed
+/// Wasm module in its program canister, signs raw stdout under `(vk, signing_nonce, scheme)`, and
+/// settles the reservation against guest instructions executed.
 #[update]
 async fn run(request: RunRequest) -> RunResult {
     let caller = billing::caller()?;
@@ -1275,12 +1280,15 @@ async fn run(request: RunRequest) -> RunResult {
         None => return Err(Error::ModuleNotFound),
     }
 
-    let Some(cap) = PRICES.reservation(MAX_RUN_INSTRUCTIONS) else {
+    let prices = store::prices();
+    let Some(cap) = prices.reservation() else {
         return Err(Error::BillingFailed(
-            "the run price does not fit in a 64-bit balance".to_string(),
+            "the run reservation does not fit in a 64-bit balance".to_string(),
         ));
     };
-    billing::charge(caller, cap).await?;
+    if cap > 0 {
+        billing::charge(caller, cap).await?;
+    }
     let key = match held_decryption_key() {
         Ok(key) => key,
         Err(error) => {
@@ -1290,7 +1298,7 @@ async fn run(request: RunRequest) -> RunResult {
     };
     let Some(private_input) = key.open_input(&vk, &nonce, caller.as_slice(), &request.encrypted_input) else {
         drop(key);
-        settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions::NONE).await;
+        settle_used(caller, cap, prices.run_base).await;
         return Err(Error::DecryptionFailed);
     };
     let random_seed = Zeroizing::new(key.guest_random_seed(&vk, &private_input));
@@ -1313,59 +1321,61 @@ async fn run(request: RunRequest) -> RunResult {
     let seed = Zeroizing::new(*random_seed);
     drop(private_input);
     drop(random_seed);
-    let before_guard = execution_instructions();
-    let (guard, suspended) = program_canister::guard_canister(canister).await;
-    let mut prior = execution_instructions();
-    if suspended {
-        prior = prior.saturating_add(before_guard);
-    }
+    let (guard, _) = program_canister::guard_canister(canister).await;
     let before = program_canister::cycle_balance(canister).await;
-    let mut guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
+    let guest_call = program_canister::call_exec(canister, &seed, stdin.as_slice()).await;
     drop(stdin);
     drop(seed);
-    guest_call.setup = guest_call.setup.saturating_add(prior);
-    if guest_call.result.is_ok()
-        && let Some(before) = before
-    {
-        let tail = program_canister::replenish_spent(canister, before, guest_call_instructions(&guest_call)).await;
-        guest_call.setup = guest_call.setup.saturating_add(tail);
-    }
-    drop(guard);
-    let setup = guest_call.setup;
     let reply = match guest_call.result {
-        Ok(reply) => reply,
+        Ok(reply) => {
+            if let Some(before) = before {
+                program_canister::replenish_spent(canister, before, reply.instructions).await;
+            }
+            drop(guard);
+            reply
+        }
         Err(error) => {
             if guest_call.never_ran {
+                drop(guard);
                 program_canister::top_up_one_run(canister).await;
                 settle_unused(caller, cap).await;
             } else {
-                settle_spent(caller, cap).await;
+                let inferred = program_canister::settle_trap_cycles(canister, before).await;
+                drop(guard);
+                let used = match inferred {
+                    Some(instructions) => {
+                        ic_cdk::println!("run instructions {instructions}");
+                        prices.run(instructions)
+                    }
+                    None => prices.run(MAX_RUN_INSTRUCTIONS),
+                };
+                settle_used(caller, cap, used).await;
             }
             return Err(error);
         }
     };
-    let carried = setup.saturating_add(reply.instructions);
+    let guest_instructions = reply.instructions;
     let committed = match sealed_sign::commit_output(&request.schemes, precommitted, reply.output) {
         Ok(committed) => committed,
         Err(error) => {
-            settle_reservation(caller, cap, "run", |n| PRICES.run(n), PriorInstructions(carried)).await;
+            ic_cdk::println!("run instructions {guest_instructions}");
+            settle_used(caller, cap, prices.run(guest_instructions)).await;
             return Err(error);
         }
     };
 
-    let (prior, signing_rand) = if schemes_use_aux_rand(&request.schemes) {
+    let signing_rand = if schemes_use_aux_rand(&request.schemes) {
         ic_cdk::println!("run raw_rand");
-        let between = execution_instructions();
-        let so_far = PriorInstructions(carried.saturating_add(between));
         match consensus_signing_rand().await {
-            Ok(tape) => (so_far, Some(tape)),
+            Ok(tape) => Some(tape),
             Err(error) => {
-                settle_reservation(caller, cap, "run", |n| PRICES.run(n), so_far).await;
+                ic_cdk::println!("run instructions {guest_instructions}");
+                settle_used(caller, cap, prices.run(guest_instructions)).await;
                 return Err(error);
             }
         }
     } else {
-        (PriorInstructions(carried), None)
+        None
     };
 
     let sign_result = {
@@ -1387,16 +1397,9 @@ async fn run(request: RunRequest) -> RunResult {
         })
     };
     drop(signing_rand);
-    match sign_result {
-        Ok(response) => {
-            settle_reservation(caller, cap, "run", |n| PRICES.run(n), prior).await;
-            Ok(response)
-        }
-        Err(error) => {
-            settle_spent(caller, cap).await;
-            Err(error)
-        }
-    }
+    ic_cdk::println!("run instructions {guest_instructions}");
+    settle_used(caller, cap, prices.run(guest_instructions)).await;
+    sign_result
 }
 
 /// `committed` is optional except for ECDSA, which requires a 32-byte digest that is not zero
@@ -1453,10 +1456,6 @@ async fn consensus_signing_rand() -> Result<Zeroizing<[u8; 32]>, Error> {
     Ok(Zeroizing::new(tape))
 }
 
-fn guest_call_instructions(call: &program_canister::GuestCall) -> u64 {
-    call.result.as_ref().map(|reply| reply.instructions).unwrap_or(0)
-}
-
 fn execution_instructions() -> u64 {
     ic_cdk::api::performance_counter(ic_cdk::api::PerformanceCounterType::InstructionCounter)
 }
@@ -1479,7 +1478,16 @@ async fn settle_reservation(
 ) {
     let instructions = execution_instructions().saturating_add(prior.0);
     ic_cdk::println!("{label} instructions {instructions}");
-    let used = price(instructions).min(reserved);
+    settle_used(caller, reserved, price(instructions)).await;
+}
+
+/// Settles `reserved` to `used.min(reserved)`. Skips the ledger when `reserved == 0`.
+/// A failed settle leaves the reservation in place. The debit stands.
+async fn settle_used(caller: Principal, reserved: u64, used: u64) {
+    if reserved == 0 {
+        return;
+    }
+    let used = used.min(reserved);
     if let Err(error) = billing::settle(caller, reserved, used).await {
         ic_cdk::println!("teevm: settling the reservation failed: {error:?}");
     }
@@ -1488,13 +1496,19 @@ async fn settle_reservation(
 /// Releases a charge that was fully used. Credits nothing.
 /// A failed settle leaves the reservation in place.
 async fn settle_spent(caller: Principal, amount: u64) {
+    if amount == 0 {
+        return;
+    }
     if let Err(error) = billing::settle(caller, amount, amount).await {
         ic_cdk::println!("teevm: settling the charge failed: {error:?}");
     }
 }
 
-/// Releases a reservation the guest never started. `used` is 0.
+/// Releases a reservation that was not used. `used` is 0.
 async fn settle_unused(caller: Principal, reserved: u64) {
+    if reserved == 0 {
+        return;
+    }
     if let Err(error) = billing::settle(caller, reserved, 0).await {
         ic_cdk::println!("teevm: settling the reservation failed: {error:?}");
     }

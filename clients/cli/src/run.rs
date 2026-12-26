@@ -117,8 +117,10 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             println!("prepare {}", prices.prepare);
             println!("public-key {}", prices.public_key);
             println!("run-base {}", prices.run_base);
+            println!("run-included-instructions {}", prices.run_included_instructions);
             println!("run-instruction-numerator {}", prices.run_instruction_numerator);
             println!("run-instruction-denominator {}", prices.run_instruction_denominator);
+            println!("run-reservation {}", prices.run_reservation);
         }
         Command::LedgerBalance => {
             let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;

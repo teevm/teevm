@@ -47,14 +47,18 @@ export interface PricesResult {
   deployPerByte: bigint;
   /** Fixed prepare charge. */
   prepare: bigint;
-  /** Fixed charge for one public-key scheme. */
+  /** Minimum public-keys charge floor. */
   publicKey: bigint;
   /** Fixed run charge. */
   runBase: bigint;
+  /** Guest instructions included in runBase before per-instruction billing starts. */
+  runIncludedInstructions: bigint;
   /** Numerator of the per-instruction run price. */
   runInstructionNumerator: bigint;
-  /** Denominator of the per-instruction run price. */
+  /** Denominator of the per-instruction run price, in instructions. */
   runInstructionDenominator: bigint;
+  /** Upfront ledger reservation for run, in microcents. */
+  runReservation: bigint;
 }
 
 /** Scheme public keys after the Falcon attestation check. */

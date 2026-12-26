@@ -56,11 +56,13 @@ async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal) {
     let prices = client.prices().await.unwrap();
     assert_eq!(prices.deploy_base, 70 * DOLLAR / 100);
     assert_eq!(prices.deploy_per_byte, DOLLAR / 1_000_000);
-    assert_eq!(prices.prepare, DOLLAR / 100);
+    assert_eq!(prices.prepare, 0);
     assert_eq!(prices.public_key, DOLLAR / 100);
     assert_eq!(prices.run_base, 10 * DOLLAR / 100);
+    assert_eq!(prices.run_included_instructions, 400_000_000);
     assert_eq!(prices.run_instruction_numerator, 25_000);
     assert_eq!(prices.run_instruction_denominator, 1_000_000);
+    assert_eq!(prices.run_reservation, DOLLAR);
 
     let vk = client.deploy(guest).await.unwrap();
     assert_eq!(vk.as_bytes(), &module_hash(guest));
