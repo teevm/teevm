@@ -3278,7 +3278,7 @@ fn xz_bytes(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn xz_with_raw_dict_prop(dict_size_prop: u8) -> Vec<u8> {
+fn xz_stream_with_dict_prop(payload: &[u8], dict_size_prop: u8) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
         for &byte in data {
@@ -3291,16 +3291,54 @@ fn xz_with_raw_dict_prop(dict_size_prop: u8) -> Vec<u8> {
         !crc
     }
 
+    fn push_vli(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    assert!(!payload.is_empty() && payload.len() <= 65_536);
+    let flags = [0x00, 0x01];
     let mut out = Vec::new();
     out.extend_from_slice(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
-    let flags = [0x00, 0x04];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&crc32(&flags).to_le_bytes());
 
     let block_header = [0x02, 0x00, 0x21, 0x01, dict_size_prop, 0x00, 0x00, 0x00];
     out.extend_from_slice(&block_header);
     out.extend_from_slice(&crc32(&block_header).to_le_bytes());
+
+    let chunk_len = u16::try_from(payload.len() - 1).unwrap();
+    out.push(0x01);
+    out.extend_from_slice(&chunk_len.to_be_bytes());
+    out.extend_from_slice(payload);
     out.push(0x00);
+
+    let compressed_len = 3 + payload.len() + 1;
+    let block_pad = (4 - (compressed_len % 4)) % 4;
+    out.resize(out.len() + block_pad, 0);
+    out.extend_from_slice(&crc32(payload).to_le_bytes());
+
+    let unpadded_size = (12 + compressed_len + 4) as u64;
+    let mut index = vec![0x00, 0x01];
+    push_vli(&mut index, unpadded_size);
+    push_vli(&mut index, payload.len() as u64);
+    while !index.len().is_multiple_of(4) {
+        index.push(0);
+    }
+    let index_crc = crc32(&index);
+    index.extend_from_slice(&index_crc.to_le_bytes());
+    let backward_size = u32::try_from((index.len() / 4) - 1).unwrap();
+    out.extend_from_slice(&index);
+
+    let mut footer_body = [0u8; 6];
+    footer_body[..4].copy_from_slice(&backward_size.to_le_bytes());
+    footer_body[4..].copy_from_slice(&flags);
+    out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    out.extend_from_slice(&footer_body);
+    out.extend_from_slice(b"YZ");
     out
 }
 
@@ -3687,6 +3725,7 @@ fn deploy_rejects_corrupt_truncated_trailing_oversized_and_high_dict_xz_cleanly(
     assert!(over_cap.len() < 64 * 1024);
     assert!(big_bomb.len() < 64 * 1024);
 
+    let cat_raw = wat::parse_str(CAT).unwrap();
     let cases = [
         ("magic only", vec![0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]),
         ("truncated", valid[..valid.len() - 4].to_vec()),
@@ -3695,13 +3734,21 @@ fn deploy_rejects_corrupt_truncated_trailing_oversized_and_high_dict_xz_cleanly(
         ("trailing byte", trailing_byte),
         ("over cap", over_cap),
         ("32 MiB bomb", big_bomb),
-        ("32 MiB dict header", xz_with_raw_dict_prop(33)),
-        ("64 MiB dict header", xz_with_raw_dict_prop(35)),
-        ("4 GiB dict header", xz_with_raw_dict_prop(40)),
         ("empty xz", xz_bytes(b"")),
     ];
-    let total_grant =
-        base_fee * i128::try_from(cases.len()).unwrap() + bad_wasm_fee + i128::from(PRICES.deploy(raw.len()));
+    let dict_cases = [
+        (
+            "16 MiB dict exceeds 16 MiB mem cap",
+            xz_stream_with_dict_prop(&cat_raw, 24),
+        ),
+        ("32 MiB dict header", xz_stream_with_dict_prop(&cat_raw, 26)),
+        ("64 MiB dict header", xz_stream_with_dict_prop(&cat_raw, 28)),
+        ("4 GiB dict header", xz_stream_with_dict_prop(&cat_raw, 40)),
+    ];
+    let total_grant = base_fee * i128::try_from(cases.len() + dict_cases.len()).unwrap()
+        + bad_wasm_fee
+        + i128::from(PRICES.deploy(cat_raw.len()))
+        + i128::from(PRICES.deploy(raw.len()));
     teevm.grant(alice, u64::try_from(total_grant).unwrap()).unwrap();
     let mut balance = teevm.credits(alice).unwrap();
     let mut charged = || {
@@ -3714,6 +3761,22 @@ fn deploy_rejects_corrupt_truncated_trailing_oversized_and_high_dict_xz_cleanly(
         assert!(matches!(result, Err(Error::InvalidModule(_))), "{label}: {result:?}");
         assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
     }
+
+    for (label, payload) in dict_cases {
+        let result = teevm.deploy_as(alice, &payload);
+        assert!(
+            matches!(result, Err(Error::InvalidModule(ref msg)) if msg.contains("needed memory too big for mem_limit_kb")),
+            "{label}: {result:?}"
+        );
+        assert_eq!(charged(), base_fee, "{label} keeps deploy_base charged");
+    }
+
+    let cat_12_mib_dict = xz_stream_with_dict_prop(&cat_raw, 23);
+    let cat_deployed = teevm
+        .deploy_with_vk(alice, &cat_12_mib_dict, &module_hash(&cat_raw))
+        .unwrap();
+    assert_eq!(vk_of(&cat_deployed), module_hash(&cat_raw));
+    assert_eq!(charged(), i128::from(PRICES.deploy(cat_raw.len())));
 
     let xz_junk = xz_bytes(bad_wasm);
     assert!(matches!(teevm.deploy_as(alice, &xz_junk), Err(Error::InvalidModule(_))));

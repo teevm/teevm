@@ -211,7 +211,7 @@ fn xz_bytes(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn xz_with_raw_dict_prop(dict_size_prop: u8) -> Vec<u8> {
+fn xz_stream_with_dict_prop(payload: &[u8], dict_size_prop: u8) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xffff_ffffu32;
         for &byte in data {
@@ -224,16 +224,54 @@ fn xz_with_raw_dict_prop(dict_size_prop: u8) -> Vec<u8> {
         !crc
     }
 
+    fn push_vli(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+
+    assert!(!payload.is_empty() && payload.len() <= 65_536);
+    let flags = [0x00, 0x01];
     let mut out = Vec::new();
     out.extend_from_slice(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
-    let flags = [0x00, 0x04];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&crc32(&flags).to_le_bytes());
 
     let block_header = [0x02, 0x00, 0x21, 0x01, dict_size_prop, 0x00, 0x00, 0x00];
     out.extend_from_slice(&block_header);
     out.extend_from_slice(&crc32(&block_header).to_le_bytes());
+
+    let chunk_len = u16::try_from(payload.len() - 1).unwrap();
+    out.push(0x01);
+    out.extend_from_slice(&chunk_len.to_be_bytes());
+    out.extend_from_slice(payload);
     out.push(0x00);
+
+    let compressed_len = 3 + payload.len() + 1;
+    let block_pad = (4 - (compressed_len % 4)) % 4;
+    out.resize(out.len() + block_pad, 0);
+    out.extend_from_slice(&crc32(payload).to_le_bytes());
+
+    let unpadded_size = (12 + compressed_len + 4) as u64;
+    let mut index = vec![0x00, 0x01];
+    push_vli(&mut index, unpadded_size);
+    push_vli(&mut index, payload.len() as u64);
+    while !index.len().is_multiple_of(4) {
+        index.push(0);
+    }
+    let index_crc = crc32(&index);
+    index.extend_from_slice(&index_crc.to_le_bytes());
+    let backward_size = u32::try_from((index.len() / 4) - 1).unwrap();
+    out.extend_from_slice(&index);
+
+    let mut footer_body = [0u8; 6];
+    footer_body[..4].copy_from_slice(&backward_size.to_le_bytes());
+    footer_body[4..].copy_from_slice(&flags);
+    out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    out.extend_from_slice(&footer_body);
+    out.extend_from_slice(b"YZ");
     out
 }
 
@@ -356,16 +394,27 @@ fn decode_prepare_and_immutable_xz_handle_valid_precompressed_corrupt_and_high_d
         decode_wasm_module(&xz_bytes(b"not-wasm")).unwrap_err(),
         ArgumentError::InvalidWasmMagic
     );
-    assert_eq!(
-        decode_wasm_module(&xz_with_raw_dict_prop(35)).unwrap_err(),
-        ArgumentError::InvalidXz
-    );
-    assert_eq!(
-        decode_wasm_module(&xz_with_raw_dict_prop(40)).unwrap_err(),
-        ArgumentError::InvalidXz
-    );
 
     let tiny = b"\0asm\x01\0\0\0";
+    assert_eq!(decode_wasm_module(&xz_stream_with_dict_prop(tiny, 22)).unwrap(), tiny);
+    assert_eq!(decode_wasm_module(&xz_stream_with_dict_prop(tiny, 23)).unwrap(), tiny);
+
+    let stream_16_mib = xz_stream_with_dict_prop(tiny, 24);
+    let mut unlimited_decoded = Vec::new();
+    XzReader::new(stream_16_mib.as_slice(), true)
+        .read_to_end(&mut unlimited_decoded)
+        .unwrap();
+    assert_eq!(unlimited_decoded, tiny);
+
+    for prop in [24u8, 26, 28, 40] {
+        let stream = xz_stream_with_dict_prop(tiny, prop);
+        assert_eq!(
+            decode_wasm_module(&stream).unwrap_err(),
+            ArgumentError::InvalidXz,
+            "dict prop {prop} must exceed 16 MiB cap"
+        );
+    }
+
     let tiny_xz = xz_bytes(tiny);
     let (dec_tiny, wire_tiny) = prepare_wire_wasm(&tiny_xz).unwrap();
     assert_eq!(dec_tiny, tiny);
