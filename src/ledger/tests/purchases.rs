@@ -16,7 +16,7 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
-use common::{ledger_base_wasm, ledger_f6c57a6_wasm, ledger_wasm, principal};
+use common::{ledger_base_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
@@ -24,10 +24,10 @@ use pocket_ic::{
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, DepositAddressResult, Error, EthereumPayments,
-    GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult,
-    SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest,
-    WithdrawResult,
+    BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
+    ClaimDepositsRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, SettleRequest,
+    Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -84,6 +84,23 @@ fn ethereum_payments(rpc_url: &str) -> PaymentConfig {
             usdc_contract: USDC.to_string(),
             usdt_contract: USDT.to_string(),
         }),
+        base: None,
+    }
+}
+
+fn base_payments(rpc_url: &str) -> BasePayments {
+    BasePayments {
+        rpc_url: rpc_url.to_string(),
+        chain_id: BASE_CHAIN_ID,
+        ecdsa_key_name: ECDSA_KEY.to_string(),
+        usdc_contract: BASE_USDC_CONTRACT.to_string(),
+    }
+}
+
+fn dual_chain_payments(eth_rpc_url: &str, base_rpc_url: &str) -> PaymentConfig {
+    PaymentConfig {
+        ethereum: ethereum_payments(eth_rpc_url).ethereum,
+        base: Some(base_payments(base_rpc_url)),
     }
 }
 
@@ -212,6 +229,41 @@ impl Ledger {
             .0
     }
 
+    fn claim_on(&self, account: Principal, chain: PaymentChain, tx_hashes: &[&str]) -> PurchaseResult {
+        let request = ClaimDepositsRequest {
+            chain,
+            tx_hashes: tx_hashes.iter().map(|hash| (*hash).to_string()).collect(),
+        };
+        self.call_answering_outcalls(account, "claim_deposits_on", (request,), None)
+            .0
+    }
+
+    fn claim_on_seeing_no_outcall(
+        &self,
+        account: Principal,
+        chain: PaymentChain,
+        tx_hashes: &[&str],
+    ) -> PurchaseResult {
+        let request = ClaimDepositsRequest {
+            chain,
+            tx_hashes: tx_hashes.iter().map(|hash| (*hash).to_string()).collect(),
+        };
+        let message = self
+            .pic
+            .submit_call(self.id, account, "claim_deposits_on", encode_args((request,)).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let requests = self.pic.get_canister_http();
+            assert!(requests.is_empty(), "the claim made an HTTPS outcall");
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return decode_one(&reply.expect("claim_deposits_on trapped")).unwrap();
+            }
+            assert!(Instant::now() < deadline, "claim_deposits_on did not finish");
+            self.pic.tick();
+        }
+    }
+
     fn claim_at_outcall(&self, account: Principal, tx_hashes: &[&str]) -> (PurchaseResult, Int) {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| hash.to_string()).collect();
         let (result, at_outcall) = self.call_answering_outcalls(account, "claim_deposits", (tx_hashes,), Some(account));
@@ -329,9 +381,19 @@ struct Anvil {
 
 impl Anvil {
     fn start() -> Self {
+        Self::start_on_chain(31337, &[USDC, USDT, UNKNOWN_TOKEN])
+    }
+
+    fn start_on_chain(chain_id: u64, tokens: &[&str]) -> Self {
         let port = free_port();
         let child = Command::new(tool("ANVIL_BIN"))
-            .args(["--port", &port.to_string(), "--silent"])
+            .args([
+                "--port",
+                &port.to_string(),
+                "--chain-id",
+                &chain_id.to_string(),
+                "--silent",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -341,7 +403,7 @@ impl Anvil {
             url: format!("http://localhost:{port}"),
         };
         eventually("anvil", || anvil.rpc("eth_chainId", json!([])).ok());
-        for token in [USDC, USDT, UNKNOWN_TOKEN] {
+        for token in tokens {
             anvil.rpc("anvil_setCode", json!([token, MOCK_TOKEN_CODE])).unwrap();
         }
         anvil
@@ -772,6 +834,7 @@ fn only_controllers_withdraw_usdc_and_usdt_from_deposit_addresses() {
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
         nonce,
+        chain: None,
     };
     let withdraw = |sender, request: WithdrawRequest| -> WithdrawResult {
         ledger.call_answering_outcalls(sender, "withdraw", (request,), None).0
@@ -1255,6 +1318,7 @@ fn controllers_sweep_leftover_eth_after_erc20_withdraw() {
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
         nonce: 0,
+        chain: None,
     };
     let usdc: WithdrawResult = ledger
         .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
@@ -1426,7 +1490,7 @@ fn withdraw_eth_rejects_insufficient_balance_and_invalid_arguments() {
         ..request(empty, 0)
     }));
 
-    ledger.configure(PaymentConfig { ethereum: None });
+    ledger.configure(PaymentConfig::default());
     let not_accepted: WithdrawResult =
         ledger.call_seeing_no_outcall(ledger.controller, "withdraw_eth", (request(empty, 0),));
     assert!(matches!(not_accepted, Err(Error::NotAccepted(_))));
@@ -1592,6 +1656,7 @@ fn upgrade_from_8719e40_preserves_state_and_enables_eth_sweep() {
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
         nonce: 0,
+        chain: None,
     };
     let pre_upgrade: WithdrawResult = ledger
         .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
@@ -1624,6 +1689,7 @@ fn upgrade_from_8719e40_preserves_state_and_enables_eth_sweep() {
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
         nonce: 1,
+        chain: None,
     };
     let usdt: WithdrawResult = ledger
         .call_answering_outcalls(ledger.controller, "withdraw", (post_upgrade_usdt,), None)
@@ -1744,6 +1810,7 @@ fn upgrade_from_f6c57a6_preserves_state_and_enables_eth_sweep() {
         max_fee_per_gas: Nat::from(10_000_000_000_u64),
         max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
         nonce: 0,
+        chain: None,
     };
     let pre_upgrade: WithdrawResult = ledger
         .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
@@ -1903,4 +1970,792 @@ fn upgrade_from_f6c57a6_preserves_state_and_enables_eth_sweep() {
         )
         .0;
     assert!(matches!(second, Err(Error::PaymentFailed(_))));
+}
+
+#[test]
+fn buying_with_usdc_on_base_and_cross_chain_isolation() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT, USDT, UNKNOWN_TOKEN]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    let (alice, bob, charlie) = (principal(1), principal(2), principal(3));
+
+    ledger.configure(ethereum_payments(&eth_anvil.url));
+    let eth_deposit = ledger.deposit_address(alice);
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&hash]),
+        Err(Error::NotAccepted("Base payments are not configured".to_string()))
+    );
+
+    let mismatched_key: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: ethereum_payments(&eth_anvil.url).ethereum,
+            base: Some(BasePayments {
+                ecdsa_key_name: "other_key".to_string(),
+                ..base_payments(&base_anvil.url)
+            }),
+        },),
+    );
+    assert!(matches!(mismatched_key, Err(Error::InvalidArgument(_))));
+
+    let duplicate_chain: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: ethereum_payments(&eth_anvil.url).ethereum,
+            base: Some(BasePayments {
+                chain_id: 31337,
+                ..base_payments(&base_anvil.url)
+            }),
+        },),
+    );
+    assert!(matches!(duplicate_chain, Err(Error::InvalidArgument(_))));
+
+    ledger.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    assert_eq!(
+        ledger.deposit_address(alice),
+        eth_deposit,
+        "Base-only config derives the same EVM deposit address"
+    );
+
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+    let deposit = ledger.deposit_address(alice);
+    let bobs_deposit = ledger.deposit_address(bob);
+    let charlies_deposit = ledger.deposit_address(charlie);
+    assert_eq!(deposit, eth_deposit);
+    assert_ne!(bobs_deposit, deposit);
+
+    assert!(matches!(
+        ledger.claim_on_seeing_no_outcall(Principal::anonymous(), PaymentChain::Base, &[]),
+        Err(Error::Unauthorized(_))
+    ));
+    assert_eq!(
+        ledger.claim_on_seeing_no_outcall(charlie, PaymentChain::Base, &[]),
+        Err(Error::NothingToClaim)
+    );
+    assert!(matches!(
+        ledger.claim_on_seeing_no_outcall(charlie, PaymentChain::Base, &["0x12"]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.credits(charlie), None);
+
+    assert_eq!(
+        ledger.claim_on(charlie, PaymentChain::Base, &[&hash]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(ledger.credits(charlie), None);
+    assert!(matches!(
+        ledger.claim_on_seeing_no_outcall(charlie, PaymentChain::Base, &[&hash]),
+        Err(Error::PaymentFailed(_))
+    ));
+    ledger.pic.advance_time(Duration::from_secs(60));
+    let charlie_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &charlies_deposit, 10_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_on(charlie, PaymentChain::Base, &[&charlie_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(ledger.credits(charlie), Some(Int::from(10 * DOLLAR)));
+
+    ledger.open_at_zero(alice);
+    ledger.open_at_zero(bob);
+
+    let base_usdc_6 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 6_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_6]),
+        Err(Error::PurchaseTooSmall(Nat::from(6 * DOLLAR)))
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
+    ledger.pic.advance_time(Duration::from_secs(60));
+
+    let base_usdc_4_5 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 4_500_001);
+    let base_usdt = base_anvil.send_tokens(USDT, &deposit, 50_000_000);
+    let base_eth = base_anvil.send(json!({ "to": deposit, "value": "0x2386f26fc10000" }));
+    let base_unknown = base_anvil.send_tokens(UNKNOWN_TOKEN, &deposit, 50_000_000);
+    let base_to_bob = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bobs_deposit, 30_000_000);
+    base_anvil.finalize();
+    let base_unfinalized = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 15_000_000);
+
+    let alice_before = -fee();
+    let mixed: u64 = 1_050_000_100;
+    assert_eq!(
+        ledger.claim_on(
+            alice,
+            PaymentChain::Base,
+            &[
+                &base_usdc_6,
+                &base_usdc_4_5,
+                &base_usdt,
+                &base_eth,
+                &base_unknown,
+                &base_to_bob,
+                &base_unfinalized,
+                &base_usdc_6,
+            ],
+        ),
+        purchase(mixed, alice_before + mixed as i64)
+    );
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_6, &base_usdc_4_5]),
+        Err(Error::NothingToClaim)
+    );
+
+    base_anvil.finalize();
+    let alice_after_repeat = alice_before + mixed as i64 - fee();
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_unfinalized]),
+        purchase(15 * DOLLAR, alice_after_repeat + 15 * DOLLAR as i64)
+    );
+    assert_eq!(
+        ledger.claim_on(bob, PaymentChain::Base, &[&base_to_bob]),
+        purchase(30 * DOLLAR, 30 * DOLLAR as i64)
+    );
+
+    let eth_usdc_20 = eth_anvil.send_tokens(USDC, &deposit, 20_000_000);
+    let base_usdc_25 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 25_000_000);
+    eth_anvil.finalize();
+    base_anvil.finalize();
+
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&eth_usdc_20]),
+        Err(Error::NothingToClaim),
+        "Ethereum tx is not found on Base"
+    );
+    assert_eq!(
+        ledger.claim(alice, &[&base_usdc_25]),
+        Err(Error::NothingToClaim),
+        "Base tx is not found on Ethereum"
+    );
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Ethereum, &[&base_usdc_25]),
+        Err(Error::NothingToClaim)
+    );
+
+    let alice_after_cross = alice_after_repeat + 15 * DOLLAR as i64 - 3 * fee();
+    assert_eq!(
+        ledger.claim(alice, &[&eth_usdc_20]),
+        purchase(20 * DOLLAR, alice_after_cross + 20 * DOLLAR as i64)
+    );
+    let alice_after_eth = alice_after_cross + 20 * DOLLAR as i64;
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
+        purchase(25 * DOLLAR, alice_after_eth + 25 * DOLLAR as i64)
+    );
+    assert_eq!(ledger.claim(alice, &[&eth_usdc_20]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
+        Err(Error::NothingToClaim)
+    );
+
+    let wrong_chain_config = PaymentConfig {
+        ethereum: ethereum_payments(&eth_anvil.url).ethereum,
+        base: Some(BasePayments {
+            rpc_url: eth_anvil.url.clone(),
+            ..base_payments(&base_anvil.url)
+        }),
+    };
+    ledger.configure(wrong_chain_config);
+    assert!(matches!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
+        Err(Error::PaymentFailed(message)) if message.contains("8453")
+    ));
+}
+
+#[test]
+fn only_controllers_withdraw_usdc_on_base() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT, USDT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+
+    let alice = principal(1);
+    let deposit = ledger.deposit_address(alice);
+    base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 25_000_000);
+    base_anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+    eth_anvil.send_tokens(USDC, &deposit, 15_000_000);
+    eth_anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+
+    let request = |token, amount: u64, nonce, chain| WithdrawRequest {
+        account: alice,
+        token,
+        amount: Nat::from(amount),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce,
+        chain,
+    };
+    let withdraw = |sender, req: WithdrawRequest| -> WithdrawResult {
+        ledger.call_answering_outcalls(sender, "withdraw", (req,), None).0
+    };
+
+    assert!(matches!(
+        withdraw(
+            alice,
+            request(Stablecoin::Usdc, 25_000_000, 0, Some(PaymentChain::Base))
+        ),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        withdraw(
+            ledger.controller,
+            request(Stablecoin::Usdt, 1_000_000, 0, Some(PaymentChain::Base))
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let base_withdrawal = withdraw(
+        ledger.controller,
+        request(Stablecoin::Usdc, 25_000_000, 0, Some(PaymentChain::Base)),
+    )
+    .unwrap();
+    assert_eq!(base_withdrawal.from, deposit);
+
+    let receipt = base_anvil
+        .rpc("eth_getTransactionReceipt", json!([base_withdrawal.tx_hash]))
+        .unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(receipt["from"], deposit.to_lowercase());
+    assert_eq!(receipt["to"], BASE_USDC_CONTRACT.to_lowercase());
+    let log = &receipt["logs"][0];
+    assert_eq!(log["address"], BASE_USDC_CONTRACT.to_lowercase());
+    assert_eq!(log["topics"][1], address_topic(&deposit));
+    assert_eq!(log["topics"][2], address_topic(TREASURY));
+    assert_eq!(log["data"], format!("0x{:064x}", 25_000_000_u64));
+    let transaction = base_anvil
+        .rpc("eth_getTransactionByHash", json!([base_withdrawal.tx_hash]))
+        .unwrap();
+    assert_eq!(transaction["type"], "0x2");
+    assert_eq!(transaction["chainId"], format!("{BASE_CHAIN_ID:#x}"));
+    assert_eq!(transaction["nonce"], "0x0");
+    assert_eq!(
+        eth_anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x0"
+    );
+
+    let eth_withdrawal = withdraw(ledger.controller, request(Stablecoin::Usdc, 15_000_000, 0, None)).unwrap();
+    let eth_tx = eth_anvil
+        .rpc("eth_getTransactionByHash", json!([eth_withdrawal.tx_hash]))
+        .unwrap();
+    assert_eq!(eth_tx["chainId"], "0x7a69");
+    assert_eq!(
+        base_anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x1"
+    );
+
+    let max_fee = 10_000_000_000_u128;
+    let eth_deposit_before = eth_anvil.eth_balance(&deposit);
+    let eth_treasury_before = eth_anvil.eth_balance(TREASURY);
+    let base_deposit_before = base_anvil.eth_balance(&deposit);
+    let sweep = WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 1,
+    };
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep.clone(),), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+    let eth_sweep_receipt = eth_anvil
+        .rpc("eth_getTransactionReceipt", json!([swept.tx_hash]))
+        .unwrap();
+    assert_eq!(eth_sweep_receipt["status"], "0x1", "{eth_sweep_receipt}");
+    assert_eq!(
+        eth_anvil.eth_balance(TREASURY),
+        eth_treasury_before + eth_deposit_before - 21_000 * max_fee
+    );
+    assert_eq!(base_anvil.eth_balance(&deposit), base_deposit_before);
+    assert_eq!(
+        base_anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x1"
+    );
+
+    ledger.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    let base_only_sweep: WithdrawResult = ledger.call_seeing_no_outcall(ledger.controller, "withdraw_eth", (sweep,));
+    assert!(matches!(base_only_sweep, Err(Error::NotAccepted(_))));
+}
+
+#[test]
+fn base_rpc_outcall_errors_hide_the_rpc_api_key() {
+    let key = "b9Rn4mK8xP2qW7vT5zL1";
+    let url = format!("https://base-mainnet.g.alchemy.com/v2/{key}");
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    let alice = principal(1);
+    ledger.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&url)),
+    });
+    ledger.open_at_zero(alice);
+
+    let tx = format!("0x{}", "cd".repeat(32));
+    let request = ClaimDepositsRequest {
+        chain: PaymentChain::Base,
+        tx_hashes: vec![tx],
+    };
+    let message = ledger
+        .pic
+        .submit_call(ledger.id, alice, "claim_deposits_on", encode_args((request,)).unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let result = loop {
+        if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
+            let bytes = reply.expect("claim_deposits_on trapped");
+            break decode_one::<PurchaseResult>(&bytes).unwrap();
+        }
+        for req in ledger.pic.get_canister_http() {
+            assert_eq!(req.url, url);
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: req.subnet_id,
+                request_id: req.request_id,
+                response: CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+                    reject_code: 2,
+                    message: format!("Failed to directly connect to {}: timed out", req.url),
+                }),
+                additional_responses: Vec::new(),
+            });
+        }
+        assert!(Instant::now() < deadline, "claim_deposits_on did not finish");
+        ledger.pic.tick();
+    };
+    let Err(Error::PaymentFailed(message)) = &result else {
+        panic!("expected PaymentFailed, got {result:?}");
+    };
+    assert!(!message.contains(key), "{message}");
+    assert!(message.contains("base-mainnet.g.alchemy.com"), "{message}");
+
+    for record in ledger.pic.fetch_canister_logs(ledger.id, ledger.controller).unwrap() {
+        let text = String::from_utf8_lossy(&record.content);
+        assert!(!text.contains(key), "a log contains the API key: {text}");
+    }
+}
+
+#[test]
+fn upgrade_from_main_preserves_ethereum_claimed_deposits_and_enables_base() {
+    #[derive(CandidType)]
+    struct MainPaymentConfig {
+        ethereum: Option<EthereumPayments>,
+    }
+
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_main_wasm());
+    let alice = principal(1);
+
+    let eth = ethereum_payments(&eth_anvil.url).ethereum.unwrap();
+    let configured: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (MainPaymentConfig {
+            ethereum: Some(eth.clone()),
+        },),
+    );
+    assert_eq!(configured, Ok(()));
+
+    let deposit = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
+    let eth_tx = eth_anvil.send_tokens(USDC, &deposit, 12_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&eth_tx]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64)
+    );
+
+    let bogus = format!("0x{}", "ef".repeat(32));
+    for tag in 120u8..130u8 {
+        assert_eq!(ledger.claim(principal(tag), &[&bogus]), Err(Error::NothingToClaim));
+    }
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(principal(130), &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert!(matches!(
+        ledger.claim_on_seeing_no_outcall(principal(131), PaymentChain::Base, &[&bogus]),
+        Err(Error::NotAccepted(_))
+    ));
+    assert!(
+        matches!(
+            ledger.claim_seeing_no_outcall(principal(131), &[&bogus]),
+            Err(Error::PaymentFailed(_))
+        ),
+        "Memory 7 global rate limit survives upgrade from current main"
+    );
+    ledger.pic.advance_time(Duration::from_secs(600));
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR as i64)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(
+        stored,
+        Ok(PaymentConfig {
+            ethereum: Some(eth.clone()),
+            base: None,
+        })
+    );
+    assert_eq!(ledger.deposit_address(alice), deposit);
+    assert_eq!(
+        ledger.claim(alice, &[&eth_tx]),
+        Err(Error::NothingToClaim),
+        "Ethereum claimed deposit in Memory 2 survives upgrade"
+    );
+
+    let dual = PaymentConfig {
+        ethereum: Some(eth),
+        base: Some(base_payments(&base_anvil.url)),
+    };
+    ledger.configure(dual.clone());
+    assert_eq!(ledger.deposit_address(alice), deposit);
+
+    let base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 15_000_000);
+    base_anvil.finalize();
+    let after_repeat = 12 * DOLLAR as i64 - fee();
+    let after_base = after_repeat + 15 * DOLLAR as i64;
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
+        purchase(15 * DOLLAR, after_base)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(after_base)));
+    let stored_after_base_upgrade =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored_after_base_upgrade, Ok(dual));
+    assert_eq!(ledger.deposit_address(alice), deposit);
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
+        Err(Error::NothingToClaim),
+        "Base claimed deposit in Memory 8 survives upgrade"
+    );
+    assert_eq!(
+        ledger.claim(alice, &[&eth_tx]),
+        Err(Error::NothingToClaim),
+        "Ethereum claimed deposit in Memory 2 still survives second upgrade"
+    );
+}
+
+#[test]
+fn moving_a_claimed_chain_between_ethereum_and_base_is_rejected() {
+    #[derive(CandidType)]
+    struct MainPaymentConfig {
+        ethereum: Option<EthereumPayments>,
+    }
+
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT, USDT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_main_wasm());
+    let alice = principal(1);
+
+    let legacy_base_as_eth = EthereumPayments {
+        rpc_url: base_anvil.url.clone(),
+        chain_id: BASE_CHAIN_ID,
+        ecdsa_key_name: ECDSA_KEY.to_string(),
+        usdc_contract: BASE_USDC_CONTRACT.to_string(),
+        usdt_contract: USDT.to_string(),
+    };
+    let configured: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (MainPaymentConfig {
+            ethereum: Some(legacy_base_as_eth.clone()),
+        },),
+    );
+    assert_eq!(configured, Ok(()));
+
+    let deposit = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
+    let tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(ledger.claim(alice, &[&tx]), purchase(12 * DOLLAR, 12 * DOLLAR as i64));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    let direct_move: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: None,
+            base: Some(base_payments(&base_anvil.url)),
+        },),
+    );
+    assert!(matches!(direct_move, Err(Error::InvalidArgument(_))));
+
+    let switch_eth_chain: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: Some(EthereumPayments {
+                chain_id: 31337,
+                ..legacy_base_as_eth.clone()
+            }),
+            base: None,
+        },),
+    );
+    assert!(matches!(switch_eth_chain, Err(Error::InvalidArgument(_))));
+
+    ledger.configure(PaymentConfig::default());
+    let two_step_move: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: None,
+            base: Some(base_payments(&base_anvil.url)),
+        },),
+    );
+    assert!(matches!(two_step_move, Err(Error::InvalidArgument(_))));
+
+    ledger.configure(PaymentConfig {
+        ethereum: Some(legacy_base_as_eth),
+        base: None,
+    });
+    assert_eq!(
+        ledger.claim(alice, &[&tx]),
+        Err(Error::NothingToClaim),
+        "re-enabling under ethereum still prevents repeat claims"
+    );
+
+    let pic2 = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger2 = Ledger::install(pic2);
+    ledger2.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    let deposit2 = ledger2.deposit_address(alice);
+    ledger2.open_at_zero(alice);
+    let tx2 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit2, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger2.claim_on(alice, PaymentChain::Base, &[&tx2]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64)
+    );
+
+    let reverse_move: SetPaymentConfigResult = ledger2.call(
+        ledger2.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: Some(EthereumPayments {
+                rpc_url: base_anvil.url.clone(),
+                chain_id: BASE_CHAIN_ID,
+                ecdsa_key_name: ECDSA_KEY.to_string(),
+                usdc_contract: BASE_USDC_CONTRACT.to_string(),
+                usdt_contract: USDT.to_string(),
+            }),
+            base: None,
+        },),
+    );
+    assert!(matches!(reverse_move, Err(Error::InvalidArgument(_))));
+
+    ledger2.configure(PaymentConfig::default());
+    let two_step_reverse: SetPaymentConfigResult = ledger2.call(
+        ledger2.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: Some(EthereumPayments {
+                rpc_url: base_anvil.url.clone(),
+                chain_id: BASE_CHAIN_ID,
+                ecdsa_key_name: ECDSA_KEY.to_string(),
+                usdc_contract: BASE_USDC_CONTRACT.to_string(),
+                usdt_contract: USDT.to_string(),
+            }),
+            base: None,
+        },),
+    );
+    assert!(matches!(two_step_reverse, Err(Error::InvalidArgument(_))));
+
+    ledger2.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    assert_eq!(
+        ledger2.claim_on(alice, PaymentChain::Base, &[&tx2]),
+        Err(Error::NothingToClaim)
+    );
+}
+
+#[test]
+fn upgrade_after_disabling_ethereum_payments_recovers_via_legacy_chain_attribution() {
+    #[derive(CandidType)]
+    struct MainPaymentConfig {
+        ethereum: Option<EthereumPayments>,
+    }
+
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_main_wasm());
+    let alice = principal(1);
+
+    let eth = ethereum_payments(&eth_anvil.url).ethereum.unwrap();
+    let configured: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (MainPaymentConfig {
+            ethereum: Some(eth.clone()),
+        },),
+    );
+    assert_eq!(configured, Ok(()));
+
+    let deposit = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
+    let eth_tx = eth_anvil.send_tokens(USDC, &deposit, 12_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&eth_tx]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64)
+    );
+
+    let disabled: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (MainPaymentConfig { ethereum: None },),
+    );
+    assert_eq!(disabled, Ok(()));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    let blocked: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: Some(eth.clone()),
+            base: None,
+        },),
+    );
+    assert!(matches!(blocked, Err(Error::InvalidArgument(_))));
+
+    let blocked_base: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: None,
+            base: Some(base_payments(&base_anvil.url)),
+        },),
+    );
+    assert!(matches!(blocked_base, Err(Error::InvalidArgument(_))));
+
+    let non_controller: SetPaymentConfigResult = ledger.call(alice, "set_legacy_ethereum_chain", (eth.chain_id,));
+    assert!(matches!(non_controller, Err(Error::Unauthorized(_))));
+
+    let attributed: SetPaymentConfigResult =
+        ledger.call(ledger.controller, "set_legacy_ethereum_chain", (eth.chain_id,));
+    assert_eq!(attributed, Ok(()));
+    let attributed_again: SetPaymentConfigResult =
+        ledger.call(ledger.controller, "set_legacy_ethereum_chain", (eth.chain_id,));
+    assert_eq!(attributed_again, Ok(()));
+    let wrong_overwrite: SetPaymentConfigResult =
+        ledger.call(ledger.controller, "set_legacy_ethereum_chain", (BASE_CHAIN_ID,));
+    assert!(matches!(wrong_overwrite, Err(Error::InvalidArgument(_))));
+
+    ledger.configure(PaymentConfig {
+        ethereum: Some(eth.clone()),
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    assert_eq!(ledger.deposit_address(alice), deposit);
+    assert_eq!(
+        ledger.claim(alice, &[&eth_tx]),
+        Err(Error::NothingToClaim),
+        "old Ethereum transfer remains unclaimable after disable, upgrade, and re-enable"
+    );
+
+    let forbidden_move: SetPaymentConfigResult = ledger.call(
+        ledger.controller,
+        "set_payment_config",
+        (PaymentConfig {
+            ethereum: None,
+            base: Some(BasePayments {
+                chain_id: eth.chain_id,
+                ..base_payments(&base_anvil.url)
+            }),
+        },),
+    );
+    assert!(matches!(forbidden_move, Err(Error::InvalidArgument(_))));
+
+    let base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 15_000_000);
+    base_anvil.finalize();
+    let after_repeat = 12 * DOLLAR as i64 - fee();
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
+        purchase(15 * DOLLAR, after_repeat + 15 * DOLLAR as i64)
+    );
 }

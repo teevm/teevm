@@ -27,22 +27,26 @@ type Error = variant {
   InvalidArgument : text;
   // The ledger has no balance for this account.
   NoAccount;
-  // The ledger takes no payments yet: Ethereum payments are not configured.
+  // The ledger does not accept payments on the requested chain.
   NotAccepted : text;
   // A payment could not be collected or verified, so nothing was credited, or a withdrawal
   // could not be signed or sent.
   PaymentFailed : text;
-  // None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-  // or USDT to the caller's deposit address that was not credited before. No deposit was
-  // recorded.
+  // None of the named transactions adds credit: none is a finalized, successful transfer of an
+  // accepted stablecoin to the caller's deposit address that was not credited before. No deposit
+  // was recorded.
   NothingToClaim;
   // The deposits left to credit are worth this many microcents, less than the minimum purchase.
   // No deposit was credited or recorded, so they count toward a later claim.
   PurchaseTooSmall : nat;
 };
 type BalanceResult = variant { Ok : int; Err : Error };
+type PaymentChain = variant { Ethereum; Base };
 // Where the ledger looks for payments. Left out, it takes none.
-type PaymentConfig = record { ethereum : opt EthereumPayments };
+type PaymentConfig = record {
+  ethereum : opt EthereumPayments;
+  base : opt BasePayments;
+};
 // USDC and USDT on an Ethereum chain.
 type EthereumPayments = record {
   // JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
@@ -55,11 +59,27 @@ type EthereumPayments = record {
   usdc_contract : text;
   usdt_contract : text;
 };
+// USDC on Base.
+type BasePayments = record {
+  // JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
+  // an API key. Only a controller can read it back from payment_config.
+  rpc_url : text;
+  chain_id : nat64;
+  // Threshold ECDSA key that controls the deposit addresses. Must match ethereum.ecdsa_key_name
+  // when both chains are configured.
+  ecdsa_key_name : text;
+  // ERC-20 USDC contract address, as 0x-prefixed hex.
+  usdc_contract : text;
+};
+type ClaimDepositsRequest = record {
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 type ChargerSetResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
 type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
-// The caller's Ethereum deposit address.
+// The caller's EVM deposit address (shared across Ethereum and Base).
 type DepositAddressResult = variant { Ok : text; Err : Error };
 type Purchase = record {
   // Microcents added to the caller's balance.
@@ -77,7 +97,7 @@ type WithdrawRequest = record {
   token : Stablecoin;
   // Base units of the token; must be positive.
   amount : nat;
-  // The Ethereum address that receives the tokens, as 0x-prefixed hex.
+  // The EVM address that receives the tokens, as 0x-prefixed hex.
   to : text;
   // EIP-1559 fees, in wei.
   max_fee_per_gas : nat;
@@ -86,6 +106,8 @@ type WithdrawRequest = record {
   // transaction per nonce is ever mined, so retrying an uncertain withdrawal with the same nonce
   // cannot send twice; a new withdrawal uses the next nonce.
   nonce : nat64;
+  // Which chain to withdraw on. Absent selects Ethereum.
+  chain : opt PaymentChain;
 };
 // Sweeps native ETH out of a deposit address: sends the full balance at `"latest"` minus the
 // EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`) to an externally owned account
@@ -137,24 +159,32 @@ service : {
   // Reservations stay, and settle can still release them. Authorizing that principal again keeps
   // the same reserved amount.
   revoke_charger : (principal) -> (ChargerSetResult);
-  // Credits the USDC and USDT the named transactions (0x-prefixed hashes, at most 20) sent to the
-  // caller's deposit address, once their blocks are finalized, if together they reach the minimum
-  // purchase. Each transfer is credited once. Anonymous callers are refused with Unauthorized,
-  // unconfigured payments return NotAccepted, and empty, malformed, or oversized lists are
-  // rejected before any debit, rate-limit check, or outcall. An existing account pays
+  // Credits the USDC and USDT the named Ethereum transactions (0x-prefixed hashes, at most 20)
+  // sent to the caller's deposit address, once their blocks are finalized, if together they reach
+  // the minimum purchase. Each transfer is credited once. Anonymous callers are refused with
+  // Unauthorized, unconfigured payments return NotAccepted, and empty, malformed, or oversized
+  // lists are rejected before any debit, rate-limit check, or outcall. An existing account pays
   // POINTLESS_CLAIM_FEE before outcalls (even when the balance is zero or negative), and a credit
   // adds the fee back. Claims that cannot prepay POINTLESS_CLAIM_FEE from an existing balance
   // (brand-new accounts, or existing accounts below POINTLESS_CLAIM_FEE) are gated by a
   // per-principal cooldown and global rate limit, opening or recovering the account on a
   // qualifying credit.
   claim_deposits : (vec text) -> (PurchaseResult);
+  // Credits finalized stablecoin deposits on the named chain (Ethereum USDC/USDT or Base USDC)
+  // sent to the caller's deposit address. Follows the same minimum purchase, deduplication,
+  // self-serve, rate-limit, and POINTLESS_CLAIM_FEE rules as claim_deposits.
+  claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
   payment_config : () -> (PaymentConfigResult) query;
+  // Attributes pre-upgrade Memory 2 claimed deposits to chain_id when payments were disabled before
+  // upgrading, allowing a controller to re-enable payment chains safely. Only a controller may.
+  set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
-  // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
+  // Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
+  // (defaulting to Ethereum when chain is omitted). Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);
   // Sweeps native ETH from a deposit address to an externally owned Ethereum account, leaving only
   // the EIP-1559 21,000-gas maximum fee. Only a controller may.

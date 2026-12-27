@@ -50,6 +50,11 @@ pub struct SettleRequest {
     pub used: Nat,
 }
 
+/// Base mainnet chain ID.
+pub const BASE_CHAIN_ID: u64 = 8453;
+/// Official Circle USDC contract on Base mainnet.
+pub const BASE_USDC_CONTRACT: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+
 /// Ledger method errors. Kept at seven variants so external chargers decoding their own copy stay
 /// compatible.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -59,14 +64,14 @@ pub enum Error {
     InvalidArgument(String),
     /// The ledger has no balance for this account.
     NoAccount,
-    /// The ledger takes no payments yet: Ethereum payments are not configured.
+    /// The ledger does not accept payments on the requested chain.
     NotAccepted(String),
     /// A payment could not be collected or verified, so nothing was credited, or a withdrawal
     /// could not be signed or sent.
     PaymentFailed(String),
-    /// None of the named transactions adds credit: none is a finalized, successful transfer of USDC
-    /// or USDT to the caller's deposit address that was not credited before. No deposit was
-    /// recorded.
+    /// None of the named transactions adds credit: none is a finalized, successful transfer of an
+    /// accepted stablecoin to the caller's deposit address that was not credited before. No deposit
+    /// was recorded.
     NothingToClaim,
     /// The deposits left to credit are worth this many microcents, less than the minimum purchase.
     /// No deposit was credited or recorded, so they count toward a later claim.
@@ -76,10 +81,19 @@ pub enum Error {
 /// The account's balance in microcents after the operation.
 pub type BalanceResult = Result<Int, Error>;
 
+/// EVM chains on which the ledger accepts stablecoin payments.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaymentChain {
+    Ethereum,
+    Base,
+}
+
 /// Where the ledger looks for payments. Left out, it takes none.
 #[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaymentConfig {
     pub ethereum: Option<EthereumPayments>,
+    #[serde(default)]
+    pub base: Option<BasePayments>,
 }
 
 /// USDC and USDT on an Ethereum chain.
@@ -96,6 +110,27 @@ pub struct EthereumPayments {
     pub usdt_contract: String,
 }
 
+/// USDC on Base.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BasePayments {
+    /// JSON-RPC endpoint. The ledger trusts what it reports about the chain. The URL may contain
+    /// an API key. Only a controller can read it back from `payment_config`.
+    pub rpc_url: String,
+    pub chain_id: u64,
+    /// Threshold ECDSA key that controls the deposit addresses. Must match `ethereum.ecdsa_key_name`
+    /// when both chains are configured.
+    pub ecdsa_key_name: String,
+    /// ERC-20 USDC contract address, as 0x-prefixed hex.
+    pub usdc_contract: String,
+}
+
+/// Claims finalized stablecoin deposits on a specific chain.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaimDepositsRequest {
+    pub chain: PaymentChain,
+    pub tx_hashes: Vec<String>,
+}
+
 pub type SetPaymentConfigResult = Result<(), Error>;
 
 pub type ChargerSetResult = Result<(), Error>;
@@ -104,7 +139,7 @@ pub type ChargerSetResult = Result<(), Error>;
 /// API key, so every other caller gets `Err(Unauthorized)` and the error text does not include it.
 pub type PaymentConfigResult = Result<PaymentConfig, Error>;
 
-/// The caller's Ethereum deposit address.
+/// The caller's EVM deposit address (shared across Ethereum and Base).
 pub type DepositAddressResult = Result<String, Error>;
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -132,7 +167,7 @@ pub struct WithdrawRequest {
     pub token: Stablecoin,
     /// Base units of the token; must be positive.
     pub amount: Nat,
-    /// The Ethereum address that receives the tokens, as 0x-prefixed hex.
+    /// The EVM address that receives the tokens, as 0x-prefixed hex.
     pub to: String,
     /// EIP-1559 fees, in wei.
     pub max_fee_per_gas: Nat,
@@ -141,6 +176,9 @@ pub struct WithdrawRequest {
     /// transaction per nonce is ever mined, so retrying an uncertain withdrawal with the same nonce
     /// cannot send twice; a new withdrawal uses the next nonce.
     pub nonce: u64,
+    /// Which chain to withdraw on. Absent selects Ethereum.
+    #[serde(default)]
+    pub chain: Option<PaymentChain>,
 }
 
 /// Sweeps native ETH out of a deposit address: sends the full balance at `"latest"` minus the

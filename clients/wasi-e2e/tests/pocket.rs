@@ -132,6 +132,7 @@ fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Principal, V
             usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
             usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
         }),
+        base: None,
     };
     let (configured,): (SetPaymentConfigResult,) =
         update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();

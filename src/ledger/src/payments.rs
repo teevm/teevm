@@ -1,6 +1,6 @@
 //! Where payments arrive, what a stablecoin deposit is worth, and which deposits were credited.
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
 
 use candid::{CandidType, Deserialize, Principal};
 use ic_cdk_management_canister::{
@@ -14,6 +14,8 @@ use crate::{Memory, memory};
 const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
 const NEW_ACCOUNT_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(7);
+const CHAIN_CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(8);
+const ETHEREUM_CLAIMED_CHAINS_MEMORY: MemoryId = MemoryId::new(9);
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -130,8 +132,61 @@ impl Storable for StoredConfig {
     const BOUND: Bound = Bound::Unbounded;
 }
 
-/// A credited deposit: a 32-byte transaction hash and the index of its transfer log.
+/// A credited Ethereum deposit: a 32-byte transaction hash and the index of its transfer log.
 pub type DepositKey = [u8; 36];
+
+/// A credited non-Ethereum deposit: big-endian `chain_id`, 32-byte transaction hash, and log index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChainDepositKey([u8; 44]);
+
+impl ChainDepositKey {
+    fn chain_id(&self) -> u64 {
+        u64::from_be_bytes(
+            self.0[..8]
+                .try_into()
+                .expect("a chain deposit key starts with an 8-byte chain_id"),
+        )
+    }
+
+    fn range_for_chain(chain_id: u64) -> (RangeBound<Self>, RangeBound<Self>) {
+        let mut min = [0u8; 44];
+        min[..8].copy_from_slice(&chain_id.to_be_bytes());
+        let mut max = [0xffu8; 44];
+        max[..8].copy_from_slice(&chain_id.to_be_bytes());
+        (RangeBound::Included(Self(min)), RangeBound::Included(Self(max)))
+    }
+}
+
+impl Storable for ChainDepositKey {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.0)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        Self(
+            bytes
+                .as_ref()
+                .try_into()
+                .expect("a stored chain deposit key is 44 bytes"),
+        )
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 44,
+        is_fixed_size: true,
+    };
+}
+
+/// A credited deposit scoped to its chain's deduplication store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimedDeposit {
+    Ethereum { chain_id: u64, key: DepositKey },
+    Chain(ChainDepositKey),
+}
 
 pub fn deposit_key(transaction: &[u8; 32], log_index: u32) -> DepositKey {
     let mut key = [0; 36];
@@ -140,11 +195,19 @@ pub fn deposit_key(transaction: &[u8; 32], log_index: u32) -> DepositKey {
     key
 }
 
+pub fn chain_deposit_key(chain_id: u64, transaction: &[u8; 32], log_index: u32) -> ChainDepositKey {
+    let mut key = [0; 44];
+    key[..8].copy_from_slice(&chain_id.to_be_bytes());
+    key[8..40].copy_from_slice(transaction);
+    key[40..].copy_from_slice(&log_index.to_be_bytes());
+    ChainDepositKey(key)
+}
+
 thread_local! {
     static CONFIG: RefCell<Cell<StoredConfig, Memory>> =
         RefCell::new(Cell::init(memory(CONFIG_MEMORY), StoredConfig::default()));
 
-    /// Every deposit credited so far. A deposit is credited at most once.
+    /// Every Ethereum deposit credited so far. A deposit is credited at most once.
     static CREDITED_DEPOSITS: RefCell<StableBTreeMap<DepositKey, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CREDITED_DEPOSITS_MEMORY)));
 
@@ -155,16 +218,162 @@ thread_local! {
     /// Bounded per-principal cooldown cache for principals without an existing account.
     static NEW_ACCOUNT_PRINCIPAL_COOLDOWNS: RefCell<NewAccountPrincipalCooldowns> =
         RefCell::new(NewAccountPrincipalCooldowns::default());
+
+    /// Every non-Ethereum deposit credited so far, keyed by `(chain_id, tx_hash, log_index)`.
+    static CHAIN_CREDITED_DEPOSITS: RefCell<StableBTreeMap<ChainDepositKey, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(CHAIN_CREDITED_DEPOSITS_MEMORY)));
+
+    /// Chain IDs that have credited deposits stored in `CREDITED_DEPOSITS` (Memory 2).
+    static ETHEREUM_CLAIMED_CHAINS: RefCell<StableBTreeMap<u64, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(ETHEREUM_CLAIMED_CHAINS_MEMORY)));
 }
 
 pub fn config() -> PaymentConfig {
     CONFIG.with_borrow(|config| config.get().0.clone())
 }
 
+/// Attributes pre-upgrade Memory 2 records to the stored `ethereum.chain_id` when Memory 9 is still
+/// empty.
+pub fn sync_legacy_ethereum_chain() {
+    let has_legacy = CREDITED_DEPOSITS.with_borrow(|deposits| !deposits.is_empty());
+    let has_recorded = ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| !chains.is_empty());
+    if has_legacy
+        && !has_recorded
+        && let Some(ethereum) = config().ethereum
+    {
+        ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| {
+            chains.insert(ethereum.chain_id, ());
+        });
+    }
+}
+
+fn has_chain_claims(chain_id: u64) -> bool {
+    CHAIN_CREDITED_DEPOSITS.with_borrow(|deposits| {
+        deposits
+            .range(ChainDepositKey::range_for_chain(chain_id))
+            .next()
+            .is_some()
+    })
+}
+
+fn has_other_chain_claims(chain_id: u64) -> bool {
+    CHAIN_CREDITED_DEPOSITS.with_borrow(|deposits| {
+        let Some((first, _)) = deposits.first_key_value() else {
+            return false;
+        };
+        if first.chain_id() != chain_id {
+            return true;
+        }
+        deposits
+            .last_key_value()
+            .is_some_and(|(last, _)| last.chain_id() != chain_id)
+    })
+}
+
+fn validate_contract(address: &str) -> Result<(), Error> {
+    if crate::ethereum::parse_address(address)? == [0; 20] {
+        return Err(Error::InvalidArgument(
+            "contract address cannot be the zero address".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Attributes pre-upgrade Memory 2 records to `chain_id` when Memory 2 is non-empty and Memory 9 is
+/// still empty (e.g., payments were disabled before upgrading). Idempotent if already attributed to
+/// `chain_id`; refuses changing an existing attribution or colliding with Memory 8 claims.
+pub fn set_legacy_ethereum_chain(chain_id: u64) -> Result<(), Error> {
+    sync_legacy_ethereum_chain();
+    let has_eth_claims = CREDITED_DEPOSITS.with_borrow(|deposits| !deposits.is_empty());
+    if !has_eth_claims {
+        return Err(Error::InvalidArgument(
+            "there are no legacy Ethereum claimed deposits to attribute".to_string(),
+        ));
+    }
+    if ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| chains.contains_key(&chain_id)) {
+        return Ok(());
+    }
+    if ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| !chains.is_empty()) {
+        return Err(Error::InvalidArgument(
+            "legacy Ethereum claimed deposits are already attributed to another chain_id".to_string(),
+        ));
+    }
+    if has_chain_claims(chain_id) {
+        return Err(Error::InvalidArgument(format!(
+            "chain_id {chain_id} already has credited deposits under base"
+        )));
+    }
+    ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| {
+        chains.insert(chain_id, ());
+    });
+    Ok(())
+}
+
 pub fn set_config(config: PaymentConfig) -> Result<(), Error> {
+    sync_legacy_ethereum_chain();
     if let Some(ethereum) = &config.ethereum {
-        crate::ethereum::parse_address(&ethereum.usdc_contract)?;
-        crate::ethereum::parse_address(&ethereum.usdt_contract)?;
+        validate_contract(&ethereum.usdc_contract)?;
+        validate_contract(&ethereum.usdt_contract)?;
+    }
+    if let Some(base) = &config.base {
+        validate_contract(&base.usdc_contract)?;
+    }
+    if let (Some(ethereum), Some(base)) = (&config.ethereum, &config.base) {
+        if ethereum.ecdsa_key_name != base.ecdsa_key_name {
+            return Err(Error::InvalidArgument(
+                "ethereum and base must use the same ecdsa_key_name".to_string(),
+            ));
+        }
+        if ethereum.chain_id == base.chain_id {
+            return Err(Error::InvalidArgument(
+                "ethereum and base must use distinct chain_id values".to_string(),
+            ));
+        }
+    }
+    let has_eth_claims = CREDITED_DEPOSITS.with_borrow(|deposits| !deposits.is_empty());
+    if has_eth_claims {
+        let recorded_empty = ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| chains.is_empty());
+        if recorded_empty {
+            if config.ethereum.is_some() || config.base.is_some() {
+                return Err(Error::InvalidArgument(
+                    "cannot configure payment chains while legacy Ethereum claimed deposits have no recorded chain_id; call set_legacy_ethereum_chain first"
+                        .to_string(),
+                ));
+            }
+        } else {
+            if let Some(base) = &config.base
+                && ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| chains.contains_key(&base.chain_id))
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "chain_id {} already has credited deposits under ethereum and cannot be moved to base",
+                    base.chain_id
+                )));
+            }
+            if let Some(ethereum) = &config.ethereum
+                && !ETHEREUM_CLAIMED_CHAINS.with_borrow(|chains| chains.contains_key(&ethereum.chain_id))
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "cannot change ethereum chain_id to {} while credited deposits exist for another chain",
+                    ethereum.chain_id
+                )));
+            }
+        }
+    }
+    if let Some(ethereum) = &config.ethereum
+        && has_chain_claims(ethereum.chain_id)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "chain_id {} already has credited deposits under base and cannot be moved to ethereum",
+            ethereum.chain_id
+        )));
+    }
+    if let Some(base) = &config.base
+        && has_other_chain_claims(base.chain_id)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "cannot change base chain_id to {} while credited deposits exist for another chain",
+            base.chain_id
+        )));
     }
     CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig(config)));
     Ok(())
@@ -177,8 +386,11 @@ pub fn stablecoin_value(base_units: u128) -> Result<u128, Error> {
         .ok_or_else(|| Error::InvalidArgument(format!("{base_units} base units is too large")))
 }
 
-pub fn is_credited(key: &DepositKey) -> bool {
-    CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key))
+pub fn is_credited(deposit: &ClaimedDeposit) -> bool {
+    match deposit {
+        ClaimedDeposit::Ethereum { key, .. } => CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key)),
+        ClaimedDeposit::Chain(key) => CHAIN_CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key)),
+    }
 }
 
 pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
@@ -208,7 +420,7 @@ pub fn refund_new_account_claim_slot(account: Principal, reserved_ns: u64) {
 /// minimum.
 pub fn credit_claimed_deposits(
     account: Principal,
-    deposits: &[DepositKey],
+    deposits: &[ClaimedDeposit],
     credited: u128,
     refund_claim_fee: bool,
 ) -> PurchaseResult {
@@ -228,11 +440,23 @@ pub fn credit_claimed_deposits(
     } else {
         crate::credit(account, amount)?
     };
-    CREDITED_DEPOSITS.with_borrow_mut(|stored| {
-        for deposit in deposits {
-            stored.insert(*deposit, ());
+    for deposit in deposits {
+        match deposit {
+            ClaimedDeposit::Ethereum { chain_id, key } => {
+                CREDITED_DEPOSITS.with_borrow_mut(|stored| {
+                    stored.insert(*key, ());
+                });
+                ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| {
+                    chains.insert(*chain_id, ());
+                });
+            }
+            ClaimedDeposit::Chain(key) => {
+                CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|stored| {
+                    stored.insert(*key, ());
+                });
+            }
         }
-    });
+    }
     Ok(Purchase {
         credited: credited.into(),
         balance,
@@ -296,9 +520,22 @@ pub async fn sign_with_deposit_key(
 #[cfg(test)]
 mod tests {
     use candid::{Int, Nat};
-    use teevm_ledger_api::{DOLLAR, EthereumPayments, POINTLESS_CLAIM_FEE};
+    use teevm_ledger_api::{
+        BASE_CHAIN_ID, BASE_USDC_CONTRACT, BasePayments, DOLLAR, EthereumPayments, POINTLESS_CLAIM_FEE,
+    };
 
     use super::*;
+
+    fn eth_key(transaction: &[u8; 32], log_index: u32) -> ClaimedDeposit {
+        ClaimedDeposit::Ethereum {
+            chain_id: 1,
+            key: deposit_key(transaction, log_index),
+        }
+    }
+
+    fn chain_key(chain_id: u64, transaction: &[u8; 32], log_index: u32) -> ClaimedDeposit {
+        ClaimedDeposit::Chain(chain_deposit_key(chain_id, transaction, log_index))
+    }
 
     #[test]
     fn a_stablecoin_base_unit_buys_a_microdollar() {
@@ -311,11 +548,7 @@ mod tests {
 
     #[test]
     fn deposit_keys_separate_transactions_and_logs() {
-        let keys = [
-            deposit_key(&[7; 32], 0),
-            deposit_key(&[7; 32], 1),
-            deposit_key(&[6; 32], 0),
-        ];
+        let keys = [eth_key(&[7; 32], 0), eth_key(&[7; 32], 1), eth_key(&[6; 32], 0)];
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
 
@@ -329,9 +562,37 @@ mod tests {
     }
 
     #[test]
+    fn deposit_keys_are_isolated_across_chains() {
+        let tx = [0x42; 32];
+        let eth = eth_key(&tx, 0);
+        let base = chain_key(BASE_CHAIN_ID, &tx, 0);
+        let other_chain = chain_key(10, &tx, 0);
+
+        let alice = Principal::self_authenticating([19]);
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
+        let minimum = u128::from(MINIMUM_PURCHASE);
+        crate::credit(alice, fee).unwrap();
+        crate::charge_pointless_claim(alice).unwrap();
+
+        credit_claimed_deposits(alice, &[eth], minimum, true).unwrap();
+        assert!(is_credited(&eth));
+        assert!(!is_credited(&base));
+        assert!(!is_credited(&other_chain));
+
+        crate::charge_pointless_claim(alice).unwrap();
+        credit_claimed_deposits(alice, &[base], minimum, true).unwrap();
+        assert!(is_credited(&eth));
+        assert!(is_credited(&base));
+        assert!(!is_credited(&other_chain));
+
+        let restored = ChainDepositKey::from_bytes(chain_deposit_key(BASE_CHAIN_ID, &tx, 0).to_bytes());
+        assert_eq!(restored, chain_deposit_key(BASE_CHAIN_ID, &tx, 0));
+    }
+
+    #[test]
     fn a_claim_credits_at_least_the_minimum_purchase_or_nothing() {
         let carol = Principal::self_authenticating([11]);
-        let keys = [deposit_key(&[5; 32], 0), deposit_key(&[5; 32], 1)];
+        let keys = [eth_key(&[5; 32], 0), eth_key(&[5; 32], 1)];
         let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
         assert_eq!(MINIMUM_PURCHASE, 10 * DOLLAR);
@@ -360,9 +621,35 @@ mod tests {
             "4449444c036c01f79ff98607016e026c05b6a9f6dc0271c3cefe8e067199e7a4cf0878d5d3dce20871f4e2b6e70971010000",
         )
         .unwrap();
-        let decoded = StoredConfig::from_bytes(std::borrow::Cow::Owned(bytes.clone()));
+        let decoded = StoredConfig::from_bytes(std::borrow::Cow::Owned(bytes));
         assert_eq!(decoded.0, PaymentConfig::default());
-        assert_eq!(candid::encode_one(&StoredConfig::default()).unwrap(), bytes);
+        assert_eq!(decoded.0.ethereum, None);
+        assert_eq!(decoded.0.base, None);
+    }
+
+    #[test]
+    fn a_main_ethereum_only_payment_config_decodes_with_base_none() {
+        #[derive(CandidType)]
+        struct LegacyPaymentConfig {
+            ethereum: Option<EthereumPayments>,
+        }
+        #[derive(CandidType)]
+        struct LegacyStored(LegacyPaymentConfig);
+
+        let ethereum = EthereumPayments {
+            rpc_url: "https://example.com".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        };
+        let legacy_bytes = candid::encode_one(LegacyStored(LegacyPaymentConfig {
+            ethereum: Some(ethereum.clone()),
+        }))
+        .unwrap();
+        let decoded = StoredConfig::from_bytes(Cow::Owned(legacy_bytes));
+        assert_eq!(decoded.0.ethereum, Some(ethereum));
+        assert_eq!(decoded.0.base, None);
     }
 
     #[test]
@@ -404,12 +691,266 @@ mod tests {
                 usdt_contract: format!("0x{}", "22".repeat(20)),
             })
         );
+        assert_eq!(decoded.0.base, None);
+    }
+
+    #[test]
+    fn set_config_validates_base_and_cross_chain_invariants() {
+        let ethereum = EthereumPayments {
+            rpc_url: "https://eth.example".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        };
+        let base = BasePayments {
+            rpc_url: "https://base.example".to_string(),
+            chain_id: BASE_CHAIN_ID,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: BASE_USDC_CONTRACT.to_string(),
+        };
+
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(BasePayments {
+                    usdc_contract: "not-hex".to_string(),
+                    ..base.clone()
+                }),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(BasePayments {
+                    usdc_contract: format!("0x{}", "00".repeat(20)),
+                    ..base.clone()
+                }),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(ethereum.clone()),
+                base: Some(BasePayments {
+                    ecdsa_key_name: "other_key".to_string(),
+                    ..base.clone()
+                }),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(ethereum.clone()),
+                base: Some(BasePayments {
+                    chain_id: ethereum.chain_id,
+                    ..base.clone()
+                }),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let both = PaymentConfig {
+            ethereum: Some(ethereum),
+            base: Some(base),
+        };
+        assert_eq!(set_config(both.clone()), Ok(()));
+        assert_eq!(config(), both);
+    }
+
+    #[test]
+    fn set_config_rejects_moving_claimed_chains_between_fields_and_changing_ethereum_chain() {
+        CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+        CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+        ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| chains.clear_new());
+        CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig::default()));
+
+        let eth_for = |chain_id| EthereumPayments {
+            rpc_url: "https://eth.example".to_string(),
+            chain_id,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        };
+        let base_for = |chain_id| BasePayments {
+            rpc_url: "https://base.example".to_string(),
+            chain_id,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: BASE_USDC_CONTRACT.to_string(),
+        };
+
+        let alice = Principal::self_authenticating([29]);
+        let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
+        let minimum = u128::from(MINIMUM_PURCHASE);
+        crate::credit(alice, fee).unwrap();
+
+        set_config(PaymentConfig {
+            ethereum: Some(eth_for(BASE_CHAIN_ID)),
+            base: None,
+        })
+        .unwrap();
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Ok(()),
+            "moving an unclaimed chain is allowed"
+        );
+
+        set_config(PaymentConfig {
+            ethereum: Some(eth_for(BASE_CHAIN_ID)),
+            base: None,
+        })
+        .unwrap();
+        crate::charge_pointless_claim(alice).unwrap();
+        credit_claimed_deposits(
+            alice,
+            &[ClaimedDeposit::Ethereum {
+                chain_id: BASE_CHAIN_ID,
+                key: deposit_key(&[0x55; 32], 0),
+            }],
+            minimum,
+            true,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(1)),
+                base: None,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(set_config(PaymentConfig::default()), Ok(()));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(BASE_CHAIN_ID)),
+                base: Some(base_for(10)),
+            }),
+            Ok(())
+        );
+
+        crate::charge_pointless_claim(alice).unwrap();
+        credit_claimed_deposits(alice, &[chain_key(10, &[0x66; 32], 0)], minimum, true).unwrap();
+        assert!(has_chain_claims(10));
+        assert!(!has_chain_claims(9));
+        assert!(!has_chain_claims(11));
+        assert!(!has_other_chain_claims(10));
+        assert!(has_other_chain_claims(BASE_CHAIN_ID));
+
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(BASE_CHAIN_ID)),
+                base: Some(base_for(999)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(BASE_CHAIN_ID)),
+                base: Some(BasePayments {
+                    rpc_url: "https://base-alt.example".to_string(),
+                    ..base_for(10)
+                }),
+            }),
+            Ok(())
+        );
+
+        CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+        ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| chains.clear_new());
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(10)),
+                base: None,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(set_config(PaymentConfig::default()), Ok(()));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(10)),
+                base: None,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        CREDITED_DEPOSITS.with_borrow_mut(|deposits| {
+            deposits.insert(deposit_key(&[0x77; 32], 0), ());
+        });
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(10)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(1)),
+                base: None,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(set_legacy_ethereum_chain(10), Err(Error::InvalidArgument(_))));
+        assert_eq!(set_legacy_ethereum_chain(1), Ok(()));
+        assert_eq!(set_legacy_ethereum_chain(1), Ok(()));
+        assert!(matches!(set_legacy_ethereum_chain(2), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(1)),
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(1)),
+                base: Some(base_for(10)),
+            }),
+            Ok(())
+        );
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(1)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+        CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+        ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| chains.clear_new());
+        CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig::default()));
+        assert!(matches!(set_legacy_ethereum_chain(1), Err(Error::InvalidArgument(_))));
     }
 
     #[test]
     fn purchases_that_do_not_fit_in_an_i64_are_refused() {
         let bob = Principal::self_authenticating([10]);
-        let key = deposit_key(&[8; 32], 0);
+        let key = eth_key(&[8; 32], 0);
         let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         crate::credit(bob, fee).unwrap();
         crate::charge_pointless_claim(bob).unwrap();
@@ -420,7 +961,7 @@ mod tests {
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_claimed_deposits(bob, &[deposit_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), true).unwrap();
+        credit_claimed_deposits(bob, &[eth_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), true).unwrap();
         assert!(
             matches!(
                 credit_claimed_deposits(bob, &[key], i64::MAX as u128, true),
@@ -434,7 +975,7 @@ mod tests {
     #[test]
     fn a_claimed_credit_returns_the_fee_and_a_short_claim_keeps_it() {
         let account = Principal::self_authenticating([12]);
-        let key = deposit_key(&[4; 32], 0);
+        let key = eth_key(&[4; 32], 0);
         let fee = i64::try_from(POINTLESS_CLAIM_FEE).unwrap();
         let minimum = u128::from(MINIMUM_PURCHASE);
         crate::credit(account, fee).unwrap();
@@ -459,7 +1000,7 @@ mod tests {
         assert_eq!(
             credit_claimed_deposits(
                 Principal::self_authenticating([13]),
-                &[deposit_key(&[3; 32], 0)],
+                &[eth_key(&[3; 32], 0)],
                 minimum,
                 true,
             ),
@@ -470,8 +1011,8 @@ mod tests {
     #[test]
     fn a_self_serve_claim_opens_a_new_account_only_at_or_above_minimum() {
         let newcomer = Principal::self_authenticating([14]);
-        let key = deposit_key(&[2; 32], 0);
-        let key_second = deposit_key(&[2; 32], 1);
+        let key = eth_key(&[2; 32], 0);
+        let key_second = eth_key(&[2; 32], 1);
         let minimum = u128::from(MINIMUM_PURCHASE);
 
         assert_eq!(crate::stored_balance(newcomer), None);
