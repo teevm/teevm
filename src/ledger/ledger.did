@@ -105,6 +105,7 @@ type DelegatedPurchase = record {
   credited : nat;
 };
 type DelegatedPurchaseResult = variant { Ok : DelegatedPurchase; Err : Error };
+type CreditedDepositsResult = variant { Ok : vec text; Err : Error };
 type Stablecoin = variant { Usdc; Usdt };
 // Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
 // least the gas limit times `max_fee_per_gas`.
@@ -204,6 +205,9 @@ service : {
   // amount so the claimer does not learn private balances. Only a controller or the configured
   // claimer may call this.
   claim_deposits_for_on : (ClaimDepositsForRequest) -> (DelegatedPurchaseResult);
+  // Returns the subset of request.tx_hashes already recorded as credited to request.account on
+  // request.chain. Only a controller or the configured claimer may call this.
+  credited_deposits_for : (ClaimDepositsForRequest) -> (CreditedDepositsResult) query;
   // Returns the configured delegated claimer principal. Only a controller may.
   claimer : () -> (ClaimerResult) query;
   deposit_address : () -> (DepositAddressResult);

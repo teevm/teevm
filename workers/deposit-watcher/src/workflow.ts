@@ -3,7 +3,11 @@ import { NonRetryableError } from "cloudflare:workflows";
 
 import type { ChainName } from "./alchemy";
 import { parseWatchPrincipal } from "./derivation";
-import { claimDepositsForOn, type DelegatedClaimOutcome } from "./ledger";
+import {
+  claimDepositsForOn,
+  creditedDepositsFor,
+  type DelegatedClaimOutcome,
+} from "./ledger";
 import {
   computeRunnerWorkflowId,
   type NextBatchDecision,
@@ -13,6 +17,7 @@ import {
 const MICROCENTS_PER_BASE_UNIT = 100n;
 const DEFAULT_FINALITY_DELAY_SECONDS = 900;
 const DEFAULT_LATE_FINALITY_RETRY_SECONDS = 300;
+const DEFAULT_UNFINALIZED_MAX_RETRIES = 12;
 const DEFAULT_RATE_LIMIT_RETRY_DELAY_SECONDS = 60;
 const DEFAULT_RATE_LIMIT_MAX_RETRIES = 28;
 const MAX_RATE_LIMIT_BACKOFF_SECONDS = 3600;
@@ -143,6 +148,10 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
       this.env.LATE_FINALITY_RETRY_DELAY_SECONDS,
       DEFAULT_LATE_FINALITY_RETRY_SECONDS,
     );
+    const maxUnfinalizedRetries = Math.max(
+      1,
+      parseNonNegativeSeconds(this.env.UNFINALIZED_MAX_RETRIES, DEFAULT_UNFINALIZED_MAX_RETRIES),
+    );
     const rateLimitBaseSeconds = parseNonNegativeSeconds(
       this.env.RATE_LIMIT_RETRY_DELAY_SECONDS,
       DEFAULT_RATE_LIMIT_RETRY_DELAY_SECONDS,
@@ -200,6 +209,20 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
         rateLimitAttempts += 1;
         await step.sleep(`${stepPrefix}-rate-limit-${rateLimitAttempts}`, `${backoffSeconds} seconds`);
       }
+    };
+
+    const queryCreditedHashes = async (stepName: string, txHashes: string[]): Promise<string[]> => {
+      return step.do(stepName, stepConfig, async (): Promise<string[]> => {
+        return creditedDepositsFor({
+          host: this.env.IC_HOST || "https://ic0.app",
+          rootKeyHex: this.env.IC_ROOT_KEY || "",
+          ledgerCanisterId: this.env.LEDGER_CANISTER_ID,
+          claimerPem: this.env.CLAIMER_IDENTITY_PEM,
+          account: params.principal,
+          chain: params.chain,
+          txHashes,
+        });
+      });
     };
 
     let grandTotalCredited = 0n;
@@ -262,8 +285,8 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
               (expectedMicrocents !== null && batchCredited >= expectedMicrocents) ||
               (expectedMicrocents === null && entries.length === 1);
             if (fullyCredited) {
-              await step.do(`mark-credited-${batchIndex}`, async () => {
-                await stub.markCredited(txHashes);
+              await step.do(`reconcile-batch-${batchIndex}`, async () => {
+                await stub.reconcileBatch(params.workflowId, { creditedHashes: txHashes });
               });
               batchResolved = true;
               break;
@@ -273,16 +296,17 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
               await step.sleep(`wait-for-late-finality-${batchIndex}`, `${lateRetrySeconds} seconds`);
               break;
             }
-            await this.probeAndReconcile(
-              step,
-              stub,
-              batchIndex,
-              entries,
-              runClaimStep,
-              (credited) => {
-                grandTotalCredited += credited;
-              },
-            );
+            const credited = await queryCreditedHashes(`query-credited-${batchIndex}`, txHashes);
+            const creditedSet = new Set(credited);
+            const remainingHashes = txHashes.filter((hash) => !creditedSet.has(hash));
+            await step.do(`reconcile-batch-${batchIndex}`, async () => {
+              await stub.reconcileBatch(params.workflowId, {
+                creditedHashes: credited,
+                deferHashes: remainingHashes,
+                deferSeconds: Math.max(1, lateRetrySeconds),
+                maxUnfinalizedRetries,
+              });
+            });
             batchResolved = true;
             break;
           }
@@ -296,30 +320,41 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
               break;
             }
             lastBelowMinimum = result.amount;
-            if (entries.length === 1) {
-              const singleEntry = entries[0]!;
-              const remainingBaseUnits = (BigInt(result.amount) / MICROCENTS_PER_BASE_UNIT).toString();
-              await step.do(`update-pending-${batchIndex}`, async () => {
-                await stub.updatePendingAmounts([
-                  { txHash: singleEntry.txHash, amountBaseUnits: remainingBaseUnits },
-                ]);
-              });
-            } else {
-              await this.probeAndReconcile(
-                step,
-                stub,
-                batchIndex,
-                entries,
-                runClaimStep,
-                (credited) => {
-                  grandTotalCredited += credited;
-                },
-              );
-            }
+            const credited = await queryCreditedHashes(`query-credited-${batchIndex}`, txHashes);
+            const creditedSet = new Set(credited);
+            const remainingEntries = entries.filter((entry) => !creditedSet.has(entry.txHash));
+            const remainingBaseUnits = (BigInt(result.amount) / MICROCENTS_PER_BASE_UNIT).toString();
+            const remainingExpectedMicrocents = computeExpectedMicrocents(remainingEntries);
+            const unfinalizedRemaining =
+              remainingEntries.length > 1 &&
+              (remainingExpectedMicrocents === null || BigInt(result.amount) < remainingExpectedMicrocents);
+
+            await step.do(`reconcile-batch-${batchIndex}`, async () => {
+              if (unfinalizedRemaining) {
+                await stub.reconcileBatch(params.workflowId, {
+                  creditedHashes: credited,
+                  deferHashes: remainingEntries.map((entry) => entry.txHash),
+                  deferSeconds: Math.max(1, lateRetrySeconds),
+                  maxUnfinalizedRetries,
+                });
+              } else if (remainingEntries.length === 1) {
+                await stub.reconcileBatch(params.workflowId, {
+                  creditedHashes: credited,
+                  waitingForMore: [
+                    {
+                      txHash: remainingEntries[0]!.txHash,
+                      amountBaseUnits: remainingBaseUnits,
+                    },
+                  ],
+                });
+              } else {
+                await stub.reconcileBatch(params.workflowId, {
+                  creditedHashes: credited,
+                  waitingForMore: remainingEntries,
+                });
+              }
+            });
             batchResolved = true;
-            if (minDepositBaseUnits === 0n) {
-              batchIndex = MAX_BATCHES_PER_WORKFLOW;
-            }
             break;
           }
           case "nothing_to_claim": {
@@ -328,8 +363,17 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
               await step.sleep(`wait-for-late-finality-${batchIndex}`, `${lateRetrySeconds} seconds`);
               break;
             }
-            await step.do(`mark-credited-${batchIndex}`, async () => {
-              await stub.markCredited(txHashes);
+            const credited = await queryCreditedHashes(`query-credited-${batchIndex}`, txHashes);
+            const creditedSet = new Set(credited);
+            const remainingHashes = txHashes.filter((hash) => !creditedSet.has(hash));
+            await step.do(`reconcile-batch-${batchIndex}`, async () => {
+              await stub.reconcileBatch(params.workflowId, {
+                creditedHashes: credited,
+                deferHashes: remainingHashes,
+                deferSeconds: Math.max(1, lateRetrySeconds),
+                maxUnfinalizedRetries,
+                expireAfterMaxAge: true,
+              });
             });
             batchResolved = true;
             break;
@@ -360,50 +404,5 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
       return { status: "below_minimum", amount: lastBelowMinimum };
     }
     return { status: "nothing_to_claim" };
-  }
-
-  private async probeAndReconcile(
-    step: WorkflowStep,
-    stub: ReturnType<typeof pendingDepositsStub>,
-    batchIndex: number,
-    entries: readonly PendingTransferEntry[],
-    runClaimStep: (stepPrefix: string, txHashes: string[]) => Promise<DepositClaimWorkflowResult>,
-    onCredited: (amount: bigint) => void,
-  ): Promise<void> {
-    const creditedHashes: string[] = [];
-    const remainingUpdates: PendingTransferEntry[] = [];
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const entry = entries[i]!;
-      const probe = await runClaimStep(`probe-hash-${batchIndex}-${i}`, [entry.txHash]);
-      switch (probe.status) {
-        case "credited":
-          onCredited(BigInt(probe.credited));
-          creditedHashes.push(entry.txHash);
-          break;
-        case "nothing_to_claim":
-          creditedHashes.push(entry.txHash);
-          break;
-        case "below_minimum":
-          remainingUpdates.push({
-            txHash: entry.txHash,
-            amountBaseUnits: (BigInt(probe.amount) / MICROCENTS_PER_BASE_UNIT).toString(),
-          });
-          break;
-        default: {
-          const exhaustive: never = probe;
-          throw new NonRetryableError(`unexpected probe result: ${JSON.stringify(exhaustive)}`);
-        }
-      }
-    }
-
-    await step.do(`reconcile-batch-${batchIndex}`, async () => {
-      if (creditedHashes.length > 0) {
-        await stub.markCredited(creditedHashes);
-      }
-      if (remainingUpdates.length > 0) {
-        await stub.updatePendingAmounts(remainingUpdates);
-      }
-    });
   }
 }

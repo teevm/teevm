@@ -7,6 +7,8 @@ import { bytesToHex } from "./derivation";
 const TEXT_ENCODER = new TextEncoder();
 const TX_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
 const WATCHDOG_ALARM_MS = 30_000;
+const MAX_UNFINALIZED_AGE_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_MAX_UNFINALIZED_RETRIES = 12;
 
 export const MAX_CLAIM_TRANSACTIONS = 20;
 
@@ -26,6 +28,15 @@ export type NextBatchDecision =
   | { action: "claim"; entries: PendingTransferEntry[] }
   | { action: "sleep"; sleepSeconds: number }
   | { action: "done" };
+
+export interface ReconcileBatchInput {
+  creditedHashes?: readonly string[];
+  deferHashes?: readonly string[];
+  deferSeconds?: number;
+  maxUnfinalizedRetries?: number;
+  expireAfterMaxAge?: boolean;
+  waitingForMore?: readonly PendingTransferEntry[];
+}
 
 export function computeRunnerWorkflowId(
   chain: ChainName,
@@ -52,6 +63,9 @@ type DepositRow = {
   tx_hash: string;
   amount_base_units: string | null;
   observed_at_ms: number;
+  next_attempt_at_ms: number;
+  retry_count: number;
+  waiting_for_more: number;
   status: string;
 };
 
@@ -60,10 +74,14 @@ type RunnerRow = {
   principal: string;
   generation: number;
   active_workflow_id: string | null;
+  parent_workflow_id: string | null;
 };
 
 function isChunkClaimable(rows: readonly DepositRow[], minDepositBaseUnits: bigint): boolean {
   if (rows.length === 0) {
+    return false;
+  }
+  if (rows.every((row) => row.waiting_for_more !== 0)) {
     return false;
   }
   if (minDepositBaseUnits === 0n) {
@@ -90,6 +108,10 @@ function findFirstClaimableChunk(
     }
   }
   return null;
+}
+
+function rowReadyAtMs(row: DepositRow, finalityDelayMs: number): number {
+  return Math.max(row.observed_at_ms + finalityDelayMs, row.next_attempt_at_ms);
 }
 
 export class WatchRegistry extends DurableObject<Env> {
@@ -199,6 +221,9 @@ export class PendingDeposits extends DurableObject<Env> {
           tx_hash TEXT PRIMARY KEY,
           amount_base_units TEXT,
           observed_at_ms INTEGER NOT NULL,
+          next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          waiting_for_more INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL
         )
       `);
@@ -208,7 +233,8 @@ export class PendingDeposits extends DurableObject<Env> {
           chain TEXT NOT NULL,
           principal TEXT NOT NULL,
           generation INTEGER NOT NULL,
-          active_workflow_id TEXT
+          active_workflow_id TEXT,
+          parent_workflow_id TEXT
         )
       `);
     });
@@ -217,14 +243,16 @@ export class PendingDeposits extends DurableObject<Env> {
   private getPendingRowsSync(): DepositRow[] {
     return this.ctx.storage.sql
       .exec<DepositRow>(
-        "SELECT tx_hash, amount_base_units, observed_at_ms, status FROM deposits WHERE status = 'pending' ORDER BY observed_at_ms ASC, tx_hash ASC",
+        "SELECT tx_hash, amount_base_units, observed_at_ms, next_attempt_at_ms, retry_count, waiting_for_more, status FROM deposits WHERE status = 'pending' ORDER BY observed_at_ms ASC, tx_hash ASC",
       )
       .toArray();
   }
 
   private getRunnerSync(): RunnerRow | null {
     const rows = this.ctx.storage.sql
-      .exec<RunnerRow>("SELECT chain, principal, generation, active_workflow_id FROM runner WHERE id = 1")
+      .exec<RunnerRow>(
+        "SELECT chain, principal, generation, active_workflow_id, parent_workflow_id FROM runner WHERE id = 1",
+      )
       .toArray();
     return rows[0] ?? null;
   }
@@ -245,7 +273,7 @@ export class PendingDeposits extends DurableObject<Env> {
     const nextGen = (existing?.generation ?? 0) + 1;
     const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO runner (id, chain, principal, generation, active_workflow_id, parent_workflow_id) VALUES (1, ?, ?, ?, ?, NULL)",
       chain,
       principal,
       nextGen,
@@ -289,7 +317,7 @@ export class PendingDeposits extends DurableObject<Env> {
             const nextGen = runner.generation + 1;
             const id = computeRunnerWorkflowId(chain, principal, nextGen);
             this.ctx.storage.sql.exec(
-              "UPDATE runner SET generation = ?, active_workflow_id = ? WHERE id = 1",
+              "UPDATE runner SET generation = ?, active_workflow_id = ?, parent_workflow_id = NULL WHERE id = 1",
               nextGen,
               id,
             );
@@ -339,7 +367,7 @@ export class PendingDeposits extends DurableObject<Env> {
 
         const existingRows = this.ctx.storage.sql
           .exec<DepositRow>(
-            "SELECT tx_hash, amount_base_units, observed_at_ms, status FROM deposits WHERE tx_hash = ?",
+            "SELECT tx_hash, amount_base_units, observed_at_ms, next_attempt_at_ms, retry_count, waiting_for_more, status FROM deposits WHERE tx_hash = ?",
             txHash,
           )
           .toArray();
@@ -347,7 +375,7 @@ export class PendingDeposits extends DurableObject<Env> {
 
         if (!existing) {
           this.ctx.storage.sql.exec(
-            "INSERT INTO deposits (tx_hash, amount_base_units, observed_at_ms, status) VALUES (?, ?, ?, 'pending')",
+            "INSERT INTO deposits (tx_hash, amount_base_units, observed_at_ms, next_attempt_at_ms, retry_count, waiting_for_more, status) VALUES (?, ?, ?, 0, 0, 0, 'pending')",
             txHash,
             amountBaseUnits,
             nowMs,
@@ -358,6 +386,17 @@ export class PendingDeposits extends DurableObject<Env> {
 
         if (existing.status === "credited") {
           duplicateCount += 1;
+          continue;
+        }
+
+        if (existing.status === "expired") {
+          this.ctx.storage.sql.exec(
+            "UPDATE deposits SET status = 'pending', observed_at_ms = ?, next_attempt_at_ms = 0, retry_count = 0, waiting_for_more = 0, amount_base_units = COALESCE(?, amount_base_units) WHERE tx_hash = ?",
+            nowMs,
+            amountBaseUnits,
+            txHash,
+          );
+          insertedAny = true;
           continue;
         }
 
@@ -372,8 +411,14 @@ export class PendingDeposits extends DurableObject<Env> {
         }
       }
 
+      if (insertedAny) {
+        this.ctx.storage.sql.exec(
+          "UPDATE deposits SET waiting_for_more = 0, next_attempt_at_ms = 0, retry_count = 0 WHERE status = 'pending'",
+        );
+      }
+
       this.ctx.storage.sql.exec(
-        "INSERT OR IGNORE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, 0, NULL)",
+        "INSERT OR IGNORE INTO runner (id, chain, principal, generation, active_workflow_id, parent_workflow_id) VALUES (1, ?, ?, 0, NULL, NULL)",
         chain,
         principal,
       );
@@ -392,7 +437,6 @@ export class PendingDeposits extends DurableObject<Env> {
       return {
         needsRunner: true as const,
         workflowId: runner.workflowId,
-        isNewRunner: runner.isNew,
         insertedAny,
         deduplicated: duplicateCount,
       };
@@ -423,72 +467,128 @@ export class PendingDeposits extends DurableObject<Env> {
     const finalityDelayMs = Math.max(0, finalityDelaySeconds) * 1000;
     const nowMs = Date.now();
 
-    const decision = this.ctx.storage.transactionSync((): NextBatchDecision => {
+    const result = this.ctx.storage.transactionSync((): { decision: NextBatchDecision; clearAlarm: boolean } => {
+      const runner = this.getRunnerSync();
+      if (!runner || runner.active_workflow_id !== workflowId) {
+        return { decision: { action: "done" }, clearAlarm: false };
+      }
+
       const pendingRows = this.getPendingRowsSync();
-      const matureRows = pendingRows.filter((row) => row.observed_at_ms + finalityDelayMs <= nowMs);
+      const matureRows = pendingRows.filter((row) => rowReadyAtMs(row, finalityDelayMs) <= nowMs);
       const matureChunk = findFirstClaimableChunk(matureRows, minDepositBaseUnits);
       if (matureChunk) {
         return {
-          action: "claim",
-          entries: matureChunk.map((row) => ({
-            txHash: row.tx_hash,
-            amountBaseUnits: row.amount_base_units,
-            observedAtMs: row.observed_at_ms,
-          })),
+          decision: {
+            action: "claim",
+            entries: matureChunk.map((row) => ({
+              txHash: row.tx_hash,
+              amountBaseUnits: row.amount_base_units,
+              observedAtMs: row.observed_at_ms,
+            })),
+          },
+          clearAlarm: false,
         };
       }
 
       const futureChunk = findFirstClaimableChunk(pendingRows, minDepositBaseUnits);
       if (futureChunk) {
-        const latestObserved = Math.max(...futureChunk.map((row) => row.observed_at_ms));
-        const remainingMs = latestObserved + finalityDelayMs - nowMs;
+        const readyAt = Math.max(...futureChunk.map((row) => rowReadyAtMs(row, finalityDelayMs)));
+        const remainingMs = readyAt - nowMs;
         if (remainingMs <= 0) {
           return {
-            action: "claim",
-            entries: futureChunk.map((row) => ({
-              txHash: row.tx_hash,
-              amountBaseUnits: row.amount_base_units,
-              observedAtMs: row.observed_at_ms,
-            })),
+            decision: {
+              action: "claim",
+              entries: futureChunk.map((row) => ({
+                txHash: row.tx_hash,
+                amountBaseUnits: row.amount_base_units,
+                observedAtMs: row.observed_at_ms,
+              })),
+            },
+            clearAlarm: false,
           };
         }
         return {
-          action: "sleep",
-          sleepSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+          decision: {
+            action: "sleep",
+            sleepSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+          },
+          clearAlarm: false,
         };
       }
 
-      const runner = this.getRunnerSync();
-      if (runner && runner.active_workflow_id === workflowId) {
-        this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
-      }
-      return { action: "done" };
+      this.ctx.storage.sql.exec(
+        "UPDATE runner SET active_workflow_id = NULL, parent_workflow_id = NULL WHERE id = 1",
+      );
+      return { decision: { action: "done" }, clearAlarm: true };
     });
 
-    if (decision.action === "done") {
+    if (result.clearAlarm) {
       await this.ctx.storage.deleteAlarm();
     }
-    return decision;
+    return result.decision;
   }
 
-  async markCredited(txHashes: readonly string[]): Promise<void> {
+  async reconcileBatch(workflowId: string, input: ReconcileBatchInput): Promise<void> {
+    const nowMs = Date.now();
+    const deferMs = Math.max(1, input.deferSeconds ?? 300) * 1000;
+    const maxRetries = Math.max(1, input.maxUnfinalizedRetries ?? DEFAULT_MAX_UNFINALIZED_RETRIES);
+
     this.ctx.storage.transactionSync(() => {
-      for (const raw of txHashes) {
+      const runner = this.getRunnerSync();
+      if (!runner || runner.active_workflow_id !== workflowId) {
+        return;
+      }
+
+      for (const raw of input.creditedHashes ?? []) {
         const txHash = raw.trim().toLowerCase();
         if (!TX_HASH_PATTERN.test(txHash)) {
           continue;
         }
         this.ctx.storage.sql.exec(
-          "UPDATE deposits SET status = 'credited' WHERE tx_hash = ?",
+          "UPDATE deposits SET status = 'credited', waiting_for_more = 0, next_attempt_at_ms = 0, retry_count = 0 WHERE tx_hash = ?",
           txHash,
         );
       }
-    });
-  }
 
-  async updatePendingAmounts(updates: readonly PendingTransferEntry[]): Promise<void> {
-    this.ctx.storage.transactionSync(() => {
-      for (const entry of updates) {
+      for (const raw of input.deferHashes ?? []) {
+        const txHash = raw.trim().toLowerCase();
+        if (!TX_HASH_PATTERN.test(txHash)) {
+          continue;
+        }
+        const rows = this.ctx.storage.sql
+          .exec<DepositRow>(
+            "SELECT tx_hash, amount_base_units, observed_at_ms, next_attempt_at_ms, retry_count, waiting_for_more, status FROM deposits WHERE tx_hash = ? AND status = 'pending'",
+            txHash,
+          )
+          .toArray();
+        const row = rows[0];
+        if (!row) {
+          continue;
+        }
+        const nextRetryCount = row.retry_count + 1;
+        const exhausted =
+          nextRetryCount >= maxRetries || nowMs - row.observed_at_ms >= MAX_UNFINALIZED_AGE_MS;
+        if (exhausted) {
+          if (input.expireAfterMaxAge) {
+            this.ctx.storage.sql.exec("UPDATE deposits SET status = 'expired' WHERE tx_hash = ?", txHash);
+          } else {
+            this.ctx.storage.sql.exec(
+              "UPDATE deposits SET waiting_for_more = 1, next_attempt_at_ms = 0, retry_count = ? WHERE tx_hash = ? AND status = 'pending'",
+              nextRetryCount,
+              txHash,
+            );
+          }
+        } else {
+          this.ctx.storage.sql.exec(
+            "UPDATE deposits SET next_attempt_at_ms = ?, retry_count = ?, waiting_for_more = 0 WHERE tx_hash = ? AND status = 'pending'",
+            nowMs + deferMs,
+            nextRetryCount,
+            txHash,
+          );
+        }
+      }
+
+      for (const entry of input.waitingForMore ?? []) {
         const txHash = entry.txHash.trim().toLowerCase();
         if (!TX_HASH_PATTERN.test(txHash)) {
           continue;
@@ -497,11 +597,18 @@ export class PendingDeposits extends DurableObject<Env> {
           entry.amountBaseUnits !== null && /^\d+$/.test(entry.amountBaseUnits)
             ? entry.amountBaseUnits
             : null;
-        this.ctx.storage.sql.exec(
-          "UPDATE deposits SET amount_base_units = ? WHERE tx_hash = ? AND status = 'pending'",
-          amountBaseUnits,
-          txHash,
-        );
+        if (amountBaseUnits !== null) {
+          this.ctx.storage.sql.exec(
+            "UPDATE deposits SET amount_base_units = ?, waiting_for_more = 1, next_attempt_at_ms = 0 WHERE tx_hash = ? AND status = 'pending'",
+            amountBaseUnits,
+            txHash,
+          );
+        } else {
+          this.ctx.storage.sql.exec(
+            "UPDATE deposits SET waiting_for_more = 1, next_attempt_at_ms = 0 WHERE tx_hash = ? AND status = 'pending'",
+            txHash,
+          );
+        }
       }
     });
   }
@@ -513,36 +620,51 @@ export class PendingDeposits extends DurableObject<Env> {
     minDepositBaseUnitsRaw: string,
   ): Promise<string | null> {
     const minDepositBaseUnits = BigInt(minDepositBaseUnitsRaw);
-    const nextWorkflowId = this.ctx.storage.transactionSync(() => {
+    const outcome = this.ctx.storage.transactionSync((): { nextWorkflowId: string | null; clearAlarm: boolean } => {
+      const runner = this.getRunnerSync();
+      if (!runner) {
+        return { nextWorkflowId: null, clearAlarm: false };
+      }
+
+      if (runner.parent_workflow_id === currentWorkflowId && runner.active_workflow_id) {
+        return { nextWorkflowId: runner.active_workflow_id, clearAlarm: false };
+      }
+
+      if (runner.active_workflow_id !== currentWorkflowId) {
+        return { nextWorkflowId: null, clearAlarm: false };
+      }
+
       const pendingRows = this.getPendingRowsSync();
       const claimable = findFirstClaimableChunk(pendingRows, minDepositBaseUnits) !== null;
-      const runner = this.getRunnerSync();
       if (!claimable) {
-        if (runner && runner.active_workflow_id === currentWorkflowId) {
-          this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
-        }
-        return null;
+        this.ctx.storage.sql.exec(
+          "UPDATE runner SET active_workflow_id = NULL, parent_workflow_id = NULL WHERE id = 1",
+        );
+        return { nextWorkflowId: null, clearAlarm: true };
       }
-      const nextGen = (runner?.generation ?? 0) + 1;
+
+      const nextGen = runner.generation + 1;
       const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, ?, ?)",
-        chain,
-        principal,
+        "UPDATE runner SET generation = ?, active_workflow_id = ?, parent_workflow_id = ? WHERE id = 1",
         nextGen,
         workflowId,
+        currentWorkflowId,
       );
-      return workflowId;
+      return { nextWorkflowId: workflowId, clearAlarm: false };
     });
 
-    if (!nextWorkflowId) {
+    if (outcome.clearAlarm) {
       await this.ctx.storage.deleteAlarm();
+      return null;
+    }
+    if (!outcome.nextWorkflowId) {
       return null;
     }
 
     await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
-    await this.ensureWorkflowStarted(chain, principal, nextWorkflowId);
-    return nextWorkflowId;
+    await this.ensureWorkflowStarted(chain, principal, outcome.nextWorkflowId);
+    return outcome.nextWorkflowId;
   }
 
   async alarm(): Promise<void> {
@@ -557,7 +679,9 @@ export class PendingDeposits extends DurableObject<Env> {
     const claimable = findFirstClaimableChunk(pendingRows, minDepositBaseUnits) !== null;
 
     if (!claimable) {
-      this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
+      this.ctx.storage.sql.exec(
+        "UPDATE runner SET active_workflow_id = NULL, parent_workflow_id = NULL WHERE id = 1",
+      );
       return;
     }
 
@@ -591,7 +715,7 @@ export class PendingDeposits extends DurableObject<Env> {
         const nextGen = runner.generation + 1;
         const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
         this.ctx.storage.sql.exec(
-          "UPDATE runner SET generation = ?, active_workflow_id = ? WHERE id = 1",
+          "UPDATE runner SET generation = ?, active_workflow_id = ?, parent_workflow_id = NULL WHERE id = 1",
           nextGen,
           workflowId,
         );
@@ -612,5 +736,9 @@ export class PendingDeposits extends DurableObject<Env> {
       amountBaseUnits: row.amount_base_units,
       observedAtMs: row.observed_at_ms,
     }));
+  }
+
+  async getActiveWorkflowId(): Promise<string | null> {
+    return this.getRunnerSync()?.active_workflow_id ?? null;
   }
 }

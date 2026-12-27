@@ -13,9 +13,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, DepositRootKey, DepositRootKeyResult, Error,
-    EthereumPayments, PaymentChain, Purchase, PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest,
-    WithdrawResult, Withdrawal,
+    BasePayments, CreditedDepositsResult, DelegatedPurchase, DelegatedPurchaseResult, DepositRootKey,
+    DepositRootKeyResult, Error, EthereumPayments, PaymentChain, Purchase, PurchaseResult, Stablecoin,
+    WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -568,10 +568,10 @@ async fn verify_and_credit_deposits(
             already_credited_hashes.push(**hash);
         }
     }
+    for hash in &already_credited_hashes {
+        payments::record_credited_tx_account(config_fingerprint, *hash, account);
+    }
     if credited == 0 && already_credited_hashes.len() == hashes.len() {
-        for hash in already_credited_hashes {
-            payments::record_credited_tx_account(config_fingerprint, hash, account);
-        }
         if refund_claim_fee {
             crate::credit_existing(account, crate::CLAIM_FEE)?;
         }
@@ -581,10 +581,27 @@ async fn verify_and_credit_deposits(
     for deposit in &deposits {
         payments::record_credited_tx_account(config_fingerprint, deposit.tx_hash(), account);
     }
-    for hash in already_credited_hashes {
-        payments::record_credited_tx_account(config_fingerprint, hash, account);
-    }
     Ok(ClaimOutcome::Credited(purchase))
+}
+
+/// Returns the subset of `tx_hashes` that are already recorded as credited to `account` on `chain`
+/// in `MemoryId(11)`. Makes no HTTPS outcalls and consumes no delegated-claim rate-limit slots.
+pub fn credited_for_on(account: Principal, chain: PaymentChain, tx_hashes: Vec<String>) -> CreditedDepositsResult {
+    if account == Principal::anonymous() {
+        return Err(Error::InvalidArgument(
+            "cannot query credited deposits for the anonymous principal".to_string(),
+        ));
+    }
+    let config = chain_config(chain)?;
+    let hashes = parse_claim_tx_hashes(&tx_hashes)?;
+    let stablecoins = stablecoin_contracts(&config)?;
+    let config_fingerprint = claim_config_fingerprint(&config, &stablecoins);
+    let credited = hashes
+        .into_iter()
+        .filter(|hash| payments::is_tx_credited_to(config_fingerprint, hash, account))
+        .map(|hash| format!("0x{}", hex::encode(hash)))
+        .collect();
+    Ok(credited)
 }
 
 /// Credits the caller for finalized stablecoin transfers to its deposit address on `chain` in

@@ -174,6 +174,8 @@ pub struct DelegatedPurchase {
 
 pub type DelegatedPurchaseResult = Result<DelegatedPurchase, Error>;
 
+pub type CreditedDepositsResult = Result<Vec<String>, Error>;
+
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stablecoin {
     Usdc,

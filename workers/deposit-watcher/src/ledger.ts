@@ -93,8 +93,13 @@ type CandidDelegatedPurchaseResult =
   | { Ok: { credited: bigint } }
   | { Err: CandidLedgerError };
 
+type CandidCreditedDepositsResult =
+  | { Ok: string[] }
+  | { Err: CandidLedgerError };
+
 interface LedgerActor {
   claim_deposits_for_on: (request: CandidClaimDepositsForRequest) => Promise<CandidDelegatedPurchaseResult>;
+  credited_deposits_for: (request: CandidClaimDepositsForRequest) => Promise<CandidCreditedDepositsResult>;
 }
 
 const ledgerIdlFactory: IDL.InterfaceFactory = ({ IDL: idl }) => {
@@ -123,8 +128,13 @@ const ledgerIdlFactory: IDL.InterfaceFactory = ({ IDL: idl }) => {
     Ok: DelegatedPurchase,
     Err: LedgerError,
   });
+  const CreditedDepositsResult = idl.Variant({
+    Ok: idl.Vec(idl.Text),
+    Err: LedgerError,
+  });
   return idl.Service({
     claim_deposits_for_on: idl.Func([ClaimDepositsForRequest], [DelegatedPurchaseResult], []),
+    credited_deposits_for: idl.Func([ClaimDepositsForRequest], [CreditedDepositsResult], ["query"]),
   });
 };
 
@@ -164,6 +174,25 @@ export function classifyLedgerResult(result: CandidDelegatedPurchaseResult): Del
   throw new Error(`unexpected ledger error variant: ${String(exhaustive)}`);
 }
 
+function createLedgerActor(params: {
+  host: string;
+  rootKeyHex: string;
+  ledgerCanisterId: string;
+  claimerPem: string;
+}): LedgerActor {
+  const identity = parseClaimerIdentity(params.claimerPem);
+  const rootKey = params.rootKeyHex.trim() ? hexToBytes(params.rootKeyHex) : undefined;
+  const agent = HttpAgent.createSync({
+    host: params.host,
+    identity,
+    ...(rootKey ? { rootKey } : {}),
+  });
+  return Actor.createActor<LedgerActor>(ledgerIdlFactory, {
+    agent,
+    canisterId: params.ledgerCanisterId,
+  });
+}
+
 export async function claimDepositsForOn(params: {
   host: string;
   rootKeyHex: string;
@@ -173,17 +202,7 @@ export async function claimDepositsForOn(params: {
   chain: ChainName;
   txHashes: string[];
 }): Promise<DelegatedClaimOutcome> {
-  const identity = parseClaimerIdentity(params.claimerPem);
-  const rootKey = params.rootKeyHex.trim() ? hexToBytes(params.rootKeyHex) : undefined;
-  const agent = HttpAgent.createSync({
-    host: params.host,
-    identity,
-    ...(rootKey ? { rootKey } : {}),
-  });
-  const actor = Actor.createActor<LedgerActor>(ledgerIdlFactory, {
-    agent,
-    canisterId: params.ledgerCanisterId,
-  });
+  const actor = createLedgerActor(params);
   const chainVariant: CandidPaymentChain =
     params.chain === "Ethereum" ? { Ethereum: null } : { Base: null };
   const result = await actor.claim_deposits_for_on({
@@ -192,4 +211,40 @@ export async function claimDepositsForOn(params: {
     tx_hashes: params.txHashes,
   });
   return classifyLedgerResult(result);
+}
+
+export async function creditedDepositsFor(params: {
+  host: string;
+  rootKeyHex: string;
+  ledgerCanisterId: string;
+  claimerPem: string;
+  account: string;
+  chain: ChainName;
+  txHashes: string[];
+}): Promise<string[]> {
+  const actor = createLedgerActor(params);
+  const chainVariant: CandidPaymentChain =
+    params.chain === "Ethereum" ? { Ethereum: null } : { Base: null };
+  const result = await actor.credited_deposits_for({
+    account: Principal.fromText(params.account),
+    chain: chainVariant,
+    tx_hashes: params.txHashes,
+  });
+  if ("Ok" in result) {
+    return result.Ok.map((hash) => hash.trim().toLowerCase());
+  }
+  const err = result.Err;
+  if ("Unauthorized" in err) {
+    throw new Error(`unauthorized: ${err.Unauthorized}`);
+  }
+  if ("InvalidArgument" in err) {
+    throw new Error(`invalid argument: ${err.InvalidArgument}`);
+  }
+  if ("NotAccepted" in err) {
+    throw new Error(`not accepted: ${err.NotAccepted}`);
+  }
+  if ("PaymentFailed" in err) {
+    throw new Error(err.PaymentFailed);
+  }
+  throw new Error(`unexpected credited_deposits_for error: ${JSON.stringify(err)}`);
 }

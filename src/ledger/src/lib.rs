@@ -20,9 +20,9 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
-    DelegatedPurchaseResult, DepositAddressResult, DepositRootKeyResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult,
-    SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    CreditedDepositsResult, DelegatedPurchaseResult, DepositAddressResult, DepositRootKeyResult, Error, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult,
+    SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -348,6 +348,14 @@ async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> Deleg
 async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> DelegatedPurchaseResult {
     let caller = require_controller_or_claimer("claim deposits for an account")?;
     ethereum::claim_for_on(caller, request.account, request.chain, request.tx_hashes).await
+}
+
+/// Returns the subset of `request.tx_hashes` already recorded as credited to `request.account` on
+/// `request.chain`. Only a controller or the configured claimer may call this.
+#[query]
+fn credited_deposits_for(request: ClaimDepositsForRequest) -> CreditedDepositsResult {
+    require_controller_or_claimer("query credited deposits for an account")?;
+    ethereum::credited_for_on(request.account, request.chain, request.tx_hashes)
 }
 
 /// Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain

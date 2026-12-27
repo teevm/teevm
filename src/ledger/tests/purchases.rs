@@ -3878,7 +3878,7 @@ fn worker_claim_deposits_for_on_credits_balance_in_pocket_ic() {
     let gateway_url = ledger.pic.make_live(None).to_string();
 
     let script = r#"
-import { claimDepositsForOn } from "./src/ledger.ts";
+import { claimDepositsForOn, creditedDepositsFor } from "./src/ledger.ts";
 const host = process.env.IC_HOST;
 const rootKeyHex = process.env.IC_ROOT_KEY;
 const ledgerCanisterId = process.env.LEDGER_CANISTER_ID;
@@ -3886,6 +3886,7 @@ const claimerPem = process.env.CLAIMER_PEM;
 const account = process.env.ACCOUNT;
 const ethTxs = JSON.parse(process.env.ETH_TXS);
 const baseTx = process.env.BASE_TX;
+const uncreditedTx = "0x" + "99".repeat(32);
 
 const ethFirst = await claimDepositsForOn({
   host,
@@ -3898,6 +3899,22 @@ const ethFirst = await claimDepositsForOn({
 });
 if (ethFirst.kind !== "credited" || ethFirst.credited !== "1000000000") {
   console.error("unexpected ethFirst outcome:", ethFirst);
+  process.exit(1);
+}
+
+const ethCredited = await creditedDepositsFor({
+  host,
+  rootKeyHex,
+  ledgerCanisterId,
+  claimerPem,
+  account,
+  chain: "Ethereum",
+  txHashes: [...ethTxs, uncreditedTx],
+});
+const expectedCredited = ethTxs.map((h) => h.toLowerCase()).sort();
+const actualCredited = ethCredited.map((h) => h.toLowerCase()).sort();
+if (JSON.stringify(actualCredited) !== JSON.stringify(expectedCredited)) {
+  console.error("unexpected ethCredited:", actualCredited, "expected:", expectedCredited);
   process.exit(1);
 }
 

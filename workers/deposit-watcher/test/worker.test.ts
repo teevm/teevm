@@ -413,13 +413,7 @@ describe("deposit-watcher worker", () => {
         { name: "claim-deposits-for-on-1" },
         { status: "below_minimum", amount: "500000000" },
       );
-      for (let i = 0; i < 19; i += 1) {
-        await m.mockStepResult({ name: `probe-hash-0-${i}` }, { status: "nothing_to_claim" });
-      }
-      await m.mockStepResult(
-        { name: "probe-hash-0-19" },
-        { status: "below_minimum", amount: "500000000" },
-      );
+      await m.mockStepResult({ name: "query-credited-0" }, finishedHashes);
     });
 
     const firstPayload = JSON.stringify({
@@ -562,9 +556,11 @@ describe("deposit-watcher worker", () => {
         { name: "claim-deposits-for-on-1" },
         { status: "credited", credited: "1000000000" },
       );
-      await m.mockStepResult({ name: "probe-hash-0-0" }, { status: "nothing_to_claim" });
-      await m.mockStepResult({ name: "probe-hash-0-1" }, { status: "nothing_to_claim" });
-      await m.mockStepResult({ name: "probe-hash-0-2" }, { status: "credited", credited: "1000000000" });
+      await m.mockStepResult({ name: "query-credited-0" }, [tx1, tx2]);
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on-batch-1" },
+        { status: "credited", credited: "1000000000" },
+      );
     });
 
     const stub = pendingDepositsStub(env, "Base", multiPrincipal);
@@ -694,6 +690,7 @@ describe("deposit-watcher worker", () => {
           { name: "claim-deposits-for-on-1" },
           { status: "below_minimum", amount: "500000000" },
         );
+        await m.mockStepResult({ name: "query-credited-0" }, []);
       });
       const stub = pendingDepositsStub(env, "Ethereum", belowMinPrincipal);
       await stub.recordDeposits(
@@ -716,21 +713,179 @@ describe("deposit-watcher worker", () => {
     const emptyTx = `0x${"fe".repeat(32)}`;
     const emptyId = workflowRunnerId("Base", emptyPrincipal, 1);
     {
-      await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, emptyId);
-      await instance.modify(async (m) => {
-        await m.disableSleeps();
-        await m.mockStepResult({ name: "claim-deposits-for-on" }, { status: "nothing_to_claim" });
-        await m.mockStepResult({ name: "claim-deposits-for-on-1" }, { status: "nothing_to_claim" });
+      const prevRetries = env.UNFINALIZED_MAX_RETRIES;
+      env.UNFINALIZED_MAX_RETRIES = "1";
+      try {
+        await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, emptyId);
+        await instance.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult({ name: "claim-deposits-for-on" }, { status: "nothing_to_claim" });
+          await m.mockStepResult({ name: "claim-deposits-for-on-1" }, { status: "nothing_to_claim" });
+          await m.mockStepResult({ name: "query-credited-0" }, []);
+        });
+        const stub = pendingDepositsStub(env, "Base", emptyPrincipal);
+        await stub.recordDeposits(
+          "Base",
+          emptyPrincipal,
+          [{ txHash: emptyTx, amountBaseUnits: "10000000" }],
+          "10000000",
+        );
+        await instance.waitForStatus("complete");
+        expect(await instance.getOutput()).toEqual({ status: "nothing_to_claim" });
+      } finally {
+        env.UNFINALIZED_MAX_RETRIES = prevRetries;
+      }
+    }
+  });
+
+  it("keeps unfinalized deposits pending on partial credit and credits them once finalized", async () => {
+    const latePrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x94)).toText();
+    const tx1 = `0x${"11".repeat(32)}`;
+    const tx2 = `0x${"22".repeat(32)}`;
+    const tx3 = `0x${"33".repeat(32)}`;
+    const runnerId = workflowRunnerId("Ethereum", latePrincipal, 1);
+
+    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId);
+    await instance.modify(async (m) => {
+      await m.disableSleeps();
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on" },
+        { status: "credited", credited: "1000000000" },
+      );
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on-1" },
+        { status: "below_minimum", amount: "500000000" },
+      );
+      await m.mockStepResult({ name: "query-credited-0" }, [tx1]);
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on-batch-1" },
+        { status: "credited", credited: "1000000000" },
+      );
+    });
+
+    const stub = pendingDepositsStub(env, "Ethereum", latePrincipal);
+    await stub.recordDeposits(
+      "Ethereum",
+      latePrincipal,
+      [
+        { txHash: tx1, amountBaseUnits: "10000000" },
+        { txHash: tx2, amountBaseUnits: "5000000" },
+        { txHash: tx3, amountBaseUnits: "5000000" },
+      ],
+      "10000000",
+    );
+
+    await instance.waitForStatus("complete");
+    expect(await instance.getOutput()).toEqual({
+      status: "credited",
+      credited: "2000000000",
+    });
+    expect(await stub.listPending()).toEqual([]);
+  });
+
+  it("stops below-minimum deposits without infinite restarts even when MIN_DEPOSIT_BASE_UNITS is 0", async () => {
+    const zeroMinPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x95)).toText();
+    const smallTx1 = `0x${"41".repeat(32)}`;
+    const smallTx2 = `0x${"42".repeat(32)}`;
+    const runnerId1 = workflowRunnerId("Ethereum", zeroMinPrincipal, 1);
+    const runnerId2 = workflowRunnerId("Ethereum", zeroMinPrincipal, 2);
+    const prevMin = env.MIN_DEPOSIT_BASE_UNITS;
+    env.MIN_DEPOSIT_BASE_UNITS = "0";
+    try {
+      const stub = pendingDepositsStub(env, "Ethereum", zeroMinPrincipal);
+      {
+        await using instance1 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId1);
+        await instance1.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "below_minimum", amount: "500000000" },
+          );
+          await m.mockStepResult({ name: "query-credited-0" }, []);
+        });
+
+        await stub.recordDeposits(
+          "Ethereum",
+          zeroMinPrincipal,
+          [{ txHash: smallTx1, amountBaseUnits: "5000000" }],
+          "0",
+        );
+
+        await instance1.waitForStatus("complete");
+        expect(await instance1.getOutput()).toEqual({
+          status: "below_minimum",
+          amount: "500000000",
+        });
+        expect(await stub.getActiveWorkflowId()).toBeNull();
+      }
+
+      {
+        await using instance2 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId2);
+        await instance2.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "credited", credited: "1000000000" },
+          );
+        });
+
+        await stub.recordDeposits(
+          "Ethereum",
+          zeroMinPrincipal,
+          [{ txHash: smallTx2, amountBaseUnits: "5000000" }],
+          "0",
+        );
+
+        await instance2.waitForStatus("complete");
+        expect(await instance2.getOutput()).toEqual({
+          status: "credited",
+          credited: "1000000000",
+        });
+        expect(await stub.listPending()).toEqual([]);
+      }
+    } finally {
+      env.MIN_DEPOSIT_BASE_UNITS = prevMin;
+    }
+  });
+
+  it("makes handoffContinuation idempotent on retries and fences stale workflows out of nextBatch", async () => {
+    const handoffPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x96)).toText();
+    const txHash = `0x${"55".repeat(32)}`;
+    const parentId = workflowRunnerId("Base", handoffPrincipal, 1);
+    const childId = workflowRunnerId("Base", handoffPrincipal, 2);
+    const prevDelay = env.BASE_FINALITY_DELAY_SECONDS;
+    env.BASE_FINALITY_DELAY_SECONDS = "600";
+    try {
+      const stub = pendingDepositsStub(env, "Base", handoffPrincipal);
+      await using parentInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, parentId);
+      await using childInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, childId);
+      await parentInstance.modify(async (m) => {
+        await m.mockStepResult({ name: "claim-deposits-for-on" }, { status: "credited", credited: "1000000000" });
       });
-      const stub = pendingDepositsStub(env, "Base", emptyPrincipal);
+      await childInstance.modify(async (m) => {
+        await m.mockStepResult({ name: "claim-deposits-for-on" }, { status: "credited", credited: "1000000000" });
+      });
+
       await stub.recordDeposits(
         "Base",
-        emptyPrincipal,
-        [{ txHash: emptyTx, amountBaseUnits: "10000000" }],
+        handoffPrincipal,
+        [{ txHash, amountBaseUnits: "10000000" }],
         "10000000",
       );
-      await instance.waitForStatus("complete");
-      expect(await instance.getOutput()).toEqual({ status: "nothing_to_claim" });
+      expect(await stub.getActiveWorkflowId()).toBe(parentId);
+
+      const firstChild = await stub.handoffContinuation(parentId, "Base", handoffPrincipal, "10000000");
+      const retriedChild = await stub.handoffContinuation(parentId, "Base", handoffPrincipal, "10000000");
+      expect(firstChild).toBe(childId);
+      expect(retriedChild).toBe(childId);
+      expect(await stub.getActiveWorkflowId()).toBe(childId);
+
+      expect(await stub.nextBatch(parentId, 0, "10000000")).toEqual({ action: "done" });
+      const childBatch = await stub.nextBatch(childId, 0, "10000000");
+      expect(childBatch.action).toBe("claim");
+      expect(await stub.getActiveWorkflowId()).toBe(childId);
+    } finally {
+      env.BASE_FINALITY_DELAY_SECONDS = prevDelay;
     }
   });
 
