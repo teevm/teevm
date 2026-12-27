@@ -40,6 +40,16 @@ if [[ "$cli_version" != "${tag#v}" ]]; then
     exit 1
 fi
 
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    source_epoch=$SOURCE_DATE_EPOCH
+else
+    source_epoch=$(git log -1 --format=%ct HEAD)
+fi
+if [[ ! "$source_epoch" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid source timestamp '$source_epoch'" >&2
+    exit 1
+fi
+
 wasm_src="target/wasm32-wasip3/release/teevm_cli.wasm"
 wrapper_src="clients/cli/teevm"
 license_src="LICENSE"
@@ -56,31 +66,100 @@ if [[ -z "$wasmtime_major" || "$wasmtime_major" -lt 46 ]]; then
     exit 1
 fi
 
+hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+build_archive() {
+    local work_stage=$1
+    local dest_tarball=$2
+    local pkg_dir="${work_stage}/${pkg_name}"
+
+    mkdir -p "${pkg_dir}/bin" "${pkg_dir}/share/teevm"
+    chmod 0755 "$pkg_dir" "${pkg_dir}/bin" "${pkg_dir}/share" "${pkg_dir}/share/teevm"
+    install -m 0755 "$wrapper_src" "${pkg_dir}/bin/teevm"
+    ln -s teevm "${pkg_dir}/bin/tvm"
+    install -m 0644 "$wasm_src" "${pkg_dir}/share/teevm/teevm_cli.wasm"
+    install -m 0644 "$license_src" "${pkg_dir}/LICENSE"
+
+    if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+        LC_ALL=C TZ=UTC tar \
+            --format=gnu \
+            --sort=name \
+            --mtime="@${source_epoch}" \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            -cf - -C "$work_stage" "$pkg_name" | gzip -n > "$dest_tarball"
+    else
+        python3 - "$work_stage" "$pkg_name" "$source_epoch" "$dest_tarball" <<'PY'
+import gzip
+import os
+import sys
+import tarfile
+
+stage_dir, pkg_name, epoch_s, out_path = sys.argv[1:5]
+epoch = int(epoch_s)
+root = os.path.join(stage_dir, pkg_name)
+paths = [root]
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    filenames.sort()
+    for d in dirnames:
+        paths.append(os.path.join(dirpath, d))
+    for f in filenames:
+        paths.append(os.path.join(dirpath, f))
+
+with open(out_path, "wb") as raw:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+            for path in sorted(paths):
+                rel = os.path.relpath(path, stage_dir)
+                info = tf.gettarinfo(path, arcname=rel)
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = epoch
+                if info.isfile():
+                    with open(path, "rb") as fh:
+                        tf.addfile(info, fh)
+                else:
+                    tf.addfile(info)
+PY
+    fi
+}
+
 stage_dir=
+repro_dir=
 smoke_dir=
 cleanup() {
-    rm -rf ${stage_dir:+"$stage_dir"} ${smoke_dir:+"$smoke_dir"}
+    rm -rf ${stage_dir:+"$stage_dir"} ${repro_dir:+"$repro_dir"} ${smoke_dir:+"$smoke_dir"}
 }
 trap cleanup EXIT
 
 stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/teevm-release-stage.XXXXXX")
+repro_dir=$(mktemp -d "${TMPDIR:-/tmp}/teevm-release-repro.XXXXXX")
 pkg_name="teevm-cli-${tag}"
-pkg_dir="${stage_dir}/${pkg_name}"
-
-mkdir -p "${pkg_dir}/bin" "${pkg_dir}/share/teevm"
-install -m 0755 "$wrapper_src" "${pkg_dir}/bin/teevm"
-ln -s teevm "${pkg_dir}/bin/tvm"
-install -m 0644 "$wasm_src" "${pkg_dir}/share/teevm/teevm_cli.wasm"
-install -m 0644 "$license_src" "${pkg_dir}/LICENSE"
 
 mkdir -p "$out_dir"
 tarball="${out_dir}/${pkg_name}.tar.gz"
 checksum="${tarball}.sha256"
 
-if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-    tar --owner=0 --group=0 --numeric-owner -czf "$tarball" -C "$stage_dir" "$pkg_name"
-else
-    tar -czf "$tarball" -C "$stage_dir" "$pkg_name"
+build_archive "$stage_dir" "$tarball"
+sleep 1
+repro_tarball="${repro_dir}/${pkg_name}.tar.gz"
+build_archive "${repro_dir}/stage" "$repro_tarball"
+
+tarball_sha=$(hash_file "$tarball")
+repro_sha=$(hash_file "$repro_tarball")
+if [[ "$tarball_sha" != "$repro_sha" ]]; then
+    echo "error: tarball is not reproducible (${tarball_sha} != ${repro_sha})" >&2
+    exit 1
 fi
 
 (
@@ -145,4 +224,5 @@ expected_version="teevm ${cli_version}"
 
 echo "packaged ${tarball}"
 cat "$checksum"
+echo "reproducibility ok (epoch=${source_epoch}, sha256=${tarball_sha})"
 echo "cellar smoke ok (${expected_version}, ${wasmtime_ver_line})"

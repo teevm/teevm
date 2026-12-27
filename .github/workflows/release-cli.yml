@@ -95,10 +95,53 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          tarball="dist/teevm-cli-${TAG}.tar.gz"
-          checksum="dist/teevm-cli-${TAG}.tar.gz.sha256"
+          tar_name="teevm-cli-${TAG}.tar.gz"
+          sha_name="teevm-cli-${TAG}.tar.gz.sha256"
+          tarball="dist/${tar_name}"
+          checksum="dist/${sha_name}"
+          new_sha=$(awk '{print $1}' "$checksum")
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$tarball" "$checksum" --clobber
+            existing_assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            has_tar=0
+            has_sha=0
+            if printf '%s\n' "$existing_assets" | grep -Fxq "$tar_name"; then
+              has_tar=1
+            fi
+            if printf '%s\n' "$existing_assets" | grep -Fxq "$sha_name"; then
+              has_sha=1
+            fi
+            if [[ "$has_tar" -eq 1 || "$has_sha" -eq 1 ]]; then
+              existing_dir=$(mktemp -d "${TMPDIR:-/tmp}/teevm-existing-release.XXXXXX")
+              trap 'rm -rf "$existing_dir"' EXIT
+              if [[ "$has_tar" -eq 1 ]]; then
+                gh release download "$TAG" --pattern "$tar_name" --dir "$existing_dir"
+                existing_tar_sha=$(sha256sum "${existing_dir}/${tar_name}" | awk '{print $1}')
+                if [[ "$existing_tar_sha" != "$new_sha" ]]; then
+                  echo "error: existing release asset ${tar_name} has sha256 ${existing_tar_sha}, refusing to overwrite with ${new_sha}" >&2
+                  exit 1
+                fi
+              fi
+              if [[ "$has_sha" -eq 1 ]]; then
+                gh release download "$TAG" --pattern "$sha_name" --dir "$existing_dir"
+                existing_sha=$(awk '{print $1}' "${existing_dir}/${sha_name}")
+                if [[ "$existing_sha" != "$new_sha" ]] || ! cmp -s "${existing_dir}/${sha_name}" "$checksum"; then
+                  echo "error: existing release asset ${sha_name} differs from new checksum (${new_sha}), refusing to overwrite" >&2
+                  exit 1
+                fi
+              fi
+            fi
+            upload_files=()
+            if [[ "$has_tar" -eq 0 ]]; then
+              upload_files+=("$tarball")
+            fi
+            if [[ "$has_sha" -eq 0 ]]; then
+              upload_files+=("$checksum")
+            fi
+            if [[ "${#upload_files[@]}" -eq 0 ]]; then
+              echo "release assets for ${TAG} already match ${new_sha}; preserving existing assets"
+            else
+              gh release upload "$TAG" "${upload_files[@]}" --clobber
+            fi
           else
             create_args=(--generate-notes --verify-tag)
             if [[ "$TAG" == *-* ]]; then
