@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use candid::Principal;
-use teevm_core::{BuiltDeploy, FnDsaSignature, Nonce, Prices, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk};
+use teevm_core::{
+    BuiltDeploy, FnDsaSignature, Nonce, Prices, Purchase, RootKey, RunOptions, SignatureScheme, SigningNonce, Vk,
+};
 
 use crate::error::Error;
 use crate::ic::IcHttp;
@@ -141,6 +143,16 @@ impl Session {
     /// Caller's ledger balance in microcents.
     pub async fn ledger_balance(&self) -> Result<i64, Error> {
         Ok(self.client.ledger_balance().await?)
+    }
+
+    /// Caller's Ethereum deposit address for USDC and USDT credits.
+    pub async fn deposit_address(&self) -> Result<String, Error> {
+        Ok(self.client.deposit_address().await?)
+    }
+
+    /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, Error> {
+        Ok(self.client.claim_deposits(tx_hashes).await?)
     }
 
     /// Prepares a run and returns the HPKE public key.

@@ -7,9 +7,9 @@ use candid::Principal;
 use ed25519_dalek::Signer as _;
 use sha2::{Digest as _, Sha256};
 use teevm_client::{
-    ClientError, ModuleMetadata, Nonce, PinnedRun, RootKey, RunOptions, SignatureScheme, SigningNonce, TeevmClient,
-    identity_ed25519, module_hash, signed_message, updatable_first, updatable_replace, verify_pinned_proof,
-    verify_public_keys, verify_stdout,
+    ArgumentError, ClientError, LedgerError, ModuleMetadata, Nonce, PinnedRun, RootKey, RunOptions, SignatureScheme,
+    SigningNonce, TeevmClient, identity_ed25519, module_hash, signed_message, updatable_first, updatable_replace,
+    verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 use teevm_ledger_api::DOLLAR;
 
@@ -42,17 +42,33 @@ fn exercise_pocketic_with_baked_attestation_key() {
     let identity = identity_ed25519([0x51; 32]);
     let guest = artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
 
-    let client = TeevmClient::custom(&url, teevm, ledger, root, identity).unwrap();
+    let client = TeevmClient::custom(&url, teevm, ledger, root.clone(), identity).unwrap();
+    let no_account_client = TeevmClient::custom(&url, teevm, ledger, root, identity_ed25519([0x52; 32])).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(exercise(&client, &guest, teevm));
+    runtime.block_on(exercise(&client, &no_account_client, &guest, teevm));
 }
 
-async fn exercise(client: &TeevmClient, guest: &[u8], teevm: Principal) {
+async fn exercise(client: &TeevmClient, no_account_client: &TeevmClient, guest: &[u8], teevm: Principal) {
     let balance = client.ledger_balance().await.unwrap();
     assert!(balance > 0 && balance < i64::try_from(1_000 * DOLLAR).unwrap());
+    let deposit_address = client.deposit_address().await.unwrap();
+    assert!(
+        deposit_address.starts_with("0x") && deposit_address.len() == 42,
+        "{deposit_address}"
+    );
+    assert_eq!(client.deposit_address().await.unwrap(), deposit_address);
+    assert_eq!(
+        client.claim_deposits(&["0x12"]).await.unwrap_err(),
+        ClientError::Argument(ArgumentError::InvalidTxHash)
+    );
+    let tx_hash = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        no_account_client.claim_deposits(&[&tx_hash]).await.unwrap_err(),
+        ClientError::Ledger(LedgerError::NoAccount)
+    );
     let prices = client.prices().await.unwrap();
     assert_eq!(prices.deploy_base, 70 * DOLLAR / 100);
     assert_eq!(prices.deploy_per_byte, DOLLAR / 1_000_000);

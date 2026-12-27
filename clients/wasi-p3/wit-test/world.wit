@@ -155,13 +155,21 @@ interface types {
         /// Initial linear memory pages (64 KiB each) of the transformed program canister.
         initial-pages: u32,
     }
+
+    /// Credited amount and resulting balance from `claim-deposits`, in microcents.
+    record purchase {
+        /// Microcents added to the caller's balance.
+        credited: u64,
+        /// Caller's balance in microcents afterwards.
+        balance: s64,
+    }
 }
 
 /// teeVM client flow. Network results are returned only after the matching offline check passes.
 interface api {
     use types.{
-        config, guest-info, identity, prices-result, public-keys-result, run-options, run-output, signature-scheme,
-        verify-pinned-proof-request, verify-public-keys-request, verify-run-request,
+        config, guest-info, identity, prices-result, public-keys-result, purchase, run-options, run-output,
+        signature-scheme, verify-pinned-proof-request, verify-public-keys-request, verify-run-request,
     };
 
     /// Opens a PocketIC or custom session verified against this build's pinned attestation key. Returns the caller principal in text form.
@@ -179,6 +187,12 @@ interface api {
 
     /// Caller's ledger balance in microcents.
     ledger-balance: async func() -> result<s64, string>;
+
+    /// Caller's Ethereum deposit address for USDC and USDT credits.
+    deposit-address: async func() -> result<string, string>;
+
+    /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    claim-deposits: async func(tx-hashes: list<string>) -> result<purchase, string>;
 
     /// Prepare nonce. Returns the 1665-byte HPKE public key.
     prepare: async func(vk: list<u8>, nonce: list<u8>) -> result<list<u8>, string>;

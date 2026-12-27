@@ -12,7 +12,10 @@ use teevm_core::{
     signed_message, verify_attestation_key, verify_deploy,
 };
 use teevm_hedge::seal_provision;
-use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, DOLLAR, EthereumPayments, GrantRequest, LEDGER_ID_VAR, PaymentConfig, SetPaymentConfigResult,
+    TEEVM_ID_VAR,
+};
 use teevm_wasi_p3::Identity;
 
 #[derive(CandidType)]
@@ -109,6 +112,18 @@ fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec
     };
     let (granted,): (BalanceResult,) = update_candid_as(&pic, ledger, controller, "grant", (grant,)).unwrap();
     assert!(granted.is_ok());
+    let payment_config = PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://example.invalid".to_string(),
+            chain_id: 31337,
+            ecdsa_key_name: "dfx_test_key".to_string(),
+            usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
+            usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
+        }),
+    };
+    let (configured,): (SetPaymentConfigResult,) =
+        update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();
+    assert_eq!(configured, Ok(()));
     let provisioning_key = wait_provisioning_key(&pic, teevm, controller);
     let mut rng = rand_chacha::ChaCha20Rng::from_seed([3u8; 32]);
     let sealed = seal_provision(&provisioning_key, teevm.as_slice(), &[0x11; 32], &mut rng).unwrap();
@@ -283,6 +298,170 @@ fn run_cli(fixture: &Fixture) {
     assert!(prices.contains("prepare 0"), "{prices}");
     assert!(prices.contains("run-included-instructions 400000000"), "{prices}");
     assert!(prices.contains("run-reservation 100000000"), "{prices}");
+
+    let deposit_out = Command::new(&wasmtime)
+        .args([
+            "run",
+            "-S",
+            "http=y",
+            "--dir",
+            guest_dir.to_str().unwrap(),
+            wasm.to_str().unwrap(),
+            "--",
+            "--url",
+            &fixture.url,
+            "--canister-id",
+            &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
+            "--identity",
+            &identity_arg,
+            "--root-key",
+            &fixture.root_hex,
+            "deposit-address",
+        ])
+        .output()
+        .expect("cli deposit-address");
+    assert!(
+        deposit_out.status.success(),
+        "cli deposit-address: {}",
+        String::from_utf8_lossy(&deposit_out.stderr)
+    );
+    let deposit_address = field(&String::from_utf8(deposit_out.stdout).unwrap(), "deposit-address");
+    assert!(
+        deposit_address.starts_with("0x") && deposit_address.len() == 42,
+        "{deposit_address}"
+    );
+
+    let bad_claim = Command::new(&wasmtime)
+        .args([
+            "run",
+            "-S",
+            "http=y",
+            "--dir",
+            guest_dir.to_str().unwrap(),
+            wasm.to_str().unwrap(),
+            "--",
+            "--url",
+            &fixture.url,
+            "--canister-id",
+            &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
+            "--identity",
+            &identity_arg,
+            "--root-key",
+            &fixture.root_hex,
+            "claim",
+            "not-a-hash",
+        ])
+        .output()
+        .expect("cli bad claim");
+    assert!(!bad_claim.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_claim.stderr).contains("invalid transaction hash"),
+        "{}",
+        String::from_utf8_lossy(&bad_claim.stderr)
+    );
+
+    let ungranted_identity = guest_dir.join("ungranted-identity.pem");
+    std::fs::write(&ungranted_identity, ed25519_pem([0x52u8; 32])).unwrap();
+    let ungranted_arg = ungranted_identity.display().to_string();
+    let tx_hash = format!("0x{}", "ab".repeat(32));
+    let no_account_claim = Command::new(&wasmtime)
+        .args([
+            "run",
+            "-S",
+            "http=y",
+            "--dir",
+            guest_dir.to_str().unwrap(),
+            wasm.to_str().unwrap(),
+            "--",
+            "--url",
+            &fixture.url,
+            "--canister-id",
+            &fixture.canister,
+            "--ledger-id",
+            &fixture.ledger,
+            "--identity",
+            &ungranted_arg,
+            "--root-key",
+            &fixture.root_hex,
+            "claim",
+            &tx_hash,
+        ])
+        .output()
+        .expect("cli no-account claim");
+    assert!(!no_account_claim.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_account_claim.stderr).contains("no account"),
+        "{}",
+        String::from_utf8_lossy(&no_account_claim.stderr)
+    );
+
+    let empty_icp_home = guest_dir.join("empty-icp-home");
+    let _ = std::fs::remove_dir_all(&empty_icp_home);
+    std::fs::create_dir_all(empty_icp_home.join("identity")).unwrap();
+    for cli_cmd in [vec!["balance"], vec!["deposit-address"], vec!["claim", &tx_hash]] {
+        let missing_id = Command::new(&wasmtime)
+            .args([
+                "run",
+                "-S",
+                "http=y",
+                "--env",
+                &format!("ICP_HOME={}", empty_icp_home.display()),
+                "--dir",
+                empty_icp_home.to_str().unwrap(),
+                wasm.to_str().unwrap(),
+                "--",
+                "--url",
+                &fixture.url,
+                "--canister-id",
+                &fixture.canister,
+                "--ledger-id",
+                &fixture.ledger,
+                "--root-key",
+                &fixture.root_hex,
+            ])
+            .args(&cli_cmd)
+            .output()
+            .expect("cli missing identity");
+        assert!(!missing_id.status.success(), "{cli_cmd:?} should fail without identity");
+        let stderr = String::from_utf8_lossy(&missing_id.stderr);
+        assert!(
+            stderr.contains("icp identity new <name> --storage plaintext && icp identity default <name>"),
+            "{cli_cmd:?}: {stderr}"
+        );
+
+        let anon_id = Command::new(&wasmtime)
+            .args([
+                "run",
+                "-S",
+                "http=y",
+                wasm.to_str().unwrap(),
+                "--",
+                "--url",
+                &fixture.url,
+                "--canister-id",
+                &fixture.canister,
+                "--ledger-id",
+                &fixture.ledger,
+                "--identity",
+                "anonymous",
+                "--root-key",
+                &fixture.root_hex,
+            ])
+            .args(&cli_cmd)
+            .output()
+            .expect("cli anonymous identity");
+        assert!(!anon_id.status.success(), "{cli_cmd:?} should reject anonymous");
+        let anon_stderr = String::from_utf8_lossy(&anon_id.stderr);
+        assert!(
+            anon_stderr.contains("icp identity new <name> --storage plaintext && icp identity default <name>"),
+            "{cli_cmd:?}: {anon_stderr}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&empty_icp_home);
 
     let deploy = Command::new(&wasmtime)
         .args([

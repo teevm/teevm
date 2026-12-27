@@ -2,20 +2,27 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use candid::{CandidType, Nat, Principal, encode_args, encode_one};
 use ic_agent::Identity as _;
+use pocket_ic::common::rest::{CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, query_candid_as, update_candid_as};
 use rand_chacha::rand_core::SeedableRng as _;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use teevm_client::{
-    CanisterError, ClientError, MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, RootKey, SignatureScheme,
-    SigningNonce, TeevmClient, VerificationFailure, identity_ed25519,
+    CanisterError, ClientError, LedgerError, MAINNET_ATTESTATION_KEY, PINNED_ATTESTATION_KEY, Purchase, RootKey,
+    SignatureScheme, SigningNonce, TeevmClient, VerificationFailure, identity_ed25519,
 };
-use teevm_core::{AttestationKeyResponse, CERTIFICATE_MAX_AGE, verify_attestation_key};
+use teevm_core::{
+    AttestationKeyResponse, CERTIFICATE_MAX_AGE, Client, Transport, TransportError, verify_attestation_key,
+};
 use teevm_hedge::seal_provision;
-use teevm_ledger_api::{BalanceResult, DOLLAR, GrantRequest, LEDGER_ID_VAR, TEEVM_ID_VAR};
+use teevm_ledger_api::{
+    BalanceResult, DOLLAR, EthereumPayments, GrantRequest, LEDGER_ID_VAR, PaymentConfig, SetPaymentConfigResult,
+    TEEVM_ID_VAR,
+};
 
 #[derive(CandidType)]
 struct InitArgs {
@@ -101,6 +108,19 @@ fn pocketic_deploys_runs_and_verifies_offline() {
     };
     let (granted,): (BalanceResult,) = update_candid_as(&pic, ledger, controller, "grant", (grant,)).unwrap();
     assert!(granted.is_ok());
+
+    let payment_config = PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://example.invalid".to_string(),
+            chain_id: 31337,
+            ecdsa_key_name: "dfx_test_key".to_string(),
+            usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
+            usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
+        }),
+    };
+    let (configured,): (SetPaymentConfigResult,) =
+        update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();
+    assert_eq!(configured, Ok(()));
 
     let provisioning_key = wait_provisioning_key(&pic, teevm, controller);
     let mut rng = rand_chacha::ChaCha20Rng::from_seed([3u8; 32]);
@@ -227,4 +247,157 @@ fn wait_and_verify_attestation(pic: &PocketIc, teevm: Principal, user: Principal
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct PocketRpcTransport<'a> {
+    pic: &'a PocketIc,
+    caller: Principal,
+    deposit_address_hex: String,
+}
+
+impl Transport for PocketRpcTransport<'_> {
+    fn caller(&self) -> Principal {
+        self.caller
+    }
+
+    async fn query(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.pic
+            .query_call(canister, self.caller, method, args.to_vec())
+            .map_err(|error| TransportError::new(format!("{error:?}")))
+    }
+
+    async fn update(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let message = self
+            .pic
+            .submit_call(canister, self.caller, method, args.to_vec())
+            .map_err(|error| TransportError::new(format!("{error:?}")))?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return reply.map_err(|error| TransportError::new(format!("{error:?}")));
+            }
+            for request in self.pic.get_canister_http() {
+                let text = String::from_utf8_lossy(&request.body);
+                let body = if text.contains("eth_chainId") {
+                    r#"{"jsonrpc":"2.0","id":1,"result":"0x7a69"}"#.to_string()
+                } else if text.contains("eth_getBlockByNumber") {
+                    r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x64"}}"#.to_string()
+                } else if text.contains("eth_getTransactionReceipt") {
+                    let deposit_hex = &self.deposit_address_hex;
+                    let amount_hex = format!("0x{:064x}", 10_000_000u64);
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"result":{{"status":"0x1","blockNumber":"0x10","logs":[{{"address":"0x1000000000000000000000000000000000000001","topics":["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef","0x000000000000000000000000f39fd6e51aad88f6f4ce6ab8827279cfffb92266","0x000000000000000000000000{deposit_hex}"],"data":"{amount_hex}","logIndex":"0x0","removed":false}}]}}}}"#
+                    )
+                } else {
+                    panic!("unexpected outcall body: {text}");
+                };
+                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                    subnet_id: request.subnet_id,
+                    request_id: request.request_id,
+                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: body.into_bytes(),
+                    }),
+                    additional_responses: Vec::new(),
+                });
+            }
+            assert!(Instant::now() < deadline, "{method} did not finish");
+            self.pic.tick();
+        }
+    }
+}
+
+#[test]
+fn pocketic_deposit_address_and_claim_deposits_credit_balance() {
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let subnet = pic.topology().get_app_subnets()[0];
+    let controller = principal(0xc0);
+    let teevm = principal(0x7e);
+    let ledger = pic
+        .create_canister_with_params(
+            Some(controller),
+            pocket_ic::CreateCanisterParams {
+                cycles: Some(100_000_000_000_000u128),
+                placement: Some(pocket_ic::CreateCanisterPlacement::SubnetId(subnet)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    set_env(&pic, controller, ledger, TEEVM_ID_VAR, teevm);
+    let ledger_wasm = artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm");
+    pic.install_canister(ledger, ledger_wasm, encode_args(()).unwrap(), Some(controller));
+    let payment_config = PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://example.invalid".to_string(),
+            chain_id: 31337,
+            ecdsa_key_name: "dfx_test_key".to_string(),
+            usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
+            usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
+        }),
+    };
+    let (configured,): (SetPaymentConfigResult,) =
+        update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();
+    assert_eq!(configured, Ok(()));
+
+    let user = principal(0x55);
+    let (granted,): (BalanceResult,) = update_candid_as(
+        &pic,
+        ledger,
+        controller,
+        "grant",
+        (GrantRequest {
+            account: user,
+            amount: Nat::from(DOLLAR),
+        },),
+    )
+    .unwrap();
+    assert!(granted.is_ok());
+
+    let transport = PocketRpcTransport {
+        pic: &pic,
+        caller: user,
+        deposit_address_hex: String::new(),
+    };
+    let client = Client::new(transport, teevm, ledger);
+
+    let deposit = block_on_ready(client.deposit_address()).unwrap();
+    assert!(deposit.starts_with("0x") && deposit.len() == 42, "{deposit}");
+    assert_eq!(block_on_ready(client.deposit_address()).unwrap(), deposit);
+
+    let tx_hash = format!("0x{}", "ab".repeat(32));
+    let transport_with_addr = PocketRpcTransport {
+        pic: &pic,
+        caller: user,
+        deposit_address_hex: deposit.trim_start_matches("0x").to_ascii_lowercase(),
+    };
+    let claim_client = Client::new(transport_with_addr, teevm, ledger);
+    let purchase = block_on_ready(claim_client.claim_deposits(&[&tx_hash])).unwrap();
+    assert_eq!(
+        purchase,
+        Purchase {
+            credited: 10 * DOLLAR,
+            balance: i64::try_from(11 * DOLLAR).unwrap(),
+        }
+    );
+    assert_eq!(
+        block_on_ready(claim_client.ledger_balance()).unwrap(),
+        i64::try_from(11 * DOLLAR).unwrap()
+    );
+    assert_eq!(
+        block_on_ready(claim_client.claim_deposits(&[&tx_hash])).unwrap_err(),
+        ClientError::Ledger(LedgerError::NothingToClaim)
+    );
+}
+
+fn block_on_ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("PocketRpcTransport future unexpectedly returned Pending"),
+    }
 }

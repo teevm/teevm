@@ -96,6 +96,27 @@ impl Guest for Component {
         result
     }
 
+    async fn deposit_address() -> Result<String, String> {
+        let session = take_session()?;
+        let result = session.deposit_address().await.map_err(|error| error.to_string());
+        put_session(session);
+        result
+    }
+
+    async fn claim_deposits(tx_hashes: Vec<String>) -> Result<types::Purchase, String> {
+        let session = take_session()?;
+        let result = session
+            .claim_deposits(&tx_hashes)
+            .await
+            .map_err(|error| error.to_string());
+        put_session(session);
+        let purchase = result?;
+        Ok(types::Purchase {
+            credited: purchase.credited,
+            balance: purchase.balance,
+        })
+    }
+
     async fn prepare(vk: Vec<u8>, nonce: Vec<u8>) -> Result<Vec<u8>, String> {
         let session = take_session()?;
         let result = session.prepare(&vk, &nonce).await.map_err(|error| error.to_string());

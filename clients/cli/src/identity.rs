@@ -11,6 +11,26 @@ const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112"
 const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const SECP256K1_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.10");
 
+const IDENTITY_SETUP_HELP: &str = "\
+Create and select a PEM-backed identity (`icp identity new` defaults to `--storage keyring`, which has no PEM on disk):
+  icp identity new <name> --storage plaintext && icp identity default <name>
+Or use a password-protected PEM with `--identity-password-file`:
+  icp identity new <name> --storage password && icp identity default <name>
+Or export an existing keyring identity and pass `--identity <path>`:
+  icp identity export <name>";
+
+fn missing_identity_error() -> String {
+    format!(
+        "this command requires a non-anonymous icp identity, but no default identity is configured (missing identity_defaults.json).\n{IDENTITY_SETUP_HELP}"
+    )
+}
+
+fn anonymous_identity_error() -> String {
+    format!(
+        "this command requires a non-anonymous icp identity, but the active identity is anonymous.\n{IDENTITY_SETUP_HELP}"
+    )
+}
+
 #[derive(Deserialize)]
 struct IdentityDefaults {
     default: String,
@@ -38,24 +58,50 @@ pub struct LoadedIdentity {
 }
 
 /// Loads an identity from a name, a PEM path, or an identity directory.
-pub fn load(name_or_path: Option<&str>, password_file: Option<&str>) -> Result<Identity, String> {
-    load_detailed(name_or_path, password_file).map(|loaded| loaded.identity)
+pub fn load(
+    name_or_path: Option<&str>,
+    password_file: Option<&str>,
+    require_authenticated: bool,
+) -> Result<Identity, String> {
+    load_detailed(name_or_path, password_file, require_authenticated).map(|loaded| loaded.identity)
 }
 
 /// Loads an identity and records the resolved PEM and password file paths used.
-pub fn load_detailed(name_or_path: Option<&str>, password_file: Option<&str>) -> Result<LoadedIdentity, String> {
+pub fn load_detailed(
+    name_or_path: Option<&str>,
+    password_file: Option<&str>,
+    require_authenticated: bool,
+) -> Result<LoadedIdentity, String> {
+    load_detailed_in(None, name_or_path, password_file, require_authenticated)
+}
+
+fn load_detailed_in(
+    default_dir: Option<&Path>,
+    name_or_path: Option<&str>,
+    password_file: Option<&str>,
+    require_authenticated: bool,
+) -> Result<LoadedIdentity, String> {
     let password_path = password_file.map(PathBuf::from);
     let (identity, pem_path) = match name_or_path {
-        Some("anonymous") => (Identity::anonymous(), None),
-        Some(value) if looks_like_path(value) => load_path(Path::new(value), password_file)?,
-        Some(name) => load_named(&identity_dir()?, name, password_file)?,
+        Some("anonymous") => {
+            if require_authenticated {
+                return Err(anonymous_identity_error());
+            }
+            (Identity::anonymous(), None)
+        }
+        Some(value) if looks_like_path(value) => load_path(Path::new(value), password_file, require_authenticated)?,
+        Some(name) => load_named(
+            &resolve_identity_dir(default_dir)?,
+            name,
+            password_file,
+            require_authenticated,
+        )?,
         None => {
-            let dir = identity_dir()?;
-            let name = default_name(&dir)?;
-            if name == "anonymous" {
-                (Identity::anonymous(), None)
-            } else {
-                load_named(&dir, &name, password_file)?
+            let dir = resolve_identity_dir(default_dir)?;
+            match default_name(&dir)? {
+                None if require_authenticated => return Err(missing_identity_error()),
+                None => (Identity::anonymous(), None),
+                Some(name) => load_named(&dir, &name, password_file, require_authenticated)?,
             }
         }
     };
@@ -66,20 +112,42 @@ pub fn load_detailed(name_or_path: Option<&str>, password_file: Option<&str>) ->
     })
 }
 
+fn resolve_identity_dir(default_dir: Option<&Path>) -> Result<PathBuf, String> {
+    match default_dir {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => identity_dir(),
+    }
+}
+
 fn looks_like_path(value: &str) -> bool {
     value.contains('/') || value.contains('\\') || Path::new(value).exists()
 }
 
-fn load_path(path: &Path, password_file: Option<&str>) -> Result<(Identity, Option<PathBuf>), String> {
+fn load_path(
+    path: &Path,
+    password_file: Option<&str>,
+    require_authenticated: bool,
+) -> Result<(Identity, Option<PathBuf>), String> {
     if path.is_dir() {
-        let name = default_name(path)?;
-        return load_named(path, &name, password_file);
+        return match default_name(path)? {
+            None if require_authenticated => Err(missing_identity_error()),
+            None => Ok((Identity::anonymous(), None)),
+            Some(name) => load_named(path, &name, password_file, require_authenticated),
+        };
     }
     Ok((identity_from_pem_file(path, password_file)?, Some(path.to_path_buf())))
 }
 
-fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<(Identity, Option<PathBuf>), String> {
+fn load_named(
+    dir: &Path,
+    name: &str,
+    password_file: Option<&str>,
+    require_authenticated: bool,
+) -> Result<(Identity, Option<PathBuf>), String> {
     if name == "anonymous" {
+        if require_authenticated {
+            return Err(anonymous_identity_error());
+        }
         return Ok((Identity::anonymous(), None));
     }
     let list_path = dir.join("identity_list.json");
@@ -87,11 +155,14 @@ fn load_named(dir: &Path, name: &str, password_file: Option<&str>) -> Result<(Id
         let list: IdentityList = read_json(&list_path)?;
         if let Some(entry) = list.identities.get(name) {
             if entry.kind == "anonymous" {
+                if require_authenticated {
+                    return Err(anonymous_identity_error());
+                }
                 return Ok((Identity::anonymous(), None));
             }
             if entry.kind != "pem" {
                 return Err(format!(
-                    "identity {name} has no PEM on disk; export it with icp or pass a PEM path"
+                    "identity {name} has no PEM on disk; export it with `icp identity export {name}` or pass a PEM path"
                 ));
             }
             if entry.format.as_deref() == Some("pbes2") && password_file.is_none() {
@@ -209,13 +280,13 @@ fn identity_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".local/share/icp-cli/identity"))
 }
 
-fn default_name(dir: &Path) -> Result<String, String> {
+fn default_name(dir: &Path) -> Result<Option<String>, String> {
     let path = dir.join("identity_defaults.json");
     if !path.exists() {
-        return Ok("anonymous".to_string());
+        return Ok(None);
     }
     let defaults: IdentityDefaults = read_json(&path)?;
-    Ok(defaults.default)
+    Ok(Some(defaults.default))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
@@ -351,13 +422,110 @@ mod tests {
         std::fs::write(&pw_path, "s3cr3t\n").unwrap();
         std::fs::write(&bad_pw_path, "wrong\n").unwrap();
 
-        assert!(load(Some(pem_path.to_str().unwrap()), None).is_err());
-        assert!(load(Some(pem_path.to_str().unwrap()), Some(bad_pw_path.to_str().unwrap())).is_err());
-        let loaded = load_detailed(Some(pem_path.to_str().unwrap()), Some(pw_path.to_str().unwrap())).unwrap();
+        assert!(load(Some(pem_path.to_str().unwrap()), None, true).is_err());
+        assert!(
+            load(
+                Some(pem_path.to_str().unwrap()),
+                Some(bad_pw_path.to_str().unwrap()),
+                true
+            )
+            .is_err()
+        );
+        let loaded = load_detailed(Some(pem_path.to_str().unwrap()), Some(pw_path.to_str().unwrap()), true).unwrap();
         assert_eq!(loaded.identity.sender(), expected.sender());
         assert_eq!(loaded.pem_path.as_deref(), Some(pem_path.as_path()));
         assert_eq!(loaded.password_path.as_deref(), Some(pw_path.as_path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_setup_guidance(error: &str) {
+        assert!(
+            error.contains("icp identity new <name> --storage plaintext && icp identity default <name>"),
+            "{error}"
+        );
+        assert!(error.contains("--storage password"), "{error}");
+        assert!(error.contains("--identity-password-file"), "{error}");
+        assert!(error.contains("icp identity export <name>"), "{error}");
+        assert!(error.contains("--storage keyring"), "{error}");
+    }
+
+    #[test]
+    fn missing_and_anonymous_identities_return_actionable_errors_when_authenticated() {
+        let base = std::env::temp_dir().join(format!("teevm-cli-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let missing_dir = base.join("missing");
+        let missing_err = load_detailed_in(Some(&missing_dir), None, None, true).err().unwrap();
+        assert!(missing_err.contains("identity_defaults.json"), "{missing_err}");
+        assert_setup_guidance(&missing_err);
+        let missing_anon = load_detailed_in(Some(&missing_dir), None, None, false).unwrap();
+        assert_eq!(missing_anon.identity.sender(), Identity::anonymous().sender());
+
+        let empty_dir = base.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_dir_err = load_detailed_in(None, Some(empty_dir.to_str().unwrap()), None, true)
+            .err()
+            .unwrap();
+        assert!(empty_dir_err.contains("identity_defaults.json"), "{empty_dir_err}");
+        assert_setup_guidance(&empty_dir_err);
+        assert_eq!(
+            load_detailed_in(None, Some(empty_dir.to_str().unwrap()), None, false)
+                .unwrap()
+                .identity
+                .sender(),
+            Identity::anonymous().sender()
+        );
+
+        let default_anon_dir = base.join("default-anon");
+        std::fs::create_dir_all(&default_anon_dir).unwrap();
+        std::fs::write(
+            default_anon_dir.join("identity_defaults.json"),
+            r#"{"v":1,"default":"anonymous"}"#,
+        )
+        .unwrap();
+        let default_anon_err = load_detailed_in(Some(&default_anon_dir), None, None, true)
+            .err()
+            .unwrap();
+        assert!(default_anon_err.contains("anonymous"), "{default_anon_err}");
+        assert_setup_guidance(&default_anon_err);
+        assert_eq!(
+            load_detailed_in(Some(&default_anon_dir), None, None, false)
+                .unwrap()
+                .identity
+                .sender(),
+            Identity::anonymous().sender()
+        );
+
+        let kind_anon_dir = base.join("kind-anon");
+        std::fs::create_dir_all(&kind_anon_dir).unwrap();
+        std::fs::write(
+            kind_anon_dir.join("identity_defaults.json"),
+            r#"{"v":1,"default":"guest"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            kind_anon_dir.join("identity_list.json"),
+            r#"{"v":1,"identities":{"guest":{"kind":"anonymous"}}}"#,
+        )
+        .unwrap();
+        let kind_anon_err = load_detailed_in(Some(&kind_anon_dir), None, None, true).err().unwrap();
+        assert!(kind_anon_err.contains("anonymous"), "{kind_anon_err}");
+        assert_setup_guidance(&kind_anon_err);
+
+        let explicit_anon_err = load_detailed_in(Some(&default_anon_dir), Some("anonymous"), None, true)
+            .err()
+            .unwrap();
+        assert!(explicit_anon_err.contains("anonymous"), "{explicit_anon_err}");
+        assert_setup_guidance(&explicit_anon_err);
+        assert_eq!(
+            load_detailed_in(Some(&default_anon_dir), Some("anonymous"), None, false)
+                .unwrap()
+                .identity
+                .sender(),
+            Identity::anonymous().sender()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
