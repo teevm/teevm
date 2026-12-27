@@ -1433,6 +1433,55 @@ fn withdraw_eth_rejects_insufficient_balance_and_invalid_arguments() {
 }
 
 #[test]
+fn withdraw_eth_rejects_contract_recipient_without_spending_eth() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(14);
+    let deposit = ledger.deposit_address(alice);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+    let contract_wallet = "0x1000000000000000000000000000000000000005";
+    anvil
+        .rpc("anvil_setCode", json!([contract_wallet, "0x600080fd"]))
+        .unwrap();
+
+    let balance_before = anvil.eth_balance(&deposit);
+    let max_fee = 10_000_000_000_u128;
+    let request = |to: &str| WithdrawEthRequest {
+        account: alice,
+        to: to.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+
+    for recipient in [contract_wallet, USDC] {
+        let refused: WithdrawResult = ledger
+            .call_answering_outcalls(ledger.controller, "withdraw_eth", (request(recipient),), None)
+            .0;
+        assert!(matches!(refused, Err(Error::InvalidArgument(_))), "{refused:?}");
+        assert_eq!(anvil.eth_balance(&deposit), balance_before);
+        assert_eq!(
+            anvil
+                .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+                .unwrap(),
+            "0x0"
+        );
+    }
+
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (request(TREASURY),), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(
+        anvil.eth_balance(TREASURY),
+        treasury_before + balance_before - 21_000 * max_fee
+    );
+}
+
+#[test]
 fn withdraw_eth_outcall_errors_hide_the_rpc_api_key() {
     let key = "k7Qm2pL9xR4vN8sT3wY6";
     let url = format!("https://eth-mainnet.g.alchemy.com/v2/{key}");
@@ -1468,18 +1517,22 @@ fn withdraw_eth_outcall_errors_hide_the_rpc_api_key() {
         for http in ledger.pic.get_canister_http() {
             assert_eq!(http.url, url);
             let body: Value = serde_json::from_slice(&http.body).unwrap();
-            let response = if body["method"] == "eth_chainId" {
-                CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+            let response = match body["method"].as_str() {
+                Some("eth_chainId") => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
                     status: 200,
                     headers: Vec::new(),
                     body: br#"{"jsonrpc":"2.0","id":1,"result":"0x7a69"}"#.to_vec(),
-                })
-            } else {
-                assert_eq!(body["method"], "eth_getBalance");
-                CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+                }),
+                Some("eth_getCode") => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.to_vec(),
+                }),
+                Some("eth_getBalance") => CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
                     reject_code: 2,
                     message: format!("Failed to directly connect to {}: timed out", http.url),
-                })
+                }),
+                other => panic!("unexpected RPC method: {other:?}"),
             };
             ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
                 subnet_id: http.subnet_id,

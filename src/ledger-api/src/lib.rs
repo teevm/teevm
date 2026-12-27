@@ -144,13 +144,15 @@ pub struct WithdrawRequest {
 }
 
 /// Sweeps native ETH out of a deposit address: sends the full balance at `"latest"` minus the
-/// EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`) to `to`. Refuses if the balance
-/// does not exceed that maximum gas cost.
+/// EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`) to an externally owned account
+/// `to`. Refuses before signing if `to` has contract code or the balance does not exceed that
+/// maximum gas cost.
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WithdrawEthRequest {
     /// Whose deposit address to sweep ETH from.
     pub account: Principal,
-    /// The Ethereum address that receives the ETH, as 0x-prefixed hex.
+    /// The destination externally owned account (EOA), as 0x-prefixed hex. Contract recipients
+    /// are refused.
     pub to: String,
     /// EIP-1559 fees, in wei. `max_fee_per_gas` must be positive.
     pub max_fee_per_gas: Nat,

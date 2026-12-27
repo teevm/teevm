@@ -275,8 +275,8 @@ async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     ethereum::withdraw(request).await
 }
 
-/// Sweeps native ETH from a deposit address to any Ethereum address, leaving only the EIP-1559
-/// 21,000-gas maximum fee. Only a controller may.
+/// Sweeps native ETH from a deposit address to an externally owned Ethereum account, leaving only
+/// the EIP-1559 21,000-gas maximum fee. Only a controller may.
 #[update]
 async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
     require_controller("withdraw ETH")?;

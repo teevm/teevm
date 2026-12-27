@@ -539,6 +539,36 @@ async fn eth_balance(config: &EthereumPayments, address: &[u8; 20]) -> Result<u1
     parse_quantity(&balance)
 }
 
+fn validate_eoa_code(code: &str, address: &[u8; 20]) -> Result<(), Error> {
+    let digits = code
+        .strip_prefix("0x")
+        .ok_or_else(|| Error::PaymentFailed("eth_getCode returned invalid bytecode".to_string()))?;
+    if !digits.len().is_multiple_of(2) || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::PaymentFailed(
+            "eth_getCode returned invalid bytecode".to_string(),
+        ));
+    }
+    if !digits.is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "recipient {} has contract code; withdraw_eth supports externally owned accounts only",
+            checksummed(address)
+        )));
+    }
+    Ok(())
+}
+
+async fn require_eoa(config: &EthereumPayments, address: &[u8; 20]) -> Result<(), Error> {
+    let code: String = rpc(
+        config,
+        "eth_getCode",
+        json!([format!("0x{}", hex::encode(address)), "latest"]),
+        &[],
+    )
+    .await?
+    .ok_or_else(|| Error::PaymentFailed("eth_getCode returned nothing".to_string()))?;
+    validate_eoa_code(&code, address)
+}
+
 fn validate_withdrawal_target(account: Principal, to: &str) -> Result<[u8; 20], Error> {
     let to = parse_address(to)?;
     if to == [0; 20] {
@@ -655,9 +685,10 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     sign_and_send(&config, request.account, &public_key, &from, &transaction).await
 }
 
-/// Sweeps native ETH from `request.account`'s deposit address to `request.to`: reads the address's
-/// `"latest"` balance, subtracts `21_000 * request.max_fee_per_gas`, refuses before signing if
-/// nothing remains, and signs and broadcasts an EIP-1559 21,000-gas transfer.
+/// Sweeps native ETH from `request.account`'s deposit address to an externally owned account
+/// `request.to`: verifies `request.to` has empty bytecode via `eth_getCode`, reads the deposit
+/// address's `"latest"` balance, subtracts `21_000 * request.max_fee_per_gas`, refuses before
+/// signing if nothing remains, and signs and broadcasts an EIP-1559 21,000-gas transfer.
 pub async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
     let config = payments_config()?;
     let to = validate_withdrawal_target(request.account, &request.to)?;
@@ -668,6 +699,7 @@ pub async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
     let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, request.account).await?;
     let from = address_from_public_key(&public_key)?;
     check_chain(&config).await?;
+    require_eoa(&config, &to).await?;
     let balance = eth_balance(&config, &from).await?;
     let value = eth_sweep_value(balance, max_gas_cost, &from)?;
     let transaction = Eip1559Transaction {
@@ -889,5 +921,22 @@ mod tests {
             validate_fees(&over_u128, &Nat::from(0_u64)),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn eoa_code_check_accepts_empty_and_rejects_contracts_and_malformed() {
+        let to = parse_address("0x000000000000000000000000000000000000dEaD").unwrap();
+        assert_eq!(validate_eoa_code("0x", &to), Ok(()));
+        assert!(matches!(
+            validate_eoa_code("0x6000", &to),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_eoa_code("0xef01001111111111111111111111111111111111111111", &to),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(validate_eoa_code("", &to), Err(Error::PaymentFailed(_))));
+        assert!(matches!(validate_eoa_code("0x0", &to), Err(Error::PaymentFailed(_))));
+        assert!(matches!(validate_eoa_code("0xzz", &to), Err(Error::PaymentFailed(_))));
     }
 }
