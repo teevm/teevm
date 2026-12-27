@@ -28,6 +28,27 @@
       "class_name": "DepositClaimWorkflow"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WATCH_REGISTRY",
+        "class_name": "WatchRegistry"
+      },
+      {
+        "name": "PENDING_DEPOSITS",
+        "class_name": "PendingDeposits"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "WatchRegistry",
+        "PendingDeposits"
+      ]
+    }
+  ],
   "ratelimits": [
     {
       "name": "WATCH_RATE_LIMITER",

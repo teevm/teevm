@@ -364,19 +364,22 @@ The Cloudflare Worker and Workflow live in `workers/deposit-watcher/`:
   Worker's `POST /watch {principal}` best-effort against the hardcoded mainnet Worker URL (with a
   build-time `TEEVM_DEPOSIT_WATCHER_URL` override available only under `test-overrides`).
 - `POST /watch` is rate-limited per client IP (`WATCH_RATE_LIMITER`) plus globally on new
-  registrations (`WATCH_GLOBAL_RATE_LIMITER`) and bounded by `MAX_WATCHED_ADDRESSES` (default
-  10,000, bypassed for already-watched principals), validates the non-anonymous principal, derives
-  the deposit address offline from `LEDGER_ROOT_PUBLIC_KEY` and `LEDGER_ROOT_CHAIN_CODE` using IC
-  extended BIP-32 non-hardened secp256k1 derivation (`["eth-deposit", principal bytes]`), registers
-  it on the configured Alchemy Address Activity webhooks via
-  `PATCH /api/update-webhook-addresses`, and records `address -> principal` in KV idempotently.
+  registrations (`WATCH_GLOBAL_RATE_LIMITER`) and bounded by an atomic `WatchRegistry` Durable
+  Object (`MAX_WATCHED_ADDRESSES`, default 10,000, bypassed for already-watched principals),
+  validates the non-anonymous principal, derives the deposit address offline from
+  `LEDGER_ROOT_PUBLIC_KEY` and `LEDGER_ROOT_CHAIN_CODE` using IC extended BIP-32 non-hardened
+  secp256k1 derivation (`["eth-deposit", principal bytes]`), stores `address -> principal` and
+  per-webhook registration progress in `WatchRegistry` (with a write-once `addr:<address>` KV mirror
+  and Durable Object fallback on `/webhook`), and registers missing addresses on the configured
+  Alchemy Address Activity webhooks via `PATCH /api/update-webhook-addresses`.
 - Incoming webhooks (`/webhook/ethereum`, `/webhook/base`, `/webhook`) verify the
   `X-Alchemy-Signature` HMAC-SHA256 in constant time over the raw request bytes before parsing
   JSON, filter non-removed accepted stablecoin transfers to watched addresses (dropping tiny dust
-  below `MIN_PENDING_TRANSFER_BASE_UNITS`, default 500,000 = $0.50), accumulate below-minimum
-  transfers per `(chain, principal)` in KV until they reach `MIN_DEPOSIT_BASE_UNITS` (default
-  10,000,000 = $10), and schedule an idempotent batched `DepositClaimWorkflow` (up to 20 hashes)
-  keyed deterministically by `(chain, sorted txHashes, principal)`.
+  below `MIN_PENDING_TRANSFER_BASE_UNITS`, default 500,000 = $0.50), atomically enqueue transfers
+  in a per-`(chain, principal)` SQLite-backed `PendingDeposits` Durable Object, split pending
+  transfers into batches of at most 20 once they reach `MIN_DEPOSIT_BASE_UNITS` (default
+  10,000,000 = $10) without dropping extra deposits, and schedule idempotent `DepositClaimWorkflow`
+  instances that retry and retain unfinished hashes on partial finality.
 - `DepositClaimWorkflow` sleeps until finality (`step.sleep`, 15 minutes default for Ethereum and
   Base, plus one optional 5-minute late-finality retry if the first claim returns `NothingToClaim`,
   and durable multi-hour exponential backoff on delegated-claim rate-limit rejections), then calls

@@ -2,31 +2,29 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import { NonRetryableError } from "cloudflare:workflows";
 
 import type { ChainName } from "./alchemy";
-import { bytesToHex, parseWatchPrincipal } from "./derivation";
+import { parseWatchPrincipal } from "./derivation";
 import { claimDepositsForOn, type DelegatedClaimOutcome } from "./ledger";
+import {
+  computeWorkflowInstanceId,
+  MAX_CLAIM_TRANSACTIONS,
+  normalizeClaimTxHashes,
+  type PendingTransferEntry,
+  type ReadyClaimBatch,
+} from "./state";
 
-const TEXT_ENCODER = new TextEncoder();
 const TX_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
-export const MAX_CLAIM_TRANSACTIONS = 20;
+const MICROCENTS_PER_BASE_UNIT = 100n;
 const DEFAULT_FINALITY_DELAY_SECONDS = 900;
 const DEFAULT_LATE_FINALITY_RETRY_SECONDS = 300;
 const DEFAULT_RATE_LIMIT_RETRY_DELAY_SECONDS = 60;
 const DEFAULT_RATE_LIMIT_MAX_RETRIES = 28;
 const MAX_RATE_LIMIT_BACKOFF_SECONDS = 3600;
-
-export interface PendingTransferEntry {
-  txHash: string;
-  amountBaseUnits: string | null;
-}
-
-interface PendingTransferRecord {
-  entries: PendingTransferEntry[];
-}
+const DEFAULT_MIN_DEPOSIT_BASE_UNITS = 10_000_000n;
 
 export interface DepositClaimParams {
   chain: ChainName;
   principal: string;
-  txHashes: string[];
+  entries: PendingTransferEntry[];
 }
 
 export type DepositClaimWorkflowResult =
@@ -38,144 +36,61 @@ type ClaimStepResult =
   | DepositClaimWorkflowResult
   | { status: "rate_limited"; message: string };
 
-export function pendingTransfersKey(chain: ChainName, principal: string): string {
-  return `pending:${chain}:${principal}`;
-}
-
-export async function loadPendingTransfers(
-  kv: KVNamespace,
-  chain: ChainName,
-  principal: string,
-): Promise<PendingTransferEntry[]> {
-  const record = await kv.get<PendingTransferRecord>(pendingTransfersKey(chain, principal), "json");
-  if (!record || !Array.isArray(record.entries)) {
-    return [];
-  }
-  const valid: PendingTransferEntry[] = [];
-  const seen = new Set<string>();
-  for (const item of record.entries) {
-    if (typeof item !== "object" || item === null || typeof item.txHash !== "string") {
-      continue;
-    }
-    const txHash = item.txHash.trim().toLowerCase();
-    if (!TX_HASH_PATTERN.test(txHash) || seen.has(txHash)) {
-      continue;
-    }
-    seen.add(txHash);
-    const amountBaseUnits =
-      typeof item.amountBaseUnits === "string" && /^\d+$/.test(item.amountBaseUnits)
-        ? item.amountBaseUnits
-        : null;
-    valid.push({ txHash, amountBaseUnits });
-  }
-  return valid.slice(-MAX_CLAIM_TRANSACTIONS);
-}
-
-export function mergePendingTransfers(
-  existing: readonly PendingTransferEntry[],
-  incoming: readonly PendingTransferEntry[],
-): PendingTransferEntry[] {
-  const byHash = new Map<string, PendingTransferEntry>();
-  for (const entry of existing) {
-    const txHash = entry.txHash.trim().toLowerCase();
-    if (TX_HASH_PATTERN.test(txHash)) {
-      byHash.set(txHash, { txHash, amountBaseUnits: entry.amountBaseUnits });
-    }
-  }
-  for (const entry of incoming) {
-    const txHash = entry.txHash.trim().toLowerCase();
-    if (!TX_HASH_PATTERN.test(txHash)) {
-      continue;
-    }
-    const prev = byHash.get(txHash);
-    const amountBaseUnits = entry.amountBaseUnits ?? prev?.amountBaseUnits ?? null;
-    byHash.delete(txHash);
-    byHash.set(txHash, { txHash, amountBaseUnits });
-  }
-  return [...byHash.values()].slice(-MAX_CLAIM_TRANSACTIONS);
-}
-
-export async function savePendingTransfers(
-  kv: KVNamespace,
-  chain: ChainName,
-  principal: string,
-  entries: readonly PendingTransferEntry[],
-): Promise<void> {
-  const key = pendingTransfersKey(chain, principal);
-  if (entries.length === 0) {
-    await kv.delete(key);
-    return;
-  }
-  await kv.put(key, JSON.stringify({ entries: entries.slice(-MAX_CLAIM_TRANSACTIONS) }));
-}
-
-export async function removePendingTransfers(
-  kv: KVNamespace,
-  chain: ChainName,
-  principal: string,
-  claimedHashes: readonly string[],
-): Promise<void> {
-  const existing = await loadPendingTransfers(kv, chain, principal);
-  if (existing.length === 0) {
-    return;
-  }
-  const toRemove = new Set(claimedHashes.map((h) => h.trim().toLowerCase()));
-  const remaining = existing.filter((entry) => !toRemove.has(entry.txHash));
-  await savePendingTransfers(kv, chain, principal, remaining);
-}
-
-export function normalizeClaimTxHashes(txHashes: readonly string[]): string[] {
-  const unique = new Set<string>();
-  for (const raw of txHashes) {
-    const normalized = raw.trim().toLowerCase();
-    if (!TX_HASH_PATTERN.test(normalized)) {
-      throw new NonRetryableError("invalid transaction hash");
-    }
-    unique.add(normalized);
-  }
-  const sorted = [...unique].sort();
-  if (sorted.length === 0 || sorted.length > MAX_CLAIM_TRANSACTIONS) {
-    throw new NonRetryableError("invalid transaction hash batch size");
-  }
-  return sorted;
-}
-
-export async function workflowInstanceId(
+export function workflowInstanceId(
   chain: ChainName,
   txHashes: readonly string[],
   principal: string,
-): Promise<string> {
-  const sorted = normalizeClaimTxHashes(txHashes);
-  const canonical = `${chain}:${sorted.join(",")}:${principal}`;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(canonical)));
-  return `claim-${chain.toLowerCase()}-${bytesToHex(digest).slice(0, 48)}`;
+): string {
+  return computeWorkflowInstanceId(chain, txHashes, principal);
+}
+
+export function pendingDepositsStub(
+  env: Pick<Env, "PENDING_DEPOSITS">,
+  chain: ChainName,
+  principal: string,
+) {
+  return env.PENDING_DEPOSITS.get(env.PENDING_DEPOSITS.idFromName(`${chain}:${principal}`));
+}
+
+export function isDuplicateWorkflowError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const message = error.message.toLowerCase();
+  return (
+    message.includes("already_exists") ||
+    message.includes("already exists") ||
+    message.includes("duplicate")
+  );
 }
 
 function parseNonNegativeSeconds(raw: string | undefined, fallback: number): number {
-  if (!raw || raw.trim().length === 0) {
+  if (raw === undefined || raw.trim() === "") {
     return fallback;
   }
-  const parsed = Number.parseInt(raw.trim(), 10);
+  const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed < 0) {
     return fallback;
   }
   return parsed;
 }
 
-function finalityDelaySeconds(env: Env, chain: ChainName): number {
-  switch (chain) {
-    case "Ethereum":
-      return parseNonNegativeSeconds(env.ETH_FINALITY_DELAY_SECONDS, DEFAULT_FINALITY_DELAY_SECONDS);
-    case "Base":
-      return parseNonNegativeSeconds(env.BASE_FINALITY_DELAY_SECONDS, DEFAULT_FINALITY_DELAY_SECONDS);
-    default: {
-      const exhaustive: never = chain;
-      throw new NonRetryableError(`unsupported chain: ${String(exhaustive)}`);
-    }
+function parseNonNegativeBigInt(raw: string | undefined, fallback: bigint): bigint {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
   }
+  if (!/^\d+$/.test(raw.trim())) {
+    return fallback;
+  }
+  return BigInt(raw.trim());
 }
 
-function assertValidParams(params: DepositClaimParams): { chain: ChainName; principal: string; txHashes: string[] } {
+function assertValidParams(params: DepositClaimParams): {
+  chain: ChainName;
+  principal: string;
+  entries: PendingTransferEntry[];
+  txHashes: string[];
+} {
   if (params.chain !== "Ethereum" && params.chain !== "Base") {
     throw new NonRetryableError("invalid chain");
   }
@@ -185,15 +100,52 @@ function assertValidParams(params: DepositClaimParams): { chain: ChainName; prin
   } catch (error) {
     throw new NonRetryableError(error instanceof Error ? error.message : "invalid principal");
   }
-  if (!Array.isArray(params.txHashes)) {
-    throw new NonRetryableError("invalid transaction hashes");
+  if (!Array.isArray(params.entries) || params.entries.length === 0 || params.entries.length > MAX_CLAIM_TRANSACTIONS) {
+    throw new NonRetryableError("invalid transaction entries");
   }
-  const txHashes = normalizeClaimTxHashes(params.txHashes);
+
+  const byHash = new Map<string, PendingTransferEntry>();
+  for (const item of params.entries) {
+    if (typeof item !== "object" || item === null || typeof item.txHash !== "string") {
+      throw new NonRetryableError("invalid transaction entry");
+    }
+    const txHash = item.txHash.trim().toLowerCase();
+    if (!TX_HASH_PATTERN.test(txHash)) {
+      throw new NonRetryableError("invalid transaction hash");
+    }
+    const amountBaseUnits =
+      item.amountBaseUnits !== null && /^\d+$/.test(item.amountBaseUnits)
+        ? item.amountBaseUnits
+        : null;
+    if (!byHash.has(txHash)) {
+      byHash.set(txHash, { txHash, amountBaseUnits });
+    }
+  }
+
+  let txHashes: string[];
+  try {
+    txHashes = normalizeClaimTxHashes([...byHash.keys()]);
+  } catch (error) {
+    throw new NonRetryableError(error instanceof Error ? error.message : "invalid transaction hashes");
+  }
+  const entries = txHashes.map((hash) => byHash.get(hash)!);
   return {
     chain: params.chain,
     principal: parsedPrincipal.canonical,
+    entries,
     txHashes,
   };
+}
+
+function computeExpectedMicrocents(entries: readonly PendingTransferEntry[]): bigint | null {
+  let totalBaseUnits = 0n;
+  for (const entry of entries) {
+    if (entry.amountBaseUnits === null) {
+      return null;
+    }
+    totalBaseUnits += BigInt(entry.amountBaseUnits);
+  }
+  return totalBaseUnits * MICROCENTS_PER_BASE_UNIT;
 }
 
 function handleClaimOutcome(outcome: DelegatedClaimOutcome): ClaimStepResult {
@@ -206,20 +158,52 @@ function handleClaimOutcome(outcome: DelegatedClaimOutcome): ClaimStepResult {
       return { status: "nothing_to_claim" };
     case "rate_limited":
       return { status: "rate_limited", message: outcome.message };
-    case "retryable_error":
-      throw new Error(outcome.message);
     case "permanent_error":
       throw new NonRetryableError(outcome.message);
+    case "retryable_error":
+      throw new Error(outcome.message);
     default: {
       const exhaustive: never = outcome;
-      throw new NonRetryableError(`unexpected claim outcome: ${String(exhaustive)}`);
+      throw new NonRetryableError(`unexpected claim outcome: ${JSON.stringify(exhaustive)}`);
     }
   }
 }
 
-function rateLimitBackoffSeconds(baseSeconds: number, attempt: number): number {
-  const scaled = baseSeconds * 2 ** Math.min(attempt, 10);
-  return Math.min(scaled, MAX_RATE_LIMIT_BACKOFF_SECONDS);
+export async function scheduleReadyBatches(
+  env: Pick<Env, "DEPOSIT_CLAIM_WORKFLOW" | "PENDING_DEPOSITS">,
+  chain: ChainName,
+  principal: string,
+  batches: readonly ReadyClaimBatch[],
+): Promise<{ scheduled: number; deduplicated: number }> {
+  let scheduled = 0;
+  let deduplicated = 0;
+  const stub = pendingDepositsStub(env, chain, principal);
+
+  for (let i = 0; i < batches.length; i += 1) {
+    const batch = batches[i]!;
+    try {
+      await env.DEPOSIT_CLAIM_WORKFLOW.create({
+        id: batch.batchId,
+        params: {
+          chain,
+          principal,
+          entries: batch.entries,
+        },
+      });
+      scheduled += 1;
+    } catch (error) {
+      if (isDuplicateWorkflowError(error)) {
+        deduplicated += 1;
+      } else {
+        for (let j = i; j < batches.length; j += 1) {
+          await stub.releaseBatch(batches[j]!.batchId);
+        }
+        throw error;
+      }
+    }
+  }
+
+  return { scheduled, deduplicated };
 }
 
 export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimParams> {
@@ -228,9 +212,15 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
     step: WorkflowStep,
   ): Promise<DepositClaimWorkflowResult> {
     const params = assertValidParams(event.payload);
-    const delaySeconds = finalityDelaySeconds(this.env, params.chain);
-    if (delaySeconds > 0) {
-      await step.sleep("wait-for-finality", `${delaySeconds} seconds`);
+    const finalityDelaySeconds = parseNonNegativeSeconds(
+      params.chain === "Ethereum"
+        ? this.env.ETH_FINALITY_DELAY_SECONDS
+        : this.env.BASE_FINALITY_DELAY_SECONDS,
+      DEFAULT_FINALITY_DELAY_SECONDS,
+    );
+
+    if (finalityDelaySeconds > 0) {
+      await step.sleep("wait-for-finality", `${finalityDelaySeconds} seconds`);
     }
 
     const executeClaim = async (): Promise<ClaimStepResult> => {
@@ -267,7 +257,36 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
       this.env.RATE_LIMIT_MAX_RETRIES,
       DEFAULT_RATE_LIMIT_MAX_RETRIES,
     );
+    const minDepositBaseUnits = parseNonNegativeBigInt(
+      this.env.MIN_DEPOSIT_BASE_UNITS,
+      DEFAULT_MIN_DEPOSIT_BASE_UNITS,
+    );
 
+    const expectedMicrocents = computeExpectedMicrocents(params.entries);
+    const stub = pendingDepositsStub(this.env, params.chain, params.principal);
+
+    const markComplete = async () => {
+      await step.do("complete-pending-batch", async () => {
+        await stub.completeBatchCredited(params.txHashes);
+      });
+    };
+
+    const requeuePending = async (remainingBaseUnits: string | null) => {
+      await step.do("requeue-pending-batch", async () => {
+        const nextBatches = await stub.requeueBatchBelowMinimum(
+          params.chain,
+          params.principal,
+          params.txHashes,
+          remainingBaseUnits,
+          minDepositBaseUnits.toString(),
+        );
+        if (nextBatches.length > 0) {
+          await scheduleReadyBatches(this.env, params.chain, params.principal, nextBatches);
+        }
+      });
+    };
+
+    let totalCredited = 0n;
     let lateFinalityRetried = false;
     let rateLimitAttempts = 0;
 
@@ -276,43 +295,70 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
       const result = await step.do(stepName, stepConfig, executeClaim);
 
       switch (result.status) {
-        case "credited":
-          await step.do("clear-pending-transfers", async () => {
-            await removePendingTransfers(this.env.WATCHED_ADDRESSES, params.chain, params.principal, params.txHashes);
-          });
-          return result;
-        case "below_minimum":
-          await step.do("record-pending-transfers", async () => {
-            const existing = await loadPendingTransfers(this.env.WATCHED_ADDRESSES, params.chain, params.principal);
-            const incoming = params.txHashes.map((txHash) => ({ txHash, amountBaseUnits: null }));
-            const merged = mergePendingTransfers(existing, incoming);
-            await savePendingTransfers(this.env.WATCHED_ADDRESSES, params.chain, params.principal, merged);
-          });
-          return result;
-        case "nothing_to_claim":
-          if (lateFinalityRetried || lateRetrySeconds <= 0) {
-            await step.do("clear-pending-transfers", async () => {
-              await removePendingTransfers(this.env.WATCHED_ADDRESSES, params.chain, params.principal, params.txHashes);
-            });
-            return result;
+        case "credited": {
+          totalCredited += BigInt(result.credited);
+          const fullyCredited =
+            (expectedMicrocents !== null && totalCredited >= expectedMicrocents) ||
+            (expectedMicrocents === null && params.entries.length === 1);
+          if (fullyCredited) {
+            await markComplete();
+            return { status: "credited", credited: totalCredited.toString() };
           }
-          lateFinalityRetried = true;
-          await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
-          break;
+          if (!lateFinalityRetried && lateRetrySeconds > 0) {
+            lateFinalityRetried = true;
+            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
+            break;
+          }
+          if (expectedMicrocents !== null && totalCredited < expectedMicrocents) {
+            const remainingBaseUnits = ((expectedMicrocents - totalCredited) / MICROCENTS_PER_BASE_UNIT).toString();
+            await requeuePending(remainingBaseUnits);
+          } else {
+            await markComplete();
+          }
+          return { status: "credited", credited: totalCredited.toString() };
+        }
+        case "below_minimum": {
+          const observedMicrocents = totalCredited + BigInt(result.amount);
+          const possiblyUnfinalized =
+            expectedMicrocents === null || observedMicrocents < expectedMicrocents;
+          if (!lateFinalityRetried && lateRetrySeconds > 0 && possiblyUnfinalized) {
+            lateFinalityRetried = true;
+            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
+            break;
+          }
+          const remainingBaseUnits = (BigInt(result.amount) / MICROCENTS_PER_BASE_UNIT).toString();
+          await requeuePending(remainingBaseUnits);
+          if (totalCredited > 0n) {
+            return { status: "credited", credited: totalCredited.toString() };
+          }
+          return result;
+        }
+        case "nothing_to_claim":
+          if (!lateFinalityRetried && lateRetrySeconds > 0) {
+            lateFinalityRetried = true;
+            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
+            break;
+          }
+          await markComplete();
+          if (totalCredited > 0n) {
+            return { status: "credited", credited: totalCredited.toString() };
+          }
+          return result;
         case "rate_limited": {
-          if (rateLimitAttempts >= maxRateLimitRetries) {
+          if (rateLimitAttempts >= maxRateLimitRetries || rateLimitBaseSeconds <= 0) {
             throw new Error(result.message);
           }
-          const sleepSeconds = rateLimitBackoffSeconds(rateLimitBaseSeconds, rateLimitAttempts);
+          const backoffSeconds = Math.min(
+            MAX_RATE_LIMIT_BACKOFF_SECONDS,
+            rateLimitBaseSeconds * 2 ** Math.min(rateLimitAttempts, 10),
+          );
           rateLimitAttempts += 1;
-          if (sleepSeconds > 0) {
-            await step.sleep(`wait-for-rate-limit-${rateLimitAttempts}`, `${sleepSeconds} seconds`);
-          }
+          await step.sleep(`wait-for-rate-limit-${rateLimitAttempts}`, `${backoffSeconds} seconds`);
           break;
         }
         default: {
           const exhaustive: never = result;
-          throw new NonRetryableError(`unexpected claim step status: ${String(exhaustive)}`);
+          throw new NonRetryableError(`unexpected claim step result: ${JSON.stringify(exhaustive)}`);
         }
       }
     }
