@@ -290,8 +290,14 @@ pub async fn caller_deposit_address() -> Result<String, Error> {
     let address = deposit_address(&key_name, buyer).await?;
     let exempt = ic_cdk::api::is_controller(&buyer)
         || crate::balance_i64(buyer).is_some_and(|balance| balance >= crate::CLAIM_FEE);
-    let newly_recorded = payments::register_deposit_address(address, buyer, exempt, ic_cdk::api::time())?;
-    if newly_recorded && let Some(webhook) = payments::watcher_webhook_config() {
+    let webhook = payments::watcher_webhook_config();
+    let registration =
+        payments::register_deposit_address(address, buyer, exempt, webhook.is_some(), ic_cdk::api::time())?;
+    if matches!(
+        registration,
+        payments::DepositAddressRegistration::Indexed { notify_webhook: true }
+    ) && let Some(webhook) = webhook
+    {
         notify_watcher_webhook(&webhook, buyer, &address).await;
     }
     Ok(checksummed(&address))

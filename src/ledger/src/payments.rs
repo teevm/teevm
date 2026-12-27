@@ -23,12 +23,25 @@ const DEPOSIT_ADDRESS_OWNERS_MEMORY: MemoryId = MemoryId::new(10);
 const DEPOSIT_ADDRESS_LOG_MEMORY: MemoryId = MemoryId::new(11);
 const CLAIMER_MEMORY: MemoryId = MemoryId::new(12);
 const WATCHER_WEBHOOK_MEMORY: MemoryId = MemoryId::new(13);
+const DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(14);
+const DEPOSIT_ADDRESS_INDEX_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(15);
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
 /// Global burst capacity in HTTPS outcalls for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_BURST: u64 = 30;
 const NEW_ACCOUNT_BURST_WINDOW_NS: u64 = NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
+/// Global GCRA spacing per first-time unfunded `deposit_address()` webhook outcall.
+pub const DEPOSIT_ADDRESS_WEBHOOK_INTERVAL_NS: u64 = 20_000_000_000;
+/// Global burst capacity for first-time unfunded `deposit_address()` webhook outcalls.
+pub const DEPOSIT_ADDRESS_WEBHOOK_BURST: u64 = 30;
+const DEPOSIT_ADDRESS_WEBHOOK_BURST_WINDOW_NS: u64 =
+    DEPOSIT_ADDRESS_WEBHOOK_BURST * DEPOSIT_ADDRESS_WEBHOOK_INTERVAL_NS;
+/// Global GCRA spacing per first-time unfunded `deposit_address()` index write.
+pub const DEPOSIT_ADDRESS_INDEX_INTERVAL_NS: u64 = 1_000_000_000;
+/// Global burst capacity for first-time unfunded `deposit_address()` index writes.
+pub const DEPOSIT_ADDRESS_INDEX_BURST: u64 = 120;
+const DEPOSIT_ADDRESS_INDEX_BURST_WINDOW_NS: u64 = DEPOSIT_ADDRESS_INDEX_BURST * DEPOSIT_ADDRESS_INDEX_INTERVAL_NS;
 /// Per-principal cooldown for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS: u64 = 60_000_000_000;
 const MAX_TRACKED_NEW_PRINCIPALS: usize = 128;
@@ -101,11 +114,28 @@ impl Storable for NewAccountRateLimit {
 }
 
 impl NewAccountRateLimit {
-    fn try_acquire(&mut self, now_ns: u64, outcalls: u64, error_message: &str) -> Result<u64, Error> {
-        let increment_ns = outcalls.saturating_mul(NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
+    fn try_acquire(&mut self, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+        self.try_acquire_with(
+            now_ns,
+            outcalls,
+            NEW_ACCOUNT_OUTCALL_INTERVAL_NS,
+            NEW_ACCOUNT_BURST_WINDOW_NS,
+            "too many unpaid claims; try again later",
+        )
+    }
+
+    fn try_acquire_with(
+        &mut self,
+        now_ns: u64,
+        outcalls: u64,
+        interval_ns: u64,
+        burst_window_ns: u64,
+        error_message: &str,
+    ) -> Result<u64, Error> {
+        let increment_ns = outcalls.saturating_mul(interval_ns);
         let base = self.tat_ns.max(now_ns);
         let next_tat = u128::from(base) + u128::from(increment_ns);
-        let limit = u128::from(now_ns) + u128::from(NEW_ACCOUNT_BURST_WINDOW_NS);
+        let limit = u128::from(now_ns) + u128::from(burst_window_ns);
         if next_tat > limit {
             return Err(Error::PaymentFailed(error_message.to_string()));
         }
@@ -312,6 +342,22 @@ thread_local! {
     /// Global rate limiter for claims from principals without an existing account.
     static NEW_ACCOUNT_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> =
         RefCell::new(Cell::init(memory(NEW_ACCOUNT_RATE_LIMIT_MEMORY), NewAccountRateLimit::default()));
+
+    /// Dedicated global rate limiter for first-time `deposit_address()` webhook outcalls from
+    /// unfunded, non-controller principals. Kept separate from `NEW_ACCOUNT_RATE_LIMIT` so
+    /// `deposit_address()` bursts never consume manual claim slots.
+    static DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> = RefCell::new(Cell::init(
+        memory(DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT_MEMORY),
+        NewAccountRateLimit::default(),
+    ));
+
+    /// Dedicated global rate limiter for first-time `deposit_address()` index writes from
+    /// unfunded, non-controller principals, preventing unbounded stable-memory growth without
+    /// silently dropping discovery on successful `deposit_address()` replies.
+    static DEPOSIT_ADDRESS_INDEX_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> = RefCell::new(Cell::init(
+        memory(DEPOSIT_ADDRESS_INDEX_RATE_LIMIT_MEMORY),
+        NewAccountRateLimit::default(),
+    ));
 
     /// Bounded per-principal cooldown cache for principals without an existing account.
     static NEW_ACCOUNT_PRINCIPAL_COOLDOWNS: RefCell<NewAccountPrincipalCooldowns> =
@@ -540,19 +586,34 @@ pub fn record_deposit_address(address: [u8; 20], account: Principal) -> Result<b
     Ok(true)
 }
 
-/// Atomically checks idempotency, enforces `NEW_ACCOUNT_RATE_LIMIT` for callers that are neither
-/// controllers nor funded accounts (`balance >= CLAIM_FEE`), and records `(address, account)`.
-/// Returns `Ok(true)` if newly inserted, `Ok(false)` if already indexed or skipped because the
-/// global new-account rate limit is currently exhausted (leaving onboarding unblocked while
-/// preventing unbounded index growth and paid webhook outcalls).
+/// Outcome of registering `(address, account)` on `deposit_address()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositAddressRegistration {
+    /// Already indexed for `account`; no index write or webhook outcall needed.
+    AlreadyIndexed,
+    /// Newly written to the index (discoverable via `deposit_addresses_since`). `notify_webhook`
+    /// is `true` only when a webhook is configured and either the caller is exempt or a slot was
+    /// acquired from `DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT`.
+    Indexed { notify_webhook: bool },
+}
+
+/// Atomically checks idempotency, enforces the dedicated `DEPOSIT_ADDRESS_INDEX_RATE_LIMIT` and
+/// `DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT` for callers that are neither controllers nor funded
+/// accounts (`balance >= CLAIM_FEE`), and records `(address, account)`.
+///
+/// Every `Ok` return guarantees `(address, account)` is present in `DEPOSIT_ADDRESS_OWNERS` and
+/// `DEPOSIT_ADDRESS_LOG` so `deposit_addresses_since` backfill can discover it even when the
+/// webhook outcall budget is exhausted. If the higher index-write budget is exhausted, returns a
+/// retryable `Error::PaymentFailed` without writing to the index or consuming a webhook slot.
 pub fn register_deposit_address(
     address: [u8; 20],
     account: Principal,
     exempt_from_rate_limit: bool,
+    webhook_configured: bool,
     now_ns: u64,
-) -> Result<bool, Error> {
+) -> Result<DepositAddressRegistration, Error> {
     if is_deposit_address_recorded(&address, account)? {
-        return Ok(false);
+        return Ok(DepositAddressRegistration::AlreadyIndexed);
     }
     if DEPOSIT_ADDRESS_LOG
         .with_borrow(|log| log.last_key_value().map(|(seq, _)| seq))
@@ -560,12 +621,13 @@ pub fn register_deposit_address(
     {
         return Err(Error::PaymentFailed("deposit address sequence overflow".to_string()));
     }
-    if !exempt_from_rate_limit
-        && acquire_new_account_outcall_slot(now_ns, 1, "too many new deposit addresses; try again later").is_err()
-    {
-        return Ok(false);
+    if !exempt_from_rate_limit {
+        acquire_deposit_address_index_slot(now_ns)?;
     }
-    record_deposit_address(address, account)
+    record_deposit_address(address, account)?;
+    let notify_webhook =
+        webhook_configured && (exempt_from_rate_limit || try_acquire_deposit_address_webhook_slot(now_ns));
+    Ok(DepositAddressRegistration::Indexed { notify_webhook })
 }
 
 /// Returns indexed deposit addresses with `seq >= since_seq`, clamped to
@@ -757,18 +819,49 @@ pub fn is_credited(deposit: &ClaimedDeposit) -> bool {
     }
 }
 
-pub fn acquire_new_account_outcall_slot(now_ns: u64, outcalls: u64, error_message: &str) -> Result<u64, Error> {
-    NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+fn acquire_deposit_address_index_slot(now_ns: u64) -> Result<(), Error> {
+    DEPOSIT_ADDRESS_INDEX_RATE_LIMIT.with_borrow_mut(|stored| {
         let mut state = *stored.get();
-        let reserved = state.try_acquire(now_ns, outcalls, error_message)?;
+        state.try_acquire_with(
+            now_ns,
+            1,
+            DEPOSIT_ADDRESS_INDEX_INTERVAL_NS,
+            DEPOSIT_ADDRESS_INDEX_BURST_WINDOW_NS,
+            "too many new deposit addresses; try again later",
+        )?;
         stored.set(state);
-        Ok(reserved)
+        Ok(())
+    })
+}
+
+fn try_acquire_deposit_address_webhook_slot(now_ns: u64) -> bool {
+    DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT.with_borrow_mut(|stored| {
+        let mut state = *stored.get();
+        if state
+            .try_acquire_with(
+                now_ns,
+                1,
+                DEPOSIT_ADDRESS_WEBHOOK_INTERVAL_NS,
+                DEPOSIT_ADDRESS_WEBHOOK_BURST_WINDOW_NS,
+                "too many deposit address webhook notifications; try again later",
+            )
+            .is_err()
+        {
+            return false;
+        }
+        stored.set(state);
+        true
     })
 }
 
 pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
     NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow(|cooldowns| cooldowns.check(account, now_ns))?;
-    let reserved = acquire_new_account_outcall_slot(now_ns, outcalls, "too many unpaid claims; try again later")?;
+    let reserved = NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+        let mut state = *stored.get();
+        let reserved = state.try_acquire(now_ns, outcalls)?;
+        stored.set(state);
+        Ok(reserved)
+    })?;
     NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow_mut(|cooldowns| cooldowns.record(account, now_ns));
     Ok(reserved)
 }
@@ -1425,41 +1518,32 @@ mod tests {
         let mut limiter = NewAccountRateLimit::default();
         let t0 = 1_000_000_000_000u64;
         for _ in 0..10 {
-            let reserved = limiter.try_acquire(t0, 3, "rate limited").unwrap();
+            let reserved = limiter.try_acquire(t0, 3).unwrap();
             assert_eq!(reserved, 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
         }
-        assert!(matches!(
-            limiter.try_acquire(t0, 3, "rate limited"),
-            Err(Error::PaymentFailed(_))
-        ));
+        assert!(matches!(limiter.try_acquire(t0, 3), Err(Error::PaymentFailed(_))));
 
         let almost_ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1;
         assert!(matches!(
-            limiter.try_acquire(almost_ready, 3, "rate limited"),
+            limiter.try_acquire(almost_ready, 3),
             Err(Error::PaymentFailed(_))
         ));
 
         let ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
-        let reserved = limiter.try_acquire(ready, 3, "rate limited").unwrap();
-        assert!(matches!(
-            limiter.try_acquire(ready, 3, "rate limited"),
-            Err(Error::PaymentFailed(_))
-        ));
+        let reserved = limiter.try_acquire(ready, 3).unwrap();
+        assert!(matches!(limiter.try_acquire(ready, 3), Err(Error::PaymentFailed(_))));
 
         limiter.refund(reserved);
-        limiter.try_acquire(ready, 3, "rate limited").unwrap();
+        limiter.try_acquire(ready, 3).unwrap();
 
         let later = ready + NEW_ACCOUNT_BURST_WINDOW_NS * 2;
-        limiter.try_acquire(later, 22, "rate limited").unwrap();
-        assert!(matches!(
-            limiter.try_acquire(later, 9, "rate limited"),
-            Err(Error::PaymentFailed(_))
-        ));
-        limiter.try_acquire(later, 8, "rate limited").unwrap();
+        limiter.try_acquire(later, 22).unwrap();
+        assert!(matches!(limiter.try_acquire(later, 9), Err(Error::PaymentFailed(_))));
+        limiter.try_acquire(later, 8).unwrap();
 
         let mut near_max = NewAccountRateLimit { tat_ns: u64::MAX - 1 };
         assert!(matches!(
-            near_max.try_acquire(u64::MAX - 1, 3, "rate limited"),
+            near_max.try_acquire(u64::MAX - 1, 3),
             Ok(reserved) if reserved == 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS
         ));
         assert_eq!(near_max.tat_ns, u64::MAX);
@@ -1781,52 +1865,109 @@ mod tests {
         DEPOSIT_ADDRESS_OWNERS.with_borrow_mut(|owners| owners.clear_new());
         DEPOSIT_ADDRESS_LOG.with_borrow_mut(|log| log.clear_new());
         NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| stored.set(NewAccountRateLimit::default()));
+        DEPOSIT_ADDRESS_WEBHOOK_RATE_LIMIT.with_borrow_mut(|stored| stored.set(NewAccountRateLimit::default()));
+        DEPOSIT_ADDRESS_INDEX_RATE_LIMIT.with_borrow_mut(|stored| stored.set(NewAccountRateLimit::default()));
+        NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow_mut(|cooldowns| cooldowns.entries.clear());
 
         let t0 = 2_000_000_000_000u64;
-        for i in 0..NEW_ACCOUNT_OUTCALL_BURST {
+        for i in 0..DEPOSIT_ADDRESS_WEBHOOK_BURST {
             let mut addr = [0u8; 20];
             addr[12..].copy_from_slice(&i.to_be_bytes());
             let owner = Principal::self_authenticating(i.to_be_bytes());
-            assert_eq!(register_deposit_address(addr, owner, false, t0), Ok(true));
+            assert_eq!(
+                register_deposit_address(addr, owner, false, true, t0),
+                Ok(DepositAddressRegistration::Indexed { notify_webhook: true })
+            );
         }
+
+        for i in DEPOSIT_ADDRESS_WEBHOOK_BURST..DEPOSIT_ADDRESS_INDEX_BURST {
+            let mut addr = [0u8; 20];
+            addr[12..].copy_from_slice(&i.to_be_bytes());
+            let owner = Principal::self_authenticating(i.to_be_bytes());
+            assert_eq!(
+                register_deposit_address(addr, owner, false, true, t0),
+                Ok(DepositAddressRegistration::Indexed { notify_webhook: false }),
+                "webhook-throttled addresses must still be indexed for backfill"
+            );
+            assert_eq!(deposit_address_owner(&addr), Some(owner));
+        }
+        assert_eq!(
+            deposit_addresses_since(0, 500).len(),
+            DEPOSIT_ADDRESS_INDEX_BURST as usize
+        );
 
         let blocked_addr = [0xEE; 20];
         let blocked_owner = Principal::self_authenticating([0xEE]);
-        assert_eq!(
-            register_deposit_address(blocked_addr, blocked_owner, false, t0),
-            Ok(false)
+        assert!(
+            matches!(
+                register_deposit_address(blocked_addr, blocked_owner, false, true, t0),
+                Err(Error::PaymentFailed(_))
+            ),
+            "exceeding index burst returns a retryable error rather than silently dropping discovery"
         );
         assert_eq!(deposit_address_owner(&blocked_addr), None);
         assert_eq!(
             deposit_addresses_since(0, 500).len(),
-            NEW_ACCOUNT_OUTCALL_BURST as usize
+            DEPOSIT_ADDRESS_INDEX_BURST as usize
+        );
+
+        let claimant = Principal::self_authenticating([0xCC]);
+        assert_eq!(
+            acquire_new_account_claim_slot(claimant, t0, NEW_ACCOUNT_OUTCALL_BURST),
+            Ok(NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT_OUTCALL_INTERVAL_NS),
+            "exhausting deposit_address budgets must not consume unpaid claim_deposits slots"
         );
 
         let repeat_addr = [0u8; 20];
         let repeat_owner = Principal::self_authenticating(0u64.to_be_bytes());
         assert_eq!(
-            register_deposit_address(repeat_addr, repeat_owner, false, t0),
-            Ok(false)
+            register_deposit_address(repeat_addr, repeat_owner, false, true, t0),
+            Ok(DepositAddressRegistration::AlreadyIndexed)
         );
 
         let exempt_addr = [0xDD; 20];
         let exempt_owner = Principal::self_authenticating([0xDD]);
-        assert_eq!(register_deposit_address(exempt_addr, exempt_owner, true, t0), Ok(true));
+        assert_eq!(
+            register_deposit_address(exempt_addr, exempt_owner, true, true, t0),
+            Ok(DepositAddressRegistration::Indexed { notify_webhook: true })
+        );
         assert_eq!(deposit_address_owner(&exempt_addr), Some(exempt_owner));
 
+        assert!(matches!(
+            register_deposit_address(
+                blocked_addr,
+                blocked_owner,
+                false,
+                true,
+                t0 + DEPOSIT_ADDRESS_INDEX_INTERVAL_NS - 1
+            ),
+            Err(Error::PaymentFailed(_))
+        ));
         assert_eq!(
             register_deposit_address(
                 blocked_addr,
                 blocked_owner,
                 false,
-                t0 + NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1
+                true,
+                t0 + DEPOSIT_ADDRESS_INDEX_INTERVAL_NS
             ),
-            Ok(false)
-        );
-        assert_eq!(
-            register_deposit_address(blocked_addr, blocked_owner, false, t0 + NEW_ACCOUNT_OUTCALL_INTERVAL_NS),
-            Ok(true)
+            Ok(DepositAddressRegistration::Indexed { notify_webhook: false }),
+            "retrying after index interval indexes the address for backfill while keeping webhook bounded"
         );
         assert_eq!(deposit_address_owner(&blocked_addr), Some(blocked_owner));
+
+        let webhook_recovered_addr = [0xEF; 20];
+        let webhook_recovered_owner = Principal::self_authenticating([0xEF]);
+        assert_eq!(
+            register_deposit_address(
+                webhook_recovered_addr,
+                webhook_recovered_owner,
+                false,
+                true,
+                t0 + DEPOSIT_ADDRESS_WEBHOOK_INTERVAL_NS
+            ),
+            Ok(DepositAddressRegistration::Indexed { notify_webhook: true }),
+            "exhausted unpaid claim_deposits limiter must not block deposit_address webhook refill"
+        );
     }
 }

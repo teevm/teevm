@@ -3471,12 +3471,13 @@ fn deposit_address_webhook_fires_once_per_new_address_and_degrades_gracefully() 
 fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() {
     use pocket_ic::common::rest::CanisterHttpRequest;
 
+    let anvil = Anvil::start();
     let pic = PocketIcBuilder::new()
         .with_test_threshold_keys_subnet()
         .with_application_subnet()
         .build();
     let ledger = Ledger::install(pic);
-    ledger.configure(ethereum_payments("https://eth.example"));
+    ledger.configure(ethereum_payments(&anvil.url));
 
     let secret = "whsec_abuse_test_9kL3mP7vQ2wR8zN5";
     let webhook_url = "https://watcher.example.com/v1/register";
@@ -3535,15 +3536,20 @@ fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() 
         30
     );
 
-    let blocked = Principal::self_authenticating([0xD0, 30]);
-    let blocked_result: DepositAddressResult = ledger.call_seeing_no_outcall(blocked, "deposit_address", ());
-    let blocked_addr = blocked_result
-        .expect("throttled deposit_address must still return the address while skipping webhook and index write");
-    assert!(blocked_addr.starts_with("0x") && blocked_addr.len() == 42);
+    let webhook_throttled = Principal::self_authenticating([0xD0, 30]);
+    let webhook_throttled_res: DepositAddressResult =
+        ledger.call_seeing_no_outcall(webhook_throttled, "deposit_address", ());
+    let webhook_throttled_addr = webhook_throttled_res
+        .expect("webhook-throttled deposit_address must still return the address and index it for backfill");
+    assert!(webhook_throttled_addr.starts_with("0x") && webhook_throttled_addr.len() == 42);
     assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        30,
-        "rate-limited spammer must not grow the deposit address index"
+        ledger.deposit_addresses_since(ledger.controller, 30, 500).unwrap(),
+        vec![DepositAddressEntry {
+            seq: 30,
+            eth_address: webhook_throttled_addr.to_ascii_lowercase(),
+            account: webhook_throttled,
+        }],
+        "webhook-throttled first-time address must remain discoverable via deposit_addresses_since"
     );
 
     let repeat_first: DepositAddressResult =
@@ -3551,7 +3557,7 @@ fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() 
     assert_eq!(
         repeat_first,
         Ok(first_addr),
-        "already-indexed principals are never blocked by the rate limiter"
+        "already-indexed principals are never blocked by the rate limiters"
     );
 
     let funded = Principal::self_authenticating([0xD1, 1]);
@@ -3565,29 +3571,37 @@ fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() 
     );
     assert_eq!(granted, Ok(Int::from(POINTLESS_CLAIM_FEE)));
     let (funded_addr, funded_reqs) = call_deposit_ok(funded);
-    assert_eq!(funded_reqs.len(), 1, "funded account bypasses unpaid spam throttle");
+    assert_eq!(funded_reqs.len(), 1, "funded account bypasses unpaid webhook throttle");
     let funded_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(funded, "deposit_address", ());
     assert_eq!(funded_repeat, Ok(funded_addr));
     assert_eq!(
         ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        31
-    );
-
-    ledger.pic.advance_time(Duration::from_secs(20));
-    let (unblocked_addr, unblocked_reqs) = call_deposit_ok(blocked);
-    assert_eq!(unblocked_addr, blocked_addr);
-    assert_eq!(unblocked_reqs.len(), 1);
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
         32
     );
 
-    let blocked_next = Principal::self_authenticating([0xD0, 31]);
-    let blocked_next_res: DepositAddressResult = ledger.call_seeing_no_outcall(blocked_next, "deposit_address", ());
-    assert!(blocked_next_res.is_ok());
+    for i in 31u8..120 {
+        let caller = Principal::self_authenticating([0xD0, i]);
+        let res: DepositAddressResult = ledger.call_seeing_no_outcall(caller, "deposit_address", ());
+        assert!(
+            res.is_ok(),
+            "unfunded caller #{i} within index burst must succeed without firing a webhook outcall"
+        );
+    }
     assert_eq!(
         ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        32
+        121
+    );
+
+    let index_throttled = Principal::self_authenticating([0xD0, 120]);
+    let index_throttled_res: DepositAddressResult =
+        ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
+    assert!(
+        matches!(index_throttled_res, Err(Error::PaymentFailed(_))),
+        "exceeding index burst must fail retryably instead of silently omitting backfill: {index_throttled_res:?}"
+    );
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        121
     );
 
     ledger
@@ -3599,12 +3613,48 @@ fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() 
             Some(ledger.controller),
         )
         .unwrap();
-    let blocked_after_upgrade: DepositAddressResult =
-        ledger.call_seeing_no_outcall(blocked_next, "deposit_address", ());
-    assert!(blocked_after_upgrade.is_ok());
+    let throttled_after_upgrade: DepositAddressResult =
+        ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
+    assert!(
+        matches!(throttled_after_upgrade, Err(Error::PaymentFailed(_))),
+        "index rate limit state survives upgrade"
+    );
     assert_eq!(
         ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        32,
-        "rate limit state survives upgrade and still blocks webhook outcalls and index growth"
+        121
+    );
+
+    let fallback_tx = anvil.send_tokens(USDC, &webhook_throttled_addr, 12_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(webhook_throttled, &[&fallback_tx]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64),
+        "exhausted deposit_address budgets must not block manual unpaid claim_deposits fallback"
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(1));
+    let retried_res: DepositAddressResult = ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
+    let retried_addr = retried_res.expect("retrying after index interval succeeds without firing a webhook outcall");
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 121, 500).unwrap(),
+        vec![DepositAddressEntry {
+            seq: 121,
+            eth_address: retried_addr.to_ascii_lowercase(),
+            account: index_throttled,
+        }],
+        "retried deposit_address call indexes the address for backfill"
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(19));
+    let webhook_recovered = Principal::self_authenticating([0xD0, 121]);
+    let (recovered_addr, recovered_reqs) = call_deposit_ok(webhook_recovered);
+    assert_eq!(recovered_reqs.len(), 1, "webhook budget refills independently");
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 122, 500).unwrap(),
+        vec![DepositAddressEntry {
+            seq: 122,
+            eth_address: recovered_addr.to_ascii_lowercase(),
+            account: webhook_recovered,
+        }]
     );
 }

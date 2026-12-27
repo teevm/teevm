@@ -316,8 +316,11 @@ fn deposit_addresses_since(since_seq: u64, limit: u32) -> DepositAddressesResult
 /// Returns the caller's EVM deposit address, indexing it idempotently on first use and optionally
 /// notifying the configured watcher webhook (best-effort). First-time registrations for callers
 /// that are neither controllers nor funded accounts (`balance >= POINTLESS_CLAIM_FEE`) are bounded
-/// by the global new-account GCRA rate limiter; when throttled, the address is still returned
-/// without writing to the index or firing a webhook outcall.
+/// by dedicated global webhook and index-write GCRA rate limiters (separate from the unpaid claim
+/// limiter): when the webhook budget is exhausted, the address is still indexed for
+/// `deposit_addresses_since` backfill and returned normally without firing a paid outcall; when
+/// the higher index-write budget is exhausted, a retryable `PaymentFailed` error is returned so no
+/// successful reply is silently omitted from backfill.
 #[update]
 async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
