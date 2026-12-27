@@ -996,6 +996,15 @@ describe("deposit-watcher worker", () => {
             { name: "claim-deposits-for-on" },
             { status: "credited", credited: "1000000000" },
           );
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on-batch-1" },
+            { status: "below_minimum", amount: "50000000" },
+          );
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on-batch-1-1" },
+            { status: "below_minimum", amount: "50000000" },
+          );
+          await m.mockStepResult({ name: "query-credited-1" }, []);
         });
 
         const second = await stub.recordDeposits(
@@ -1014,6 +1023,81 @@ describe("deposit-watcher worker", () => {
         expect(remaining.map((entry) => entry.txHash).sort()).toEqual(
           [...deadHashes, oldSmallHash].sort(),
         );
+      }
+    } finally {
+      env.UNFINALIZED_MAX_RETRIES = prevRetries;
+    }
+  });
+
+  it("claims new deposits first and still rechecks older woken deposits when new funds arrive", async () => {
+    const revivePrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x99)).toText();
+    const oldTx1 = `0x${"61".repeat(32)}`;
+    const oldTx2 = `0x${"62".repeat(32)}`;
+    const newTx = `0x${"63".repeat(32)}`;
+    const runnerId1 = workflowRunnerId("Ethereum", revivePrincipal, 1);
+    const runnerId2 = workflowRunnerId("Ethereum", revivePrincipal, 2);
+    const prevRetries = env.UNFINALIZED_MAX_RETRIES;
+    env.UNFINALIZED_MAX_RETRIES = "1";
+    try {
+      const stub = pendingDepositsStub(env, "Ethereum", revivePrincipal);
+      {
+        await using instance1 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId1);
+        await instance1.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "below_minimum", amount: "500000000" },
+          );
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on-1" },
+            { status: "below_minimum", amount: "500000000" },
+          );
+          await m.mockStepResult({ name: "query-credited-0" }, []);
+        });
+
+        await stub.recordDeposits(
+          "Ethereum",
+          revivePrincipal,
+          [
+            { txHash: oldTx1, amountBaseUnits: "5000000" },
+            { txHash: oldTx2, amountBaseUnits: "5000000" },
+          ],
+          "10000000",
+        );
+        await instance1.waitForStatus("complete");
+        expect(await instance1.getOutput()).toEqual({
+          status: "below_minimum",
+          amount: "500000000",
+        });
+      }
+
+      {
+        await using instance2 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId2);
+        await instance2.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "credited", credited: "1000000000" },
+          );
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on-batch-1" },
+            { status: "credited", credited: "1000000000" },
+          );
+        });
+
+        const second = await stub.recordDeposits(
+          "Ethereum",
+          revivePrincipal,
+          [{ txHash: newTx, amountBaseUnits: "10000000" }],
+          "10000000",
+        );
+        expect(second).toEqual({ scheduled: 1, queued: 0, deduplicated: 0 });
+        await instance2.waitForStatus("complete");
+        expect(await instance2.getOutput()).toEqual({
+          status: "credited",
+          credited: "2000000000",
+        });
+        expect(await stub.listPending()).toEqual([]);
       }
     } finally {
       env.UNFINALIZED_MAX_RETRIES = prevRetries;

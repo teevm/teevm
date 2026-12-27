@@ -158,6 +158,28 @@ function findFirstClaimableChunk(
     return null;
   }
 
+  const fresh = nonWaiting.filter((row) => row.retry_count === 0);
+  const freshBatch = selectBestBatch(fresh, minDepositBaseUnits);
+  if (freshBatch) {
+    return freshBatch;
+  }
+
+  if (fresh.length > 0 && fresh.length < MAX_CLAIM_TRANSACTIONS) {
+    const retried = nonWaiting
+      .filter((row) => row.retry_count !== 0)
+      .sort(compareRowsByValueDesc);
+    if (retried.length > 0) {
+      const freshWithRetried = [
+        ...fresh,
+        ...retried.slice(0, MAX_CLAIM_TRANSACTIONS - fresh.length),
+      ];
+      if (isChunkClaimable(freshWithRetried, minDepositBaseUnits)) {
+        freshWithRetried.sort(compareRowsByObservedAsc);
+        return freshWithRetried;
+      }
+    }
+  }
+
   const nonWaitingBatch = selectBestBatch(nonWaiting, minDepositBaseUnits);
   if (nonWaitingBatch) {
     return nonWaitingBatch;
@@ -495,7 +517,7 @@ export class PendingDeposits extends DurableObject<Env> {
 
       if (insertedAny) {
         this.ctx.storage.sql.exec(
-          "UPDATE deposits SET waiting_for_more = 0, next_attempt_at_ms = 0 WHERE status = 'pending' AND retry_count = 0",
+          "UPDATE deposits SET waiting_for_more = 0, next_attempt_at_ms = 0 WHERE status = 'pending'",
         );
       }
 
