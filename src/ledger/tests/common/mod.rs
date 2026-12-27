@@ -36,3 +36,20 @@ pub fn ledger_base_wasm() -> Vec<u8> {
         )
     })
 }
+
+/// The ledger wasm at f6c57a6. `scripts/test.sh` builds it and sets `TEEVM_LEDGER_F6C57A6_WASM`.
+#[allow(dead_code)]
+pub fn ledger_f6c57a6_wasm() -> Vec<u8> {
+    let path = std::env::var_os("TEEVM_LEDGER_F6C57A6_WASM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/wasm32-unknown-unknown/release/teevm_ledger_f6c57a6.wasm")
+        });
+    std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run scripts/test.sh or set TEEVM_LEDGER_F6C57A6_WASM",
+            path.display()
+        )
+    })
+}

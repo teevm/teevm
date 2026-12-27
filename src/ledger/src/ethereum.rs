@@ -377,33 +377,67 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+enum ClaimCharge {
+    ExistingAccount { reserved_ns: Option<u64> },
+    NewAccount { reserved_ns: u64 },
+}
+
+fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
+    if tx_hashes.is_empty() {
+        return Err(Error::NothingToClaim);
+    }
+    if tx_hashes.len() > MAX_CLAIM_TRANSACTIONS {
+        return Err(Error::InvalidArgument(format!(
+            "a claim may name at most {MAX_CLAIM_TRANSACTIONS} transactions"
+        )));
+    }
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(tx_hashes.len());
+    for text in tx_hashes {
+        let hash = parse_tx_hash(text)?;
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+    Ok(hashes)
+}
+
 /// Credits the caller for finalized USDC and USDT transfers to its deposit address in `tx_hashes`
-/// once each if their total reaches the minimum purchase. Debits `POINTLESS_CLAIM_FEE` from an
-/// existing account before outcalls and refunds it when any transfer is credited.
+/// once each if their total reaches the minimum purchase. Validates `tx_hashes` before any debit,
+/// rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account before
+/// outcalls and refunds it when any transfer is credited; gates claims without enough prepaid
+/// balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing accounts)
+/// with the per-principal cooldown and global rate limit, refunding the slot on a qualifying credit.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
-    crate::charge_pointless_claim(buyer)?;
-    let mut hashes: Vec<[u8; 32]> = Vec::new();
-    for text in &tx_hashes {
-        let hash = parse_tx_hash(text)?;
-        if hashes.contains(&hash) {
-            continue;
-        }
-        if hashes.len() == MAX_CLAIM_TRANSACTIONS {
-            return Err(Error::InvalidArgument(format!(
-                "a claim may name at most {MAX_CLAIM_TRANSACTIONS} distinct transactions"
-            )));
-        }
-        hashes.push(hash);
-    }
-    if hashes.is_empty() {
-        return Err(Error::NothingToClaim);
-    }
+    let hashes = parse_claim_tx_hashes(&tx_hashes)?;
     let stablecoins = [
         parse_address(&config.usdc_contract)?,
         parse_address(&config.usdt_contract)?,
     ];
+    let outcalls = 2 + hashes.len() as u64;
+    let claim_charge = match crate::balance_i64(buyer) {
+        Some(balance) if balance >= crate::CLAIM_FEE => {
+            crate::charge_pointless_claim(buyer)?;
+            ClaimCharge::ExistingAccount { reserved_ns: None }
+        }
+        Some(balance) => {
+            if balance.checked_sub(crate::CLAIM_FEE).is_none() {
+                return Err(Error::InvalidArgument(
+                    "the pointless-claim fee would not fit in a 64-bit balance".to_string(),
+                ));
+            }
+            let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
+            crate::charge_pointless_claim(buyer)?;
+            ClaimCharge::ExistingAccount {
+                reserved_ns: Some(reserved_ns),
+            }
+        }
+        None => {
+            let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
+            ClaimCharge::NewAccount { reserved_ns }
+        }
+    };
     let address = deposit_address(&config, buyer).await?;
     check_chain(&config).await?;
     let finalized = finalized_height(&config).await?;
@@ -451,7 +485,18 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             deposits.push(key);
         }
     }
-    payments::credit_claimed_deposits(buyer, &deposits, credited)
+    let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount { .. });
+    let result = payments::credit_claimed_deposits(buyer, &deposits, credited, refund_claim_fee);
+    if result.is_ok() {
+        let reserved_ns = match claim_charge {
+            ClaimCharge::ExistingAccount { reserved_ns } => reserved_ns,
+            ClaimCharge::NewAccount { reserved_ns } => Some(reserved_ns),
+        };
+        if let Some(reserved_ns) = reserved_ns {
+            payments::refund_new_account_claim_slot(buyer, reserved_ns);
+        }
+    }
+    result
 }
 
 async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
@@ -657,5 +702,29 @@ mod tests {
         let hidden = redact_endpoint(&format!("host/{dotted}/tail and ab%2Ecd%7Eef12"), &dotted_url);
         assert!(!hidden.contains(dotted), "{hidden}");
         assert!(!hidden.contains("ab%2Ecd%7Eef12"), "{hidden}");
+    }
+
+    #[test]
+    fn claim_tx_hashes_are_validated_and_deduplicated() {
+        assert_eq!(parse_claim_tx_hashes(&[]), Err(Error::NothingToClaim));
+        assert!(matches!(
+            parse_claim_tx_hashes(&["0x12".to_string()]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_claim_tx_hashes(&["ab".repeat(32)]),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let hash_a = format!("0x{}", "aa".repeat(32));
+        let hash_b = format!("0x{}", "bb".repeat(32));
+        let parsed = parse_claim_tx_hashes(&[hash_a.clone(), hash_b.clone(), hash_a.clone()]).unwrap();
+        assert_eq!(parsed, vec![[0xaa; 32], [0xbb; 32]]);
+
+        let too_many: Vec<String> = (0..=MAX_CLAIM_TRANSACTIONS).map(|_| hash_a.clone()).collect();
+        assert!(matches!(
+            parse_claim_tx_hashes(&too_many),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

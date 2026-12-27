@@ -33,6 +33,28 @@ if [[ ! -f "$ledger_base_wasm" || "$(cat "$ledger_base_stamp" 2>/dev/null || tru
 fi
 export TEEVM_LEDGER_BASE_WASM="$PWD/$ledger_base_wasm"
 
+# The ledger at f6c57a6, so an upgrade test can populate balances, payment config, credited
+# deposits, authorized chargers, and open reservations, then upgrade to this build.
+ledger_f6c57a6_rev=f6c57a605dbfed6b5fd98928cd73bc5133eff843
+ledger_f6c57a6_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_f6c57a6.wasm"
+ledger_f6c57a6_stamp="target/teevm-ledger-f6c57a6.rev"
+if [[ ! -f "$ledger_f6c57a6_wasm" || "$(cat "$ledger_f6c57a6_stamp" 2>/dev/null || true)" != "$ledger_f6c57a6_rev" ]]; then
+    ledger_f6c57a6_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-f6c57a6.XXXXXX")
+    cleanup_ledger_f6c57a6() {
+        git worktree remove --force "$ledger_f6c57a6_root/src" 2>/dev/null || true
+        rm -rf "$ledger_f6c57a6_root"
+    }
+    trap cleanup_ledger_f6c57a6 EXIT
+    git worktree add --detach "$ledger_f6c57a6_root/src" "$ledger_f6c57a6_rev"
+    cargo build --release --locked --manifest-path "$ledger_f6c57a6_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_f6c57a6_root/target"
+    mkdir -p "$(dirname "$ledger_f6c57a6_wasm")"
+    cp "$ledger_f6c57a6_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_f6c57a6_wasm"
+    printf '%s\n' "$ledger_f6c57a6_rev" > "$ledger_f6c57a6_stamp"
+    cleanup_ledger_f6c57a6
+    trap - EXIT
+fi
+export TEEVM_LEDGER_F6C57A6_WASM="$PWD/$ledger_f6c57a6_wasm"
+
 # teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec
 prior_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"
