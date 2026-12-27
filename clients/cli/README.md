@@ -55,9 +55,9 @@ icp identity new alice
 icp identity default alice
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
 # Send USDC or USDT on Ethereum mainnet to that address and wait for finality (~15 min).
-# Minimum claim is $10; send at least $12-$15 to cover deploy plus the $10.10 run reservation.
+# Minimum claim is $10; for deploy + run in one claim, leave $10 available after deploy (e.g. $11 for a small guest).
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
-teevm --identity alice ledger-balance
+teevm --identity alice balance
 ```
 
 See [Mainnet onboarding](../../README.md#mainnet-onboarding) for the full flow.

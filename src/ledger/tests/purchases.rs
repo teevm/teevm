@@ -16,7 +16,7 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
-use common::{ledger_base_wasm, ledger_wasm, principal};
+use common::{ledger_base_wasm, ledger_f6c57a6_wasm, ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
@@ -24,9 +24,9 @@ use pocket_ic::{
 };
 use serde_json::{Value, json};
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, GrantRequest,
-    POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult,
-    Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, DepositAddressResult, Error, EthereumPayments,
+    GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult,
+    SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -999,4 +999,145 @@ fn an_upgrade_from_8719e40_preserves_balances_and_enables_self_serve_claims() {
     anvil.finalize();
     assert_eq!(ledger.claim(bob, &[&tx]), purchase(10 * DOLLAR, 10 * DOLLAR as i64));
     assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR)));
+}
+
+#[test]
+fn an_upgrade_from_f6c57a6_preserves_all_stable_memories_and_enables_self_serve_claims() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_f6c57a6_wasm());
+    let config = ethereum_payments(&anvil.url);
+    ledger.configure(config.clone());
+
+    let alice = principal(50);
+    let bob = principal(51);
+    let carol = principal(52);
+    let signer = ledger.pic.create_canister();
+
+    let authorized: ChargerSetResult = ledger.call(ledger.controller, "authorize_charger", (signer,));
+    assert_eq!(authorized, Ok(()));
+    let granted_alice: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: alice,
+            amount: Nat::from(5 * DOLLAR),
+        },),
+    );
+    assert_eq!(granted_alice, Ok(Int::from(5 * DOLLAR)));
+    let granted_bob: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: bob,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(granted_bob, Ok(Int::from(DOLLAR)));
+
+    let alice_deposit = ledger.deposit_address(alice);
+    let alice_tx = anvil.send_tokens(USDC, &alice_deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&alice_tx]),
+        purchase(10 * DOLLAR, 15 * DOLLAR as i64)
+    );
+
+    let charged_signer: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(2 * DOLLAR),
+        },),
+    );
+    assert_eq!(charged_signer, Ok(Int::from(13 * DOLLAR)));
+    let charged_teevm: BalanceResult = ledger.call(
+        ledger.teevm,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(charged_teevm, Ok(Int::from(12 * DOLLAR)));
+
+    let carol_deposit = ledger.deposit_address(carol);
+    let carol_tx = anvil.send_tokens(USDC, &carol_deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(carol, &[&carol_tx]),
+        Err(Error::NoAccount)
+    );
+    assert_eq!(ledger.credits(carol), None);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    let stored_config =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored_config, Ok(config));
+    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR)));
+    assert_eq!(ledger.credits(bob), Some(Int::from(DOLLAR)));
+
+    assert_eq!(ledger.claim(alice, &[&alice_tx]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR as i64 - fee())));
+
+    let settled_signer: BalanceResult = ledger.call(
+        signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(2 * DOLLAR),
+            used: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(settled_signer, Ok(Int::from(13 * DOLLAR as i64 - fee())));
+    let settled_teevm: BalanceResult = ledger.call(
+        ledger.teevm,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(DOLLAR),
+            used: Nat::from(0u64),
+        },),
+    );
+    assert_eq!(settled_teevm, Ok(Int::from(14 * DOLLAR as i64 - fee())));
+
+    let post_upgrade_charge: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: bob,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(post_upgrade_charge, Ok(Int::from(0)));
+
+    assert_eq!(
+        ledger.claim(carol, &[&carol_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(ledger.credits(carol), Some(Int::from(10 * DOLLAR)));
+
+    let dave = principal(53);
+    let bogus = format!("0x{}", "de".repeat(32));
+    assert_eq!(ledger.claim(dave, &[&bogus]), Err(Error::NothingToClaim));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(dave, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(dave), None);
 }

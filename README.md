@@ -93,9 +93,9 @@ authenticated principal in USD credits held by a companion ledger canister
 (`thdmq-qqaaa-aaaay-aae4a-cai` on mainnet). Any non-anonymous principal can self-serve open and
 fund an account by sending USDC or USDT on Ethereum mainnet ($10 minimum) to its address from
 `deposit_address` and claiming finalized transaction hashes with `claim_deposits`. Ledger
-controllers can also grant credits directly. `deploy` and `prepare` charge fixed fees, while
-`public_keys` and `run` bill for the instructions executed. Call the `prices` query to read the
-current rates.
+controllers can also grant credits directly. `deploy` charges a fixed base plus per-byte fee,
+`prepare` defaults to `$0.00` (folded into `run`), and `public_keys` and `run` bill for the
+instructions executed. Call the `prices` query to read the current rates.
 
 ## Mainnet onboarding
 
@@ -121,12 +121,13 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
 3. **Send USDC or USDT on Ethereum mainnet** to the returned `0x...` address:
    - The ledger's minimum claim is **$10.00** (`MINIMUM_PURCHASE`, across up to 20 transactions;
      1 base unit = `$0.000001` = `100` microcents).
-   - To deploy and run a guest in this walkthrough without a second deposit, send **at least
-     $12–$15** (for example, `15 USDC` or `15 USDT`): `deploy` spends at least `$0.70` (`$0.70` base
-     plus `$1.00` per MB of uncompressed Wasm), `prepare` spends `$0.01`, `public_keys` reserves
-     `$10.00` up front (settling to actual instructions), and `run` requires **`$10.10`** available
-     up front as its reservation before settling back to actual instruction cost. Funding only the
-     `$10.00` minimum leaves too little balance after `deploy` for `run` to reserve `$10.10`.
+   - Default live rates (check `teevm prices` for current values): `deploy` costs `$0.70` base
+     (`70_000_000` microcents) plus `$1.00` per MB of uncompressed Wasm, `prepare` is `$0.00`
+     (`0` microcents), `run` costs `$0.10` base including `0.4B` guest instructions with a
+     `$1.00` (`100_000_000` microcents) upfront `run_reservation`, and `public_keys` (called by
+     `teevm run`) reserves `$10.00` up front before settling back to actual instructions used. To
+     deploy and run a small guest in one claim without topping up, send enough to leave `$10.00`
+     available after `deploy` (for example, `11 USDC` or `11 USDT`).
    - **Wait for Ethereum finality** (roughly 15 minutes / 2 epochs after inclusion) before claiming.
      Unfinalized transfers are not credited.
 
@@ -143,7 +144,7 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec 
    rate limit; once an account exists, valid `claim_deposits` calls that credit nothing keep a
    `$0.25` pointless-claim fee (refunded in the same write when any transfer credits).
 
-5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_500_000_000` = `$15.00`):
+5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_100_000_000` = `$11.00`):
 
 ```bash
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principal \"$(icp identity principal)\")"
@@ -152,7 +153,7 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principa
    Or with the installed `teevm` CLI:
 
 ```bash
-teevm --identity alice ledger-balance
+teevm --identity alice balance
 ```
 
 6. **Build, deploy, and run a guest on teeVM** (`tacke-5iaaa-aaaay-aae4q-cai` on mainnet; install
