@@ -7,7 +7,10 @@ use ic_cdk_management_canister::{
     EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, SignWithEcdsaArgs, ecdsa_public_key, sign_with_ecdsa,
 };
 use ic_stable_structures::{Cell, StableBTreeMap, Storable, memory_manager::MemoryId, storable::Bound};
-use teevm_ledger_api::{Error, MICRODOLLAR, MINIMUM_PURCHASE, PaymentConfig, Purchase, PurchaseResult};
+use teevm_ledger_api::{
+    DepositAddressEntry, Error, MAX_DEPOSIT_ADDRESSES_PAGE, MAX_WATCHER_WEBHOOK_TOKEN_LEN, MAX_WATCHER_WEBHOOK_URL_LEN,
+    MICRODOLLAR, MINIMUM_PURCHASE, PaymentConfig, Purchase, PurchaseResult, WatcherWebhookConfig,
+};
 
 use crate::{Memory, memory};
 
@@ -16,6 +19,10 @@ const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
 const NEW_ACCOUNT_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(7);
 const CHAIN_CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(8);
 const ETHEREUM_CLAIMED_CHAINS_MEMORY: MemoryId = MemoryId::new(9);
+const DEPOSIT_ADDRESS_OWNERS_MEMORY: MemoryId = MemoryId::new(10);
+const DEPOSIT_ADDRESS_LOG_MEMORY: MemoryId = MemoryId::new(11);
+const CLAIMER_MEMORY: MemoryId = MemoryId::new(12);
+const WATCHER_WEBHOOK_MEMORY: MemoryId = MemoryId::new(13);
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -203,6 +210,99 @@ pub fn chain_deposit_key(chain_id: u64, transaction: &[u8; 32], log_index: u32) 
     ChainDepositKey(key)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredDepositAddress {
+    address: [u8; 20],
+    account: Principal,
+}
+
+impl Storable for StoredDepositAddress {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        let account = self.account.as_slice();
+        let mut bytes = Vec::with_capacity(20 + account.len());
+        bytes.extend_from_slice(&self.address);
+        bytes.extend_from_slice(account);
+        Cow::Owned(bytes)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let bytes = bytes.as_ref();
+        assert!(
+            bytes.len() >= 20 && bytes.len() <= 20 + Principal::MAX_LENGTH_IN_BYTES,
+            "a stored deposit address entry has invalid length {}",
+            bytes.len()
+        );
+        let address: [u8; 20] = bytes[..20]
+            .try_into()
+            .expect("a stored deposit address starts with 20 bytes");
+        let account = Principal::from_slice(&bytes[20..]);
+        Self { address, account }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 20 + Principal::MAX_LENGTH_IN_BYTES as u32,
+        is_fixed_size: false,
+    };
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoredClaimer(Option<Principal>);
+
+impl Storable for StoredClaimer {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        match self.0 {
+            None => Cow::Borrowed(&[0]),
+            Some(principal) => {
+                let slice = principal.as_slice();
+                let mut bytes = Vec::with_capacity(1 + slice.len());
+                bytes.push(1);
+                bytes.extend_from_slice(slice);
+                Cow::Owned(bytes)
+            }
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        match bytes.as_ref() {
+            [0] => Self(None),
+            [1, rest @ ..] if rest.len() <= Principal::MAX_LENGTH_IN_BYTES => Self(Some(Principal::from_slice(rest))),
+            other => panic!("a stored claimer has invalid encoding (len {})", other.len()),
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 1 + Principal::MAX_LENGTH_IN_BYTES as u32,
+        is_fixed_size: false,
+    };
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+struct StoredWatcherWebhookConfig(Option<WatcherWebhookConfig>);
+
+impl Storable for StoredWatcherWebhookConfig {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(candid::encode_one(self).expect("the watcher webhook config encodes"))
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        candid::encode_one(&self).expect("the watcher webhook config encodes")
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        candid::decode_one(&bytes).expect("stable memory holds a watcher webhook config this canister encoded")
+    }
+
+    const BOUND: Bound = Bound::Unbounded;
+}
+
 thread_local! {
     static CONFIG: RefCell<Cell<StoredConfig, Memory>> =
         RefCell::new(Cell::init(memory(CONFIG_MEMORY), StoredConfig::default()));
@@ -226,10 +326,168 @@ thread_local! {
     /// Chain IDs that have credited deposits stored in `CREDITED_DEPOSITS` (Memory 2).
     static ETHEREUM_CLAIMED_CHAINS: RefCell<StableBTreeMap<u64, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(ETHEREUM_CLAIMED_CHAINS_MEMORY)));
+
+    /// Every deposit address handed out by `deposit_address()`, mapped to its owning principal.
+    static DEPOSIT_ADDRESS_OWNERS: RefCell<StableBTreeMap<[u8; 20], Principal, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_ADDRESS_OWNERS_MEMORY)));
+
+    /// Append-only sequence log of indexed deposit addresses for incremental watcher sync.
+    static DEPOSIT_ADDRESS_LOG: RefCell<StableBTreeMap<u64, StoredDepositAddress, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_ADDRESS_LOG_MEMORY)));
+
+    /// Optional delegated claimer principal authorized to sync deposit addresses and claim deposits.
+    static CLAIMER: RefCell<Cell<StoredClaimer, Memory>> =
+        RefCell::new(Cell::init(memory(CLAIMER_MEMORY), StoredClaimer::default()));
+
+    /// Optional watcher webhook configuration notified on first-time `deposit_address()` creation.
+    static WATCHER_WEBHOOK: RefCell<Cell<StoredWatcherWebhookConfig, Memory>> =
+        RefCell::new(Cell::init(memory(WATCHER_WEBHOOK_MEMORY), StoredWatcherWebhookConfig::default()));
 }
 
 pub fn config() -> PaymentConfig {
     CONFIG.with_borrow(|config| config.get().0.clone())
+}
+
+pub fn claimer() -> Option<Principal> {
+    CLAIMER.with_borrow(|claimer| claimer.get().0)
+}
+
+pub fn set_claimer(claimer: Option<Principal>) -> Result<(), Error> {
+    if claimer == Some(Principal::anonymous()) {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal cannot be the claimer".to_string(),
+        ));
+    }
+    CLAIMER.with_borrow_mut(|stored| stored.set(StoredClaimer(claimer)));
+    Ok(())
+}
+
+fn validate_watcher_webhook(config: &WatcherWebhookConfig) -> Result<(), Error> {
+    if config.url.len() > MAX_WATCHER_WEBHOOK_URL_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "watcher webhook url exceeds {MAX_WATCHER_WEBHOOK_URL_LEN} bytes"
+        )));
+    }
+    let Some(rest) = config.url.strip_prefix("https://") else {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url must start with https://".to_string(),
+        ));
+    };
+    if rest.is_empty()
+        || config
+            .url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url must be a valid https:// URL".to_string(),
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host_without_port = if host.starts_with('[') {
+        host.split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    if host_without_port.is_empty() {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url must include a host".to_string(),
+        ));
+    }
+    if config.bearer_token.is_empty() {
+        return Err(Error::InvalidArgument(
+            "watcher webhook bearer_token must not be empty".to_string(),
+        ));
+    }
+    if config.bearer_token.len() > MAX_WATCHER_WEBHOOK_TOKEN_LEN {
+        return Err(Error::InvalidArgument(format!(
+            "watcher webhook bearer_token exceeds {MAX_WATCHER_WEBHOOK_TOKEN_LEN} bytes"
+        )));
+    }
+    if config
+        .bearer_token
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(Error::InvalidArgument(
+            "watcher webhook bearer_token must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn set_watcher_webhook(config: Option<WatcherWebhookConfig>) -> Result<(), Error> {
+    if let Some(webhook) = &config {
+        validate_watcher_webhook(webhook)?;
+    }
+    WATCHER_WEBHOOK.with_borrow_mut(|stored| stored.set(StoredWatcherWebhookConfig(config)));
+    Ok(())
+}
+
+pub fn watcher_webhook_url() -> Option<String> {
+    WATCHER_WEBHOOK.with_borrow(|stored| stored.get().0.as_ref().map(|w| w.url.clone()))
+}
+
+pub fn watcher_webhook_config() -> Option<WatcherWebhookConfig> {
+    WATCHER_WEBHOOK.with_borrow(|stored| stored.get().0.clone())
+}
+
+/// Records `(address, account)` in the deposit address index and append-only sequence log if not
+/// already recorded for `account`. Returns `Ok(true)` if newly inserted, `Ok(false)` if already
+/// indexed for `account`.
+pub fn record_deposit_address(address: [u8; 20], account: Principal) -> Result<bool, Error> {
+    if let Some(existing) = DEPOSIT_ADDRESS_OWNERS.with_borrow(|owners| owners.get(&address)) {
+        if existing == account {
+            return Ok(false);
+        }
+        return Err(Error::PaymentFailed(
+            "deposit address is already indexed for another account".to_string(),
+        ));
+    }
+    let next_seq = DEPOSIT_ADDRESS_LOG.with_borrow(|log| match log.last_key_value() {
+        None => Ok(0),
+        Some((last_seq, _)) => last_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::PaymentFailed("deposit address sequence overflow".to_string())),
+    })?;
+    DEPOSIT_ADDRESS_OWNERS.with_borrow_mut(|owners| {
+        owners.insert(address, account);
+    });
+    DEPOSIT_ADDRESS_LOG.with_borrow_mut(|log| {
+        log.insert(next_seq, StoredDepositAddress { address, account });
+    });
+    Ok(true)
+}
+
+/// Returns indexed deposit addresses with `seq >= since_seq`, clamped to
+/// [`MAX_DEPOSIT_ADDRESSES_PAGE`].
+pub fn deposit_addresses_since(since_seq: u64, limit: u32) -> Vec<DepositAddressEntry> {
+    let max_items = usize::try_from(limit.min(MAX_DEPOSIT_ADDRESSES_PAGE)).unwrap_or(0);
+    if max_items == 0 {
+        return Vec::new();
+    }
+    DEPOSIT_ADDRESS_LOG.with_borrow(|log| {
+        log.range(since_seq..)
+            .take(max_items)
+            .map(|entry| {
+                let seq = *entry.key();
+                let stored = entry.value();
+                DepositAddressEntry {
+                    seq,
+                    eth_address: format!("0x{}", hex::encode(stored.address)),
+                    account: stored.account,
+                }
+            })
+            .collect()
+    })
+}
+
+#[cfg(test)]
+pub fn deposit_address_owner(address: &[u8; 20]) -> Option<Principal> {
+    DEPOSIT_ADDRESS_OWNERS.with_borrow(|owners| owners.get(address))
 }
 
 /// Attributes pre-upgrade Memory 2 records to the stored `ethereum.chain_id` when Memory 9 is still
@@ -1113,5 +1371,221 @@ mod tests {
             cooldowns.record(principal, t0);
         }
         assert_eq!(cooldowns.entries.len(), MAX_TRACKED_NEW_PRINCIPALS);
+    }
+
+    #[test]
+    fn stored_deposit_address_and_claimer_roundtrip() {
+        let mut max_principal = [0xAAu8; 29];
+        max_principal[28] = 0x02;
+        for account in [
+            Principal::management_canister(),
+            Principal::self_authenticating([1]),
+            Principal::from_slice(&max_principal),
+        ] {
+            let stored = StoredDepositAddress {
+                address: [0xAB; 20],
+                account,
+            };
+            let bytes = stored.to_bytes().into_owned();
+            assert_eq!(StoredDepositAddress::from_bytes(Cow::Owned(bytes)), stored);
+
+            let claimer = StoredClaimer(Some(account));
+            let claimer_bytes = claimer.to_bytes().into_owned();
+            assert_eq!(StoredClaimer::from_bytes(Cow::Owned(claimer_bytes)), claimer);
+        }
+        let none_bytes = StoredClaimer(None).to_bytes().into_owned();
+        assert_eq!(StoredClaimer::from_bytes(Cow::Owned(none_bytes)), StoredClaimer(None));
+    }
+
+    #[test]
+    fn set_claimer_persists_clears_and_rejects_anonymous() {
+        CLAIMER.with_borrow_mut(|stored| stored.set(StoredClaimer::default()));
+        let watcher = Principal::self_authenticating([0x55]);
+
+        assert_eq!(claimer(), None);
+        assert!(matches!(
+            set_claimer(Some(Principal::anonymous())),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(claimer(), None);
+
+        assert_eq!(set_claimer(Some(watcher)), Ok(()));
+        assert_eq!(claimer(), Some(watcher));
+        assert!(matches!(
+            set_claimer(Some(Principal::anonymous())),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(claimer(), Some(watcher));
+
+        assert_eq!(set_claimer(None), Ok(()));
+        assert_eq!(claimer(), None);
+    }
+
+    #[test]
+    fn deposit_address_index_is_idempotent_rotates_and_paginates_with_clamping() {
+        DEPOSIT_ADDRESS_OWNERS.with_borrow_mut(|owners| owners.clear_new());
+        DEPOSIT_ADDRESS_LOG.with_borrow_mut(|log| log.clear_new());
+
+        assert_eq!(deposit_addresses_since(0, 10), Vec::new());
+
+        let alice = Principal::self_authenticating([0x31]);
+        let bob = Principal::self_authenticating([0x32]);
+        let addr_a1 = [0xAA; 20];
+        let addr_a2 = [0xAB; 20];
+        let addr_b1 = [0xBB; 20];
+
+        assert_eq!(record_deposit_address(addr_a1, alice), Ok(true));
+        assert_eq!(record_deposit_address(addr_a1, alice), Ok(false));
+        assert_eq!(deposit_address_owner(&addr_a1), Some(alice));
+        assert!(matches!(
+            record_deposit_address(addr_a1, bob),
+            Err(Error::PaymentFailed(_))
+        ));
+        assert_eq!(deposit_address_owner(&addr_a1), Some(alice));
+
+        assert_eq!(record_deposit_address(addr_b1, bob), Ok(true));
+        assert_eq!(record_deposit_address(addr_a2, alice), Ok(true));
+        assert_eq!(deposit_address_owner(&addr_a2), Some(alice));
+
+        let all = deposit_addresses_since(0, 10);
+        assert_eq!(
+            all,
+            vec![
+                DepositAddressEntry {
+                    seq: 0,
+                    eth_address: format!("0x{}", "aa".repeat(20)),
+                    account: alice,
+                },
+                DepositAddressEntry {
+                    seq: 1,
+                    eth_address: format!("0x{}", "bb".repeat(20)),
+                    account: bob,
+                },
+                DepositAddressEntry {
+                    seq: 2,
+                    eth_address: format!("0x{}", "ab".repeat(20)),
+                    account: alice,
+                },
+            ]
+        );
+        assert_eq!(deposit_addresses_since(0, 0), Vec::new());
+        assert_eq!(deposit_addresses_since(1, 1), vec![all[1].clone()]);
+        assert_eq!(deposit_addresses_since(2, 10), vec![all[2].clone()]);
+        assert_eq!(deposit_addresses_since(3, 10), Vec::new());
+
+        DEPOSIT_ADDRESS_OWNERS.with_borrow_mut(|owners| owners.clear_new());
+        DEPOSIT_ADDRESS_LOG.with_borrow_mut(|log| log.clear_new());
+        let total = MAX_DEPOSIT_ADDRESSES_PAGE + 25;
+        for i in 0..total {
+            let mut addr = [0u8; 20];
+            addr[16..].copy_from_slice(&i.to_be_bytes());
+            let owner = Principal::self_authenticating(i.to_be_bytes());
+            record_deposit_address(addr, owner).unwrap();
+        }
+        let first_page = deposit_addresses_since(0, u32::MAX);
+        assert_eq!(first_page.len(), MAX_DEPOSIT_ADDRESSES_PAGE as usize);
+        assert_eq!(first_page.first().unwrap().seq, 0);
+        assert_eq!(
+            first_page.last().unwrap().seq,
+            u64::from(MAX_DEPOSIT_ADDRESSES_PAGE - 1)
+        );
+
+        let next_cursor = first_page.last().unwrap().seq + 1;
+        let second_page = deposit_addresses_since(next_cursor, u32::MAX);
+        assert_eq!(second_page.len(), 25);
+        assert_eq!(second_page.first().unwrap().seq, next_cursor);
+        assert_eq!(second_page.last().unwrap().seq, u64::from(total - 1));
+        assert_eq!(
+            deposit_addresses_since(second_page.last().unwrap().seq + 1, 10),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn watcher_webhook_validation_storage_and_redaction() {
+        WATCHER_WEBHOOK.with_borrow_mut(|stored| stored.set(StoredWatcherWebhookConfig::default()));
+        assert_eq!(watcher_webhook_url(), None);
+        assert_eq!(watcher_webhook_config(), None);
+
+        let token = "tok_secret_9xK2mP7vQ4wR8zL1";
+        let valid = WatcherWebhookConfig {
+            url: "https://watcher.example.com/register".to_string(),
+            bearer_token: token.to_string(),
+        };
+        let debug_text = format!("{valid:?}");
+        assert!(!debug_text.contains(token), "{debug_text}");
+        assert!(debug_text.contains("watcher.example.com"), "{debug_text}");
+
+        for bad in [
+            WatcherWebhookConfig {
+                url: "".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "http://watcher.example.com/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https:///register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://:443/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com/register\r\nX-Injected: 1".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: format!(
+                    "https://watcher.example.com/{}",
+                    "a".repeat(MAX_WATCHER_WEBHOOK_URL_LEN)
+                ),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: valid.url.clone(),
+                bearer_token: "".to_string(),
+            },
+            WatcherWebhookConfig {
+                url: valid.url.clone(),
+                bearer_token: "a".repeat(MAX_WATCHER_WEBHOOK_TOKEN_LEN + 1),
+            },
+            WatcherWebhookConfig {
+                url: valid.url.clone(),
+                bearer_token: format!("{token}\r\nEvil: 1"),
+            },
+            WatcherWebhookConfig {
+                url: valid.url.clone(),
+                bearer_token: format!("{token} extra"),
+            },
+        ] {
+            let err = set_watcher_webhook(Some(bad)).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(matches!(err, Error::InvalidArgument(_)), "{msg}");
+            assert!(!msg.contains(token), "error leaked bearer_token: {msg}");
+        }
+        assert_eq!(watcher_webhook_url(), None);
+
+        assert_eq!(set_watcher_webhook(Some(valid.clone())), Ok(()));
+        assert_eq!(watcher_webhook_url(), Some(valid.url.clone()));
+        assert_eq!(watcher_webhook_config(), Some(valid));
+
+        let stored_bytes = StoredWatcherWebhookConfig(watcher_webhook_config())
+            .to_bytes()
+            .into_owned();
+        assert_eq!(
+            StoredWatcherWebhookConfig::from_bytes(Cow::Owned(stored_bytes)),
+            StoredWatcherWebhookConfig(watcher_webhook_config())
+        );
+
+        assert_eq!(set_watcher_webhook(None), Ok(()));
+        assert_eq!(watcher_webhook_url(), None);
+        assert_eq!(watcher_webhook_config(), None);
     }
 }

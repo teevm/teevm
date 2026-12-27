@@ -12,7 +12,7 @@ use std::{
 };
 
 use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args};
-use common::{ledger_base_wasm, ledger_main_wasm, ledger_wasm, principal};
+use common::{ledger_base_wasm, ledger_c15fc01_wasm, ledger_main_wasm, ledger_wasm, principal};
 use ic_stable_structures::{
     DefaultMemoryImpl, StableBTreeMap, Storable,
     memory_manager::{MemoryId, MemoryManager},
@@ -22,9 +22,11 @@ use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, common::rest::BlobCompression, query_candid_as, update_candid_as,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsRequest, DOLLAR, Error, EthereumPayments,
-    GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult,
-    SetPaymentConfigResult, TEEVM_ID_VAR,
+    BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
+    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DepositAddressesResult, Error,
+    EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult,
+    PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SetWatcherWebhookResult, TEEVM_ID_VAR,
+    WatcherWebhookConfig, WatcherWebhookResult,
 };
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -148,6 +150,102 @@ impl Ledger {
                 .unwrap()
                 .0;
         config.expect("a controller reads the payment config")
+    }
+
+    fn set_claimer(&self, sender: Principal, claimer: Option<Principal>) -> SetClaimerResult {
+        update_candid_as::<_, (SetClaimerResult,)>(&self.pic, self.id, sender, "set_claimer", (claimer,))
+            .unwrap()
+            .0
+    }
+
+    fn claimer_as(&self, sender: Principal) -> ClaimerResult {
+        query_candid_as::<_, (ClaimerResult,)>(&self.pic, self.id, sender, "claimer", ())
+            .unwrap()
+            .0
+    }
+
+    fn set_watcher_webhook(&self, sender: Principal, config: Option<WatcherWebhookConfig>) -> SetWatcherWebhookResult {
+        update_candid_as::<_, (SetWatcherWebhookResult,)>(&self.pic, self.id, sender, "set_watcher_webhook", (config,))
+            .unwrap()
+            .0
+    }
+
+    fn watcher_webhook_as(&self, sender: Principal) -> WatcherWebhookResult {
+        query_candid_as::<_, (WatcherWebhookResult,)>(&self.pic, self.id, sender, "watcher_webhook", ())
+            .unwrap()
+            .0
+    }
+
+    fn deposit_addresses_since_as(&self, sender: Principal, since_seq: u64, limit: u32) -> DepositAddressesResult {
+        query_candid_as::<_, (DepositAddressesResult,)>(
+            &self.pic,
+            self.id,
+            sender,
+            "deposit_addresses_since",
+            (since_seq, limit),
+        )
+        .unwrap()
+        .0
+    }
+
+    fn claim_for_seeing_no_outcall(
+        &self,
+        sender: Principal,
+        account: Principal,
+        tx_hashes: Vec<String>,
+    ) -> PurchaseResult {
+        let message = self
+            .pic
+            .submit_call(
+                self.id,
+                sender,
+                "claim_deposits_for",
+                encode_args((account, tx_hashes)).unwrap(),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let requests = self.pic.get_canister_http();
+            assert!(requests.is_empty(), "claim_deposits_for made an HTTPS outcall");
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return decode_one(&reply.expect("claim_deposits_for trapped")).unwrap();
+            }
+            assert!(Instant::now() < deadline, "claim_deposits_for did not finish");
+            self.pic.tick();
+        }
+    }
+
+    fn claim_for_on_seeing_no_outcall(
+        &self,
+        sender: Principal,
+        account: Principal,
+        chain: PaymentChain,
+        tx_hashes: Vec<String>,
+    ) -> PurchaseResult {
+        let request = ClaimDepositsForRequest {
+            account,
+            chain,
+            tx_hashes,
+        };
+        let message = self
+            .pic
+            .submit_call(
+                self.id,
+                sender,
+                "claim_deposits_for_on",
+                encode_args((request,)).unwrap(),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let requests = self.pic.get_canister_http();
+            assert!(requests.is_empty(), "claim_deposits_for_on made an HTTPS outcall");
+            if let Some(reply) = self.pic.ingress_status(message.clone()) {
+                return decode_one(&reply.expect("claim_deposits_for_on trapped")).unwrap();
+            }
+            assert!(Instant::now() < deadline, "claim_deposits_for_on did not finish");
+            self.pic.tick();
+        }
     }
 }
 
@@ -743,6 +841,274 @@ fn an_upgrade_keeps_the_balance_and_does_not_block_a_claim() {
     let hash = format!("0x{}", "ab".repeat(32));
     assert!(matches!(ledger.claim(alice, vec![hash]), Err(Error::PaymentFailed(_))));
     assert_eq!(ledger.balance(alice), Some(Int::from(1 - fee())));
+}
+
+#[test]
+fn set_claimer_claimer_and_watcher_auth_rules() {
+    let teevm = principal(0x7E);
+    let watcher = principal(0x55);
+    let stranger = principal(0x44);
+    let alice = principal(3);
+    let ledger = Ledger::install(Some(teevm));
+
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+    assert!(unauthorized(ledger.claimer_as(stranger)));
+    assert!(unauthorized(ledger.claimer_as(Principal::anonymous())));
+    assert!(unauthorized(ledger.set_claimer(stranger, Some(watcher))));
+    assert!(unauthorized(ledger.set_claimer(Principal::anonymous(), Some(watcher))));
+    assert!(matches!(
+        ledger.set_claimer(ledger.controller, Some(Principal::anonymous())),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+
+    assert_eq!(
+        ledger.deposit_addresses_since_as(ledger.controller, 0, 10),
+        Ok(Vec::new())
+    );
+    assert!(unauthorized(ledger.deposit_addresses_since_as(watcher, 0, 10)));
+    assert!(unauthorized(ledger.deposit_addresses_since_as(stranger, 0, 10)));
+    assert!(unauthorized(ledger.deposit_addresses_since_as(
+        Principal::anonymous(),
+        0,
+        10
+    )));
+
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    assert!(
+        unauthorized(ledger.claimer_as(watcher)),
+        "only controllers can read claimer"
+    );
+    assert!(
+        unauthorized(ledger.set_claimer(watcher, None)),
+        "only controllers can clear claimer"
+    );
+    assert!(matches!(
+        ledger.set_claimer(ledger.controller, Some(Principal::anonymous())),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+
+    assert_eq!(ledger.deposit_addresses_since_as(watcher, 0, 10), Ok(Vec::new()));
+    assert_eq!(
+        ledger.deposit_addresses_since_as(ledger.controller, 0, 10),
+        Ok(Vec::new())
+    );
+    assert!(unauthorized(ledger.deposit_addresses_since_as(stranger, 0, 10)));
+
+    let valid_hash = format!("0x{}", "ab".repeat(32));
+    assert!(unauthorized(ledger.claim_for_seeing_no_outcall(
+        stranger,
+        alice,
+        vec![valid_hash.clone()]
+    )));
+    assert!(unauthorized(ledger.claim_for_seeing_no_outcall(
+        Principal::anonymous(),
+        alice,
+        vec![valid_hash.clone()]
+    )));
+    assert!(unauthorized(ledger.claim_for_on_seeing_no_outcall(
+        stranger,
+        alice,
+        PaymentChain::Base,
+        vec![valid_hash.clone()]
+    )));
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, Principal::anonymous(), vec![valid_hash.clone()]),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.claim_for_on_seeing_no_outcall(
+            ledger.controller,
+            Principal::anonymous(),
+            PaymentChain::Base,
+            vec![valid_hash.clone()]
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, vec![valid_hash.clone()]),
+        Err(Error::NotAccepted(_))
+    ));
+    assert!(matches!(
+        ledger.claim_for_on_seeing_no_outcall(watcher, alice, PaymentChain::Base, vec![valid_hash.clone()]),
+        Err(Error::NotAccepted(_))
+    ));
+
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, Vec::new()),
+        Err(Error::NothingToClaim)
+    );
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, vec!["0x12".to_string()]),
+        Err(Error::InvalidArgument(_))
+    ));
+    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, too_many),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(ledger.balance(alice), None);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    assert_eq!(ledger.deposit_addresses_since_as(watcher, 0, 10), Ok(Vec::new()));
+
+    assert_eq!(ledger.set_claimer(ledger.controller, None), Ok(()));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+    assert!(unauthorized(ledger.deposit_addresses_since_as(watcher, 0, 10)));
+    assert!(unauthorized(ledger.claim_for_seeing_no_outcall(
+        watcher,
+        alice,
+        vec![valid_hash]
+    )));
+}
+
+#[test]
+fn an_upgrade_from_c15fc01_preserves_dual_chain_config_and_balances() {
+    let alice = principal(3);
+    let ledger = Ledger::install_wasm(Some(principal(0x7E)), ledger_c15fc01_wasm());
+    let dual = PaymentConfig {
+        ethereum: Some(EthereumPayments {
+            rpc_url: "https://eth.example".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: format!("0x{}", "11".repeat(20)),
+            usdt_contract: format!("0x{}", "22".repeat(20)),
+        }),
+        base: Some(BasePayments {
+            rpc_url: "https://base.example".to_string(),
+            chain_id: BASE_CHAIN_ID,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: BASE_USDC_CONTRACT.to_string(),
+        }),
+    };
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (dual.clone(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    assert_eq!(ledger.grant(ledger.controller, alice, DOLLAR), Ok(Int::from(DOLLAR)));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(ledger.config(), dual);
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+    assert_eq!(ledger.watcher_webhook_as(ledger.controller), Ok(None));
+    assert_eq!(
+        ledger.deposit_addresses_since_as(ledger.controller, 0, 500),
+        Ok(Vec::new())
+    );
+}
+
+#[test]
+fn set_watcher_webhook_and_query_enforce_auth_https_and_token_redaction() {
+    let teevm = principal(0x7E);
+    let watcher = principal(0x55);
+    let stranger = principal(0x44);
+    let ledger = Ledger::install(Some(teevm));
+
+    let secret = "bearer_secret_x9K3mP7vQ2wR8zL4";
+    let valid = WatcherWebhookConfig {
+        url: "https://watcher.example.com/deposit-addresses".to_string(),
+        bearer_token: secret.to_string(),
+    };
+
+    assert_eq!(ledger.watcher_webhook_as(ledger.controller), Ok(None));
+    assert!(unauthorized(ledger.watcher_webhook_as(stranger)));
+    assert!(unauthorized(ledger.watcher_webhook_as(Principal::anonymous())));
+    assert!(unauthorized(ledger.set_watcher_webhook(stranger, Some(valid.clone()))));
+    assert!(unauthorized(
+        ledger.set_watcher_webhook(Principal::anonymous(), Some(valid.clone()))
+    ));
+
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    assert!(
+        unauthorized(ledger.watcher_webhook_as(watcher)),
+        "only controllers can read watcher_webhook"
+    );
+    assert!(
+        unauthorized(ledger.set_watcher_webhook(watcher, Some(valid.clone()))),
+        "only controllers can set watcher_webhook"
+    );
+
+    let http_err = ledger
+        .set_watcher_webhook(
+            ledger.controller,
+            Some(WatcherWebhookConfig {
+                url: "http://watcher.example.com/deposit-addresses".to_string(),
+                bearer_token: secret.to_string(),
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(http_err, Error::InvalidArgument(_)));
+    assert!(!format!("{http_err:?}").contains(secret));
+
+    let empty_token_err = ledger
+        .set_watcher_webhook(
+            ledger.controller,
+            Some(WatcherWebhookConfig {
+                url: valid.url.clone(),
+                bearer_token: String::new(),
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(empty_token_err, Error::InvalidArgument(_)));
+
+    assert_eq!(
+        ledger.set_watcher_webhook(ledger.controller, Some(valid.clone())),
+        Ok(())
+    );
+    let returned = ledger.watcher_webhook_as(ledger.controller).unwrap();
+    assert_eq!(returned, Some(valid.url.clone()));
+    assert!(!format!("{returned:?}").contains(secret));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    assert_eq!(ledger.watcher_webhook_as(ledger.controller), Ok(Some(valid.url)));
+
+    assert_eq!(ledger.set_watcher_webhook(ledger.controller, None), Ok(()));
+    assert_eq!(ledger.watcher_webhook_as(ledger.controller), Ok(None));
 }
 
 #[derive(Clone, Copy)]

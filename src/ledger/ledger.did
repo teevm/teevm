@@ -75,6 +75,25 @@ type ClaimDepositsRequest = record {
   chain : PaymentChain;
   tx_hashes : vec text;
 };
+type ClaimDepositsForRequest = record {
+  account : principal;
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
+type DepositAddressEntry = record {
+  seq : nat64;
+  eth_address : text;
+  account : principal;
+};
+type DepositAddressesResult = variant { Ok : vec DepositAddressEntry; Err : Error };
+type SetClaimerResult = variant { Ok; Err : Error };
+type ClaimerResult = variant { Ok : opt principal; Err : Error };
+type WatcherWebhookConfig = record {
+  url : text;
+  bearer_token : text;
+};
+type SetWatcherWebhookResult = variant { Ok; Err : Error };
+type WatcherWebhookResult = variant { Ok : opt text; Err : Error };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 type ChargerSetResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
@@ -174,15 +193,37 @@ service : {
   // sent to the caller's deposit address. Follows the same minimum purchase, deduplication,
   // self-serve, rate-limit, and POINTLESS_CLAIM_FEE rules as claim_deposits.
   claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
+  // Delegated Ethereum claim for account: credits finalized USDC/USDT transfers to account's
+  // deposit address without charging POINTLESS_CLAIM_FEE or applying self-serve rate limits.
+  // Only a controller or the configured claimer may call this.
+  claim_deposits_for : (principal, vec text) -> (PurchaseResult);
+  // Delegated multi-chain claim for request.account: credits finalized stablecoin transfers on
+  // request.chain (Ethereum USDC/USDT or Base USDC) to request.account's deposit address without
+  // charging POINTLESS_CLAIM_FEE or applying self-serve rate limits. Only a controller or the
+  // configured claimer may call this.
+  claim_deposits_for_on : (ClaimDepositsForRequest) -> (PurchaseResult);
+  // Returns the configured delegated claimer principal. Only a controller may.
+  claimer : () -> (ClaimerResult) query;
   deposit_address : () -> (DepositAddressResult);
+  // Returns indexed deposit addresses with sequence number >= since_seq, clamped to 500 entries.
+  // Only a controller or the configured claimer may call this.
+  deposit_addresses_since : (nat64, nat32) -> (DepositAddressesResult) query;
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
   payment_config : () -> (PaymentConfigResult) query;
+  // Sets or clears the delegated claimer principal. Refuses the anonymous principal. Only a
+  // controller may.
+  set_claimer : (opt principal) -> (SetClaimerResult);
+  // Sets or clears the optional watcher webhook notified on first-time deposit_address() creation.
+  // Requires an https:// URL and a non-empty bounded bearer token. Only a controller may.
+  set_watcher_webhook : (opt WatcherWebhookConfig) -> (SetWatcherWebhookResult);
   // Attributes pre-upgrade Memory 2 claimed deposits to chain_id when payments were disabled before
   // upgrading, allowing a controller to re-enable payment chains safely. Only a controller may.
   set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  // Returns only the configured watcher webhook URL (never bearer_token). Only a controller may.
+  watcher_webhook : () -> (WatcherWebhookResult) query;
   // Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
   // (defaulting to Ethereum when chain is omitted). Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

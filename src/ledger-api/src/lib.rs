@@ -131,6 +131,57 @@ pub struct ClaimDepositsRequest {
     pub tx_hashes: Vec<String>,
 }
 
+/// Claims finalized stablecoin deposits on a specific chain for `account`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClaimDepositsForRequest {
+    pub account: Principal,
+    pub chain: PaymentChain,
+    pub tx_hashes: Vec<String>,
+}
+
+/// Maximum number of entries returned by a single `deposit_addresses_since` call.
+pub const MAX_DEPOSIT_ADDRESSES_PAGE: u32 = 500;
+
+/// One indexed deposit address returned by `deposit_addresses_since`.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositAddressEntry {
+    pub seq: u64,
+    /// Normalized lowercase `0x`-prefixed 20-byte EVM address.
+    pub eth_address: String,
+    pub account: Principal,
+}
+
+pub type DepositAddressesResult = Result<Vec<DepositAddressEntry>, Error>;
+
+pub type SetClaimerResult = Result<(), Error>;
+
+pub type ClaimerResult = Result<Option<Principal>, Error>;
+
+/// Maximum byte length of a configured watcher webhook URL.
+pub const MAX_WATCHER_WEBHOOK_URL_LEN: usize = 2048;
+/// Maximum byte length of a configured watcher webhook bearer token.
+pub const MAX_WATCHER_WEBHOOK_TOKEN_LEN: usize = 1024;
+
+/// Optional webhook notified on first-time `deposit_address()` creation.
+#[derive(CandidType, Deserialize, Clone, PartialEq, Eq)]
+pub struct WatcherWebhookConfig {
+    pub url: String,
+    pub bearer_token: String,
+}
+
+impl std::fmt::Debug for WatcherWebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatcherWebhookConfig")
+            .field("url", &self.url)
+            .field("bearer_token", &"[redacted]")
+            .finish()
+    }
+}
+
+pub type SetWatcherWebhookResult = Result<(), Error>;
+
+pub type WatcherWebhookResult = Result<Option<String>, Error>;
+
 pub type SetPaymentConfigResult = Result<(), Error>;
 
 pub type ChargerSetResult = Result<(), Error>;

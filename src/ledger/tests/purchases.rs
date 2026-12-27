@@ -16,7 +16,7 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
-use common::{ledger_base_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm, principal};
+use common::{ledger_base_wasm, ledger_c15fc01_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm, principal};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
@@ -25,9 +25,11 @@ use pocket_ic::{
 use serde_json::{Value, json};
 use teevm_ledger_api::{
     BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
-    ClaimDepositsRequest, DOLLAR, DepositAddressResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetPaymentConfigResult, SettleRequest,
-    Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DepositAddressEntry, DepositAddressResult,
+    DepositAddressesResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig,
+    PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SetWatcherWebhookResult,
+    SettleRequest, Stablecoin, TEEVM_ID_VAR, WatcherWebhookConfig, WatcherWebhookResult, WithdrawEthRequest,
+    WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -236,6 +238,133 @@ impl Ledger {
         };
         self.call_answering_outcalls(account, "claim_deposits_on", (request,), None)
             .0
+    }
+
+    fn set_claimer(&self, sender: Principal, claimer: Option<Principal>) -> SetClaimerResult {
+        self.call(sender, "set_claimer", (claimer,))
+    }
+
+    fn claimer_as(&self, sender: Principal) -> ClaimerResult {
+        query_candid_as::<_, (ClaimerResult,)>(&self.pic, self.id, sender, "claimer", ())
+            .unwrap()
+            .0
+    }
+
+    fn set_watcher_webhook(&self, sender: Principal, config: Option<WatcherWebhookConfig>) -> SetWatcherWebhookResult {
+        self.call(sender, "set_watcher_webhook", (config,))
+    }
+
+    fn watcher_webhook_as(&self, sender: Principal) -> WatcherWebhookResult {
+        query_candid_as::<_, (WatcherWebhookResult,)>(&self.pic, self.id, sender, "watcher_webhook", ())
+            .unwrap()
+            .0
+    }
+
+    fn deposit_addresses_since(&self, sender: Principal, since_seq: u64, limit: u32) -> DepositAddressesResult {
+        query_candid_as::<_, (DepositAddressesResult,)>(
+            &self.pic,
+            self.id,
+            sender,
+            "deposit_addresses_since",
+            (since_seq, limit),
+        )
+        .unwrap()
+        .0
+    }
+
+    fn claim_for(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+        let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
+        self.call_answering_outcalls(sender, "claim_deposits_for", (account, tx_hashes), None)
+            .0
+    }
+
+    fn claim_for_on(
+        &self,
+        sender: Principal,
+        account: Principal,
+        chain: PaymentChain,
+        tx_hashes: &[&str],
+    ) -> PurchaseResult {
+        let request = ClaimDepositsForRequest {
+            account,
+            chain,
+            tx_hashes: tx_hashes.iter().map(|hash| (*hash).to_string()).collect(),
+        };
+        self.call_answering_outcalls(sender, "claim_deposits_for_on", (request,), None)
+            .0
+    }
+
+    fn claim_for_seeing_no_outcall(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+        let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
+        self.call_seeing_no_outcall(sender, "claim_deposits_for", (account, tx_hashes))
+    }
+
+    fn claim_concurrent_manual_and_delegated(
+        &self,
+        account: Principal,
+        watcher: Principal,
+        tx_hashes: &[&str],
+    ) -> (PurchaseResult, PurchaseResult) {
+        let hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
+        let manual = self
+            .pic
+            .submit_call(
+                self.id,
+                account,
+                "claim_deposits",
+                encode_args((hashes.clone(),)).unwrap(),
+            )
+            .unwrap();
+        let delegated = self
+            .pic
+            .submit_call(
+                self.id,
+                watcher,
+                "claim_deposits_for",
+                encode_args((account, hashes)).unwrap(),
+            )
+            .unwrap();
+        let client = reqwest::blocking::Client::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut manual_reply: Option<PurchaseResult> = None;
+        let mut delegated_reply: Option<PurchaseResult> = None;
+        loop {
+            if manual_reply.is_none()
+                && let Some(reply) = self.pic.ingress_status(manual.clone())
+            {
+                manual_reply = Some(decode_one(&reply.unwrap()).unwrap());
+            }
+            if delegated_reply.is_none()
+                && let Some(reply) = self.pic.ingress_status(delegated.clone())
+            {
+                delegated_reply = Some(decode_one(&reply.unwrap()).unwrap());
+            }
+            if let (Some(a), Some(b)) = (&manual_reply, &delegated_reply) {
+                return (a.clone(), b.clone());
+            }
+            for request in self.pic.get_canister_http() {
+                let response = client
+                    .post(&request.url)
+                    .header("Content-Type", "application/json")
+                    .body(request.body.clone())
+                    .send()
+                    .unwrap();
+                let status = response.status().as_u16();
+                let body = response.bytes().unwrap().to_vec();
+                self.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                    subnet_id: request.subnet_id,
+                    request_id: request.request_id,
+                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                        status,
+                        headers: Vec::new(),
+                        body,
+                    }),
+                    additional_responses: Vec::new(),
+                });
+            }
+            assert!(Instant::now() < deadline, "concurrent claims did not finish");
+            self.pic.tick();
+        }
     }
 
     fn claim_on_seeing_no_outcall(
@@ -2758,4 +2887,558 @@ fn upgrade_after_disabling_ethereum_payments_recovers_via_legacy_chain_attributi
         ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
         purchase(15 * DOLLAR, after_repeat + 15 * DOLLAR as i64)
     );
+}
+
+#[test]
+fn deposit_address_index_persists_deduplicates_rotates_and_paginates() {
+    let (_anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let bob = principal(2);
+    let carol = principal(3);
+    let watcher = principal(0x55);
+    let stranger = principal(0x44);
+
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 10), Ok(Vec::new()));
+
+    let alice_addr = ledger.deposit_address(alice);
+    assert_eq!(ledger.deposit_address(alice), alice_addr);
+    let bob_addr = ledger.deposit_address(bob);
+    let carol_addr = ledger.deposit_address(carol);
+    assert_eq!(ledger.deposit_address(bob), bob_addr);
+
+    let expected = vec![
+        DepositAddressEntry {
+            seq: 0,
+            eth_address: alice_addr.to_ascii_lowercase(),
+            account: alice,
+        },
+        DepositAddressEntry {
+            seq: 1,
+            eth_address: bob_addr.to_ascii_lowercase(),
+            account: bob,
+        },
+        DepositAddressEntry {
+            seq: 2,
+            eth_address: carol_addr.to_ascii_lowercase(),
+            account: carol,
+        },
+    ];
+    for entry in &expected {
+        assert!(entry.eth_address.starts_with("0x") && entry.eth_address.len() == 42);
+        assert_eq!(entry.eth_address, entry.eth_address.to_ascii_lowercase());
+    }
+
+    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 500), Ok(expected.clone()));
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500),
+        Ok(expected.clone())
+    );
+    assert!(matches!(
+        ledger.deposit_addresses_since(stranger, 0, 500),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        ledger.deposit_addresses_since(Principal::anonymous(), 0, 500),
+        Err(Error::Unauthorized(_))
+    ));
+
+    let page1 = ledger.deposit_addresses_since(watcher, 0, 2).unwrap();
+    assert_eq!(page1, expected[..2]);
+    let page2 = ledger
+        .deposit_addresses_since(watcher, page1.last().unwrap().seq + 1, 2)
+        .unwrap();
+    assert_eq!(page2, expected[2..]);
+    let page3 = ledger
+        .deposit_addresses_since(watcher, page2.last().unwrap().seq + 1, 2)
+        .unwrap();
+    assert_eq!(page3, Vec::new());
+    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 0), Ok(Vec::new()));
+
+    let mut rotated = ledger
+        .call::<PaymentConfigResult>(ledger.controller, "payment_config", ())
+        .unwrap();
+    rotated.ethereum.as_mut().unwrap().ecdsa_key_name = "test_key_1".to_string();
+    ledger.configure(rotated);
+
+    let alice_rotated = ledger.deposit_address(alice);
+    assert_ne!(alice_rotated, alice_addr);
+    assert_eq!(ledger.deposit_address(alice), alice_rotated);
+
+    let rotated_entries = ledger.deposit_addresses_since(watcher, 3, 10).unwrap();
+    assert_eq!(
+        rotated_entries,
+        vec![DepositAddressEntry {
+            seq: 3,
+            eth_address: alice_rotated.to_ascii_lowercase(),
+            account: alice,
+        }]
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    assert_eq!(ledger.deposit_address(alice), alice_rotated);
+    let after_upgrade = ledger.deposit_addresses_since(watcher, 0, 500).unwrap();
+    assert_eq!(after_upgrade.len(), 4);
+    assert_eq!(after_upgrade[..3], expected);
+    assert_eq!(after_upgrade[3].seq, 3);
+    assert_eq!(after_upgrade[3].eth_address, alice_rotated.to_ascii_lowercase());
+    assert_eq!(after_upgrade[3].account, alice);
+}
+
+#[test]
+fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_serve() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT, USDT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+
+    let watcher = principal(0x55);
+    let stranger = principal(0x44);
+    let alice = principal(1);
+    let bob = principal(2);
+    let carol = principal(3);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+
+    let alice_addr = ledger.deposit_address(alice);
+    let bob_addr = ledger.deposit_address(bob);
+    let carol_addr = ledger.deposit_address(carol);
+
+    let eth_small = eth_anvil.send_tokens(USDC, &alice_addr, 5_000_000);
+    let eth_usdc_12 = eth_anvil.send_tokens(USDC, &alice_addr, 12_000_000);
+    let eth_usdt_11 = eth_anvil.send_tokens(USDT, &alice_addr, 11_000_000);
+    let eth_manual_10 = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    let eth_race_15 = eth_anvil.send_tokens(USDC, &carol_addr, 15_000_000);
+    eth_anvil.finalize();
+
+    let base_bob_10 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_addr, 10_000_000);
+    let base_bob_14 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_addr, 14_000_000);
+    let base_alice_13 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 13_000_000);
+    let base_alice_16 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 16_000_000);
+    base_anvil.finalize();
+
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(stranger, alice, &[&eth_usdc_12]),
+        Err(Error::Unauthorized(_))
+    ));
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, Principal::anonymous(), &[&eth_usdc_12]),
+        Err(Error::InvalidArgument(_))
+    ));
+    let too_many: Vec<String> = (0..21_u32).map(|i| format!("0x{i:064x}")).collect();
+    let too_many_refs: Vec<&str> = too_many.iter().map(String::as_str).collect();
+    assert!(matches!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &too_many_refs),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    assert_eq!(ledger.credits(alice), None);
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_small]),
+        Err(Error::PurchaseTooSmall(Nat::from(5 * DOLLAR)))
+    );
+    assert_eq!(
+        ledger.credits(alice),
+        None,
+        "below-minimum delegated claim creates no account"
+    );
+
+    let bogus = format!("0x{}", "ef".repeat(32));
+    assert_eq!(ledger.claim_for(watcher, alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.credits(alice),
+        None,
+        "nothing-to-claim delegated claim charges no fee"
+    );
+
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_usdc_12, &eth_usdc_12]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64),
+        "brand-new 0-balance account is credited immediately without cooldown or fee, with intra-batch dedup"
+    );
+    assert_eq!(
+        ledger.claim_for_on(ledger.controller, alice, PaymentChain::Ethereum, &[&eth_usdt_11]),
+        purchase(11 * DOLLAR, 23 * DOLLAR as i64),
+        "controller can call claim_deposits_for_on for Ethereum USDT"
+    );
+
+    assert_eq!(ledger.claim_for(watcher, alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(23 * DOLLAR as i64)),
+        "existing account is never charged POINTLESS_CLAIM_FEE on delegated NothingToClaim"
+    );
+
+    assert_eq!(
+        ledger.claim(alice, &[&eth_usdc_12]),
+        Err(Error::NothingToClaim),
+        "self-serve claim cannot double-credit a delegated Ethereum claim"
+    );
+    let alice_after_eth_retry = 23 * DOLLAR as i64 - fee();
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_eth_retry)));
+
+    assert_eq!(
+        ledger.claim(alice, &[&eth_manual_10]),
+        purchase(10 * DOLLAR, alice_after_eth_retry + 10 * DOLLAR as i64)
+    );
+    let alice_after_manual_eth = alice_after_eth_retry + 10 * DOLLAR as i64;
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_manual_10]),
+        Err(Error::NothingToClaim),
+        "delegated claim cannot double-credit a self-serve Ethereum claim"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_manual_eth)));
+
+    assert_eq!(ledger.credits(bob), None);
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_bob_10]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64),
+        "brand-new 0-balance account is credited on Base with no fee"
+    );
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_bob_14]),
+        purchase(14 * DOLLAR, 24 * DOLLAR as i64),
+        "consecutive delegated Base claims bypass cooldown"
+    );
+
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_alice_13]),
+        purchase(13 * DOLLAR, alice_after_manual_eth + 13 * DOLLAR as i64)
+    );
+    let alice_after_delegated_base = alice_after_manual_eth + 13 * DOLLAR as i64;
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_alice_13]),
+        Err(Error::NothingToClaim),
+        "self-serve Base claim cannot double-credit a delegated Base claim"
+    );
+    let alice_after_base_retry = alice_after_delegated_base - fee();
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_alice_16]),
+        purchase(16 * DOLLAR, alice_after_base_retry + 16 * DOLLAR as i64)
+    );
+    let alice_final = alice_after_base_retry + 16 * DOLLAR as i64;
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_alice_16]),
+        Err(Error::NothingToClaim),
+        "delegated Base claim cannot double-credit a self-serve Base claim"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_final)));
+
+    assert_eq!(ledger.credits(carol), None);
+    let (manual_res, delegated_res) = ledger.claim_concurrent_manual_and_delegated(carol, watcher, &[&eth_race_15]);
+    assert_eq!(
+        ledger.credits(carol),
+        Some(Int::from(15 * DOLLAR as i64)),
+        "interleaved claim_deposits and claim_deposits_for must never double-credit"
+    );
+    let successes = [manual_res.is_ok(), delegated_res.is_ok()]
+        .into_iter()
+        .filter(|ok| *ok)
+        .count();
+    let nothing_to_claim = [
+        manual_res == Err(Error::NothingToClaim),
+        delegated_res == Err(Error::NothingToClaim),
+    ]
+    .into_iter()
+    .filter(|m| *m)
+    .count();
+    assert_eq!(successes, 1, "manual={manual_res:?}, delegated={delegated_res:?}");
+    assert_eq!(
+        nothing_to_claim, 1,
+        "manual={manual_res:?}, delegated={delegated_res:?}"
+    );
+}
+
+#[test]
+fn upgrade_from_c15fc01_preserves_dual_chain_claims_and_enables_watcher() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_c15fc01_wasm());
+    let dual = dual_chain_payments(&eth_anvil.url, &base_anvil.url);
+    ledger.configure(dual.clone());
+
+    let alice = principal(1);
+    let bob = principal(2);
+    let watcher = principal(0x55);
+
+    let alice_addr = ledger.deposit_address(alice);
+    ledger.open_at_zero(alice);
+    let eth_pre = eth_anvil.send_tokens(USDC, &alice_addr, 12_000_000);
+    eth_anvil.finalize();
+    let base_pre = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 15_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&eth_pre]),
+        purchase(12 * DOLLAR, 12 * DOLLAR as i64)
+    );
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_pre]),
+        purchase(15 * DOLLAR, 27 * DOLLAR as i64)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(27 * DOLLAR as i64)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(dual.clone()));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500),
+        Ok(Vec::new())
+    );
+
+    assert_eq!(ledger.deposit_address(alice), alice_addr);
+    let bob_addr = ledger.deposit_address(bob);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    assert_eq!(
+        ledger.deposit_addresses_since(watcher, 0, 500),
+        Ok(vec![
+            DepositAddressEntry {
+                seq: 0,
+                eth_address: alice_addr.to_ascii_lowercase(),
+                account: alice,
+            },
+            DepositAddressEntry {
+                seq: 1,
+                eth_address: bob_addr.to_ascii_lowercase(),
+                account: bob,
+            },
+        ])
+    );
+
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_pre]),
+        Err(Error::NothingToClaim),
+        "pre-upgrade Ethereum claim in Memory 2 blocks delegated double-credit"
+    );
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_pre]),
+        Err(Error::NothingToClaim),
+        "pre-upgrade Base claim in Memory 8 blocks delegated double-credit"
+    );
+
+    let eth_post = eth_anvil.send_tokens(USDC, &bob_addr, 10_000_000);
+    eth_anvil.finalize();
+    let base_post = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_addr, 11_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&eth_post]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_post]),
+        purchase(11 * DOLLAR, 21 * DOLLAR as i64)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 500).unwrap().len(), 2);
+    assert_eq!(ledger.credits(bob), Some(Int::from(21 * DOLLAR as i64)));
+    assert_eq!(ledger.claim_for(watcher, bob, &[&eth_post]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_post]),
+        Err(Error::NothingToClaim)
+    );
+}
+
+#[test]
+fn deposit_address_webhook_fires_once_per_new_address_and_degrades_gracefully() {
+    use pocket_ic::common::rest::{CanisterHttpHeader, CanisterHttpMethod, CanisterHttpRequest};
+
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(ethereum_payments("https://eth.example"));
+
+    let secret = "whsec_test_5nR8vK2mQ9xP3wL7";
+    let webhook_url = "https://watcher.example.com/v1/register";
+    assert_eq!(
+        ledger.set_watcher_webhook(
+            ledger.controller,
+            Some(WatcherWebhookConfig {
+                url: webhook_url.to_string(),
+                bearer_token: secret.to_string(),
+            }),
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.watcher_webhook_as(ledger.controller),
+        Ok(Some(webhook_url.to_string()))
+    );
+
+    let call_deposit_with_mock =
+        |account: Principal, response: CanisterHttpResponse| -> (String, Vec<CanisterHttpRequest>) {
+            let message = ledger
+                .pic
+                .submit_call(ledger.id, account, "deposit_address", encode_args(()).unwrap())
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut seen = Vec::new();
+            loop {
+                if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
+                    let result: DepositAddressResult = decode_one(&reply.unwrap()).unwrap();
+                    return (result.unwrap(), seen);
+                }
+                for req in ledger.pic.get_canister_http() {
+                    seen.push(req.clone());
+                    ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                        subnet_id: req.subnet_id,
+                        request_id: req.request_id,
+                        response: response.clone(),
+                        additional_responses: Vec::new(),
+                    });
+                }
+                assert!(Instant::now() < deadline, "deposit_address did not finish");
+                ledger.pic.tick();
+            }
+        };
+
+    let alice = principal(1);
+    let (alice_addr, requests) = call_deposit_with_mock(
+        alice,
+        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+            status: 200,
+            headers: vec![CanisterHttpHeader {
+                name: "x-request-id".to_string(),
+                value: "replica-specific".to_string(),
+            }],
+            body: br#"{"ok":true}"#.to_vec(),
+        }),
+    );
+    assert_eq!(
+        requests.len(),
+        1,
+        "first-time deposit_address fires one webhook outcall"
+    );
+    let req = &requests[0];
+    assert_eq!(req.url, webhook_url);
+    assert_eq!(req.http_method, CanisterHttpMethod::POST);
+    assert_eq!(req.max_response_bytes, Some(1024));
+    let header = |name: &str| {
+        req.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    };
+    assert_eq!(header("Content-Type"), Some("application/json"));
+    assert_eq!(header("Authorization"), Some(format!("Bearer {secret}").as_str()));
+    let alice_lower = alice_addr.to_ascii_lowercase();
+    assert_eq!(header("Idempotency-Key"), Some(alice_lower.as_str()));
+    assert_eq!(
+        String::from_utf8(req.body.clone()).unwrap(),
+        format!(r#"{{"account":"{}","eth_address":"{alice_lower}"}}"#, alice.to_text())
+    );
+
+    let repeat: DepositAddressResult = ledger.call_seeing_no_outcall(alice, "deposit_address", ());
+    assert_eq!(
+        repeat,
+        Ok(alice_addr.clone()),
+        "repeat deposit_address does not re-fire webhook"
+    );
+
+    let bob = principal(2);
+    let (bob_addr, bob_requests) = call_deposit_with_mock(
+        bob,
+        CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+            reject_code: 2,
+            message: format!("POST {webhook_url} failed with Bearer {secret}"),
+        }),
+    );
+    assert_eq!(bob_requests.len(), 1);
+    assert!(bob_addr.starts_with("0x") && bob_addr.len() == 42);
+    let bob_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(bob, "deposit_address", ());
+    assert_eq!(bob_repeat, Ok(bob_addr.clone()));
+
+    let carol = principal(3);
+    let (carol_addr, carol_requests) = call_deposit_with_mock(
+        carol,
+        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+            status: 503,
+            headers: Vec::new(),
+            body: format!("upstream error echoing {secret}").into_bytes(),
+        }),
+    );
+    assert_eq!(carol_requests.len(), 1);
+    assert!(carol_addr.starts_with("0x") && carol_addr.len() == 42);
+
+    let logs = ledger.pic.fetch_canister_logs(ledger.id, ledger.controller).unwrap();
+    let combined_logs: String = logs
+        .iter()
+        .map(|record| String::from_utf8_lossy(&record.content))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        combined_logs.contains("watcher.example.com"),
+        "expected failure log mentioning host: {combined_logs}"
+    );
+    assert!(
+        combined_logs.contains("HTTP 503"),
+        "expected non-2xx status in failure log: {combined_logs}"
+    );
+    assert!(
+        !combined_logs.contains(secret),
+        "canister logs leaked bearer_token: {combined_logs}"
+    );
+
+    let mut rotated = ledger
+        .call::<PaymentConfigResult>(ledger.controller, "payment_config", ())
+        .unwrap();
+    rotated.ethereum.as_mut().unwrap().ecdsa_key_name = "test_key_1".to_string();
+    ledger.configure(rotated);
+    let (alice_rotated, rotated_requests) = call_deposit_with_mock(
+        alice,
+        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"ok":true}"#.to_vec(),
+        }),
+    );
+    assert_ne!(alice_rotated, alice_addr);
+    assert_eq!(
+        rotated_requests.len(),
+        1,
+        "key rotation derives a new address and fires webhook once"
+    );
+    let rotated_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(alice, "deposit_address", ());
+    assert_eq!(rotated_repeat, Ok(alice_rotated));
 }
