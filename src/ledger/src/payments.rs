@@ -140,6 +140,14 @@ pub type DepositKey = [u8; 36];
 pub struct ChainDepositKey([u8; 44]);
 
 impl ChainDepositKey {
+    fn chain_id(&self) -> u64 {
+        u64::from_be_bytes(
+            self.0[..8]
+                .try_into()
+                .expect("a chain deposit key starts with an 8-byte chain_id"),
+        )
+    }
+
     fn range_for_chain(chain_id: u64) -> (RangeBound<Self>, RangeBound<Self>) {
         let mut min = [0u8; 44];
         min[..8].copy_from_slice(&chain_id.to_be_bytes());
@@ -248,6 +256,20 @@ fn has_chain_claims(chain_id: u64) -> bool {
     })
 }
 
+fn has_other_chain_claims(chain_id: u64) -> bool {
+    CHAIN_CREDITED_DEPOSITS.with_borrow(|deposits| {
+        let Some((first, _)) = deposits.first_key_value() else {
+            return false;
+        };
+        if first.chain_id() != chain_id {
+            return true;
+        }
+        deposits
+            .last_key_value()
+            .is_some_and(|(last, _)| last.chain_id() != chain_id)
+    })
+}
+
 fn validate_contract(address: &str) -> Result<(), Error> {
     if crate::ethereum::parse_address(address)? == [0; 20] {
         return Err(Error::InvalidArgument(
@@ -343,6 +365,14 @@ pub fn set_config(config: PaymentConfig) -> Result<(), Error> {
         return Err(Error::InvalidArgument(format!(
             "chain_id {} already has credited deposits under base and cannot be moved to ethereum",
             ethereum.chain_id
+        )));
+    }
+    if let Some(base) = &config.base
+        && has_other_chain_claims(base.chain_id)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "cannot change base chain_id to {} while credited deposits exist for another chain",
+            base.chain_id
         )));
     }
     CONFIG.with_borrow_mut(|stored| stored.set(StoredConfig(config)));
@@ -821,6 +851,26 @@ mod tests {
         assert!(has_chain_claims(10));
         assert!(!has_chain_claims(9));
         assert!(!has_chain_claims(11));
+        assert!(!has_other_chain_claims(10));
+        assert!(has_other_chain_claims(BASE_CHAIN_ID));
+
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(BASE_CHAIN_ID)),
+                base: Some(base_for(999)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(BASE_CHAIN_ID)),
+                base: Some(BasePayments {
+                    rpc_url: "https://base-alt.example".to_string(),
+                    ..base_for(10)
+                }),
+            }),
+            Ok(())
+        );
 
         CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
         ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| chains.clear_new());
@@ -832,6 +882,13 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert_eq!(set_config(PaymentConfig::default()), Ok(()));
+        assert!(matches!(
+            set_config(PaymentConfig {
+                ethereum: None,
+                base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
         assert!(matches!(
             set_config(PaymentConfig {
                 ethereum: Some(eth_for(10)),
@@ -846,7 +903,7 @@ mod tests {
         assert!(matches!(
             set_config(PaymentConfig {
                 ethereum: None,
-                base: Some(base_for(BASE_CHAIN_ID)),
+                base: Some(base_for(10)),
             }),
             Err(Error::InvalidArgument(_))
         ));
@@ -861,10 +918,17 @@ mod tests {
         assert_eq!(set_legacy_ethereum_chain(1), Ok(()));
         assert_eq!(set_legacy_ethereum_chain(1), Ok(()));
         assert!(matches!(set_legacy_ethereum_chain(2), Err(Error::InvalidArgument(_))));
-        assert_eq!(
+        assert!(matches!(
             set_config(PaymentConfig {
                 ethereum: Some(eth_for(1)),
                 base: Some(base_for(BASE_CHAIN_ID)),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            set_config(PaymentConfig {
+                ethereum: Some(eth_for(1)),
+                base: Some(base_for(10)),
             }),
             Ok(())
         );

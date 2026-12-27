@@ -423,7 +423,8 @@ account)`, Memory 7 the 8-byte big-endian GCRA arrival time for the global unpai
 limiter, Memory 8 chain-scoped non-Ethereum credited deposit keys
 `(u64be(chain_id) || tx_hash || u32be(log_index))`, and Memory 9 tracks the `chain_id` values
 recorded in Memory 2 so `set_payment_config` rejects moving a network with claim history between
-`ethereum` and `base` or changing `ethereum.chain_id` after claims exist. If a pre-upgrade ledger
+`ethereum` and `base`, changing `ethereum.chain_id` after Memory 2 claims exist, or changing
+`base.chain_id` after Memory 8 claims exist. If a pre-upgrade ledger
 had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
 chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 
