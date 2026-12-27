@@ -770,11 +770,12 @@ teevm claim <tx_hash>...
 
 Claims finalized USDC and USDT transfers sent to the caller's deposit address and prints
 `credited` and `balance` in microcents. Accepts 1 to 20 distinct 0x-prefixed 32-byte
-transaction hashes. Requires a non-anonymous identity with an existing ledger account.
+transaction hashes. Requires a non-anonymous identity; a qualifying first claim opens and
+funds an account self-serve (rate-limited for new or underfunded accounts).
 Uncredited finalized transfers in the claim must total at least $10 (1000000000 microcents).
-The ledger keeps a $0.25 (25000000 microcents) fee whenever a claim adds no credit,
-including below-minimum transfers, already-credited or unfinalized transactions, and failed
-network reads, so retrying a failing claim spends credits.
+For an existing account, the ledger keeps a $0.25 (25000000 microcents) fee whenever a claim
+adds no credit, including below-minimum transfers, already-credited or unfinalized
+transactions, and failed network reads, so retrying a failing claim spends credits.
 ";
 
 const HELP_DEPLOY: &str = "\

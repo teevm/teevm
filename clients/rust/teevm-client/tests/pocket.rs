@@ -85,6 +85,16 @@ fn pocketic_deploys_runs_and_verifies_offline() {
             },
         )
         .unwrap();
+    let unconfigured_ledger = pic
+        .create_canister_with_params(
+            Some(controller),
+            pocket_ic::CreateCanisterParams {
+                cycles,
+                placement: Some(pocket_ic::CreateCanisterPlacement::SubnetId(subnet)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let identity = identity_ed25519([0x51; 32]);
     let user = identity.sender().unwrap();
     set_env(&pic, controller, teevm, LEDGER_ID_VAR, ledger);
@@ -92,7 +102,13 @@ fn pocketic_deploys_runs_and_verifies_offline() {
     let ledger_wasm = artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm");
     let teevm_wasm = artifact("TEEVM_WASM", "wasm32-unknown-unknown/release/teevm.wasm");
     let guest = artifact("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
-    pic.install_canister(ledger, ledger_wasm, encode_args(()).unwrap(), Some(controller));
+    pic.install_canister(ledger, ledger_wasm.clone(), encode_args(()).unwrap(), Some(controller));
+    pic.install_canister(
+        unconfigured_ledger,
+        ledger_wasm,
+        encode_args(()).unwrap(),
+        Some(controller),
+    );
     pic.install_canister(
         teevm,
         teevm_wasm,
@@ -189,6 +205,7 @@ fn pocketic_deploys_runs_and_verifies_offline() {
         .env("TEEVM_URL", url.as_str())
         .env("TEEVM_CANISTER", teevm.to_text())
         .env("TEEVM_LEDGER", ledger.to_text())
+        .env("TEEVM_UNCONFIGURED_LEDGER", unconfigured_ledger.to_text())
         .env("TEEVM_ROOT_KEY", hex(root.as_bytes()))
         .status()
         .expect("spawn pocket_live");
@@ -390,6 +407,37 @@ fn pocketic_deposit_address_and_claim_deposits_credit_balance() {
     assert_eq!(
         block_on_ready(claim_client.claim_deposits(&[&tx_hash])).unwrap_err(),
         ClientError::Ledger(LedgerError::NothingToClaim)
+    );
+
+    let new_user = principal(0x56);
+    let new_user_transport = PocketRpcTransport {
+        pic: &pic,
+        caller: new_user,
+        deposit_address_hex: String::new(),
+    };
+    let new_user_client = Client::new(new_user_transport, teevm, ledger);
+    let new_user_deposit = block_on_ready(new_user_client.deposit_address()).unwrap();
+    let new_user_claim_client = Client::new(
+        PocketRpcTransport {
+            pic: &pic,
+            caller: new_user,
+            deposit_address_hex: new_user_deposit.trim_start_matches("0x").to_ascii_lowercase(),
+        },
+        teevm,
+        ledger,
+    );
+    let self_serve_tx = format!("0x{}", "cd".repeat(32));
+    let self_serve_purchase = block_on_ready(new_user_claim_client.claim_deposits(&[&self_serve_tx])).unwrap();
+    assert_eq!(
+        self_serve_purchase,
+        Purchase {
+            credited: 10 * DOLLAR,
+            balance: i64::try_from(10 * DOLLAR).unwrap(),
+        }
+    );
+    assert_eq!(
+        block_on_ready(new_user_claim_client.ledger_balance()).unwrap(),
+        i64::try_from(10 * DOLLAR).unwrap()
     );
 }
 

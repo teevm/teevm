@@ -160,18 +160,18 @@ if (!rejected) {
 await api.open({
   url: process.env.TEEVM_URL,
   canisterId: process.env.TEEVM_CANISTER,
-  ledgerId: process.env.TEEVM_LEDGER,
-  identity: { tag: "ed25519", val: bytes("52".repeat(32)) },
+  ledgerId: process.env.TEEVM_UNCONFIGURED_LEDGER,
+  identity: { tag: "ed25519", val: bytes("51".repeat(32)) },
   rootKey: bytes(process.env.TEEVM_ROOT_KEY),
 });
-let noAccountRejected = false;
+let notAcceptedRejected = false;
 try {
   await api.claimDeposits([`0x${"ab".repeat(32)}`]);
 } catch (error) {
-  noAccountRejected = /no account/.test(error?.payload ?? error?.message ?? String(error));
+  notAcceptedRejected = /Ethereum payments are not configured/.test(error?.payload ?? error?.message ?? String(error));
 }
-if (!noAccountRejected) {
-  throw new Error("claimDeposits for ungranted identity did not return no account");
+if (!notAcceptedRejected) {
+  throw new Error("claimDeposits on unconfigured ledger did not return NotAccepted");
 }
 
 component._util.stop();

@@ -59,7 +59,7 @@ fn required_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} is required")))
 }
 
-fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec<u8>) {
+fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Principal, Vec<u8>, Vec<u8>) {
     let pic = PocketIcBuilder::new()
         .with_nns_subnet()
         .with_test_threshold_keys_subnet()
@@ -88,12 +88,24 @@ fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec
             },
         )
         .unwrap();
+    let unconfigured_ledger = pic
+        .create_canister_with_params(
+            Some(controller),
+            pocket_ic::CreateCanisterParams {
+                cycles,
+                placement: Some(pocket_ic::CreateCanisterPlacement::SubnetId(subnet)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let user = Identity::ed25519([0x51; 32]).sender();
     set_env(&pic, controller, teevm, LEDGER_ID_VAR, ledger);
     set_env(&pic, controller, ledger, TEEVM_ID_VAR, teevm);
+    let ledger_wasm = artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm");
+    pic.install_canister(ledger, ledger_wasm.clone(), encode_args(()).unwrap(), Some(controller));
     pic.install_canister(
-        ledger,
-        artifact("TEEVM_LEDGER_WASM", "wasm32-unknown-unknown/release/teevm_ledger.wasm"),
+        unconfigured_ledger,
+        ledger_wasm,
         encode_args(()).unwrap(),
         Some(controller),
     );
@@ -133,7 +145,7 @@ fn setup_pocket_ic() -> (PocketIc, Principal, Principal, Principal, Vec<u8>, Vec
     let root = pic.root_key().expect("nns root key");
     let parsed_root = RootKey::from_der(root.clone()).unwrap();
     let attestation_key = wait_and_verify_attestation(&pic, teevm, user, &parsed_root);
-    (pic, teevm, ledger, user, root, attestation_key)
+    (pic, teevm, ledger, unconfigured_ledger, user, root, attestation_key)
 }
 
 static WASI_ARTIFACT_LOCK: RwLock<()> = RwLock::new(());
@@ -144,7 +156,7 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
         eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
         return;
     }
-    let (mut pic, teevm, ledger, _user, root, attestation_key) = setup_pocket_ic();
+    let (mut pic, teevm, ledger, unconfigured_ledger, _user, root, attestation_key) = setup_pocket_ic();
     let attestation_key_hex = hex(&attestation_key);
 
     {
@@ -158,6 +170,7 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
         url: url.to_string(),
         canister: teevm.to_text(),
         ledger: ledger.to_text(),
+        unconfigured_ledger: unconfigured_ledger.to_text(),
         root_hex: hex(&root),
         attestation_key_hex,
         guest,
@@ -173,7 +186,7 @@ fn wasi_cli_offline_deploy_against_pocketic() {
         eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
         return;
     }
-    let (pic, teevm, _ledger, user, _root, _attestation_key) = setup_pocket_ic();
+    let (pic, teevm, _ledger, _unconfigured_ledger, user, _root, _attestation_key) = setup_pocket_ic();
     let guest = artifact_path("SHA256_PREIMAGE_WASM", "wasm32-wasip1/release/sha256-preimage.wasm");
     let _guard = WASI_ARTIFACT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     run_cli_offline_deploy_against_canister(&pic, teevm, user, &guest);
@@ -236,6 +249,7 @@ struct Fixture {
     url: String,
     canister: String,
     ledger: String,
+    unconfigured_ledger: String,
     root_hex: String,
     attestation_key_hex: String,
     guest: PathBuf,
@@ -249,6 +263,7 @@ fn run_node(fixture: &Fixture) {
         .env("TEEVM_URL", &fixture.url)
         .env("TEEVM_CANISTER", &fixture.canister)
         .env("TEEVM_LEDGER", &fixture.ledger)
+        .env("TEEVM_UNCONFIGURED_LEDGER", &fixture.unconfigured_ledger)
         .env("TEEVM_ROOT_KEY", &fixture.root_hex)
         .env("TEEVM_ATTESTATION_KEY", &fixture.attestation_key_hex)
         .env("TEEVM_GUEST", &fixture.guest)
@@ -364,11 +379,8 @@ fn run_cli(fixture: &Fixture) {
         String::from_utf8_lossy(&bad_claim.stderr)
     );
 
-    let ungranted_identity = guest_dir.join("ungranted-identity.pem");
-    std::fs::write(&ungranted_identity, ed25519_pem([0x52u8; 32])).unwrap();
-    let ungranted_arg = ungranted_identity.display().to_string();
     let tx_hash = format!("0x{}", "ab".repeat(32));
-    let no_account_claim = Command::new(&wasmtime)
+    let unconfigured_claim = Command::new(&wasmtime)
         .args([
             "run",
             "-S",
@@ -382,21 +394,21 @@ fn run_cli(fixture: &Fixture) {
             "--canister-id",
             &fixture.canister,
             "--ledger-id",
-            &fixture.ledger,
+            &fixture.unconfigured_ledger,
             "--identity",
-            &ungranted_arg,
+            &identity_arg,
             "--root-key",
             &fixture.root_hex,
             "claim",
             &tx_hash,
         ])
         .output()
-        .expect("cli no-account claim");
-    assert!(!no_account_claim.status.success());
+        .expect("cli unconfigured claim");
+    assert!(!unconfigured_claim.status.success());
     assert!(
-        String::from_utf8_lossy(&no_account_claim.stderr).contains("no account"),
+        String::from_utf8_lossy(&unconfigured_claim.stderr).contains("Ethereum payments are not configured"),
         "{}",
-        String::from_utf8_lossy(&no_account_claim.stderr)
+        String::from_utf8_lossy(&unconfigured_claim.stderr)
     );
 
     let empty_icp_home = guest_dir.join("empty-icp-home");

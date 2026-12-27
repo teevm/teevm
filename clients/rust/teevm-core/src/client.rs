@@ -133,14 +133,15 @@ where
     /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
     ///
     /// Accepts 1 to [`MAX_CLAIM_TRANSACTIONS`] distinct `0x`-prefixed 32-byte transaction hashes.
-    /// The caller must not be anonymous and must already have a ledger account.
+    /// The caller must not be anonymous; a qualifying first claim opens and funds a new ledger
+    /// account self-serve (rate-limited for new or underfunded accounts).
     ///
     /// Uncredited finalized transfers in the claim must total at least $10 (`1_000_000_000`
-    /// microcents). The ledger debits a $0.25 (`25_000_000` microcents) pointless-claim fee up
-    /// front and refunds it only when the claim credits the account; a claim that adds no credit
-    /// (including a below-minimum finalized transfer returning `PurchaseTooSmall`, repeated or
-    /// unfinalized transactions, or a failed network read) keeps the fee, so retrying errors can
-    /// spend credits.
+    /// microcents). For an existing account, the ledger debits a $0.25 (`25_000_000` microcents)
+    /// pointless-claim fee up front and refunds it only when the claim credits the account; a
+    /// claim that adds no credit (including a below-minimum finalized transfer returning
+    /// `PurchaseTooSmall`, repeated or unfinalized transactions, or a failed network read) keeps
+    /// the fee, so retrying errors can spend credits.
     pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, ClientError> {
         self.paid()?;
         let hashes = validate_tx_hashes(tx_hashes)?;
