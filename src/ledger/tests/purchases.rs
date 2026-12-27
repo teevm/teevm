@@ -1613,3 +1613,241 @@ fn upgrade_from_8719e40_preserves_state_and_enables_eth_sweep() {
         .unwrap();
     assert_eq!(ledger.credits(alice), Some(Int::from(DOLLAR)));
 }
+
+#[test]
+fn upgrade_from_f6c57a6_preserves_state_and_enables_eth_sweep() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_f6c57a6_wasm());
+    let config = ethereum_payments(&anvil.url);
+    ledger.configure(config.clone());
+
+    let alice = principal(1);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(DOLLAR)));
+
+    let deposit = ledger.deposit_address(alice);
+    let usdc_tx = anvil.send_tokens(USDC, &deposit, 15_000_000);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+    anvil.finalize();
+
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_tx]),
+        purchase(15 * DOLLAR, 16 * DOLLAR as i64)
+    );
+
+    let signer = ledger.pic.create_canister();
+    let revoked_signer = ledger.pic.create_canister();
+    let auth: ChargerSetResult = ledger.call(ledger.controller, "authorize_charger", (signer,));
+    assert_eq!(auth, Ok(()));
+    let auth_revoked: ChargerSetResult = ledger.call(ledger.controller, "authorize_charger", (revoked_signer,));
+    assert_eq!(auth_revoked, Ok(()));
+
+    let charged: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(2 * DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(14 * DOLLAR)));
+    let charged: BalanceResult = ledger.call(
+        ledger.teevm,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(3 * DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(11 * DOLLAR)));
+    let charged: BalanceResult = ledger.call(
+        revoked_signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(10 * DOLLAR)));
+    let revoked: ChargerSetResult = ledger.call(ledger.controller, "revoke_charger", (revoked_signer,));
+    assert_eq!(revoked, Ok(()));
+
+    let withdraw_request = WithdrawRequest {
+        account: alice,
+        token: Stablecoin::Usdc,
+        amount: Nat::from(15_000_000_u64),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+    let pre_upgrade: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
+        .0;
+    assert_eq!(pre_upgrade.unwrap().from, deposit);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(config));
+    assert_eq!(ledger.deposit_address(alice), deposit);
+
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_tx]),
+        Err(Error::NothingToClaim),
+        "credited deposits survive the upgrade"
+    );
+    let balance = 10 * DOLLAR as i64 - fee();
+    assert_eq!(ledger.credits(alice), Some(Int::from(balance)));
+
+    let charged: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    let balance = balance - DOLLAR as i64;
+    assert_eq!(charged, Ok(Int::from(balance)));
+
+    let over_settle: BalanceResult = ledger.call(
+        signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR + 1),
+            used: Nat::from(0_u64),
+        },),
+    );
+    assert!(matches!(over_settle, Err(Error::InvalidArgument(_))));
+
+    let settled: BalanceResult = ledger.call(
+        signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR),
+            used: Nat::from(DOLLAR),
+        },),
+    );
+    let balance = balance + 2 * DOLLAR as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let settled: BalanceResult = ledger.call(
+        ledger.teevm,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR),
+            used: Nat::from(2 * DOLLAR),
+        },),
+    );
+    let balance = balance + DOLLAR as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let blocked: BalanceResult = ledger.call(
+        revoked_signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(1_u64),
+        },),
+    );
+    assert!(matches!(blocked, Err(Error::Unauthorized(_))));
+
+    let settled: BalanceResult = ledger.call(
+        revoked_signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(DOLLAR),
+            used: Nat::from(DOLLAR / 2),
+        },),
+    );
+    let balance = balance + (DOLLAR / 2) as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let exhausted: BalanceResult = ledger.call(
+        revoked_signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(1_u64),
+            used: Nat::from(0_u64),
+        },),
+    );
+    assert!(matches!(exhausted, Err(Error::Unauthorized(_))));
+
+    let max_fee = 10_000_000_000_u128;
+    let deposit_before = anvil.eth_balance(&deposit);
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let sweep_request = WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 1,
+    };
+    let refused: WithdrawResult = ledger.call_seeing_no_outcall(alice, "withdraw_eth", (sweep_request.clone(),));
+    assert!(matches!(refused, Err(Error::Unauthorized(_))));
+
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep_request,), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(receipt["from"], deposit.to_lowercase());
+    assert_eq!(receipt["to"], TREASURY.to_lowercase());
+    assert_eq!(receipt["gasUsed"], "0x5208");
+
+    let expected_value = deposit_before - 21_000 * max_fee;
+    let transaction = anvil.rpc("eth_getTransactionByHash", json!([swept.tx_hash])).unwrap();
+    assert_eq!(transaction["type"], "0x2");
+    assert_eq!(transaction["nonce"], "0x1");
+    assert_eq!(transaction["input"], "0x");
+    assert_eq!(parse_hex_u128(&transaction["value"]), expected_value);
+    assert_eq!(anvil.eth_balance(TREASURY), treasury_before + expected_value);
+
+    let second: WithdrawResult = ledger
+        .call_answering_outcalls(
+            ledger.controller,
+            "withdraw_eth",
+            (WithdrawEthRequest {
+                account: alice,
+                to: TREASURY.to_string(),
+                max_fee_per_gas: Nat::from(max_fee),
+                max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+                nonce: 2,
+            },),
+            None,
+        )
+        .0;
+    assert!(matches!(second, Err(Error::PaymentFailed(_))));
+}
