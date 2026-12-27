@@ -87,8 +87,24 @@ type WithdrawRequest = record {
   // cannot send twice; a new withdrawal uses the next nonce.
   nonce : nat64;
 };
+// Sweeps native ETH out of a deposit address: sends the full balance at `"latest"` minus the
+// EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`) to `to`. Refuses if the balance
+// does not exceed that maximum gas cost.
+type WithdrawEthRequest = record {
+  // Whose deposit address to sweep ETH from.
+  account : principal;
+  // The Ethereum address that receives the ETH, as 0x-prefixed hex.
+  to : text;
+  // EIP-1559 fees, in wei. `max_fee_per_gas` must be positive.
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  // The deposit address's transaction count, which the transaction must use. Only one
+  // transaction per nonce is ever mined, so retrying an uncertain sweep with the same nonce
+  // cannot send twice; a new sweep uses the next nonce.
+  nonce : nat64;
+};
 type Withdrawal = record {
-  // The deposit address the tokens leave.
+  // The deposit address the funds leave.
   from : text;
   // The signed transaction the ledger broadcast. It is mined later; its receipt says whether
   // the transfer succeeded.
@@ -138,4 +154,7 @@ service : {
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   // Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);
+  // Sweeps native ETH from a deposit address to any Ethereum address, leaving only the EIP-1559
+  // 21,000-gas maximum fee. Only a controller may.
+  withdraw_eth : (WithdrawEthRequest) -> (WithdrawResult);
 }

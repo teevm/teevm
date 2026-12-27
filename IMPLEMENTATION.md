@@ -322,8 +322,13 @@ non-awaiting step. `transform_rpc` strips headers, keeps only required JSON fiel
 for replica consensus. `rpc_url` is returned only to controllers, and error paths strip paths,
 queries, userinfo, and API-key-like tokens, keeping only the host. `withdraw` signs an EIP-1559
 ERC-20 `transfer` (100,000 gas limit), normalizes `s` to low-S, recovers parity by key recovery, and
-broadcasts with `transform_send` treating `"already known"` responses as accepted. Retrying an
-uncertain broadcast with the same Ethereum nonce cannot double-send.
+broadcasts with `transform_send` treating `"already known"` responses as accepted. `withdraw_eth`
+recovers native ETH from a deposit address (for example, leftover gas after an ERC-20 withdrawal):
+after checking `eth_chainId`, it reads the deposit address's `"latest"` balance with
+`eth_getBalance`, deducts the EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`), refuses
+before signing if the balance does not exceed that maximum gas cost, and signs and broadcasts a
+21,000-gas EIP-1559 transfer with empty calldata via `transform_send`. Retrying an uncertain
+broadcast for either method with the same Ethereum nonce cannot double-send.
 
 **Mainnet deployment and upgrades.** Production IDs live in `.icp/data/mappings/production.ids.json`
 on confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` under sole
@@ -437,6 +442,7 @@ via `candid_parser::utils::service_equal`, and compare `signer.did` directly aga
 - **IC message limits.** 2 MiB ingress cap (bounding compressed deploys and private inputs), 10 MiB
   decompressed Wasm cap (`MAX_DECOMPRESSED_WASM_BYTES`, for gzip and xz), 16 MiB per-block XZ
   decoder memory cap (`MAX_XZ_MEMORY_KIB`), and 40 billion instructions per message execution.
-- **Manual operations.** Withdrawals move one token from one deposit address at a time after funding
-  ETH gas. Deployed modules remain stored permanently, and `vetkd_key_name` stays fixed for the life
-  of an install.
+- **Manual operations.** `withdraw` moves one token from one deposit address at a time after funding
+  ETH gas, and `withdraw_eth` sweeps leftover native ETH from that deposit address back to a chosen
+  recipient. Deployed modules remain stored permanently, and `vetkd_key_name` stays fixed for the
+  life of an install.

@@ -143,9 +143,27 @@ pub struct WithdrawRequest {
     pub nonce: u64,
 }
 
+/// Sweeps native ETH out of a deposit address: sends the full balance at `"latest"` minus the
+/// EIP-1559 21,000-gas maximum fee (`21_000 * max_fee_per_gas`) to `to`. Refuses if the balance
+/// does not exceed that maximum gas cost.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawEthRequest {
+    /// Whose deposit address to sweep ETH from.
+    pub account: Principal,
+    /// The Ethereum address that receives the ETH, as 0x-prefixed hex.
+    pub to: String,
+    /// EIP-1559 fees, in wei. `max_fee_per_gas` must be positive.
+    pub max_fee_per_gas: Nat,
+    pub max_priority_fee_per_gas: Nat,
+    /// The deposit address's transaction count, which the transaction must use. Only one
+    /// transaction per nonce is ever mined, so retrying an uncertain sweep with the same nonce
+    /// cannot send twice; a new sweep uses the next nonce.
+    pub nonce: u64,
+}
+
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Withdrawal {
-    /// The deposit address the tokens leave.
+    /// The deposit address the funds leave.
     pub from: String,
     /// The signed transaction the ledger broadcast. It is mined later; its receipt says whether
     /// the transfer succeeded.
