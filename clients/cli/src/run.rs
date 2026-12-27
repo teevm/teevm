@@ -24,6 +24,10 @@ pub async fn main() -> Result<(), String> {
             print!("{}", help(topic.as_deref()));
             Ok(())
         }
+        Command::Version => {
+            println!("teevm {}", crate::VERSION);
+            Ok(())
+        }
         Command::Verify(command) => verify(command),
         Command::Keygen { out } => {
             let vk = keygen(Path::new(&out))?;
@@ -191,6 +195,7 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             println!("attestation {}", hex(&output.attestation));
         }
         Command::Help { .. }
+        | Command::Version
         | Command::Verify(_)
         | Command::Keygen { .. }
         | Command::Vk { .. }

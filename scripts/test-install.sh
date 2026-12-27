@@ -117,6 +117,12 @@ fi
 teevm --help >/dev/null
 tvm --help >/dev/null
 
+expected_version="teevm $(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/,"");print;exit}' clients/cli/Cargo.toml)"
+[[ "$("$prefix/bin/teevm" --version)" == "$expected_version" ]] || { echo "unexpected teevm --version output" >&2; exit 1; }
+[[ "$("$prefix/bin/tvm" --version)" == "$expected_version" ]] || { echo "unexpected tvm --version output" >&2; exit 1; }
+[[ "$(teevm --version)" == "$expected_version" ]] || { echo "unexpected PATH teevm --version output" >&2; exit 1; }
+[[ "$(tvm --version)" == "$expected_version" ]] || { echo "unexpected PATH tvm --version output" >&2; exit 1; }
+
 iddir="${HOME}/.local/share/icp-cli/identity"
 mkdir -p "$iddir"
 wrapper_src="$prefix/bin/teevm"
@@ -194,6 +200,7 @@ EOF
 chmod +x "$icp_bin/icp"
 
 PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" --help >/dev/null
+PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" --version >/dev/null
 set +e
 offline_verify=$(PATH="$icp_bin:$PATH" ICP_HOME="$icp_offline" "$prefix/bin/teevm" verify run --committed 00 --signature ed25519:00 --public-key ed25519:00 2>&1)
 set -e

@@ -309,6 +309,10 @@ for arg in "$@"; do
             command=help
             saw_command=1
             ;;
+        -V | --version)
+            command=version
+            saw_command=1
+            ;;
         --url | --canister-id | --ledger-id | --signer-id | --root-key | --identity | --identity-password-file)
             prev=$arg
             ;;
