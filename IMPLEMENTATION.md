@@ -451,8 +451,11 @@ recorded in Memory 2 so `set_payment_config` rejects moving a network with claim
 `ethereum` and `base`, changing `ethereum.chain_id` after Memory 2 claims exist, or changing
 `base.chain_id` after Memory 8 claims exist, Memory 10 stores the optional delegated claimer
 principal (`CLAIMER`), and Memory 11 (`CREDITED_TX_ACCOUNTS`, keyed by
-`u64be(chain_id) || tx_hash || account`) records already-credited transactions per account so
-repeat self-serve or delegated claims waive fees with zero HTTPS outcalls. If a pre-upgrade ledger
+`config_fingerprint || tx_hash || account`, where `config_fingerprint` is a Keccak-256 digest of
+`chain_id`, `ecdsa_key_name`, and configured stablecoin contract addresses) records
+already-credited transactions per account and payment configuration so repeat self-serve or
+delegated claims waive fees with zero HTTPS outcalls without hiding uncredited transfers after a
+contract or key change. If a pre-upgrade ledger
 had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
 chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 

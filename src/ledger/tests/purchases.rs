@@ -3434,3 +3434,82 @@ fn self_serve_claim_waives_fee_only_for_own_already_credited_deposits() {
         "wrong-chain submission must still charge POINTLESS_CLAIM_FEE"
     );
 }
+
+#[test]
+fn correcting_token_contract_does_not_hide_uncredited_transfer_in_cached_tx() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let bob = principal(2);
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+
+    let usdc_and_usdt = "0x1000000000000000000000000000000000000005";
+    let usdc_and_usdt_code = "0x3660006000376000600036600060007310000000000000000000000000000000000000015af115604f576000600036600060007310000000000000000000000000000000000000025af115604f57005b600080fd";
+    anvil
+        .rpc("anvil_setCode", json!([usdc_and_usdt, usdc_and_usdt_code]))
+        .unwrap();
+
+    let mut wrong_usdc = ethereum_payments(&anvil.url);
+    wrong_usdc.ethereum.as_mut().unwrap().usdc_contract = UNKNOWN_TOKEN.to_string();
+    ledger.configure(wrong_usdc);
+
+    let alice_addr = ledger.deposit_address(alice);
+    let bob_addr = ledger.deposit_address(bob);
+    let alice_tx = anvil.send_tokens(usdc_and_usdt, &alice_addr, 10_000_000);
+    let bob_tx = anvil.send_tokens(usdc_and_usdt, &bob_addr, 10_000_000);
+    anvil.finalize();
+
+    assert_eq!(
+        ledger.claim(alice, &[&alice_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64),
+        "only the configured USDT log credits while usdc_contract is wrong"
+    );
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&alice_tx]),
+        Err(Error::NothingToClaim),
+        "retrying under the same config hits the zero-outcall cache with no fee debit"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64)));
+
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&bob_tx]),
+        delegated_purchase(10 * DOLLAR),
+        "delegated claim credits only USDT while usdc_contract is wrong"
+    );
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, bob, &[&bob_tx]),
+        Err(Error::NothingToClaim),
+        "delegated retry under the same config hits the zero-outcall cache"
+    );
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR as i64)));
+
+    ledger.configure(ethereum_payments(&anvil.url));
+
+    assert_eq!(
+        ledger.claim(alice, &[&alice_tx]),
+        purchase(10 * DOLLAR, 20 * DOLLAR as i64),
+        "correcting usdc_contract invalidates the old cache key so the remaining USDC transfer credits without double-crediting USDT"
+    );
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&alice_tx]),
+        Err(Error::NothingToClaim),
+        "retrying after both transfers are credited waives the fee with zero outcalls"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(20 * DOLLAR as i64)));
+
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&bob_tx]),
+        delegated_purchase(10 * DOLLAR),
+        "correcting usdc_contract lets delegated claim credit the remaining USDC transfer without double-crediting USDT"
+    );
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, bob, &[&bob_tx]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(bob, &[&bob_tx]),
+        Err(Error::NothingToClaim),
+        "self-serve replay after delegated completion waives the fee with zero outcalls"
+    );
+    assert_eq!(ledger.credits(bob), Some(Int::from(20 * DOLLAR as i64)));
+}

@@ -196,6 +196,17 @@ pub enum ClaimedDeposit {
     Chain(ChainDepositKey),
 }
 
+impl ClaimedDeposit {
+    pub fn tx_hash(&self) -> [u8; 32] {
+        match self {
+            Self::Ethereum { key, .. } => key[..32]
+                .try_into()
+                .expect("an Ethereum deposit key starts with a 32-byte tx hash"),
+            Self::Chain(key) => key.tx_hash(),
+        }
+    }
+}
+
 pub fn deposit_key(transaction: &[u8; 32], log_index: u32) -> DepositKey {
     let mut key = [0; 36];
     key[..32].copy_from_slice(transaction);
@@ -213,7 +224,7 @@ pub fn chain_deposit_key(chain_id: u64, transaction: &[u8; 32], log_index: u32) 
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CreditedTxAccountKey {
-    chain_id: u64,
+    config_fingerprint: [u8; 32],
     tx_hash: [u8; 32],
     account: Principal,
 }
@@ -221,8 +232,8 @@ struct CreditedTxAccountKey {
 impl Storable for CreditedTxAccountKey {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
         let account = self.account.as_slice();
-        let mut bytes = Vec::with_capacity(8 + 32 + account.len());
-        bytes.extend_from_slice(&self.chain_id.to_be_bytes());
+        let mut bytes = Vec::with_capacity(32 + 32 + account.len());
+        bytes.extend_from_slice(&self.config_fingerprint);
         bytes.extend_from_slice(&self.tx_hash);
         bytes.extend_from_slice(account);
         Cow::Owned(bytes)
@@ -235,22 +246,22 @@ impl Storable for CreditedTxAccountKey {
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
         let slice = bytes.as_ref();
         assert!(
-            slice.len() >= 40 && slice.len() <= 40 + Principal::MAX_LENGTH_IN_BYTES,
+            slice.len() >= 64 && slice.len() <= 64 + Principal::MAX_LENGTH_IN_BYTES,
             "a stored credited-tx account key has invalid length {}",
             slice.len()
         );
-        let chain_id = u64::from_be_bytes(slice[..8].try_into().expect("8-byte chain_id"));
-        let tx_hash: [u8; 32] = slice[8..40].try_into().expect("32-byte tx_hash");
-        let account = Principal::from_slice(&slice[40..]);
+        let config_fingerprint: [u8; 32] = slice[..32].try_into().expect("32-byte config_fingerprint");
+        let tx_hash: [u8; 32] = slice[32..64].try_into().expect("32-byte tx_hash");
+        let account = Principal::from_slice(&slice[64..]);
         Self {
-            chain_id,
+            config_fingerprint,
             tx_hash,
             account,
         }
     }
 
     const BOUND: Bound = Bound::Bounded {
-        max_size: 8 + 32 + Principal::MAX_LENGTH_IN_BYTES as u32,
+        max_size: 32 + 32 + Principal::MAX_LENGTH_IN_BYTES as u32,
         is_fixed_size: false,
     };
 }
@@ -504,18 +515,18 @@ pub fn is_credited(deposit: &ClaimedDeposit) -> bool {
     }
 }
 
-pub fn is_tx_credited_to(chain_id: u64, tx_hash: &[u8; 32], account: Principal) -> bool {
+pub fn is_tx_credited_to(config_fingerprint: [u8; 32], tx_hash: &[u8; 32], account: Principal) -> bool {
     let key = CreditedTxAccountKey {
-        chain_id,
+        config_fingerprint,
         tx_hash: *tx_hash,
         account,
     };
     CREDITED_TX_ACCOUNTS.with_borrow(|credited| credited.contains_key(&key))
 }
 
-pub fn record_credited_tx_account(chain_id: u64, tx_hash: [u8; 32], account: Principal) {
+pub fn record_credited_tx_account(config_fingerprint: [u8; 32], tx_hash: [u8; 32], account: Principal) {
     let key = CreditedTxAccountKey {
-        chain_id,
+        config_fingerprint,
         tx_hash,
         account,
     };
@@ -580,16 +591,11 @@ pub fn credit_claimed_deposits(
                 ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| {
                     chains.insert(*chain_id, ());
                 });
-                let tx_hash: [u8; 32] = key[..32]
-                    .try_into()
-                    .expect("an Ethereum deposit key starts with a 32-byte tx hash");
-                record_credited_tx_account(*chain_id, tx_hash, account);
             }
             ClaimedDeposit::Chain(key) => {
                 CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|stored| {
                     stored.insert(*key, ());
                 });
-                record_credited_tx_account(key.chain_id(), key.tx_hash(), account);
             }
         }
     }
@@ -1293,48 +1299,35 @@ mod tests {
     }
 
     #[test]
-    fn credited_tx_account_key_roundtrips_and_tracks_credited_claims_per_chain_and_account() {
-        CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
-        CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|deposits| deposits.clear_new());
+    fn credited_tx_account_key_roundtrips_and_isolates_by_config_fingerprint_and_account() {
         CREDITED_TX_ACCOUNTS.with_borrow_mut(|credited| credited.clear_new());
 
         let alice = Principal::self_authenticating([0xA1]);
         let bob = Principal::self_authenticating([0xB2]);
-        let eth_tx = [0x11; 32];
-        let base_tx = [0x22; 32];
-        let small_tx = [0x33; 32];
+        let fp_a = [0xAA; 32];
+        let fp_b = [0xBB; 32];
+        let tx = [0x11; 32];
 
         let key = CreditedTxAccountKey {
-            chain_id: 8453,
-            tx_hash: base_tx,
+            config_fingerprint: fp_a,
+            tx_hash: tx,
             account: alice,
         };
         let encoded = key.to_bytes().into_owned();
         assert_eq!(CreditedTxAccountKey::from_bytes(Cow::Owned(encoded)), key);
 
-        let small = vec![ClaimedDeposit::Ethereum {
-            chain_id: 1,
-            key: deposit_key(&small_tx, 0),
-        }];
-        assert!(matches!(
-            credit_claimed_deposits(alice, &small, u128::from(MINIMUM_PURCHASE - 1), false),
-            Err(Error::PurchaseTooSmall(_))
-        ));
-        assert!(!is_tx_credited_to(1, &small_tx, alice));
+        assert!(!is_tx_credited_to(fp_a, &tx, alice));
+        record_credited_tx_account(fp_a, tx, alice);
+        assert!(is_tx_credited_to(fp_a, &tx, alice));
+        assert!(!is_tx_credited_to(fp_a, &tx, bob));
+        assert!(!is_tx_credited_to(fp_b, &tx, alice));
 
-        let eth_deposit = vec![ClaimedDeposit::Ethereum {
+        let eth_deposit = ClaimedDeposit::Ethereum {
             chain_id: 1,
-            key: deposit_key(&eth_tx, 0),
-        }];
-        assert!(credit_claimed_deposits(alice, &eth_deposit, u128::from(MINIMUM_PURCHASE), false).is_ok());
-        assert!(is_tx_credited_to(1, &eth_tx, alice));
-        assert!(!is_tx_credited_to(1, &eth_tx, bob));
-        assert!(!is_tx_credited_to(8453, &eth_tx, alice));
-
-        let base_deposit = vec![ClaimedDeposit::Chain(chain_deposit_key(8453, &base_tx, 1))];
-        assert!(credit_claimed_deposits(alice, &base_deposit, u128::from(MINIMUM_PURCHASE), false).is_ok());
-        assert!(is_tx_credited_to(8453, &base_tx, alice));
-        assert!(!is_tx_credited_to(8453, &base_tx, bob));
-        assert!(!is_tx_credited_to(1, &base_tx, alice));
+            key: deposit_key(&tx, 0),
+        };
+        assert_eq!(eth_deposit.tx_hash(), tx);
+        let base_deposit = ClaimedDeposit::Chain(chain_deposit_key(8453, &tx, 1));
+        assert_eq!(base_deposit.tx_hash(), tx);
     }
 }
