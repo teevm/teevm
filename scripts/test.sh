@@ -55,27 +55,28 @@ if [[ ! -f "$ledger_f6c57a6_wasm" || "$(cat "$ledger_f6c57a6_stamp" 2>/dev/null 
 fi
 export TEEVM_LEDGER_F6C57A6_WASM="$PWD/$ledger_f6c57a6_wasm"
 
-# The ledger at 21993bd (main with Memory 7 rate limit, prior to Base USDC), so upgrade tests can
-# install that build with Ethereum config, claimed deposits, and rate-limit state, then upgrade.
-ledger_21993bd_rev=21993bd56bf23c21da6a0b21bee28728acb37f2c
-ledger_21993bd_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_21993bd.wasm"
-ledger_21993bd_stamp="target/teevm-ledger-21993bd.rev"
-if [[ ! -f "$ledger_21993bd_wasm" || "$(cat "$ledger_21993bd_stamp" 2>/dev/null || true)" != "$ledger_21993bd_rev" ]]; then
-    ledger_21993bd_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-21993bd.XXXXXX")
-    cleanup_ledger_21993bd() {
-        git worktree remove --force "$ledger_21993bd_root/src" 2>/dev/null || true
-        rm -rf "$ledger_21993bd_root"
+# The ledger at 5c01d36 (main with Memory 7 rate limit and withdraw_eth, prior to Base USDC), so
+# upgrade tests can install that build with Ethereum config, claimed deposits, and rate-limit state,
+# then upgrade.
+ledger_5c01d36_rev=5c01d36435bf0a62d50b46423ce590bb6a187e37
+ledger_5c01d36_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_5c01d36.wasm"
+ledger_5c01d36_stamp="target/teevm-ledger-5c01d36.rev"
+if [[ ! -f "$ledger_5c01d36_wasm" || "$(cat "$ledger_5c01d36_stamp" 2>/dev/null || true)" != "$ledger_5c01d36_rev" ]]; then
+    ledger_5c01d36_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-5c01d36.XXXXXX")
+    cleanup_ledger_5c01d36() {
+        git worktree remove --force "$ledger_5c01d36_root/src" 2>/dev/null || true
+        rm -rf "$ledger_5c01d36_root"
     }
-    trap cleanup_ledger_21993bd EXIT
-    git worktree add --detach "$ledger_21993bd_root/src" "$ledger_21993bd_rev"
-    cargo build --release --locked --manifest-path "$ledger_21993bd_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_21993bd_root/target"
-    mkdir -p "$(dirname "$ledger_21993bd_wasm")"
-    cp "$ledger_21993bd_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_21993bd_wasm"
-    printf '%s\n' "$ledger_21993bd_rev" > "$ledger_21993bd_stamp"
-    cleanup_ledger_21993bd
+    trap cleanup_ledger_5c01d36 EXIT
+    git worktree add --detach "$ledger_5c01d36_root/src" "$ledger_5c01d36_rev"
+    cargo build --release --locked --manifest-path "$ledger_5c01d36_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_5c01d36_root/target"
+    mkdir -p "$(dirname "$ledger_5c01d36_wasm")"
+    cp "$ledger_5c01d36_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_5c01d36_wasm"
+    printf '%s\n' "$ledger_5c01d36_rev" > "$ledger_5c01d36_stamp"
+    cleanup_ledger_5c01d36
     trap - EXIT
 fi
-export TEEVM_LEDGER_21993BD_WASM="$PWD/$ledger_21993bd_wasm"
+export TEEVM_LEDGER_5C01D36_WASM="$PWD/$ledger_5c01d36_wasm"
 
 # teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec

@@ -588,6 +588,13 @@ type WithdrawRequest = record {
   max_priority_fee_per_gas : nat;
   nonce : nat64;
 };
+type WithdrawEthRequest = record {
+  account : principal;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+};
 type Withdrawal = record { from : text; tx_hash : text };
 type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
 service : {
@@ -602,6 +609,7 @@ service : {
   payment_config : () -> (PaymentConfigResult) query;
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
   withdraw : (WithdrawRequest) -> (WithdrawResult);
+  withdraw_eth : (WithdrawEthRequest) -> (WithdrawResult);
 }
 "#;
         let (mut new_env, new_actor) = CandidSource::Text(include_str!("../ledger.did")).load().unwrap();

@@ -133,6 +133,7 @@ fn pocketic_deploys_runs_and_verifies_offline() {
             usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
             usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
         }),
+        base: None,
     };
     let (configured,): (SetPaymentConfigResult,) =
         update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();
@@ -355,6 +356,7 @@ fn pocketic_deposit_address_and_claim_deposits_credit_balance() {
             usdc_contract: "0x1000000000000000000000000000000000000001".to_string(),
             usdt_contract: "0x1000000000000000000000000000000000000002".to_string(),
         }),
+        base: None,
     };
     let (configured,): (SetPaymentConfigResult,) =
         update_candid_as(&pic, ledger, controller, "set_payment_config", (payment_config,)).unwrap();

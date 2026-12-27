@@ -2260,6 +2260,45 @@ fn only_controllers_withdraw_usdc_on_base() {
             .unwrap(),
         "0x1"
     );
+
+    let max_fee = 10_000_000_000_u128;
+    let eth_deposit_before = eth_anvil.eth_balance(&deposit);
+    let eth_treasury_before = eth_anvil.eth_balance(TREASURY);
+    let base_deposit_before = base_anvil.eth_balance(&deposit);
+    let sweep = WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 1,
+    };
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep.clone(),), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+    let eth_sweep_receipt = eth_anvil
+        .rpc("eth_getTransactionReceipt", json!([swept.tx_hash]))
+        .unwrap();
+    assert_eq!(eth_sweep_receipt["status"], "0x1", "{eth_sweep_receipt}");
+    assert_eq!(
+        eth_anvil.eth_balance(TREASURY),
+        eth_treasury_before + eth_deposit_before - 21_000 * max_fee
+    );
+    assert_eq!(base_anvil.eth_balance(&deposit), base_deposit_before);
+    assert_eq!(
+        base_anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x1"
+    );
+
+    ledger.configure(PaymentConfig {
+        ethereum: None,
+        base: Some(base_payments(&base_anvil.url)),
+    });
+    let base_only_sweep: WithdrawResult = ledger.call_seeing_no_outcall(ledger.controller, "withdraw_eth", (sweep,));
+    assert!(matches!(base_only_sweep, Err(Error::NotAccepted(_))));
 }
 
 #[test]
