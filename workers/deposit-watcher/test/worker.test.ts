@@ -889,6 +889,57 @@ describe("deposit-watcher worker", () => {
     }
   });
 
+  it("forms a qualifying 20-hash batch across chunk boundaries when MIN_DEPOSIT_BASE_UNITS is raised", async () => {
+    const highMinPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x97)).toText();
+    const smallHashes = Array.from({ length: 20 }, (_, i) => {
+      const hex = (i + 1).toString(16).padStart(2, "0");
+      return `0x${hex.repeat(32)}`;
+    });
+    const bigHash = `0x${"ab".repeat(32)}`;
+    const runnerId = workflowRunnerId("Ethereum", highMinPrincipal, 1);
+    const prevMin = env.MIN_DEPOSIT_BASE_UNITS;
+    env.MIN_DEPOSIT_BASE_UNITS = "20000000";
+    try {
+      const stub = pendingDepositsStub(env, "Ethereum", highMinPrincipal);
+      const firstResult = await stub.recordDeposits(
+        "Ethereum",
+        highMinPrincipal,
+        smallHashes.map((txHash) => ({ txHash, amountBaseUnits: "500000" })),
+        "20000000",
+      );
+      expect(firstResult).toEqual({ scheduled: 0, queued: 1, deduplicated: 0 });
+      expect(await stub.getActiveWorkflowId()).toBeNull();
+
+      await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId);
+      await instance.modify(async (m) => {
+        await m.disableSleeps();
+        await m.mockStepResult(
+          { name: "claim-deposits-for-on" },
+          { status: "credited", credited: "2050000000" },
+        );
+      });
+
+      const secondResult = await stub.recordDeposits(
+        "Ethereum",
+        highMinPrincipal,
+        [{ txHash: bigHash, amountBaseUnits: "11000000" }],
+        "20000000",
+      );
+      expect(secondResult).toEqual({ scheduled: 1, queued: 0, deduplicated: 0 });
+
+      await instance.waitForStatus("complete");
+      expect(await instance.getOutput()).toEqual({
+        status: "credited",
+        credited: "2050000000",
+      });
+      const remaining = await stub.listPending();
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0]?.amountBaseUnits).toBe("500000");
+    } finally {
+      env.MIN_DEPOSIT_BASE_UNITS = prevMin;
+    }
+  });
+
   it("enforces MAX_WATCHED_ADDRESSES cap on new registrations while still allowing already-watched principals", async () => {
     const registry = watchRegistryStub(env);
     const existingCount = await registry.countWatched();

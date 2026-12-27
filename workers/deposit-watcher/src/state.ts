@@ -97,17 +97,64 @@ function isChunkClaimable(rows: readonly DepositRow[], minDepositBaseUnits: bigi
   return knownTotal >= minDepositBaseUnits;
 }
 
+function compareRowsByValueDesc(a: DepositRow, b: DepositRow): number {
+  if (a.amount_base_units === null && b.amount_base_units !== null) {
+    return -1;
+  }
+  if (a.amount_base_units !== null && b.amount_base_units === null) {
+    return 1;
+  }
+  if (a.amount_base_units !== null && b.amount_base_units !== null) {
+    const amountA = BigInt(a.amount_base_units);
+    const amountB = BigInt(b.amount_base_units);
+    if (amountA > amountB) {
+      return -1;
+    }
+    if (amountA < amountB) {
+      return 1;
+    }
+  }
+  if (a.observed_at_ms !== b.observed_at_ms) {
+    return a.observed_at_ms - b.observed_at_ms;
+  }
+  return a.tx_hash.localeCompare(b.tx_hash);
+}
+
+function compareRowsByObservedAsc(a: DepositRow, b: DepositRow): number {
+  if (a.observed_at_ms !== b.observed_at_ms) {
+    return a.observed_at_ms - b.observed_at_ms;
+  }
+  return a.tx_hash.localeCompare(b.tx_hash);
+}
+
 function findFirstClaimableChunk(
   rows: readonly DepositRow[],
   minDepositBaseUnits: bigint,
 ): DepositRow[] | null {
-  for (let offset = 0; offset < rows.length; offset += MAX_CLAIM_TRANSACTIONS) {
-    const chunk = rows.slice(offset, offset + MAX_CLAIM_TRANSACTIONS);
-    if (isChunkClaimable(chunk, minDepositBaseUnits)) {
-      return chunk;
-    }
+  if (rows.length === 0) {
+    return null;
   }
-  return null;
+  const oldest = rows.slice(0, MAX_CLAIM_TRANSACTIONS);
+  if (isChunkClaimable(oldest, minDepositBaseUnits)) {
+    return oldest;
+  }
+
+  const nonWaiting = rows.filter((row) => row.waiting_for_more === 0);
+  if (nonWaiting.length === 0) {
+    return null;
+  }
+
+  nonWaiting.sort(compareRowsByValueDesc);
+  const lead = nonWaiting[0]!;
+  const remaining = rows
+    .filter((row) => row.tx_hash !== lead.tx_hash)
+    .sort(compareRowsByValueDesc);
+  const candidate = [lead, ...remaining.slice(0, MAX_CLAIM_TRANSACTIONS - 1)];
+  if (!isChunkClaimable(candidate, minDepositBaseUnits)) {
+    return null;
+  }
+  candidate.sort(compareRowsByObservedAsc);
+  return candidate;
 }
 
 function rowReadyAtMs(row: DepositRow, finalityDelayMs: number): number {
