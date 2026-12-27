@@ -699,6 +699,28 @@ describe("deposit-watcher worker", () => {
       body: "{}",
     });
     expect(badSig.status).toBe(401);
+
+    let chunksPulled = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 20) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(2048).fill(0x61));
+      },
+    });
+    const oversizedWatch = await exports.default.fetch("https://watcher.test/watch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.12",
+      },
+      body: oversizedStream,
+    });
+    expect(oversizedWatch.status).toBe(413);
+    expect(chunksPulled).toBeLessThan(10);
   });
 
   it("rate limits excessive /watch requests per client IP", async () => {
