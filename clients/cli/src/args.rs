@@ -34,6 +34,8 @@ pub enum Command {
         /// Optional subcommand whose help was requested.
         topic: Option<String>,
     },
+    /// Print CLI version.
+    Version,
     /// Fetch scheme public keys.
     PublicKey {
         /// VK hex.
@@ -224,6 +226,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
             return Ok(Invocation {
                 flags,
                 command: Command::Help { topic },
+            });
+        }
+        if arg == "--version" || arg == "-V" {
+            if let Some(extra) = args.get(index + 1) {
+                return Err(format!("unexpected argument {extra}"));
+            }
+            return Ok(Invocation {
+                flags,
+                command: Command::Version,
             });
         }
         if cfg!(feature = "test-overrides")
@@ -680,6 +691,7 @@ Flags:
   --identity ID                 icp identity name, PEM path, or identity directory.
                                 Default is the active icp identity.
   --identity-password-file PATH Password file for an encrypted identity PEM.
+  -V, --version                 Show the CLI version.
   --help                        Show this help. `teevm --help run` shows one command.
 
 Commands:
@@ -716,6 +728,7 @@ Flags:
   --identity ID        icp identity name, PEM path, identity directory, or anonymous.
   --identity-password-file PATH Password file for an encrypted identity PEM.
   --root-key KEY       133-byte DER root key as hex, or a path to those bytes.
+  -V, --version        Show the CLI version.
   --help               Show this help. `teevm --help run` shows one command.
 
 Commands:
@@ -1473,5 +1486,21 @@ mod tests {
                 topic: Some("claim".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn version_flag_parsing_and_help() {
+        assert_eq!(parse(&argv(&["teevm", "--version"])).unwrap().command, Command::Version);
+        assert_eq!(parse(&argv(&["teevm", "-V"])).unwrap().command, Command::Version);
+        assert_eq!(
+            parse(&argv(&["teevm", "--", "--version"])).unwrap().command,
+            Command::Version
+        );
+        assert!(
+            parse(&argv(&["teevm", "--version", "extra"]))
+                .unwrap_err()
+                .contains("unexpected argument extra")
+        );
+        assert!(help(None).contains("--version"));
     }
 }

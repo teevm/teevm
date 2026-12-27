@@ -1,0 +1,108 @@
+name: release-cli
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example v0.4.1)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-cli-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-cli:
+    name: Build, verify, and publish teevm-cli tarball
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "error: invalid release tag '$tag'; expected vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          persist-credentials: false
+      - name: Check CLI version matches tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cli_version=$(awk '
+            /^\[package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
+              print
+              exit
+            }
+          ' clients/cli/Cargo.toml)
+          if [[ "$cli_version" != "${TAG#v}" ]]; then
+            echo "error: clients/cli/Cargo.toml version (${cli_version}) does not match tag (${TAG})" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-wasip3
+      - name: Install wasmtime
+        run: |
+          set -euo pipefail
+          version=51.0.2
+          sha256=e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
+          archive=/tmp/wasmtime-v${version}-x86_64-linux.tar.xz
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${version}/wasmtime-v${version}-x86_64-linux.tar.xz" -o "$archive"
+          echo "${sha256}  ${archive}" | sha256sum -c --quiet -
+          mkdir -p /tmp/wasmtime
+          tar -xJf "$archive" -C /tmp/wasmtime --strip-components=1
+          rm -f "$archive"
+          echo "/tmp/wasmtime" >> "$GITHUB_PATH"
+      - name: Build teevm_cli.wasm
+        run: |
+          set -euo pipefail
+          bash scripts/check-release-hygiene.sh wasi
+          cargo build --release --locked -p teevm-cli --target wasm32-wasip3
+      - name: Package and verify release tarball
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: bash scripts/package-cli-release.sh "$TAG" dist
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tarball="dist/teevm-cli-${TAG}.tar.gz"
+          checksum="dist/teevm-cli-${TAG}.tar.gz.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$tarball" "$checksum" --clobber
+          else
+            create_args=(--generate-notes --verify-tag)
+            if [[ "$TAG" == *-* ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh release create "$TAG" "$tarball" "$checksum" "${create_args[@]}"
+          fi
