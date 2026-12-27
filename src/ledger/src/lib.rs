@@ -20,10 +20,9 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
-    DelegatedPurchaseResult, DepositAddressResult, DepositAddressesResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult,
-    SetWatcherWebhookResult, SettleRequest, TEEVM_ID_VAR, WatcherWebhookConfig, WatcherWebhookResult,
-    WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    DelegatedPurchaseResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain,
+    PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest,
+    TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -290,37 +289,6 @@ fn claimer() -> ClaimerResult {
     Ok(payments::claimer())
 }
 
-/// Sets or clears the optional watcher webhook notified on first-time `deposit_address()`
-/// creation. Only a controller may.
-#[update]
-fn set_watcher_webhook(config: Option<WatcherWebhookConfig>) -> SetWatcherWebhookResult {
-    require_controller("set the watcher webhook")?;
-    payments::set_watcher_webhook(config)
-}
-
-/// Returns only the configured watcher webhook URL to a controller. Never exposes `bearer_token`.
-#[query]
-fn watcher_webhook() -> WatcherWebhookResult {
-    require_controller("read the watcher webhook")?;
-    Ok(payments::watcher_webhook_url())
-}
-
-/// Returns indexed deposit addresses with sequence number `>= since_seq`, clamped to
-/// `MAX_DEPOSIT_ADDRESSES_PAGE`. Only a controller or the configured claimer may call this.
-#[query]
-fn deposit_addresses_since(since_seq: u64, limit: u32) -> DepositAddressesResult {
-    require_controller_or_claimer("list deposit addresses")?;
-    Ok(payments::deposit_addresses_since(since_seq, limit))
-}
-
-/// Returns the caller's EVM deposit address, indexing it idempotently on first use and optionally
-/// notifying the configured watcher webhook (best-effort). First-time registrations for callers
-/// that are neither controllers nor funded accounts (`balance >= POINTLESS_CLAIM_FEE`) are bounded
-/// by dedicated global webhook and index-write GCRA rate limiters (separate from the unpaid claim
-/// limiter): when the webhook budget is exhausted, the address is still indexed for
-/// `deposit_addresses_since` backfill and returned normally without firing a paid outcall; when
-/// the higher index-write budget is exhausted, a retryable `PaymentFailed` error is returned so no
-/// successful reply is silently omitted from backfill.
 #[update]
 async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
@@ -331,7 +299,9 @@ async fn deposit_address() -> DepositAddressResult {
 /// transfer is credited once. Anonymous callers are refused with `Unauthorized`, unconfigured
 /// payments return `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected
 /// before any debit, rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE`
-/// before outcalls (even when the balance is zero or negative), and a credit adds the fee back.
+/// before outcalls (even when the balance is zero or negative), and a credit adds the fee back;
+/// the fee is also waived or refunded when every submitted transaction is valid, finalized, and
+/// all matching transfers to the caller's deposit address were already credited to the caller.
 /// Claims that cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts,
 /// or existing accounts with balance below `POINTLESS_CLAIM_FEE`) are gated by a per-principal
 /// cooldown and global rate limit; a qualifying credit opens or recovers the account and refunds
@@ -394,11 +364,6 @@ fn transform_rpc(args: TransformArgs) -> HttpRequestResult {
 #[query(hidden = true)]
 fn transform_send(args: TransformArgs) -> HttpRequestResult {
     ethereum::transform_send(args)
-}
-
-#[query(hidden = true)]
-fn transform_webhook(args: TransformArgs) -> HttpRequestResult {
-    ethereum::transform_webhook(args)
 }
 
 /// Canister environment variables are canister settings, so only a controller can change this.

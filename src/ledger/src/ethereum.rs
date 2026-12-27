@@ -9,12 +9,12 @@ use ic_cdk_management_canister::{
     HttpMethod, HttpRequest, HttpRequestResult, TransformArgs, TransformContext, transform_context_from_query,
 };
 use k256::elliptic_curve::sec1::ToSec1Point;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, Error, EthereumPayments, PaymentChain, PurchaseResult,
-    Stablecoin, WatcherWebhookConfig, WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
+    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, Error, EthereumPayments, PaymentChain, Purchase,
+    PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -32,10 +32,6 @@ const MAX_RESPONSE_BYTES: u64 = 1_000_000;
 pub const TRANSFORM_METHOD: &str = "transform_rpc";
 /// The name of the query method that [`transform_send`] answers.
 pub const SEND_TRANSFORM_METHOD: &str = "transform_send";
-/// The name of the query method that [`transform_webhook`] answers.
-pub const WEBHOOK_TRANSFORM_METHOD: &str = "transform_webhook";
-/// Maximum raw response bytes for a watcher webhook registration outcall.
-const WATCHER_WEBHOOK_MAX_RESPONSE_BYTES: u64 = 1024;
 /// The fields of a transaction receipt that a claim reads.
 const RECEIPT_FIELDS: [&str; 3] = ["status", "blockNumber", "logs"];
 /// The most transactions one claim may name.
@@ -221,86 +217,10 @@ async fn deposit_address(ecdsa_key_name: &str, account: Principal) -> Result<[u8
     address_from_public_key(&public_key)
 }
 
-#[derive(Serialize)]
-struct WebhookRegistrationBody<'a> {
-    account: &'a str,
-    eth_address: &'a str,
-}
-
-fn webhook_registration_body(account: Principal, normalized_address: &str) -> Vec<u8> {
-    let account = account.to_text();
-    serde_json::to_vec(&WebhookRegistrationBody {
-        account: &account,
-        eth_address: normalized_address,
-    })
-    .expect("webhook registration body serializes")
-}
-
-fn webhook_failure_message(url: &str, bearer_token: &str, detail: &str) -> String {
-    let host = rpc_host(url);
-    let mut detail = redact_endpoint(detail, url);
-    if !bearer_token.is_empty() {
-        detail = detail.replace(bearer_token, "[redacted]");
-    }
-    if host.is_empty() {
-        format!("watcher webhook registration failed: {detail}")
-    } else {
-        format!("watcher webhook registration failed calling {host}: {detail}")
-    }
-}
-
-async fn notify_watcher_webhook(webhook: &WatcherWebhookConfig, account: Principal, address: &[u8; 20]) {
-    let normalized_address = format!("0x{}", hex::encode(address));
-    let body = webhook_registration_body(account, &normalized_address);
-    let transform = transform_context_from_query(WEBHOOK_TRANSFORM_METHOD.to_string(), Vec::new());
-    let result = HttpRequest::new(&webhook.url)
-        .with_method(HttpMethod::POST)
-        .with_header("Content-Type", "application/json")
-        .with_header("Authorization", format!("Bearer {}", webhook.bearer_token))
-        .with_header("Idempotency-Key", normalized_address)
-        .with_body(body)
-        .with_max_response_bytes(WATCHER_WEBHOOK_MAX_RESPONSE_BYTES)
-        .with_transform(transform)
-        .send()
-        .await;
-    match result {
-        Ok(response) if response.status >= 200_u16 && response.status < 300_u16 => {}
-        Ok(response) => {
-            ic_cdk::println!(
-                "{}",
-                webhook_failure_message(
-                    &webhook.url,
-                    &webhook.bearer_token,
-                    &format!("HTTP {}", response.status),
-                )
-            );
-        }
-        Err(error) => {
-            ic_cdk::println!(
-                "{}",
-                webhook_failure_message(&webhook.url, &webhook.bearer_token, &error.to_string())
-            );
-        }
-    }
-}
-
 pub async fn caller_deposit_address() -> Result<String, Error> {
     let buyer = payments::buyer()?;
     let key_name = deposit_key_name()?;
-    let address = deposit_address(&key_name, buyer).await?;
-    let exempt = ic_cdk::api::is_controller(&buyer)
-        || crate::balance_i64(buyer).is_some_and(|balance| balance >= crate::CLAIM_FEE);
-    let webhook = payments::watcher_webhook_config();
-    let registration =
-        payments::register_deposit_address(address, buyer, exempt, webhook.is_some(), ic_cdk::api::time())?;
-    if matches!(
-        registration,
-        payments::DepositAddressRegistration::Indexed { notify_webhook: true }
-    ) && let Some(webhook) = webhook
-    {
-        notify_watcher_webhook(&webhook, buyer, &address).await;
-    }
-    Ok(checksummed(&address))
+    Ok(checksummed(&deposit_address(&key_name, buyer).await?))
 }
 
 /// A path segment or query value at least this long is treated as an API key when an error quotes it.
@@ -495,16 +415,6 @@ pub fn transform_send(args: TransformArgs) -> HttpRequestResult {
     }
 }
 
-/// Strips response headers from a watcher webhook outcall so subnet replicas reach consensus on
-/// the Worker's canonical response body.
-pub fn transform_webhook(args: TransformArgs) -> HttpRequestResult {
-    HttpRequestResult {
-        status: args.response.status,
-        headers: Vec::new(),
-        body: args.response.body,
-    }
-}
-
 fn send_outcome(body: &[u8]) -> Value {
     let response: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let error = response["error"]["message"].as_str();
@@ -566,6 +476,11 @@ fn stablecoin_contracts(config: &ChainConfig) -> Result<Vec<[u8; 20]>, Error> {
     Ok(stablecoins)
 }
 
+enum ClaimOutcome {
+    Credited(Purchase),
+    AlreadyCredited,
+}
+
 async fn verify_and_credit_deposits(
     account: Principal,
     chain: PaymentChain,
@@ -573,7 +488,7 @@ async fn verify_and_credit_deposits(
     stablecoins: &[[u8; 20]],
     hashes: &[[u8; 32]],
     refund_claim_fee: bool,
-) -> PurchaseResult {
+) -> Result<ClaimOutcome, Error> {
     let address = deposit_address(&config.ecdsa_key_name, account).await?;
     check_chain(config).await?;
     let finalized = finalized_height(config).await?;
@@ -596,10 +511,13 @@ async fn verify_and_credit_deposits(
     }
     let mut deposits = Vec::new();
     let mut credited: u128 = 0;
+    let mut already_credited_hashes = 0usize;
     for (hash, receipt) in &receipts {
         if receipt.status.as_deref() != Some("0x1") || u128::from(finalized) < parse_quantity(&receipt.block_number)? {
             continue;
         }
+        let mut matched_logs = 0usize;
+        let mut tx_already_credited_logs = 0usize;
         for log in &receipt.logs {
             if log.removed
                 || log.topics.len() != 3
@@ -609,10 +527,15 @@ async fn verify_and_credit_deposits(
             {
                 continue;
             }
+            matched_logs += 1;
             let index = u32::try_from(parse_quantity(&log.log_index)?)
                 .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
             let key = config.claimed_deposit(hash, index);
-            if payments::is_credited(&key) || deposits.contains(&key) {
+            if payments::is_credited(&key) {
+                tx_already_credited_logs += 1;
+                continue;
+            }
+            if deposits.contains(&key) {
                 continue;
             }
             credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
@@ -620,26 +543,44 @@ async fn verify_and_credit_deposits(
                 .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
             deposits.push(key);
         }
+        if matched_logs > 0 && tx_already_credited_logs == matched_logs {
+            already_credited_hashes += 1;
+        }
     }
-    let result = payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee);
-    if result.is_ok() {
-        let _ = payments::record_deposit_address(address, account);
+    if credited == 0 && already_credited_hashes == hashes.len() {
+        for hash in hashes {
+            payments::record_credited_tx_account(config.chain_id, *hash, account);
+        }
+        if refund_claim_fee {
+            crate::credit_existing(account, crate::CLAIM_FEE)?;
+        }
+        return Ok(ClaimOutcome::AlreadyCredited);
     }
-    result
+    let purchase = payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee)?;
+    Ok(ClaimOutcome::Credited(purchase))
 }
 
 /// Credits the caller for finalized stablecoin transfers to its deposit address on `chain` in
 /// `tx_hashes` once each if their total reaches the minimum purchase. Validates `tx_hashes` before
-/// any debit, rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account
-/// before outcalls and refunds it when any transfer is credited; gates claims without enough
-/// prepaid balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing
-/// accounts) with the per-principal cooldown and global rate limit, refunding the slot on a
-/// qualifying credit.
+/// any debit, rate-limit check, or outcall. Waives `POINTLESS_CLAIM_FEE` when every submitted
+/// transaction is valid, finalized, and all matching transfers to the caller's deposit address
+/// were already credited to the caller (zero outcalls when already recorded locally, or refunded
+/// on a concurrent race). Debits `POINTLESS_CLAIM_FEE` from an existing account before outcalls
+/// and refunds it when any transfer is credited; gates claims without enough prepaid balance to
+/// cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing accounts) with the
+/// per-principal cooldown and global rate limit, refunding the slot on a qualifying credit or an
+/// already-credited race.
 pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = chain_config(chain)?;
     let hashes = parse_claim_tx_hashes(&tx_hashes)?;
     let stablecoins = stablecoin_contracts(&config)?;
+    if hashes
+        .iter()
+        .all(|hash| payments::is_tx_credited_to(config.chain_id, hash, buyer))
+    {
+        return Err(Error::NothingToClaim);
+    }
     let outcalls = 2 + hashes.len() as u64;
     let claim_charge = match crate::balance_i64(buyer) {
         Some(balance) if balance >= crate::CLAIM_FEE => {
@@ -664,8 +605,8 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
         }
     };
     let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount { .. });
-    let result = verify_and_credit_deposits(buyer, chain, &config, &stablecoins, &hashes, refund_claim_fee).await;
-    if result.is_ok() {
+    let outcome = verify_and_credit_deposits(buyer, chain, &config, &stablecoins, &hashes, refund_claim_fee).await;
+    if outcome.is_ok() {
         let reserved_ns = match claim_charge {
             ClaimCharge::ExistingAccount { reserved_ns } => reserved_ns,
             ClaimCharge::NewAccount { reserved_ns } => Some(reserved_ns),
@@ -674,7 +615,10 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
             payments::refund_new_account_claim_slot(buyer, reserved_ns);
         }
     }
-    result
+    match outcome? {
+        ClaimOutcome::Credited(purchase) => Ok(purchase),
+        ClaimOutcome::AlreadyCredited => Err(Error::NothingToClaim),
+    }
 }
 
 /// Delegated variant of [`claim_on`] for a controller or the configured claimer: verifies finalized
@@ -690,10 +634,18 @@ pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Ve
     let config = chain_config(chain)?;
     let hashes = parse_claim_tx_hashes(&tx_hashes)?;
     let stablecoins = stablecoin_contracts(&config)?;
-    let purchase = verify_and_credit_deposits(account, chain, &config, &stablecoins, &hashes, false).await?;
-    Ok(DelegatedPurchase {
-        credited: purchase.credited,
-    })
+    if hashes
+        .iter()
+        .all(|hash| payments::is_tx_credited_to(config.chain_id, hash, account))
+    {
+        return Err(Error::NothingToClaim);
+    }
+    match verify_and_credit_deposits(account, chain, &config, &stablecoins, &hashes, false).await? {
+        ClaimOutcome::Credited(purchase) => Ok(DelegatedPurchase {
+            credited: purchase.credited,
+        }),
+        ClaimOutcome::AlreadyCredited => Err(Error::NothingToClaim),
+    }
 }
 
 async fn finalized_height(config: &ChainConfig) -> Result<u64, Error> {
@@ -1153,41 +1105,5 @@ mod tests {
         assert!(matches!(validate_eoa_code("", &to), Err(Error::PaymentFailed(_))));
         assert!(matches!(validate_eoa_code("0x0", &to), Err(Error::PaymentFailed(_))));
         assert!(matches!(validate_eoa_code("0xzz", &to), Err(Error::PaymentFailed(_))));
-    }
-
-    #[test]
-    fn webhook_body_transform_and_failure_redaction() {
-        let alice = Principal::self_authenticating([1]);
-        let eth_address = format!("0x{}", "ab".repeat(20));
-        let body = webhook_registration_body(alice, &eth_address);
-        assert_eq!(
-            String::from_utf8(body).unwrap(),
-            format!(r#"{{"account":"{}","eth_address":"{eth_address}"}}"#, alice.to_text())
-        );
-
-        let transformed = transform_webhook(TransformArgs {
-            response: HttpRequestResult {
-                status: Nat::from(200_u16),
-                headers: vec![ic_cdk_management_canister::HttpHeader {
-                    name: "date".to_string(),
-                    value: "Sat, 26 Dec 2026 00:00:00 GMT".to_string(),
-                }],
-                body: br#"{"ok":true}"#.to_vec(),
-            },
-            context: Vec::new(),
-        });
-        assert_eq!(transformed.status, Nat::from(200_u16));
-        assert!(transformed.headers.is_empty());
-        assert_eq!(transformed.body, br#"{"ok":true}"#);
-
-        let token = "whsec_live_8nK4pQ2xM9vR6tL3";
-        let path_secret = "hooksecret_7aB9cD1eF3";
-        let url = format!("https://watcher.example.com/hooks/{path_secret}?sig=myquerysecret123");
-        let detail = format!("POST {url} failed with Authorization: Bearer {token}");
-        let msg = webhook_failure_message(&url, token, &detail);
-        assert!(msg.contains("watcher.example.com"), "{msg}");
-        assert!(!msg.contains(token), "{msg}");
-        assert!(!msg.contains(path_secret), "{msg}");
-        assert!(!msg.contains("myquerysecret123"), "{msg}");
     }
 }

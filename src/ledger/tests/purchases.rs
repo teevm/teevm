@@ -26,10 +26,9 @@ use serde_json::{Value, json};
 use teevm_ledger_api::{
     BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
     ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchase, DelegatedPurchaseResult,
-    DepositAddressEntry, DepositAddressResult, DepositAddressesResult, Error, EthereumPayments, GrantRequest,
-    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult,
-    SetPaymentConfigResult, SetWatcherWebhookResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WatcherWebhookConfig,
-    WatcherWebhookResult, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    DepositAddressResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig,
+    PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest, Stablecoin,
+    TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -254,28 +253,6 @@ impl Ledger {
         query_candid_as::<_, (ClaimerResult,)>(&self.pic, self.id, sender, "claimer", ())
             .unwrap()
             .0
-    }
-
-    fn set_watcher_webhook(&self, sender: Principal, config: Option<WatcherWebhookConfig>) -> SetWatcherWebhookResult {
-        self.call(sender, "set_watcher_webhook", (config,))
-    }
-
-    fn watcher_webhook_as(&self, sender: Principal) -> WatcherWebhookResult {
-        query_candid_as::<_, (WatcherWebhookResult,)>(&self.pic, self.id, sender, "watcher_webhook", ())
-            .unwrap()
-            .0
-    }
-
-    fn deposit_addresses_since(&self, sender: Principal, since_seq: u64, limit: u32) -> DepositAddressesResult {
-        query_candid_as::<_, (DepositAddressesResult,)>(
-            &self.pic,
-            self.id,
-            sender,
-            "deposit_addresses_since",
-            (since_seq, limit),
-        )
-        .unwrap()
-        .0
     }
 
     fn claim_for(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> DelegatedPurchaseResult {
@@ -826,11 +803,11 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
          Some hash credited, so this call's fee is not kept and is not taken out of the credit"
     );
     assert_eq!(
-        ledger.claim(alice, &[&usdc_6, &usdt]),
+        ledger.claim_seeing_no_outcall(alice, &[&usdc_6, &usdt]),
         Err(Error::NothingToClaim),
-        "each transfer is credited once"
+        "each transfer is credited once and already-credited replay waives the fee with no outcall"
     );
-    let alice_after_repeat = alice_before + mixed as i64 - fee();
+    let alice_after_repeat = alice_before + mixed as i64;
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_repeat)));
     anvil.finalize();
     assert_eq!(
@@ -901,8 +878,16 @@ fn a_transaction_with_two_transfers_is_credited_for_both_once() {
         "one hash credits and one does not, so the fee is returned and not taken from the credit"
     );
 
-    let (again, during) = ledger.claim_at_outcall(alice, &[&twice]);
-    assert_eq!(again, Err(Error::NothingToClaim), "neither transfer is credited twice");
+    let again = ledger.claim_seeing_no_outcall(alice, &[&twice]);
+    assert_eq!(
+        again,
+        Err(Error::NothingToClaim),
+        "neither transfer is credited twice and already-credited replay waives the fee"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(20 * DOLLAR as i64)));
+
+    let (bogus_again, during) = ledger.claim_at_outcall(alice, &[&bogus]);
+    assert_eq!(bogus_again, Err(Error::NothingToClaim));
     assert_eq!(during, Int::from(20 * DOLLAR as i64 - fee()));
     assert_eq!(ledger.credits(alice), Some(during));
 }
@@ -1338,7 +1323,7 @@ fn an_upgrade_from_f6c57a6_preserves_all_stable_memories_and_enables_self_serve_
     assert_eq!(ledger.credits(bob), Some(Int::from(DOLLAR)));
 
     assert_eq!(ledger.claim(alice, &[&alice_tx]), Err(Error::NothingToClaim));
-    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR as i64 - fee())));
+    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR)));
 
     let settled_signer: BalanceResult = ledger.call(
         signer,
@@ -1349,7 +1334,7 @@ fn an_upgrade_from_f6c57a6_preserves_all_stable_memories_and_enables_self_serve_
             used: Nat::from(DOLLAR),
         },),
     );
-    assert_eq!(settled_signer, Ok(Int::from(13 * DOLLAR as i64 - fee())));
+    assert_eq!(settled_signer, Ok(Int::from(13 * DOLLAR)));
     let settled_teevm: BalanceResult = ledger.call(
         ledger.teevm,
         "settle",
@@ -1359,7 +1344,7 @@ fn an_upgrade_from_f6c57a6_preserves_all_stable_memories_and_enables_self_serve_
             used: Nat::from(0u64),
         },),
     );
-    assert_eq!(settled_teevm, Ok(Int::from(14 * DOLLAR as i64 - fee())));
+    assert_eq!(settled_teevm, Ok(Int::from(14 * DOLLAR)));
 
     let post_upgrade_charge: BalanceResult = ledger.call(
         signer,
@@ -1980,7 +1965,7 @@ fn upgrade_from_f6c57a6_preserves_state_and_enables_eth_sweep() {
         Err(Error::NothingToClaim),
         "credited deposits survive the upgrade"
     );
-    let balance = 10 * DOLLAR as i64 - fee();
+    let balance = 10 * DOLLAR as i64;
     assert_eq!(ledger.credits(alice), Some(Int::from(balance)));
 
     let charged: BalanceResult = ledger.call(
@@ -2246,12 +2231,12 @@ fn buying_with_usdc_on_base_and_cross_chain_isolation() {
         purchase(mixed, alice_before + mixed as i64)
     );
     assert_eq!(
-        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_6, &base_usdc_4_5]),
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&base_usdc_6, &base_usdc_4_5]),
         Err(Error::NothingToClaim)
     );
 
     base_anvil.finalize();
-    let alice_after_repeat = alice_before + mixed as i64 - fee();
+    let alice_after_repeat = alice_before + mixed as i64;
     assert_eq!(
         ledger.claim_on(alice, PaymentChain::Base, &[&base_unfinalized]),
         purchase(15 * DOLLAR, alice_after_repeat + 15 * DOLLAR as i64)
@@ -2291,9 +2276,12 @@ fn buying_with_usdc_on_base_and_cross_chain_isolation() {
         ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
         purchase(25 * DOLLAR, alice_after_eth + 25 * DOLLAR as i64)
     );
-    assert_eq!(ledger.claim(alice, &[&eth_usdc_20]), Err(Error::NothingToClaim));
     assert_eq!(
-        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
+        ledger.claim_seeing_no_outcall(alice, &[&eth_usdc_20]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&base_usdc_25]),
         Err(Error::NothingToClaim)
     );
 
@@ -2305,8 +2293,9 @@ fn buying_with_usdc_on_base_and_cross_chain_isolation() {
         }),
     };
     ledger.configure(wrong_chain_config);
+    let uncredited_hash = format!("0x{}", "ab".repeat(32));
     assert!(matches!(
-        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_25]),
+        ledger.claim_on(alice, PaymentChain::Base, &[&uncredited_hash]),
         Err(Error::PaymentFailed(message)) if message.contains("8453")
     ));
 }
@@ -2594,7 +2583,7 @@ fn upgrade_from_main_preserves_ethereum_claimed_deposits_and_enables_base() {
 
     let base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 15_000_000);
     base_anvil.finalize();
-    let after_repeat = 12 * DOLLAR as i64 - fee();
+    let after_repeat = 12 * DOLLAR as i64;
     let after_base = after_repeat + 15 * DOLLAR as i64;
     assert_eq!(
         ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
@@ -2893,117 +2882,11 @@ fn upgrade_after_disabling_ethereum_payments_recovers_via_legacy_chain_attributi
 
     let base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &deposit, 15_000_000);
     base_anvil.finalize();
-    let after_repeat = 12 * DOLLAR as i64 - fee();
+    let after_repeat = 12 * DOLLAR as i64;
     assert_eq!(
         ledger.claim_on(alice, PaymentChain::Base, &[&base_tx]),
         purchase(15 * DOLLAR, after_repeat + 15 * DOLLAR as i64)
     );
-}
-
-#[test]
-fn deposit_address_index_persists_deduplicates_rotates_and_paginates() {
-    let (_anvil, ledger) = ledger_on_devnet();
-    let alice = principal(1);
-    let bob = principal(2);
-    let carol = principal(3);
-    let watcher = principal(0x55);
-    let stranger = principal(0x44);
-
-    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
-    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 10), Ok(Vec::new()));
-
-    let alice_addr = ledger.deposit_address(alice);
-    assert_eq!(ledger.deposit_address(alice), alice_addr);
-    let bob_addr = ledger.deposit_address(bob);
-    let carol_addr = ledger.deposit_address(carol);
-    assert_eq!(ledger.deposit_address(bob), bob_addr);
-
-    let expected = vec![
-        DepositAddressEntry {
-            seq: 0,
-            eth_address: alice_addr.to_ascii_lowercase(),
-            account: alice,
-        },
-        DepositAddressEntry {
-            seq: 1,
-            eth_address: bob_addr.to_ascii_lowercase(),
-            account: bob,
-        },
-        DepositAddressEntry {
-            seq: 2,
-            eth_address: carol_addr.to_ascii_lowercase(),
-            account: carol,
-        },
-    ];
-    for entry in &expected {
-        assert!(entry.eth_address.starts_with("0x") && entry.eth_address.len() == 42);
-        assert_eq!(entry.eth_address, entry.eth_address.to_ascii_lowercase());
-    }
-
-    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 500), Ok(expected.clone()));
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500),
-        Ok(expected.clone())
-    );
-    assert!(matches!(
-        ledger.deposit_addresses_since(stranger, 0, 500),
-        Err(Error::Unauthorized(_))
-    ));
-    assert!(matches!(
-        ledger.deposit_addresses_since(Principal::anonymous(), 0, 500),
-        Err(Error::Unauthorized(_))
-    ));
-
-    let page1 = ledger.deposit_addresses_since(watcher, 0, 2).unwrap();
-    assert_eq!(page1, expected[..2]);
-    let page2 = ledger
-        .deposit_addresses_since(watcher, page1.last().unwrap().seq + 1, 2)
-        .unwrap();
-    assert_eq!(page2, expected[2..]);
-    let page3 = ledger
-        .deposit_addresses_since(watcher, page2.last().unwrap().seq + 1, 2)
-        .unwrap();
-    assert_eq!(page3, Vec::new());
-    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 0), Ok(Vec::new()));
-
-    let mut rotated = ledger
-        .call::<PaymentConfigResult>(ledger.controller, "payment_config", ())
-        .unwrap();
-    rotated.ethereum.as_mut().unwrap().ecdsa_key_name = "test_key_1".to_string();
-    ledger.configure(rotated);
-
-    let alice_rotated = ledger.deposit_address(alice);
-    assert_ne!(alice_rotated, alice_addr);
-    assert_eq!(ledger.deposit_address(alice), alice_rotated);
-
-    let rotated_entries = ledger.deposit_addresses_since(watcher, 3, 10).unwrap();
-    assert_eq!(
-        rotated_entries,
-        vec![DepositAddressEntry {
-            seq: 3,
-            eth_address: alice_rotated.to_ascii_lowercase(),
-            account: alice,
-        }]
-    );
-
-    ledger
-        .pic
-        .upgrade_canister(
-            ledger.id,
-            ledger_wasm(),
-            encode_args(()).unwrap(),
-            Some(ledger.controller),
-        )
-        .unwrap();
-
-    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
-    assert_eq!(ledger.deposit_address(alice), alice_rotated);
-    let after_upgrade = ledger.deposit_addresses_since(watcher, 0, 500).unwrap();
-    assert_eq!(after_upgrade.len(), 4);
-    assert_eq!(after_upgrade[..3], expected);
-    assert_eq!(after_upgrade[3].seq, 3);
-    assert_eq!(after_upgrade[3].eth_address, alice_rotated.to_ascii_lowercase());
-    assert_eq!(after_upgrade[3].account, alice);
 }
 
 #[test]
@@ -3104,11 +2987,11 @@ fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_s
     );
 
     assert_eq!(
-        ledger.claim(alice, &[&eth_usdc_12]),
+        ledger.claim_seeing_no_outcall(alice, &[&eth_usdc_12]),
         Err(Error::NothingToClaim),
-        "self-serve claim cannot double-credit a delegated Ethereum claim"
+        "self-serve claim after watcher credit waives the fee with no outcall and never double-credits"
     );
-    let alice_after_eth_retry = 23 * DOLLAR as i64 - fee();
+    let alice_after_eth_retry = 23 * DOLLAR as i64;
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_eth_retry)));
 
     assert_eq!(
@@ -3117,7 +3000,7 @@ fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_s
     );
     let alice_after_manual_eth = alice_after_eth_retry + 10 * DOLLAR as i64;
     assert_eq!(
-        ledger.claim_for(watcher, alice, &[&eth_manual_10]),
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&eth_manual_10]),
         Err(Error::NothingToClaim),
         "delegated claim cannot double-credit a self-serve Ethereum claim"
     );
@@ -3144,11 +3027,12 @@ fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_s
     let alice_after_delegated_base = alice_after_manual_eth + 13 * DOLLAR as i64;
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_delegated_base)));
     assert_eq!(
-        ledger.claim_on(alice, PaymentChain::Base, &[&base_alice_13]),
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&base_alice_13]),
         Err(Error::NothingToClaim),
-        "self-serve Base claim cannot double-credit a delegated Base claim"
+        "self-serve Base claim after watcher credit waives the fee with no outcall"
     );
-    let alice_after_base_retry = alice_after_delegated_base - fee();
+    let alice_after_base_retry = alice_after_delegated_base;
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_base_retry)));
     assert_eq!(
         ledger.claim_on(alice, PaymentChain::Base, &[&base_alice_16]),
         purchase(16 * DOLLAR, alice_after_base_retry + 16 * DOLLAR as i64)
@@ -3234,32 +3118,36 @@ fn upgrade_from_c15fc01_preserves_dual_chain_claims_and_enables_watcher() {
             .0;
     assert_eq!(stored, Ok(dual.clone()));
     assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500),
-        Ok(Vec::new())
-    );
 
     assert_eq!(ledger.deposit_address(alice), alice_addr);
     let bob_addr = ledger.deposit_address(bob);
     assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+
     assert_eq!(
-        ledger.deposit_addresses_since(watcher, 0, 500),
-        Ok(vec![
-            DepositAddressEntry {
-                seq: 0,
-                eth_address: alice_addr.to_ascii_lowercase(),
-                account: alice,
-            },
-            DepositAddressEntry {
-                seq: 1,
-                eth_address: bob_addr.to_ascii_lowercase(),
-                account: bob,
-            },
-        ])
+        ledger.claim(alice, &[&eth_pre]),
+        Err(Error::NothingToClaim),
+        "pre-upgrade Ethereum claim refunds POINTLESS_CLAIM_FEE and backfills Memory 11"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(27 * DOLLAR as i64)));
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&eth_pre]),
+        Err(Error::NothingToClaim),
+        "subsequent replay of backfilled Ethereum claim makes no outcall and charges no fee"
+    );
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_pre]),
+        Err(Error::NothingToClaim),
+        "pre-upgrade Base claim refunds POINTLESS_CLAIM_FEE and backfills Memory 11"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(27 * DOLLAR as i64)));
+    assert_eq!(
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&base_pre]),
+        Err(Error::NothingToClaim),
+        "subsequent replay of backfilled Base claim makes no outcall and charges no fee"
     );
 
     assert_eq!(
-        ledger.claim_for(watcher, alice, &[&eth_pre]),
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&eth_pre]),
         Err(Error::NothingToClaim),
         "pre-upgrade Ethereum claim in Memory 2 blocks delegated double-credit"
     );
@@ -3293,7 +3181,6 @@ fn upgrade_from_c15fc01_preserves_dual_chain_claims_and_enables_watcher() {
         .unwrap();
 
     assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
-    assert_eq!(ledger.deposit_addresses_since(watcher, 0, 500).unwrap().len(), 2);
     assert_eq!(ledger.credits(bob), Some(Int::from(21 * DOLLAR as i64)));
     assert_eq!(ledger.claim_for(watcher, bob, &[&eth_post]), Err(Error::NothingToClaim));
     assert_eq!(
@@ -3303,358 +3190,247 @@ fn upgrade_from_c15fc01_preserves_dual_chain_claims_and_enables_watcher() {
 }
 
 #[test]
-fn deposit_address_webhook_fires_once_per_new_address_and_degrades_gracefully() {
-    use pocket_ic::common::rest::{CanisterHttpHeader, CanisterHttpMethod, CanisterHttpRequest};
-
+fn self_serve_claim_waives_fee_only_for_own_already_credited_deposits() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
     let pic = PocketIcBuilder::new()
         .with_test_threshold_keys_subnet()
         .with_application_subnet()
         .build();
     let ledger = Ledger::install(pic);
-    ledger.configure(ethereum_payments("https://eth.example"));
-
-    let secret = "whsec_test_5nR8vK2mQ9xP3wL7";
-    let webhook_url = "https://watcher.example.com/v1/register";
-    assert_eq!(
-        ledger.set_watcher_webhook(
-            ledger.controller,
-            Some(WatcherWebhookConfig {
-                url: webhook_url.to_string(),
-                bearer_token: secret.to_string(),
-            }),
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        ledger.watcher_webhook_as(ledger.controller),
-        Ok(Some(webhook_url.to_string()))
-    );
-
-    let call_deposit_with_mock =
-        |account: Principal, response: CanisterHttpResponse| -> (String, Vec<CanisterHttpRequest>) {
-            let message = ledger
-                .pic
-                .submit_call(ledger.id, account, "deposit_address", encode_args(()).unwrap())
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let mut seen = Vec::new();
-            loop {
-                if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
-                    let result: DepositAddressResult = decode_one(&reply.unwrap()).unwrap();
-                    return (result.unwrap(), seen);
-                }
-                for req in ledger.pic.get_canister_http() {
-                    seen.push(req.clone());
-                    ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
-                        subnet_id: req.subnet_id,
-                        request_id: req.request_id,
-                        response: response.clone(),
-                        additional_responses: Vec::new(),
-                    });
-                }
-                assert!(Instant::now() < deadline, "deposit_address did not finish");
-                ledger.pic.tick();
-            }
-        };
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
 
     let alice = principal(1);
-    let (alice_addr, requests) = call_deposit_with_mock(
-        alice,
-        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
-            status: 200,
-            headers: vec![CanisterHttpHeader {
-                name: "x-request-id".to_string(),
-                value: "replica-specific".to_string(),
-            }],
-            body: br#"{"ok":true}"#.to_vec(),
-        }),
-    );
-    assert_eq!(
-        requests.len(),
-        1,
-        "first-time deposit_address fires one webhook outcall"
-    );
-    let req = &requests[0];
-    assert_eq!(req.url, webhook_url);
-    assert_eq!(req.http_method, CanisterHttpMethod::POST);
-    assert_eq!(req.max_response_bytes, Some(1024));
-    let header = |name: &str| {
-        req.headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name))
-            .map(|h| h.value.as_str())
-    };
-    assert_eq!(header("Content-Type"), Some("application/json"));
-    assert_eq!(header("Authorization"), Some(format!("Bearer {secret}").as_str()));
-    let alice_lower = alice_addr.to_ascii_lowercase();
-    assert_eq!(header("Idempotency-Key"), Some(alice_lower.as_str()));
-    assert_eq!(
-        String::from_utf8(req.body.clone()).unwrap(),
-        format!(r#"{{"account":"{}","eth_address":"{alice_lower}"}}"#, alice.to_text())
-    );
-
-    let repeat: DepositAddressResult = ledger.call_seeing_no_outcall(alice, "deposit_address", ());
-    assert_eq!(
-        repeat,
-        Ok(alice_addr.clone()),
-        "repeat deposit_address does not re-fire webhook"
-    );
-
     let bob = principal(2);
-    let (bob_addr, bob_requests) = call_deposit_with_mock(
-        bob,
-        CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
-            reject_code: 2,
-            message: format!("POST {webhook_url} failed with Bearer {secret}"),
-        }),
-    );
-    assert_eq!(bob_requests.len(), 1);
-    assert!(bob_addr.starts_with("0x") && bob_addr.len() == 42);
-    let bob_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(bob, "deposit_address", ());
-    assert_eq!(bob_repeat, Ok(bob_addr.clone()));
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
 
-    let carol = principal(3);
-    let (carol_addr, carol_requests) = call_deposit_with_mock(
-        carol,
-        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
-            status: 503,
-            headers: Vec::new(),
-            body: format!("upstream error echoing {secret}").into_bytes(),
-        }),
-    );
-    assert_eq!(carol_requests.len(), 1);
-    assert!(carol_addr.starts_with("0x") && carol_addr.len() == 42);
+    let alice_addr = ledger.deposit_address(alice);
+    let bob_addr = ledger.deposit_address(bob);
 
-    let logs = ledger.pic.fetch_canister_logs(ledger.id, ledger.controller).unwrap();
-    let combined_logs: String = logs
-        .iter()
-        .map(|record| String::from_utf8_lossy(&record.content))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        combined_logs.contains("watcher.example.com"),
-        "expected failure log mentioning host: {combined_logs}"
-    );
-    assert!(
-        combined_logs.contains("HTTP 503"),
-        "expected non-2xx status in failure log: {combined_logs}"
-    );
-    assert!(
-        !combined_logs.contains(secret),
-        "canister logs leaked bearer_token: {combined_logs}"
-    );
-
-    let mut rotated = ledger
-        .call::<PaymentConfigResult>(ledger.controller, "payment_config", ())
+    let alice_eth_20 = eth_anvil.send_tokens(USDC, &alice_addr, 20_000_000);
+    let alice_base_15 = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 15_000_000);
+    let alice_race_12 = eth_anvil.send_tokens(USDC, &alice_addr, 12_000_000);
+    let bob_credited_10 = eth_anvil.send_tokens(USDC, &bob_addr, 10_000_000);
+    let bob_uncredited_10 = eth_anvil.send_tokens(USDC, &bob_addr, 10_000_000);
+    let alice_small_5 = eth_anvil.send_tokens(USDC, &alice_addr, 5_000_000);
+    let alice_native_eth = eth_anvil.send(json!({ "to": alice_addr, "value": "0xde0b6b3a7640000" }));
+    let alice_unknown_token = eth_anvil.send_tokens(UNKNOWN_TOKEN, &alice_addr, 15_000_000);
+    let revert_contract = "0x000000000000000000000000000000000000dEaD";
+    eth_anvil
+        .rpc("anvil_setCode", json!([revert_contract, "0x60006000fd"]))
         .unwrap();
-    rotated.ethereum.as_mut().unwrap().ecdsa_key_name = "test_key_1".to_string();
-    ledger.configure(rotated);
-    let (alice_rotated, rotated_requests) = call_deposit_with_mock(
-        alice,
-        CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
-            status: 200,
-            headers: Vec::new(),
-            body: br#"{"ok":true}"#.to_vec(),
-        }),
-    );
-    assert_ne!(alice_rotated, alice_addr);
+    let reverted_tx = eth_anvil.send(json!({ "to": revert_contract, "gas": "0x10000" }));
+    eth_anvil.finalize();
+    base_anvil.finalize();
+    let reverted_receipt = eth_anvil
+        .rpc("eth_getTransactionReceipt", json!([reverted_tx]))
+        .unwrap();
+    assert_eq!(reverted_receipt["status"].as_str(), Some("0x0"));
+
+    let alice_unfinalized_10 = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+
     assert_eq!(
-        rotated_requests.len(),
-        1,
-        "key rotation derives a new address and fires webhook once"
-    );
-    let rotated_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(alice, "deposit_address", ());
-    assert_eq!(rotated_repeat, Ok(alice_rotated));
-}
-
-#[test]
-fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() {
-    use pocket_ic::common::rest::CanisterHttpRequest;
-
-    let anvil = Anvil::start();
-    let pic = PocketIcBuilder::new()
-        .with_test_threshold_keys_subnet()
-        .with_application_subnet()
-        .build();
-    let ledger = Ledger::install(pic);
-    ledger.configure(ethereum_payments(&anvil.url));
-
-    let secret = "whsec_abuse_test_9kL3mP7vQ2wR8zN5";
-    let webhook_url = "https://watcher.example.com/v1/register";
-    assert_eq!(
-        ledger.set_watcher_webhook(
-            ledger.controller,
-            Some(WatcherWebhookConfig {
-                url: webhook_url.to_string(),
-                bearer_token: secret.to_string(),
-            }),
-        ),
-        Ok(())
-    );
-
-    let call_deposit_ok = |account: Principal| -> (String, Vec<CanisterHttpRequest>) {
-        let message = ledger
-            .pic
-            .submit_call(ledger.id, account, "deposit_address", encode_args(()).unwrap())
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut seen = Vec::new();
-        loop {
-            if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
-                let result: DepositAddressResult = decode_one(&reply.unwrap()).unwrap();
-                return (result.unwrap(), seen);
-            }
-            for req in ledger.pic.get_canister_http() {
-                seen.push(req.clone());
-                ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
-                    subnet_id: req.subnet_id,
-                    request_id: req.request_id,
-                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
-                        status: 200,
-                        headers: Vec::new(),
-                        body: br#"{"ok":true}"#.to_vec(),
-                    }),
-                    additional_responses: Vec::new(),
-                });
-            }
-            assert!(Instant::now() < deadline, "deposit_address did not finish");
-            ledger.pic.tick();
-        }
-    };
-
-    let mut first_addr = String::new();
-    for i in 0u8..30 {
-        let spammer = Principal::self_authenticating([0xD0, i]);
-        let (addr, reqs) = call_deposit_ok(spammer);
-        assert_eq!(reqs.len(), 1);
-        if i == 0 {
-            first_addr = addr;
-        }
-    }
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        30
-    );
-
-    let webhook_throttled = Principal::self_authenticating([0xD0, 30]);
-    let webhook_throttled_res: DepositAddressResult =
-        ledger.call_seeing_no_outcall(webhook_throttled, "deposit_address", ());
-    let webhook_throttled_addr = webhook_throttled_res
-        .expect("webhook-throttled deposit_address must still return the address and index it for backfill");
-    assert!(webhook_throttled_addr.starts_with("0x") && webhook_throttled_addr.len() == 42);
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 30, 500).unwrap(),
-        vec![DepositAddressEntry {
-            seq: 30,
-            eth_address: webhook_throttled_addr.to_ascii_lowercase(),
-            account: webhook_throttled,
-        }],
-        "webhook-throttled first-time address must remain discoverable via deposit_addresses_since"
-    );
-
-    let repeat_first: DepositAddressResult =
-        ledger.call_seeing_no_outcall(Principal::self_authenticating([0xD0, 0]), "deposit_address", ());
-    assert_eq!(
-        repeat_first,
-        Ok(first_addr),
-        "already-indexed principals are never blocked by the rate limiters"
-    );
-
-    let funded = Principal::self_authenticating([0xD1, 1]);
-    let granted: BalanceResult = ledger.call(
-        ledger.controller,
-        "grant",
-        (GrantRequest {
-            account: funded,
-            amount: Nat::from(POINTLESS_CLAIM_FEE),
-        },),
-    );
-    assert_eq!(granted, Ok(Int::from(POINTLESS_CLAIM_FEE)));
-    let (funded_addr, funded_reqs) = call_deposit_ok(funded);
-    assert_eq!(funded_reqs.len(), 1, "funded account bypasses unpaid webhook throttle");
-    let funded_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(funded, "deposit_address", ());
-    assert_eq!(funded_repeat, Ok(funded_addr));
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        32
-    );
-
-    for i in 31u8..120 {
-        let caller = Principal::self_authenticating([0xD0, i]);
-        let res: DepositAddressResult = ledger.call_seeing_no_outcall(caller, "deposit_address", ());
-        assert!(
-            res.is_ok(),
-            "unfunded caller #{i} within index burst must succeed without firing a webhook outcall"
-        );
-    }
-    assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        121
-    );
-
-    let index_throttled = Principal::self_authenticating([0xD0, 120]);
-    let index_throttled_res: DepositAddressResult =
-        ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
-    assert!(
-        matches!(index_throttled_res, Err(Error::PaymentFailed(_))),
-        "exceeding index burst must fail retryably instead of silently omitting backfill: {index_throttled_res:?}"
+        ledger.claim_for(watcher, alice, &[&alice_eth_20]),
+        delegated_purchase(20 * DOLLAR)
     );
     assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        121
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&alice_base_15]),
+        delegated_purchase(15 * DOLLAR)
+    );
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&bob_credited_10]),
+        delegated_purchase(10 * DOLLAR)
     );
 
-    ledger
+    let mut expected_alice = 35 * DOLLAR as i64;
+    assert_eq!(ledger.credits(alice), Some(Int::from(expected_alice)));
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR as i64)));
+
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&alice_eth_20]),
+        Err(Error::NothingToClaim),
+        "watcher claimed Ethereum first; user self-serve claim incurs no fee and no outcall"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(expected_alice)));
+
+    assert_eq!(
+        ledger.claim_on_seeing_no_outcall(alice, PaymentChain::Base, &[&alice_base_15]),
+        Err(Error::NothingToClaim),
+        "watcher claimed Base first; user self-serve claim incurs no fee and no outcall"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(expected_alice)));
+
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(bob, &[&bob_credited_10]),
+        Err(Error::NothingToClaim),
+        "bob re-claiming bob's watcher-credited tx waives the fee"
+    );
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR as i64)));
+
+    let manual_msg = ledger
         .pic
-        .upgrade_canister(
+        .submit_call(
             ledger.id,
-            ledger_wasm(),
-            encode_args(()).unwrap(),
-            Some(ledger.controller),
+            alice,
+            "claim_deposits",
+            encode_args((vec![alice_race_12.clone()],)).unwrap(),
         )
         .unwrap();
-    let throttled_after_upgrade: DepositAddressResult =
-        ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let held_manual_requests = loop {
+        let reqs = ledger.pic.get_canister_http();
+        if !reqs.is_empty() {
+            break reqs;
+        }
+        assert!(Instant::now() < deadline, "manual claim did not reach HTTPS outcall");
+        ledger.pic.tick();
+    };
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(expected_alice - fee())),
+        "manual claim debited POINTLESS_CLAIM_FEE before outcall"
+    );
+
+    let delegated_msg = ledger
+        .pic
+        .submit_call(
+            ledger.id,
+            watcher,
+            "claim_deposits_for",
+            encode_args((alice, vec![alice_race_12.clone()])).unwrap(),
+        )
+        .unwrap();
+    let client = reqwest::blocking::Client::new();
+    let held_ids: Vec<_> = held_manual_requests.iter().map(|r| r.request_id).collect();
+    let delegated_res: DelegatedPurchaseResult = loop {
+        if let Some(reply) = ledger.pic.ingress_status(delegated_msg.clone()) {
+            break decode_one(&reply.unwrap()).unwrap();
+        }
+        for req in ledger.pic.get_canister_http() {
+            if held_ids.contains(&req.request_id) {
+                continue;
+            }
+            let resp = client
+                .post(&req.url)
+                .header("Content-Type", "application/json")
+                .body(req.body.clone())
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body = resp.bytes().unwrap().to_vec();
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: req.subnet_id,
+                request_id: req.request_id,
+                response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                }),
+                additional_responses: Vec::new(),
+            });
+        }
+        assert!(Instant::now() < deadline, "delegated race claim did not finish");
+        ledger.pic.tick();
+    };
+    assert_eq!(delegated_res, delegated_purchase(12 * DOLLAR));
+
+    let manual_res: PurchaseResult = loop {
+        if let Some(reply) = ledger.pic.ingress_status(manual_msg.clone()) {
+            break decode_one(&reply.unwrap()).unwrap();
+        }
+        for req in ledger.pic.get_canister_http() {
+            let resp = client
+                .post(&req.url)
+                .header("Content-Type", "application/json")
+                .body(req.body.clone())
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body = resp.bytes().unwrap().to_vec();
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: req.subnet_id,
+                request_id: req.request_id,
+                response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                }),
+                additional_responses: Vec::new(),
+            });
+        }
+        assert!(Instant::now() < deadline, "manual race claim did not finish");
+        ledger.pic.tick();
+    };
+    assert_eq!(manual_res, Err(Error::NothingToClaim));
+    expected_alice += 12 * DOLLAR as i64;
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(expected_alice)),
+        "concurrent watcher-win race refunds POINTLESS_CLAIM_FEE and credits once"
+    );
+
+    let nonexistent = format!("0x{}", "ee".repeat(32));
+    for (label, tx_hashes) in [
+        ("nonexistent tx", vec![nonexistent.as_str()]),
+        ("unfinalized tx", vec![alice_unfinalized_10.as_str()]),
+        ("reverted tx", vec![reverted_tx.as_str()]),
+        ("native ETH transfer", vec![alice_native_eth.as_str()]),
+        ("unknown token transfer", vec![alice_unknown_token.as_str()]),
+        (
+            "uncredited transfer to another principal",
+            vec![bob_uncredited_10.as_str()],
+        ),
+        (
+            "tx already credited to another principal",
+            vec![bob_credited_10.as_str()],
+        ),
+        (
+            "mixed already-credited and nonexistent tx",
+            vec![alice_eth_20.as_str(), nonexistent.as_str()],
+        ),
+        (
+            "mixed already-credited and another principal's tx",
+            vec![alice_eth_20.as_str(), bob_credited_10.as_str()],
+        ),
+        (
+            "mixed already-credited and unfinalized tx",
+            vec![alice_eth_20.as_str(), alice_unfinalized_10.as_str()],
+        ),
+    ] {
+        assert_eq!(
+            ledger.claim(alice, &tx_hashes),
+            Err(Error::NothingToClaim),
+            "{label} must return NothingToClaim"
+        );
+        expected_alice -= fee();
+        assert_eq!(
+            ledger.credits(alice),
+            Some(Int::from(expected_alice)),
+            "{label} must still charge POINTLESS_CLAIM_FEE"
+        );
+    }
+
     assert!(
-        matches!(throttled_after_upgrade, Err(Error::PaymentFailed(_))),
-        "index rate limit state survives upgrade"
+        matches!(ledger.claim(alice, &[&alice_small_5]), Err(Error::PurchaseTooSmall(_))),
+        "below-minimum uncredited deposit returns PurchaseTooSmall"
     );
+    expected_alice -= fee();
     assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
-        121
-    );
-
-    let fallback_tx = anvil.send_tokens(USDC, &webhook_throttled_addr, 12_000_000);
-    anvil.finalize();
-    assert_eq!(
-        ledger.claim(webhook_throttled, &[&fallback_tx]),
-        purchase(12 * DOLLAR, 12 * DOLLAR as i64),
-        "exhausted deposit_address budgets must not block manual unpaid claim_deposits fallback"
+        ledger.credits(alice),
+        Some(Int::from(expected_alice)),
+        "below-minimum uncredited deposit must still charge POINTLESS_CLAIM_FEE"
     );
 
-    ledger.pic.advance_time(Duration::from_secs(1));
-    let retried_res: DepositAddressResult = ledger.call_seeing_no_outcall(index_throttled, "deposit_address", ());
-    let retried_addr = retried_res.expect("retrying after index interval succeeds without firing a webhook outcall");
     assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 121, 500).unwrap(),
-        vec![DepositAddressEntry {
-            seq: 121,
-            eth_address: retried_addr.to_ascii_lowercase(),
-            account: index_throttled,
-        }],
-        "retried deposit_address call indexes the address for backfill"
+        ledger.claim_on(alice, PaymentChain::Base, &[&alice_eth_20]),
+        Err(Error::NothingToClaim),
+        "Ethereum tx submitted on Base is not found on Base"
     );
-
-    ledger.pic.advance_time(Duration::from_secs(19));
-    let webhook_recovered = Principal::self_authenticating([0xD0, 121]);
-    let (recovered_addr, recovered_reqs) = call_deposit_ok(webhook_recovered);
-    assert_eq!(recovered_reqs.len(), 1, "webhook budget refills independently");
+    expected_alice -= fee();
     assert_eq!(
-        ledger.deposit_addresses_since(ledger.controller, 122, 500).unwrap(),
-        vec![DepositAddressEntry {
-            seq: 122,
-            eth_address: recovered_addr.to_ascii_lowercase(),
-            account: webhook_recovered,
-        }]
+        ledger.credits(alice),
+        Some(Int::from(expected_alice)),
+        "wrong-chain submission must still charge POINTLESS_CLAIM_FEE"
     );
 }

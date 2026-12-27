@@ -80,20 +80,8 @@ type ClaimDepositsForRequest = record {
   chain : PaymentChain;
   tx_hashes : vec text;
 };
-type DepositAddressEntry = record {
-  seq : nat64;
-  eth_address : text;
-  account : principal;
-};
-type DepositAddressesResult = variant { Ok : vec DepositAddressEntry; Err : Error };
 type SetClaimerResult = variant { Ok; Err : Error };
 type ClaimerResult = variant { Ok : opt principal; Err : Error };
-type WatcherWebhookConfig = record {
-  url : text;
-  bearer_token : text;
-};
-type SetWatcherWebhookResult = variant { Ok; Err : Error };
-type WatcherWebhookResult = variant { Ok : opt text; Err : Error };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 type ChargerSetResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
@@ -189,7 +177,9 @@ service : {
   // Unauthorized, unconfigured payments return NotAccepted, and empty, malformed, or oversized
   // lists are rejected before any debit, rate-limit check, or outcall. An existing account pays
   // POINTLESS_CLAIM_FEE before outcalls (even when the balance is zero or negative), and a credit
-  // adds the fee back. Claims that cannot prepay POINTLESS_CLAIM_FEE from an existing balance
+  // adds the fee back; the fee is also waived or refunded when every submitted transaction is
+  // valid, finalized, and all matching transfers to the caller's deposit address were already
+  // credited to the caller. Claims that cannot prepay POINTLESS_CLAIM_FEE from an existing balance
   // (brand-new accounts, or existing accounts below POINTLESS_CLAIM_FEE) are gated by a
   // per-principal cooldown and global rate limit, opening or recovering the account on a
   // qualifying credit.
@@ -211,18 +201,7 @@ service : {
   claim_deposits_for_on : (ClaimDepositsForRequest) -> (DelegatedPurchaseResult);
   // Returns the configured delegated claimer principal. Only a controller may.
   claimer : () -> (ClaimerResult) query;
-  // Returns the caller's EVM deposit address, indexing it idempotently on first use and optionally
-  // notifying the configured watcher webhook (best-effort). First-time registrations for callers
-  // that are neither controllers nor funded accounts (balance >= POINTLESS_CLAIM_FEE) are bounded
-  // by dedicated global webhook and index-write GCRA rate limiters (separate from the unpaid claim
-  // limiter): when the webhook budget is exhausted, the address is still indexed for
-  // deposit_addresses_since backfill and returned normally without firing a paid outcall; when
-  // the higher index-write budget is exhausted, a retryable PaymentFailed error is returned so no
-  // successful reply is silently omitted from backfill.
   deposit_address : () -> (DepositAddressResult);
-  // Returns indexed deposit addresses with sequence number >= since_seq, clamped to 500 entries.
-  // Only a controller or the configured claimer may call this.
-  deposit_addresses_since : (nat64, nat32) -> (DepositAddressesResult) query;
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
@@ -230,15 +209,10 @@ service : {
   // Sets or clears the delegated claimer principal. Refuses the anonymous principal. Only a
   // controller may.
   set_claimer : (opt principal) -> (SetClaimerResult);
-  // Sets or clears the optional watcher webhook notified on first-time deposit_address() creation.
-  // Requires an https:// URL and a non-empty bounded bearer token. Only a controller may.
-  set_watcher_webhook : (opt WatcherWebhookConfig) -> (SetWatcherWebhookResult);
   // Attributes pre-upgrade Memory 2 claimed deposits to chain_id when payments were disabled before
   // upgrading, allowing a controller to re-enable payment chains safely. Only a controller may.
   set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);
   set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
-  // Returns only the configured watcher webhook URL (never bearer_token). Only a controller may.
-  watcher_webhook : () -> (WatcherWebhookResult) query;
   // Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
   // (defaulting to Ethereum when chain is omitted). Only a controller may.
   withdraw : (WithdrawRequest) -> (WithdrawResult);

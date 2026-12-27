@@ -349,7 +349,8 @@ fn run_cli(fixture: &Fixture) {
         "{deposit_address}"
     );
 
-    let bad_claim = Command::new(&wasmtime)
+    let tx_hash = format!("0x{}", "ab".repeat(32));
+    let removed_claim = Command::new(&wasmtime)
         .args([
             "run",
             "-S",
@@ -369,53 +370,21 @@ fn run_cli(fixture: &Fixture) {
             "--root-key",
             &fixture.root_hex,
             "claim",
-            "not-a-hash",
-        ])
-        .output()
-        .expect("cli bad claim");
-    assert!(!bad_claim.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_claim.stderr).contains("invalid transaction hash"),
-        "{}",
-        String::from_utf8_lossy(&bad_claim.stderr)
-    );
-
-    let tx_hash = format!("0x{}", "ab".repeat(32));
-    let unconfigured_claim = Command::new(&wasmtime)
-        .args([
-            "run",
-            "-S",
-            "http=y",
-            "--dir",
-            guest_dir.to_str().unwrap(),
-            wasm.to_str().unwrap(),
-            "--",
-            "--url",
-            &fixture.url,
-            "--canister-id",
-            &fixture.canister,
-            "--ledger-id",
-            &fixture.unconfigured_ledger,
-            "--identity",
-            &identity_arg,
-            "--root-key",
-            &fixture.root_hex,
-            "claim",
             &tx_hash,
         ])
         .output()
-        .expect("cli unconfigured claim");
-    assert!(!unconfigured_claim.status.success());
+        .expect("cli removed claim");
+    assert!(!removed_claim.status.success());
     assert!(
-        String::from_utf8_lossy(&unconfigured_claim.stderr).contains("Ethereum payments are not configured"),
+        String::from_utf8_lossy(&removed_claim.stderr).contains("unknown command claim"),
         "{}",
-        String::from_utf8_lossy(&unconfigured_claim.stderr)
+        String::from_utf8_lossy(&removed_claim.stderr)
     );
 
     let empty_icp_home = guest_dir.join("empty-icp-home");
     let _ = std::fs::remove_dir_all(&empty_icp_home);
     std::fs::create_dir_all(empty_icp_home.join("identity")).unwrap();
-    for cli_cmd in [vec!["balance"], vec!["deposit-address"], vec!["claim", &tx_hash]] {
+    for cli_cmd in [vec!["balance"], vec!["deposit-address"]] {
         let missing_id = Command::new(&wasmtime)
             .args([
                 "run",
