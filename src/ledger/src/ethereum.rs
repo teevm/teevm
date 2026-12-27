@@ -13,8 +13,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BasePayments, Error, EthereumPayments, PaymentChain, PurchaseResult, Stablecoin, WithdrawEthRequest,
-    WithdrawRequest, WithdrawResult, Withdrawal,
+    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, Error, EthereumPayments, PaymentChain, Purchase,
+    PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -468,20 +468,139 @@ fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
     Ok(hashes)
 }
 
+fn stablecoin_contracts(config: &ChainConfig) -> Result<Vec<[u8; 20]>, Error> {
+    let mut stablecoins = vec![parse_address(&config.usdc_contract)?];
+    if let Some(usdt_contract) = &config.usdt_contract {
+        stablecoins.push(parse_address(usdt_contract)?);
+    }
+    Ok(stablecoins)
+}
+
+fn claim_config_fingerprint(config: &ChainConfig, stablecoins: &[[u8; 20]]) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(b"teevm-credited-tx-v1");
+    hasher.update(config.chain_id.to_be_bytes());
+    hasher.update((config.ecdsa_key_name.len() as u64).to_be_bytes());
+    hasher.update(config.ecdsa_key_name.as_bytes());
+    hasher.update((stablecoins.len() as u64).to_be_bytes());
+    for contract in stablecoins {
+        hasher.update(contract);
+    }
+    hasher.finalize().into()
+}
+
+enum ClaimOutcome {
+    Credited(Purchase),
+    AlreadyCredited,
+}
+
+async fn verify_and_credit_deposits(
+    account: Principal,
+    chain: PaymentChain,
+    config: &ChainConfig,
+    stablecoins: &[[u8; 20]],
+    config_fingerprint: [u8; 32],
+    hashes: &[[u8; 32]],
+    refund_claim_fee: bool,
+) -> Result<ClaimOutcome, Error> {
+    let address = deposit_address(&config.ecdsa_key_name, account).await?;
+    check_chain(config).await?;
+    let finalized = finalized_height(config).await?;
+    let mut receipts = Vec::new();
+    for hash in hashes {
+        let receipt: Option<Receipt> = rpc(
+            config,
+            "eth_getTransactionReceipt",
+            json!([format!("0x{}", hex::encode(hash))]),
+            &RECEIPT_FIELDS,
+        )
+        .await?;
+        receipts.extend(receipt.map(|receipt| (hash, receipt)));
+    }
+
+    if chain_config(chain).ok().as_ref() != Some(config) {
+        return Err(Error::PaymentFailed(
+            "the payment config changed during the claim".to_string(),
+        ));
+    }
+    let mut deposits = Vec::new();
+    let mut credited: u128 = 0;
+    let mut already_credited_hashes = Vec::new();
+    for (hash, receipt) in &receipts {
+        if receipt.status.as_deref() != Some("0x1") || u128::from(finalized) < parse_quantity(&receipt.block_number)? {
+            continue;
+        }
+        let mut matched_logs = 0usize;
+        let mut tx_already_credited_logs = 0usize;
+        for log in &receipt.logs {
+            if log.removed
+                || log.topics.len() != 3
+                || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
+                || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
+                || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
+            {
+                continue;
+            }
+            matched_logs += 1;
+            let index = u32::try_from(parse_quantity(&log.log_index)?)
+                .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
+            let key = config.claimed_deposit(hash, index);
+            if payments::is_credited(&key) {
+                tx_already_credited_logs += 1;
+                continue;
+            }
+            if deposits.contains(&key) {
+                continue;
+            }
+            credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
+                .checked_add(credited)
+                .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
+            deposits.push(key);
+        }
+        if matched_logs > 0 && tx_already_credited_logs == matched_logs {
+            already_credited_hashes.push(**hash);
+        }
+    }
+    if credited == 0 && already_credited_hashes.len() == hashes.len() {
+        for hash in already_credited_hashes {
+            payments::record_credited_tx_account(config_fingerprint, hash, account);
+        }
+        if refund_claim_fee {
+            crate::credit_existing(account, crate::CLAIM_FEE)?;
+        }
+        return Ok(ClaimOutcome::AlreadyCredited);
+    }
+    let purchase = payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee)?;
+    for deposit in &deposits {
+        payments::record_credited_tx_account(config_fingerprint, deposit.tx_hash(), account);
+    }
+    for hash in already_credited_hashes {
+        payments::record_credited_tx_account(config_fingerprint, hash, account);
+    }
+    Ok(ClaimOutcome::Credited(purchase))
+}
+
 /// Credits the caller for finalized stablecoin transfers to its deposit address on `chain` in
 /// `tx_hashes` once each if their total reaches the minimum purchase. Validates `tx_hashes` before
-/// any debit, rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account
-/// before outcalls and refunds it when any transfer is credited; gates claims without enough
-/// prepaid balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing
-/// accounts) with the per-principal cooldown and global rate limit, refunding the slot on a
-/// qualifying credit.
+/// any debit, rate-limit check, or outcall. Waives `POINTLESS_CLAIM_FEE` when every submitted
+/// transaction is valid, finalized, and all matching transfers to the caller's deposit address
+/// were already credited to the caller (zero outcalls when already recorded locally, or refunded
+/// on a concurrent race). Debits `POINTLESS_CLAIM_FEE` from an existing account before outcalls
+/// and refunds it when any transfer is credited; gates claims without enough prepaid balance to
+/// cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing accounts) with the
+/// per-principal cooldown and global rate limit, refunding the slot on a qualifying credit or an
+/// already-credited race.
 pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = chain_config(chain)?;
     let hashes = parse_claim_tx_hashes(&tx_hashes)?;
-    let mut stablecoins = vec![parse_address(&config.usdc_contract)?];
-    if let Some(usdt_contract) = &config.usdt_contract {
-        stablecoins.push(parse_address(usdt_contract)?);
+    let stablecoins = stablecoin_contracts(&config)?;
+    let config_fingerprint = claim_config_fingerprint(&config, &stablecoins);
+    if hashes
+        .iter()
+        .all(|hash| payments::is_tx_credited_to(config_fingerprint, hash, buyer))
+    {
+        return Err(Error::NothingToClaim);
     }
     let outcalls = 2 + hashes.len() as u64;
     let claim_charge = match crate::balance_i64(buyer) {
@@ -506,56 +625,18 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
             ClaimCharge::NewAccount { reserved_ns }
         }
     };
-    let address = deposit_address(&config.ecdsa_key_name, buyer).await?;
-    check_chain(&config).await?;
-    let finalized = finalized_height(&config).await?;
-    let mut receipts = Vec::new();
-    for hash in &hashes {
-        let receipt: Option<Receipt> = rpc(
-            &config,
-            "eth_getTransactionReceipt",
-            json!([format!("0x{}", hex::encode(hash))]),
-            &RECEIPT_FIELDS,
-        )
-        .await?;
-        receipts.extend(receipt.map(|receipt| (hash, receipt)));
-    }
-
-    if chain_config(chain).ok().as_ref() != Some(&config) {
-        return Err(Error::PaymentFailed(
-            "the payment config changed during the claim".to_string(),
-        ));
-    }
-    let mut deposits = Vec::new();
-    let mut credited: u128 = 0;
-    for (hash, receipt) in &receipts {
-        if receipt.status.as_deref() != Some("0x1") || u128::from(finalized) < parse_quantity(&receipt.block_number)? {
-            continue;
-        }
-        for log in &receipt.logs {
-            if log.removed
-                || log.topics.len() != 3
-                || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
-                || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
-                || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
-            {
-                continue;
-            }
-            let index = u32::try_from(parse_quantity(&log.log_index)?)
-                .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
-            let key = config.claimed_deposit(hash, index);
-            if payments::is_credited(&key) || deposits.contains(&key) {
-                continue;
-            }
-            credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
-                .checked_add(credited)
-                .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
-            deposits.push(key);
-        }
-    }
     let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount { .. });
-    let result = payments::credit_claimed_deposits(buyer, &deposits, credited, refund_claim_fee);
-    if result.is_ok() {
+    let outcome = verify_and_credit_deposits(
+        buyer,
+        chain,
+        &config,
+        &stablecoins,
+        config_fingerprint,
+        &hashes,
+        refund_claim_fee,
+    )
+    .await;
+    if outcome.is_ok() {
         let reserved_ns = match claim_charge {
             ClaimCharge::ExistingAccount { reserved_ns } => reserved_ns,
             ClaimCharge::NewAccount { reserved_ns } => Some(reserved_ns),
@@ -564,7 +645,48 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
             payments::refund_new_account_claim_slot(buyer, reserved_ns);
         }
     }
-    result
+    match outcome? {
+        ClaimOutcome::Credited(purchase) => Ok(purchase),
+        ClaimOutcome::AlreadyCredited => Err(Error::NothingToClaim),
+    }
+}
+
+/// Delegated variant of [`claim_on`] for a controller or the configured claimer: verifies finalized
+/// transfers to `account`'s deposit address and credits them atomically without charging
+/// `POINTLESS_CLAIM_FEE` or touching the self-serve rate limiter. Returns only the credited amount
+/// so the claimer does not learn the account's private balance.
+pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
+    if account == Principal::anonymous() {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal cannot hold credits".to_string(),
+        ));
+    }
+    let config = chain_config(chain)?;
+    let hashes = parse_claim_tx_hashes(&tx_hashes)?;
+    let stablecoins = stablecoin_contracts(&config)?;
+    let config_fingerprint = claim_config_fingerprint(&config, &stablecoins);
+    if hashes
+        .iter()
+        .all(|hash| payments::is_tx_credited_to(config_fingerprint, hash, account))
+    {
+        return Err(Error::NothingToClaim);
+    }
+    match verify_and_credit_deposits(
+        account,
+        chain,
+        &config,
+        &stablecoins,
+        config_fingerprint,
+        &hashes,
+        false,
+    )
+    .await?
+    {
+        ClaimOutcome::Credited(purchase) => Ok(DelegatedPurchase {
+            credited: purchase.credited,
+        }),
+        ClaimOutcome::AlreadyCredited => Err(Error::NothingToClaim),
+    }
 }
 
 async fn finalized_height(config: &ChainConfig) -> Result<u64, Error> {
@@ -1024,5 +1146,43 @@ mod tests {
         assert!(matches!(validate_eoa_code("", &to), Err(Error::PaymentFailed(_))));
         assert!(matches!(validate_eoa_code("0x0", &to), Err(Error::PaymentFailed(_))));
         assert!(matches!(validate_eoa_code("0xzz", &to), Err(Error::PaymentFailed(_))));
+    }
+
+    #[test]
+    fn claim_config_fingerprint_changes_with_matching_settings_and_ignores_rpc_url() {
+        let base = ChainConfig {
+            rpc_url: "https://rpc-a.example/v2/key1".to_string(),
+            chain_id: 1,
+            ecdsa_key_name: "key_1".to_string(),
+            usdc_contract: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".to_string(),
+            usdt_contract: Some("0xdAC17F958D2ee523a2206206994597C13D831ec7".to_string()),
+            chain: PaymentChain::Ethereum,
+        };
+        let fp = |cfg: &ChainConfig| claim_config_fingerprint(cfg, &stablecoin_contracts(cfg).unwrap());
+
+        let base_fp = fp(&base);
+        let rpc_and_case = ChainConfig {
+            rpc_url: "https://rpc-b.example/v2/key2".to_string(),
+            usdc_contract: base.usdc_contract.to_ascii_lowercase(),
+            usdt_contract: base.usdt_contract.as_ref().map(|s| s.to_ascii_lowercase()),
+            ..base.clone()
+        };
+        assert_eq!(base_fp, fp(&rpc_and_case));
+
+        let mut changed_usdc = base.clone();
+        changed_usdc.usdc_contract = "0x1000000000000000000000000000000000000003".to_string();
+        assert_ne!(base_fp, fp(&changed_usdc));
+
+        let mut changed_usdt = base.clone();
+        changed_usdt.usdt_contract = Some("0x1000000000000000000000000000000000000003".to_string());
+        assert_ne!(base_fp, fp(&changed_usdt));
+
+        let mut changed_key = base.clone();
+        changed_key.ecdsa_key_name = "key_2".to_string();
+        assert_ne!(base_fp, fp(&changed_key));
+
+        let mut changed_chain = base.clone();
+        changed_chain.chain_id = 8453;
+        assert_ne!(base_fp, fp(&changed_chain));
     }
 }

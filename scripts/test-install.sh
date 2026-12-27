@@ -161,7 +161,6 @@ icp_empty=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-empty.XXXXXX")
 icp_anon=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-anon.XXXXXX")
 mkdir -p "$icp_anon/identity"
 printf '%s\n' '{"v":1,"default":"anonymous"}' > "$icp_anon/identity/identity_defaults.json"
-sample_tx="0x$(printf '%064d' 1)"
 check_auth_guidance() {
     local empty_id_out empty_id_status anon_id_out anon_id_status
     set +e
@@ -183,7 +182,6 @@ check_auth_guidance() {
 }
 check_auth_guidance balance
 check_auth_guidance deposit-address
-check_auth_guidance claim "$sample_tx"
 rm -rf "$icp_empty" "$icp_anon"
 
 icp_offline=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-offline.XXXXXX")

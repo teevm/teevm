@@ -16,6 +16,8 @@ const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
 const NEW_ACCOUNT_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(7);
 const CHAIN_CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(8);
 const ETHEREUM_CLAIMED_CHAINS_MEMORY: MemoryId = MemoryId::new(9);
+const CLAIMER_MEMORY: MemoryId = MemoryId::new(10);
+const CREDITED_TX_ACCOUNTS_MEMORY: MemoryId = MemoryId::new(11);
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -148,6 +150,12 @@ impl ChainDepositKey {
         )
     }
 
+    fn tx_hash(&self) -> [u8; 32] {
+        self.0[8..40]
+            .try_into()
+            .expect("a chain deposit key holds a 32-byte tx hash at bytes 8..40")
+    }
+
     fn range_for_chain(chain_id: u64) -> (RangeBound<Self>, RangeBound<Self>) {
         let mut min = [0u8; 44];
         min[..8].copy_from_slice(&chain_id.to_be_bytes());
@@ -188,6 +196,17 @@ pub enum ClaimedDeposit {
     Chain(ChainDepositKey),
 }
 
+impl ClaimedDeposit {
+    pub fn tx_hash(&self) -> [u8; 32] {
+        match self {
+            Self::Ethereum { key, .. } => key[..32]
+                .try_into()
+                .expect("an Ethereum deposit key starts with a 32-byte tx hash"),
+            Self::Chain(key) => key.tx_hash(),
+        }
+    }
+}
+
 pub fn deposit_key(transaction: &[u8; 32], log_index: u32) -> DepositKey {
     let mut key = [0; 36];
     key[..32].copy_from_slice(transaction);
@@ -201,6 +220,85 @@ pub fn chain_deposit_key(chain_id: u64, transaction: &[u8; 32], log_index: u32) 
     key[8..40].copy_from_slice(transaction);
     key[40..].copy_from_slice(&log_index.to_be_bytes());
     ChainDepositKey(key)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CreditedTxAccountKey {
+    config_fingerprint: [u8; 32],
+    tx_hash: [u8; 32],
+    account: Principal,
+}
+
+impl Storable for CreditedTxAccountKey {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        let account = self.account.as_slice();
+        let mut bytes = Vec::with_capacity(32 + 32 + account.len());
+        bytes.extend_from_slice(&self.config_fingerprint);
+        bytes.extend_from_slice(&self.tx_hash);
+        bytes.extend_from_slice(account);
+        Cow::Owned(bytes)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let slice = bytes.as_ref();
+        assert!(
+            slice.len() >= 64 && slice.len() <= 64 + Principal::MAX_LENGTH_IN_BYTES,
+            "a stored credited-tx account key has invalid length {}",
+            slice.len()
+        );
+        let config_fingerprint: [u8; 32] = slice[..32].try_into().expect("32-byte config_fingerprint");
+        let tx_hash: [u8; 32] = slice[32..64].try_into().expect("32-byte tx_hash");
+        let account = Principal::from_slice(&slice[64..]);
+        Self {
+            config_fingerprint,
+            tx_hash,
+            account,
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 32 + 32 + Principal::MAX_LENGTH_IN_BYTES as u32,
+        is_fixed_size: false,
+    };
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StoredClaimer(Option<Principal>);
+
+impl Storable for StoredClaimer {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        match self.0 {
+            None => Cow::Borrowed(&[0]),
+            Some(principal) => {
+                let slice = principal.as_slice();
+                let mut bytes = Vec::with_capacity(1 + slice.len());
+                bytes.push(1);
+                bytes.extend_from_slice(slice);
+                Cow::Owned(bytes)
+            }
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        match bytes.as_ref() {
+            [0] => Self(None),
+            [1, rest @ ..] if rest.len() <= Principal::MAX_LENGTH_IN_BYTES => Self(Some(Principal::from_slice(rest))),
+            other => panic!("a stored claimer has invalid encoding (len {})", other.len()),
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: 1 + Principal::MAX_LENGTH_IN_BYTES as u32,
+        is_fixed_size: false,
+    };
 }
 
 thread_local! {
@@ -226,10 +324,34 @@ thread_local! {
     /// Chain IDs that have credited deposits stored in `CREDITED_DEPOSITS` (Memory 2).
     static ETHEREUM_CLAIMED_CHAINS: RefCell<StableBTreeMap<u64, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(ETHEREUM_CLAIMED_CHAINS_MEMORY)));
+
+    /// Optional delegated claimer principal authorized to claim deposits on behalf of accounts.
+    static CLAIMER: RefCell<Cell<StoredClaimer, Memory>> =
+        RefCell::new(Cell::init(memory(CLAIMER_MEMORY), StoredClaimer::default()));
+
+    /// Transactions whose matching transfers were already credited to a given account on a chain,
+    /// allowing repeat self-serve or delegated claims of the same tx to waive fees with zero
+    /// HTTPS outcalls.
+    static CREDITED_TX_ACCOUNTS: RefCell<StableBTreeMap<CreditedTxAccountKey, (), Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(CREDITED_TX_ACCOUNTS_MEMORY)));
 }
 
 pub fn config() -> PaymentConfig {
     CONFIG.with_borrow(|config| config.get().0.clone())
+}
+
+pub fn claimer() -> Option<Principal> {
+    CLAIMER.with_borrow(|claimer| claimer.get().0)
+}
+
+pub fn set_claimer(claimer: Option<Principal>) -> Result<(), Error> {
+    if claimer == Some(Principal::anonymous()) {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal cannot be the claimer".to_string(),
+        ));
+    }
+    CLAIMER.with_borrow_mut(|stored| stored.set(StoredClaimer(claimer)));
+    Ok(())
 }
 
 /// Attributes pre-upgrade Memory 2 records to the stored `ethereum.chain_id` when Memory 9 is still
@@ -391,6 +513,26 @@ pub fn is_credited(deposit: &ClaimedDeposit) -> bool {
         ClaimedDeposit::Ethereum { key, .. } => CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key)),
         ClaimedDeposit::Chain(key) => CHAIN_CREDITED_DEPOSITS.with_borrow(|deposits| deposits.contains_key(key)),
     }
+}
+
+pub fn is_tx_credited_to(config_fingerprint: [u8; 32], tx_hash: &[u8; 32], account: Principal) -> bool {
+    let key = CreditedTxAccountKey {
+        config_fingerprint,
+        tx_hash: *tx_hash,
+        account,
+    };
+    CREDITED_TX_ACCOUNTS.with_borrow(|credited| credited.contains_key(&key))
+}
+
+pub fn record_credited_tx_account(config_fingerprint: [u8; 32], tx_hash: [u8; 32], account: Principal) {
+    let key = CreditedTxAccountKey {
+        config_fingerprint,
+        tx_hash,
+        account,
+    };
+    CREDITED_TX_ACCOUNTS.with_borrow_mut(|credited| {
+        credited.insert(key, ());
+    });
 }
 
 pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
@@ -1113,5 +1255,79 @@ mod tests {
             cooldowns.record(principal, t0);
         }
         assert_eq!(cooldowns.entries.len(), MAX_TRACKED_NEW_PRINCIPALS);
+    }
+
+    #[test]
+    fn stored_claimer_roundtrip() {
+        let mut max_principal = [0xAAu8; 29];
+        max_principal[28] = 0x02;
+        for account in [
+            Principal::management_canister(),
+            Principal::self_authenticating([1]),
+            Principal::from_slice(&max_principal),
+        ] {
+            let claimer = StoredClaimer(Some(account));
+            let claimer_bytes = claimer.to_bytes().into_owned();
+            assert_eq!(StoredClaimer::from_bytes(Cow::Owned(claimer_bytes)), claimer);
+        }
+        let none_bytes = StoredClaimer(None).to_bytes().into_owned();
+        assert_eq!(StoredClaimer::from_bytes(Cow::Owned(none_bytes)), StoredClaimer(None));
+    }
+
+    #[test]
+    fn set_claimer_persists_clears_and_rejects_anonymous() {
+        CLAIMER.with_borrow_mut(|stored| stored.set(StoredClaimer::default()));
+        let watcher = Principal::self_authenticating([0x55]);
+
+        assert_eq!(claimer(), None);
+        assert!(matches!(
+            set_claimer(Some(Principal::anonymous())),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(claimer(), None);
+
+        assert_eq!(set_claimer(Some(watcher)), Ok(()));
+        assert_eq!(claimer(), Some(watcher));
+        assert!(matches!(
+            set_claimer(Some(Principal::anonymous())),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(claimer(), Some(watcher));
+
+        assert_eq!(set_claimer(None), Ok(()));
+        assert_eq!(claimer(), None);
+    }
+
+    #[test]
+    fn credited_tx_account_key_roundtrips_and_isolates_by_config_fingerprint_and_account() {
+        CREDITED_TX_ACCOUNTS.with_borrow_mut(|credited| credited.clear_new());
+
+        let alice = Principal::self_authenticating([0xA1]);
+        let bob = Principal::self_authenticating([0xB2]);
+        let fp_a = [0xAA; 32];
+        let fp_b = [0xBB; 32];
+        let tx = [0x11; 32];
+
+        let key = CreditedTxAccountKey {
+            config_fingerprint: fp_a,
+            tx_hash: tx,
+            account: alice,
+        };
+        let encoded = key.to_bytes().into_owned();
+        assert_eq!(CreditedTxAccountKey::from_bytes(Cow::Owned(encoded)), key);
+
+        assert!(!is_tx_credited_to(fp_a, &tx, alice));
+        record_credited_tx_account(fp_a, tx, alice);
+        assert!(is_tx_credited_to(fp_a, &tx, alice));
+        assert!(!is_tx_credited_to(fp_a, &tx, bob));
+        assert!(!is_tx_credited_to(fp_b, &tx, alice));
+
+        let eth_deposit = ClaimedDeposit::Ethereum {
+            chain_id: 1,
+            key: deposit_key(&tx, 0),
+        };
+        assert_eq!(eth_deposit.tx_hash(), tx);
+        let base_deposit = ClaimedDeposit::Chain(chain_deposit_key(8453, &tx, 1));
+        assert_eq!(base_deposit.tx_hash(), tx);
     }
 }

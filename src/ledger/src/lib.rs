@@ -19,9 +19,10 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsRequest, DepositAddressResult, Error, GrantRequest,
-    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult,
-    SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
+    DelegatedPurchaseResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain,
+    PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest,
+    TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -161,6 +162,17 @@ fn require_controller(action: &str) -> Result<(), Error> {
     }
 }
 
+fn require_controller_or_claimer(action: &str) -> Result<(), Error> {
+    let caller = ic_cdk::api::msg_caller();
+    if ic_cdk::api::is_controller(&caller) || payments::claimer() == Some(caller) {
+        Ok(())
+    } else {
+        Err(Error::Unauthorized(format!(
+            "only a controller or the configured claimer can {action}"
+        )))
+    }
+}
+
 #[update]
 fn grant(request: GrantRequest) -> BalanceResult {
     require_controller("grant credits")?;
@@ -262,6 +274,21 @@ fn payment_config() -> PaymentConfigResult {
     Ok(payments::config())
 }
 
+/// Sets or clears the delegated claimer principal. Only a controller may; refuses the anonymous
+/// principal.
+#[update]
+fn set_claimer(claimer: Option<Principal>) -> SetClaimerResult {
+    require_controller("set the claimer")?;
+    payments::set_claimer(claimer)
+}
+
+/// Returns the configured delegated claimer principal to a controller.
+#[query]
+fn claimer() -> ClaimerResult {
+    require_controller("read the claimer")?;
+    Ok(payments::claimer())
+}
+
 #[update]
 async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
@@ -272,7 +299,9 @@ async fn deposit_address() -> DepositAddressResult {
 /// transfer is credited once. Anonymous callers are refused with `Unauthorized`, unconfigured
 /// payments return `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected
 /// before any debit, rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE`
-/// before outcalls (even when the balance is zero or negative), and a credit adds the fee back.
+/// before outcalls (even when the balance is zero or negative), and a credit adds the fee back;
+/// the fee is also waived or refunded when every submitted transaction is valid, finalized, and
+/// all matching transfers to the caller's deposit address were already credited to the caller.
 /// Claims that cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts,
 /// or existing accounts with balance below `POINTLESS_CLAIM_FEE`) are gated by a per-principal
 /// cooldown and global rate limit; a qualifying credit opens or recovers the account and refunds
@@ -288,6 +317,27 @@ async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
 #[update]
 async fn claim_deposits_on(request: ClaimDepositsRequest) -> PurchaseResult {
     ethereum::claim_on(request.chain, request.tx_hashes).await
+}
+
+/// Delegated Ethereum claim for `account`: credits finalized USDC/USDT transfers to `account`'s
+/// deposit address without charging `POINTLESS_CLAIM_FEE` or applying self-serve rate limits.
+/// Returns only the credited amount so the claimer does not learn private balances. Only a
+/// controller or the configured claimer may call this.
+#[update]
+async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
+    require_controller_or_claimer("claim deposits for an account")?;
+    ethereum::claim_for_on(account, PaymentChain::Ethereum, tx_hashes).await
+}
+
+/// Delegated multi-chain claim for `request.account`: credits finalized stablecoin transfers on
+/// `request.chain` (`Ethereum` USDC/USDT or `Base` USDC) to `request.account`'s deposit address
+/// without charging `POINTLESS_CLAIM_FEE` or applying self-serve rate limits. Returns only the
+/// credited amount so the claimer does not learn private balances. Only a controller or the
+/// configured claimer may call this.
+#[update]
+async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> DelegatedPurchaseResult {
+    require_controller_or_claimer("claim deposits for an account")?;
+    ethereum::claim_for_on(request.account, request.chain, request.tx_hashes).await
 }
 
 /// Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
@@ -620,6 +670,94 @@ service : {
         let mut gamma = Gamma::default();
         subtype_with_config(OptReport::Error, &mut gamma, &new_env, &new_actor, &old_actor)
             .expect("new ledger.did must remain a Candid subtype of main's ledger.did");
+
+        let c15fc01_did = r#"
+type GrantRequest = record { account : principal; amount : nat };
+type ChargeRequest = record { account : principal; amount : nat };
+type SettleRequest = record { account : principal; reserved : nat; used : nat };
+type Error = variant {
+  Unauthorized : text;
+  InvalidArgument : text;
+  NoAccount;
+  NotAccepted : text;
+  PaymentFailed : text;
+  NothingToClaim;
+  PurchaseTooSmall : nat;
+};
+type BalanceResult = variant { Ok : int; Err : Error };
+type PaymentChain = variant { Ethereum; Base };
+type PaymentConfig = record {
+  ethereum : opt EthereumPayments;
+  base : opt BasePayments;
+};
+type EthereumPayments = record {
+  rpc_url : text;
+  chain_id : nat64;
+  ecdsa_key_name : text;
+  usdc_contract : text;
+  usdt_contract : text;
+};
+type BasePayments = record {
+  rpc_url : text;
+  chain_id : nat64;
+  ecdsa_key_name : text;
+  usdc_contract : text;
+};
+type ClaimDepositsRequest = record {
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
+type SetPaymentConfigResult = variant { Ok; Err : Error };
+type ChargerSetResult = variant { Ok; Err : Error };
+type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
+type DepositAddressResult = variant { Ok : text; Err : Error };
+type Purchase = record { credited : nat; balance : int };
+type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type Stablecoin = variant { Usdc; Usdt };
+type WithdrawRequest = record {
+  account : principal;
+  token : Stablecoin;
+  amount : nat;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+  chain : opt PaymentChain;
+};
+type WithdrawEthRequest = record {
+  account : principal;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+};
+type Withdrawal = record { from : text; tx_hash : text };
+type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
+service : {
+  balance_of : (principal) -> (BalanceResult) query;
+  charge : (ChargeRequest) -> (BalanceResult);
+  settle : (SettleRequest) -> (BalanceResult);
+  authorize_charger : (principal) -> (ChargerSetResult);
+  revoke_charger : (principal) -> (ChargerSetResult);
+  claim_deposits : (vec text) -> (PurchaseResult);
+  claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
+  deposit_address : () -> (DepositAddressResult);
+  grant : (GrantRequest) -> (BalanceResult);
+  payment_config : () -> (PaymentConfigResult) query;
+  set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);
+  set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  withdraw : (WithdrawRequest) -> (WithdrawResult);
+  withdraw_eth : (WithdrawEthRequest) -> (WithdrawResult);
+}
+"#;
+        let (mut new_env, new_actor) = CandidSource::Text(include_str!("../ledger.did")).load().unwrap();
+        let (c15_env, c15_actor) = CandidSource::Text(c15fc01_did).load().unwrap();
+        let new_actor = new_actor.expect("new ledger.did defines a service");
+        let c15_actor = c15_actor.expect("c15fc01 ledger.did defines a service");
+        let c15_actor = new_env.merge_type(c15_env, c15_actor);
+        let mut gamma = Gamma::default();
+        subtype_with_config(OptReport::Error, &mut gamma, &new_env, &new_actor, &c15_actor)
+            .expect("new ledger.did must remain a Candid subtype of c15fc01's ledger.did");
     }
 
     #[test]

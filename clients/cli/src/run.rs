@@ -135,14 +135,6 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
             let address = session.deposit_address().await.map_err(|error| error.to_string())?;
             println!("deposit-address {address}");
         }
-        Command::Claim { tx_hashes } => {
-            let purchase = session
-                .claim_deposits(&tx_hashes)
-                .await
-                .map_err(|error| error.to_string())?;
-            println!("credited {}", purchase.credited);
-            println!("balance {}", purchase.balance);
-        }
         Command::Deploy { wasm, gzip, xz } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;
             let vk = if xz {

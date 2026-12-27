@@ -75,6 +75,13 @@ type ClaimDepositsRequest = record {
   chain : PaymentChain;
   tx_hashes : vec text;
 };
+type ClaimDepositsForRequest = record {
+  account : principal;
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
+type SetClaimerResult = variant { Ok; Err : Error };
+type ClaimerResult = variant { Ok : opt principal; Err : Error };
 type SetPaymentConfigResult = variant { Ok; Err : Error };
 type ChargerSetResult = variant { Ok; Err : Error };
 // payment_config. Only a controller receives Ok. The URL inside may contain an API key.
@@ -88,6 +95,11 @@ type Purchase = record {
   balance : int;
 };
 type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type DelegatedPurchase = record {
+  // Microcents added to the target account's balance.
+  credited : nat;
+};
+type DelegatedPurchaseResult = variant { Ok : DelegatedPurchase; Err : Error };
 type Stablecoin = variant { Usdc; Usdt };
 // Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
 // least the gas limit times `max_fee_per_gas`.
@@ -165,7 +177,9 @@ service : {
   // Unauthorized, unconfigured payments return NotAccepted, and empty, malformed, or oversized
   // lists are rejected before any debit, rate-limit check, or outcall. An existing account pays
   // POINTLESS_CLAIM_FEE before outcalls (even when the balance is zero or negative), and a credit
-  // adds the fee back. Claims that cannot prepay POINTLESS_CLAIM_FEE from an existing balance
+  // adds the fee back; the fee is also waived or refunded when every submitted transaction is
+  // valid, finalized, and all matching transfers to the caller's deposit address were already
+  // credited to the caller. Claims that cannot prepay POINTLESS_CLAIM_FEE from an existing balance
   // (brand-new accounts, or existing accounts below POINTLESS_CLAIM_FEE) are gated by a
   // per-principal cooldown and global rate limit, opening or recovering the account on a
   // qualifying credit.
@@ -174,11 +188,27 @@ service : {
   // sent to the caller's deposit address. Follows the same minimum purchase, deduplication,
   // self-serve, rate-limit, and POINTLESS_CLAIM_FEE rules as claim_deposits.
   claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
+  // Delegated Ethereum claim for account: credits finalized USDC/USDT transfers to account's
+  // deposit address without charging POINTLESS_CLAIM_FEE or applying self-serve rate limits.
+  // Returns only the credited amount so the claimer does not learn private balances.
+  // Only a controller or the configured claimer may call this.
+  claim_deposits_for : (principal, vec text) -> (DelegatedPurchaseResult);
+  // Delegated multi-chain claim for request.account: credits finalized stablecoin transfers on
+  // request.chain (Ethereum USDC/USDT or Base USDC) to request.account's deposit address without
+  // charging POINTLESS_CLAIM_FEE or applying self-serve rate limits. Returns only the credited
+  // amount so the claimer does not learn private balances. Only a controller or the configured
+  // claimer may call this.
+  claim_deposits_for_on : (ClaimDepositsForRequest) -> (DelegatedPurchaseResult);
+  // Returns the configured delegated claimer principal. Only a controller may.
+  claimer : () -> (ClaimerResult) query;
   deposit_address : () -> (DepositAddressResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.
   payment_config : () -> (PaymentConfigResult) query;
+  // Sets or clears the delegated claimer principal. Refuses the anonymous principal. Only a
+  // controller may.
+  set_claimer : (opt principal) -> (SetClaimerResult);
   // Attributes pre-upgrade Memory 2 claimed deposits to chain_id when payments were disabled before
   // upgrading, allowing a controller to re-enable payment chains safely. Only a controller may.
   set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);

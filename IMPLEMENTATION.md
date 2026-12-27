@@ -310,7 +310,11 @@ empty (`NothingToClaim`), malformed, or oversized (`InvalidArgument`) `tx_hashes
 rate-limit check, or outcall. For an existing account, claims debit `POINTLESS_CLAIM_FEE` ($0.25,
 25,000,000 microcents) before calling `ecdsa_public_key` or HTTPS outcalls, keeping the fee if
 nothing is credited (including when the balance is zero or negative) and refunding it in the same
-write if any transfer is credited. A brand-new non-anonymous principal (absent from `BALANCES`) may
+write if any transfer is credited. When every submitted transaction is valid, finalized, and all
+matching transfers to the caller's deposit address were already credited to the caller (for
+example, already credited by the deposit watcher or won in a concurrent race), the fee is waived
+(fast-pathed with zero outcalls via Memory 11 `CREDITED_TX_ACCOUNTS`, or refunded on a concurrent
+race). A brand-new non-anonymous principal (absent from `BALANCES`) may
 self-serve its first claim on Ethereum or Base without a prior controller grant. Any claim that
 cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts, and existing
 accounts whose balance is below `POINTLESS_CLAIM_FEE`) checks a bounded per-principal cooldown (60
@@ -339,6 +343,27 @@ fee (`21_000 * max_fee_per_gas`), refuses before signing if the balance does not
 gas cost, and signs and broadcasts a 21,000-gas EIP-1559 transfer with empty calldata via
 `transform_send`. Retrying an uncertain broadcast for either method with the same nonce cannot
 double-send.
+
+**Delegated claims and planned deposit watcher (Cloudflare Worker).** `deposit_address` is a pure
+derivation with no index write, rate limiter, or outcall. To support automatic deposit crediting
+without putting watching logic or webhook state in the ledger canister, the ledger exposes
+`set_claimer` / `claimer` (controller-only) and delegated `claim_deposits_for` /
+`claim_deposits_for_on` (callable only by a controller or the configured claimer; charges no
+`POINTLESS_CLAIM_FEE`, skips self-serve rate limits, and returns only `DelegatedPurchase { credited }`
+so the claimer never learns private account balances). The planned Cloudflare Worker watcher works
+as follows:
+
+- After calling `deposit_address()`, clients call the Worker's `POST /watch {principal}`.
+- The Worker derives the deposit address offline from the ledger's root secp256k1 public key and
+  chain code using the non-hardened derivation path `["eth-deposit", principal]` under the ledger
+  canister ID, so a client cannot register an arbitrary EVM address.
+- The Worker subscribes that derived address to Alchemy Address Activity, waits for finality in a
+  Cloudflare Workflow, and then calls `claim_deposits_for_on` on the ledger canister as the
+  configured claimer.
+- **Trust assumption:** the Worker only affects liveness. The ledger canister independently
+  re-verifies every finalized stablecoin transfer on-chain before crediting, and users can always
+  claim directly through `claim_deposits` / `claim_deposits_on` via the canister API or the Rust
+  and WASI P3 client SDKs.
 
 **Mainnet deployment and upgrades.** Production IDs live in `.icp/data/mappings/production.ids.json`
 on confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` under sole
@@ -421,10 +446,16 @@ without calling mainnet, run `./scripts/export-attestation-key.sh --from-capture
 are retired (pre-charger records), Memory 5 authorized chargers, Memory 6 `Reserved(charger,
 account)`, Memory 7 the 8-byte big-endian GCRA arrival time for the global unpaid-claim rate
 limiter, Memory 8 chain-scoped non-Ethereum credited deposit keys
-`(u64be(chain_id) || tx_hash || u32be(log_index))`, and Memory 9 tracks the `chain_id` values
+`(u64be(chain_id) || tx_hash || u32be(log_index))`, Memory 9 tracks the `chain_id` values
 recorded in Memory 2 so `set_payment_config` rejects moving a network with claim history between
 `ethereum` and `base`, changing `ethereum.chain_id` after Memory 2 claims exist, or changing
-`base.chain_id` after Memory 8 claims exist. If a pre-upgrade ledger
+`base.chain_id` after Memory 8 claims exist, Memory 10 stores the optional delegated claimer
+principal (`CLAIMER`), and Memory 11 (`CREDITED_TX_ACCOUNTS`, keyed by
+`config_fingerprint || tx_hash || account`, where `config_fingerprint` is a Keccak-256 digest of
+`chain_id`, `ecdsa_key_name`, and configured stablecoin contract addresses) records
+already-credited transactions per account and payment configuration so repeat self-serve or
+delegated claims waive fees with zero HTTPS outcalls without hiding uncredited transfers after a
+contract or key change. If a pre-upgrade ledger
 had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
 chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 
