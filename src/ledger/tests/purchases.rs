@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, DepositAddressResult, Error, EthereumPayments,
     GrantRequest, POINTLESS_CLAIM_FEE, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult,
-    SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawRequest, WithdrawResult,
+    SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest,
+    WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -180,18 +181,27 @@ impl Ledger {
     /// The claim's result. Fails if the call makes an HTTPS outcall.
     fn claim_seeing_no_outcall(&self, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
+        self.call_seeing_no_outcall(account, "claim_deposits", (tx_hashes,))
+    }
+
+    fn call_seeing_no_outcall<R: CandidType + for<'de> Deserialize<'de>>(
+        &self,
+        sender: Principal,
+        method: &str,
+        args: impl ArgumentEncoder,
+    ) -> R {
         let message = self
             .pic
-            .submit_call(self.id, account, "claim_deposits", encode_args((tx_hashes,)).unwrap())
+            .submit_call(self.id, sender, method, encode_args(args).unwrap())
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let requests = self.pic.get_canister_http();
-            assert!(requests.is_empty(), "the claim made an HTTPS outcall");
+            assert!(requests.is_empty(), "{method} made an HTTPS outcall");
             if let Some(reply) = self.pic.ingress_status(message.clone()) {
-                return decode_one(&reply.expect("claim_deposits trapped")).unwrap();
+                return decode_one(&reply.unwrap_or_else(|error| panic!("{method} trapped: {error:?}"))).unwrap();
             }
-            assert!(Instant::now() < deadline, "claim_deposits did not finish");
+            assert!(Instant::now() < deadline, "{method} did not finish");
             self.pic.tick();
         }
     }
@@ -364,6 +374,15 @@ impl Anvil {
     fn finalize(&self) {
         self.mine(64);
     }
+
+    fn eth_balance(&self, address: &str) -> u128 {
+        parse_hex_u128(&self.rpc("eth_getBalance", json!([address, "latest"])).unwrap())
+    }
+}
+
+fn parse_hex_u128(value: &Value) -> u128 {
+    let hex = value.as_str().unwrap().strip_prefix("0x").unwrap();
+    u128::from_str_radix(hex, 16).unwrap()
 }
 
 #[test]
@@ -1218,4 +1237,670 @@ fn a_broke_self_opened_account_is_rate_limited_and_can_recover_with_a_real_depos
         "once prepaid again, repeated claims pay POINTLESS_CLAIM_FEE without hitting the unpaid-claim cooldown"
     );
     assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64 - 3 * fee())));
+}
+
+#[test]
+fn controllers_sweep_leftover_eth_after_erc20_withdraw() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let (alice, bob) = (principal(1), principal(2));
+    let deposit = ledger.deposit_address(alice);
+    anvil.send_tokens(USDC, &deposit, 25_000_000);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+
+    let withdraw_request = WithdrawRequest {
+        account: alice,
+        token: Stablecoin::Usdc,
+        amount: Nat::from(25_000_000_u64),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+    let usdc: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
+        .0;
+    let usdc = usdc.unwrap();
+    assert_eq!(usdc.from, deposit);
+
+    let max_fee = 10_000_000_000_u128;
+    let max_priority = 1_000_000_000_u128;
+    let sweep_request = |nonce| WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(max_priority),
+        nonce,
+    };
+
+    for non_controller in [alice, bob, Principal::anonymous(), ledger.teevm] {
+        let refused: WithdrawResult =
+            ledger.call_seeing_no_outcall(non_controller, "withdraw_eth", (sweep_request(1),));
+        assert!(matches!(refused, Err(Error::Unauthorized(_))), "{non_controller}");
+    }
+
+    let deposit_before = anvil.eth_balance(&deposit);
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let max_gas_cost = 21_000 * max_fee;
+    assert!(deposit_before > max_gas_cost);
+
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep_request(1),), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(receipt["from"], deposit.to_lowercase());
+    assert_eq!(receipt["to"], TREASURY.to_lowercase());
+    assert_eq!(receipt["gasUsed"], "0x5208");
+    assert_eq!(receipt["logs"].as_array().map(Vec::len), Some(0));
+
+    let transaction = anvil.rpc("eth_getTransactionByHash", json!([swept.tx_hash])).unwrap();
+    let expected_value = deposit_before - max_gas_cost;
+    assert_eq!(transaction["type"], "0x2");
+    assert_eq!(transaction["nonce"], "0x1");
+    assert_eq!(transaction["gas"], "0x5208");
+    assert_eq!(transaction["input"], "0x");
+    assert_eq!(parse_hex_u128(&transaction["value"]), expected_value);
+
+    let effective_gas_price = parse_hex_u128(&receipt["effectiveGasPrice"]);
+    assert_eq!(anvil.eth_balance(TREASURY), treasury_before + expected_value);
+    assert_eq!(
+        anvil.eth_balance(&deposit),
+        deposit_before - expected_value - 21_000 * effective_gas_price
+    );
+    assert!(anvil.eth_balance(&deposit) <= max_gas_cost);
+
+    let second: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep_request(2),), None)
+        .0;
+    assert!(matches!(second, Err(Error::PaymentFailed(_))), "{second:?}");
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+            .unwrap(),
+        "0x2"
+    );
+}
+
+#[test]
+fn withdraw_eth_rejects_insufficient_balance_and_invalid_arguments() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let max_fee = 10_000_000_000_u128;
+    let max_priority = 1_000_000_000_u128;
+    let max_gas_cost = 21_000 * max_fee;
+
+    let request = |account, nonce| WithdrawEthRequest {
+        account,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(max_priority),
+        nonce,
+    };
+    let sweep = |req: WithdrawEthRequest| -> WithdrawResult {
+        ledger
+            .call_answering_outcalls(ledger.controller, "withdraw_eth", (req,), None)
+            .0
+    };
+
+    let empty = principal(10);
+    let empty_addr = ledger.deposit_address(empty);
+    assert!(matches!(sweep(request(empty, 0)), Err(Error::PaymentFailed(_))));
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([empty_addr, "latest"]))
+            .unwrap(),
+        "0x0"
+    );
+
+    let short = principal(11);
+    let short_addr = ledger.deposit_address(short);
+    anvil.send(json!({ "to": short_addr, "value": format!("{:#x}", max_gas_cost - 1) }));
+    assert!(matches!(sweep(request(short, 0)), Err(Error::PaymentFailed(_))));
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([short_addr, "latest"]))
+            .unwrap(),
+        "0x0"
+    );
+
+    let exact = principal(12);
+    let exact_addr = ledger.deposit_address(exact);
+    anvil.send(json!({ "to": exact_addr, "value": format!("{max_gas_cost:#x}") }));
+    assert!(matches!(sweep(request(exact, 0)), Err(Error::PaymentFailed(_))));
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([exact_addr, "latest"]))
+            .unwrap(),
+        "0x0"
+    );
+
+    let one_wei = principal(13);
+    let one_wei_addr = ledger.deposit_address(one_wei);
+    anvil.send(json!({ "to": one_wei_addr, "value": format!("{:#x}", max_gas_cost + 1) }));
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let swept = sweep(request(one_wei, 0)).unwrap();
+    assert_eq!(swept.from, one_wei_addr);
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    let transaction = anvil.rpc("eth_getTransactionByHash", json!([swept.tx_hash])).unwrap();
+    assert_eq!(parse_hex_u128(&transaction["value"]), 1);
+    assert_eq!(anvil.eth_balance(TREASURY), treasury_before + 1);
+    assert_eq!(
+        anvil
+            .rpc("eth_getTransactionCount", json!([one_wei_addr, "latest"]))
+            .unwrap(),
+        "0x1"
+    );
+
+    let refused = |req: WithdrawEthRequest| {
+        let result: WithdrawResult = ledger.call_seeing_no_outcall(ledger.controller, "withdraw_eth", (req,));
+        matches!(result, Err(Error::InvalidArgument(_)))
+    };
+    assert!(refused(WithdrawEthRequest {
+        to: "0x0000000000000000000000000000000000000000".to_string(),
+        ..request(empty, 0)
+    }));
+    assert!(refused(WithdrawEthRequest {
+        to: "treasury".to_string(),
+        ..request(empty, 0)
+    }));
+    assert!(refused(WithdrawEthRequest {
+        to: "0x1234".to_string(),
+        ..request(empty, 0)
+    }));
+    assert!(refused(request(Principal::anonymous(), 0)));
+    assert!(refused(WithdrawEthRequest {
+        max_fee_per_gas: Nat::from(0_u64),
+        max_priority_fee_per_gas: Nat::from(0_u64),
+        ..request(empty, 0)
+    }));
+    assert!(refused(WithdrawEthRequest {
+        max_priority_fee_per_gas: Nat::from(20_000_000_000_u64),
+        ..request(empty, 0)
+    }));
+    assert!(refused(WithdrawEthRequest {
+        max_fee_per_gas: Nat::from(u128::MAX),
+        max_priority_fee_per_gas: Nat::from(1_u64),
+        ..request(empty, 0)
+    }));
+
+    ledger.configure(PaymentConfig { ethereum: None });
+    let not_accepted: WithdrawResult =
+        ledger.call_seeing_no_outcall(ledger.controller, "withdraw_eth", (request(empty, 0),));
+    assert!(matches!(not_accepted, Err(Error::NotAccepted(_))));
+}
+
+#[test]
+fn withdraw_eth_rejects_contract_recipient_without_spending_eth() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(14);
+    let deposit = ledger.deposit_address(alice);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+    let contract_wallet = "0x1000000000000000000000000000000000000005";
+    anvil
+        .rpc("anvil_setCode", json!([contract_wallet, "0x600080fd"]))
+        .unwrap();
+
+    let balance_before = anvil.eth_balance(&deposit);
+    let max_fee = 10_000_000_000_u128;
+    let request = |to: &str| WithdrawEthRequest {
+        account: alice,
+        to: to.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+
+    for recipient in [contract_wallet, USDC] {
+        let refused: WithdrawResult = ledger
+            .call_answering_outcalls(ledger.controller, "withdraw_eth", (request(recipient),), None)
+            .0;
+        assert!(matches!(refused, Err(Error::InvalidArgument(_))), "{refused:?}");
+        assert_eq!(anvil.eth_balance(&deposit), balance_before);
+        assert_eq!(
+            anvil
+                .rpc("eth_getTransactionCount", json!([deposit, "latest"]))
+                .unwrap(),
+            "0x0"
+        );
+    }
+
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (request(TREASURY),), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(
+        anvil.eth_balance(TREASURY),
+        treasury_before + balance_before - 21_000 * max_fee
+    );
+}
+
+#[test]
+fn withdraw_eth_outcall_errors_hide_the_rpc_api_key() {
+    let key = "k7Qm2pL9xR4vN8sT3wY6";
+    let url = format!("https://eth-mainnet.g.alchemy.com/v2/{key}");
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(ethereum_payments(&url));
+
+    let request = WithdrawEthRequest {
+        account: principal(1),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+    let message = ledger
+        .pic
+        .submit_call(
+            ledger.id,
+            ledger.controller,
+            "withdraw_eth",
+            encode_args((request,)).unwrap(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let result = loop {
+        if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
+            let bytes = reply.unwrap();
+            break decode_one::<WithdrawResult>(&bytes).unwrap();
+        }
+        for http in ledger.pic.get_canister_http() {
+            assert_eq!(http.url, url);
+            let body: Value = serde_json::from_slice(&http.body).unwrap();
+            let response = match body["method"].as_str() {
+                Some("eth_chainId") => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"jsonrpc":"2.0","id":1,"result":"0x7a69"}"#.to_vec(),
+                }),
+                Some("eth_getCode") => CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.to_vec(),
+                }),
+                Some("eth_getBalance") => CanisterHttpResponse::CanisterHttpReject(CanisterHttpReject {
+                    reject_code: 2,
+                    message: format!("Failed to directly connect to {}: timed out", http.url),
+                }),
+                other => panic!("unexpected RPC method: {other:?}"),
+            };
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: http.subnet_id,
+                request_id: http.request_id,
+                response,
+                additional_responses: Vec::new(),
+            });
+        }
+        assert!(Instant::now() < deadline, "withdraw_eth did not finish");
+        ledger.pic.tick();
+    };
+    let Err(Error::PaymentFailed(message)) = &result else {
+        panic!("expected PaymentFailed, got {result:?}");
+    };
+    assert!(!message.contains(key), "{message}");
+    assert!(message.contains("eth-mainnet.g.alchemy.com"), "{message}");
+
+    let logs = ledger.pic.fetch_canister_logs(ledger.id, ledger.controller).unwrap();
+    for record in logs {
+        let text = String::from_utf8_lossy(&record.content);
+        assert!(!text.contains(key), "a log contains the API key: {text}");
+    }
+}
+
+#[test]
+fn upgrade_from_8719e40_preserves_state_and_enables_eth_sweep() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_base_wasm());
+    let config = ethereum_payments(&anvil.url);
+    ledger.configure(config.clone());
+
+    let alice = principal(1);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(DOLLAR)));
+
+    let deposit = ledger.deposit_address(alice);
+    anvil.send_tokens(USDC, &deposit, 15_000_000);
+    anvil.send_tokens(USDT, &deposit, 5_000_000);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+
+    let withdraw_request = WithdrawRequest {
+        account: alice,
+        token: Stablecoin::Usdc,
+        amount: Nat::from(15_000_000_u64),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+    let pre_upgrade: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
+        .0;
+    assert_eq!(pre_upgrade.unwrap().from, deposit);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(DOLLAR)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(config));
+    assert_eq!(ledger.deposit_address(alice), deposit);
+
+    let post_upgrade_usdt = WithdrawRequest {
+        account: alice,
+        token: Stablecoin::Usdt,
+        amount: Nat::from(5_000_000_u64),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 1,
+    };
+    let usdt: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw", (post_upgrade_usdt,), None)
+        .0;
+    assert_eq!(usdt.unwrap().from, deposit);
+
+    let max_fee = 10_000_000_000_u128;
+    let deposit_before = anvil.eth_balance(&deposit);
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let sweep_request = WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 2,
+    };
+    let refused: WithdrawResult = ledger.call_seeing_no_outcall(alice, "withdraw_eth", (sweep_request.clone(),));
+    assert!(matches!(refused, Err(Error::Unauthorized(_))));
+
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep_request,), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(
+        anvil.eth_balance(TREASURY),
+        treasury_before + deposit_before - 21_000 * max_fee
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    assert_eq!(ledger.credits(alice), Some(Int::from(DOLLAR)));
+}
+
+#[test]
+fn upgrade_from_f6c57a6_preserves_state_and_enables_eth_sweep() {
+    let anvil = Anvil::start();
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_f6c57a6_wasm());
+    let config = ethereum_payments(&anvil.url);
+    ledger.configure(config.clone());
+
+    let alice = principal(1);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(DOLLAR)));
+
+    let deposit = ledger.deposit_address(alice);
+    let usdc_tx = anvil.send_tokens(USDC, &deposit, 15_000_000);
+    anvil.send(json!({ "to": deposit, "value": "0xde0b6b3a7640000" }));
+    anvil.finalize();
+
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_tx]),
+        purchase(15 * DOLLAR, 16 * DOLLAR as i64)
+    );
+
+    let signer = ledger.pic.create_canister();
+    let revoked_signer = ledger.pic.create_canister();
+    let auth: ChargerSetResult = ledger.call(ledger.controller, "authorize_charger", (signer,));
+    assert_eq!(auth, Ok(()));
+    let auth_revoked: ChargerSetResult = ledger.call(ledger.controller, "authorize_charger", (revoked_signer,));
+    assert_eq!(auth_revoked, Ok(()));
+
+    let charged: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(2 * DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(14 * DOLLAR)));
+    let charged: BalanceResult = ledger.call(
+        ledger.teevm,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(3 * DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(11 * DOLLAR)));
+    let charged: BalanceResult = ledger.call(
+        revoked_signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    assert_eq!(charged, Ok(Int::from(10 * DOLLAR)));
+    let revoked: ChargerSetResult = ledger.call(ledger.controller, "revoke_charger", (revoked_signer,));
+    assert_eq!(revoked, Ok(()));
+
+    let withdraw_request = WithdrawRequest {
+        account: alice,
+        token: Stablecoin::Usdc,
+        amount: Nat::from(15_000_000_u64),
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 0,
+    };
+    let pre_upgrade: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw", (withdraw_request,), None)
+        .0;
+    assert_eq!(pre_upgrade.unwrap().from, deposit);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(config));
+    assert_eq!(ledger.deposit_address(alice), deposit);
+
+    assert_eq!(
+        ledger.claim(alice, &[&usdc_tx]),
+        Err(Error::NothingToClaim),
+        "credited deposits survive the upgrade"
+    );
+    let balance = 10 * DOLLAR as i64 - fee();
+    assert_eq!(ledger.credits(alice), Some(Int::from(balance)));
+
+    let charged: BalanceResult = ledger.call(
+        signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(DOLLAR),
+        },),
+    );
+    let balance = balance - DOLLAR as i64;
+    assert_eq!(charged, Ok(Int::from(balance)));
+
+    let over_settle: BalanceResult = ledger.call(
+        signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR + 1),
+            used: Nat::from(0_u64),
+        },),
+    );
+    assert!(matches!(over_settle, Err(Error::InvalidArgument(_))));
+
+    let settled: BalanceResult = ledger.call(
+        signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR),
+            used: Nat::from(DOLLAR),
+        },),
+    );
+    let balance = balance + 2 * DOLLAR as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let settled: BalanceResult = ledger.call(
+        ledger.teevm,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(3 * DOLLAR),
+            used: Nat::from(2 * DOLLAR),
+        },),
+    );
+    let balance = balance + DOLLAR as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let blocked: BalanceResult = ledger.call(
+        revoked_signer,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(1_u64),
+        },),
+    );
+    assert!(matches!(blocked, Err(Error::Unauthorized(_))));
+
+    let settled: BalanceResult = ledger.call(
+        revoked_signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(DOLLAR),
+            used: Nat::from(DOLLAR / 2),
+        },),
+    );
+    let balance = balance + (DOLLAR / 2) as i64;
+    assert_eq!(settled, Ok(Int::from(balance)));
+
+    let exhausted: BalanceResult = ledger.call(
+        revoked_signer,
+        "settle",
+        (SettleRequest {
+            account: alice,
+            reserved: Nat::from(1_u64),
+            used: Nat::from(0_u64),
+        },),
+    );
+    assert!(matches!(exhausted, Err(Error::Unauthorized(_))));
+
+    let max_fee = 10_000_000_000_u128;
+    let deposit_before = anvil.eth_balance(&deposit);
+    let treasury_before = anvil.eth_balance(TREASURY);
+    let sweep_request = WithdrawEthRequest {
+        account: alice,
+        to: TREASURY.to_string(),
+        max_fee_per_gas: Nat::from(max_fee),
+        max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+        nonce: 1,
+    };
+    let refused: WithdrawResult = ledger.call_seeing_no_outcall(alice, "withdraw_eth", (sweep_request.clone(),));
+    assert!(matches!(refused, Err(Error::Unauthorized(_))));
+
+    let swept: WithdrawResult = ledger
+        .call_answering_outcalls(ledger.controller, "withdraw_eth", (sweep_request,), None)
+        .0;
+    let swept = swept.unwrap();
+    assert_eq!(swept.from, deposit);
+
+    let receipt = anvil.rpc("eth_getTransactionReceipt", json!([swept.tx_hash])).unwrap();
+    assert_eq!(receipt["status"], "0x1", "{receipt}");
+    assert_eq!(receipt["from"], deposit.to_lowercase());
+    assert_eq!(receipt["to"], TREASURY.to_lowercase());
+    assert_eq!(receipt["gasUsed"], "0x5208");
+
+    let expected_value = deposit_before - 21_000 * max_fee;
+    let transaction = anvil.rpc("eth_getTransactionByHash", json!([swept.tx_hash])).unwrap();
+    assert_eq!(transaction["type"], "0x2");
+    assert_eq!(transaction["nonce"], "0x1");
+    assert_eq!(transaction["input"], "0x");
+    assert_eq!(parse_hex_u128(&transaction["value"]), expected_value);
+    assert_eq!(anvil.eth_balance(TREASURY), treasury_before + expected_value);
+
+    let second: WithdrawResult = ledger
+        .call_answering_outcalls(
+            ledger.controller,
+            "withdraw_eth",
+            (WithdrawEthRequest {
+                account: alice,
+                to: TREASURY.to_string(),
+                max_fee_per_gas: Nat::from(max_fee),
+                max_priority_fee_per_gas: Nat::from(1_000_000_000_u64),
+                nonce: 2,
+            },),
+            None,
+        )
+        .0;
+    assert!(matches!(second, Err(Error::PaymentFailed(_))));
 }

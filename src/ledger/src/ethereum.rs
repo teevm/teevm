@@ -13,7 +13,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawRequest, WithdrawResult, Withdrawal,
+    Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    Withdrawal,
 };
 
 use crate::{
@@ -37,6 +38,8 @@ const RECEIPT_FIELDS: [&str; 3] = ["status", "blockNumber", "logs"];
 pub const MAX_CLAIM_TRANSACTIONS: usize = 20;
 /// Gas for one USDC or USDT transfer, with room to spare.
 const WITHDRAWAL_GAS: u64 = 100_000;
+/// Gas for one plain native ETH transfer.
+const ETH_TRANSFER_GAS: u64 = 21_000;
 /// How nodes answer a transaction they already have. Every replica broadcasts the same signed
 /// transaction, so all but the first usually get one of these.
 const ALREADY_KNOWN: [&str; 3] = ["already known", "known transaction", "alreadyknown"];
@@ -524,6 +527,131 @@ fn natural(field: &str, value: &Nat) -> Result<u128, Error> {
     u128::try_from(&value.0).map_err(|_| Error::InvalidArgument(format!("{field} {value} is too large")))
 }
 
+async fn eth_balance(config: &EthereumPayments, address: &[u8; 20]) -> Result<u128, Error> {
+    let balance: String = rpc(
+        config,
+        "eth_getBalance",
+        json!([format!("0x{}", hex::encode(address)), "latest"]),
+        &[],
+    )
+    .await?
+    .ok_or_else(|| Error::PaymentFailed("eth_getBalance returned nothing".to_string()))?;
+    parse_quantity(&balance)
+}
+
+fn validate_eoa_code(code: &str, address: &[u8; 20]) -> Result<(), Error> {
+    let digits = code
+        .strip_prefix("0x")
+        .ok_or_else(|| Error::PaymentFailed("eth_getCode returned invalid bytecode".to_string()))?;
+    if !digits.len().is_multiple_of(2) || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::PaymentFailed(
+            "eth_getCode returned invalid bytecode".to_string(),
+        ));
+    }
+    if !digits.is_empty() {
+        return Err(Error::InvalidArgument(format!(
+            "recipient {} has contract code; withdraw_eth supports externally owned accounts only",
+            checksummed(address)
+        )));
+    }
+    Ok(())
+}
+
+async fn require_eoa(config: &EthereumPayments, address: &[u8; 20]) -> Result<(), Error> {
+    let code: String = rpc(
+        config,
+        "eth_getCode",
+        json!([format!("0x{}", hex::encode(address)), "latest"]),
+        &[],
+    )
+    .await?
+    .ok_or_else(|| Error::PaymentFailed("eth_getCode returned nothing".to_string()))?;
+    validate_eoa_code(&code, address)
+}
+
+fn validate_withdrawal_target(account: Principal, to: &str) -> Result<[u8; 20], Error> {
+    let to = parse_address(to)?;
+    if to == [0; 20] {
+        return Err(Error::InvalidArgument(
+            "refusing to send to the zero address".to_string(),
+        ));
+    }
+    if account == Principal::anonymous() {
+        return Err(Error::InvalidArgument(
+            "the anonymous principal has no deposit address".to_string(),
+        ));
+    }
+    Ok(to)
+}
+
+fn validate_fees(max_fee_per_gas: &Nat, max_priority_fee_per_gas: &Nat) -> Result<(u128, u128), Error> {
+    let max_fee_per_gas = natural("max_fee_per_gas", max_fee_per_gas)?;
+    let max_priority_fee_per_gas = natural("max_priority_fee_per_gas", max_priority_fee_per_gas)?;
+    if max_priority_fee_per_gas > max_fee_per_gas {
+        return Err(Error::InvalidArgument(
+            "max_priority_fee_per_gas exceeds max_fee_per_gas".to_string(),
+        ));
+    }
+    Ok((max_fee_per_gas, max_priority_fee_per_gas))
+}
+
+fn eth_max_gas_cost(max_fee_per_gas: u128) -> Result<u128, Error> {
+    if max_fee_per_gas == 0 {
+        return Err(Error::InvalidArgument("max_fee_per_gas must be positive".to_string()));
+    }
+    u128::from(ETH_TRANSFER_GAS)
+        .checked_mul(max_fee_per_gas)
+        .ok_or_else(|| Error::InvalidArgument("max_fee_per_gas is too large".to_string()))
+}
+
+fn eth_sweep_value(balance: u128, max_gas_cost: u128, from: &[u8; 20]) -> Result<u128, Error> {
+    if balance <= max_gas_cost {
+        return Err(Error::PaymentFailed(format!(
+            "deposit address {} balance {balance} wei does not exceed max gas cost {max_gas_cost} wei",
+            checksummed(from)
+        )));
+    }
+    Ok(balance - max_gas_cost)
+}
+
+async fn sign_and_send(
+    config: &EthereumPayments,
+    account: Principal,
+    public_key: &[u8],
+    from: &[u8; 20],
+    transaction: &Eip1559Transaction,
+) -> WithdrawResult {
+    let signature = payments::sign_with_deposit_key(
+        &config.ecdsa_key_name,
+        DERIVATION_TAG,
+        account,
+        transaction.signing_hash(),
+    )
+    .await?;
+    let raw = transaction
+        .signed(&signature, public_key)
+        .map_err(Error::PaymentFailed)?;
+    let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
+    let send = transform_context_from_query(SEND_TRANSFORM_METHOD.to_string(), Vec::new());
+    rpc_with::<Value>(
+        config,
+        "eth_sendRawTransaction",
+        json!([format!("0x{}", hex::encode(&raw))]),
+        send,
+    )
+    .await
+    .map_err(|reason| {
+        Error::PaymentFailed(format!(
+            "transaction {tx_hash} with nonce {}: {reason}",
+            transaction.nonce
+        ))
+    })?;
+    Ok(Withdrawal {
+        from: checksummed(from),
+        tx_hash,
+    })
+}
+
 /// Sends `request.amount` of a stablecoin from `request.account`'s deposit address to `request.to`,
 /// in a transaction signed with the deposit key. Returns once a node takes the transaction; its
 /// receipt shows whether the transfer succeeded.
@@ -533,28 +661,13 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
         Stablecoin::Usdc => &config.usdc_contract,
         Stablecoin::Usdt => &config.usdt_contract,
     })?;
-    let to = parse_address(&request.to)?;
-    if to == [0; 20] {
-        return Err(Error::InvalidArgument(
-            "refusing to send to the zero address".to_string(),
-        ));
-    }
-    if request.account == Principal::anonymous() {
-        return Err(Error::InvalidArgument(
-            "the anonymous principal has no deposit address".to_string(),
-        ));
-    }
+    let to = validate_withdrawal_target(request.account, &request.to)?;
     let amount = natural("amount", &request.amount)?;
     if amount == 0 {
         return Err(Error::InvalidArgument("amount must be positive".to_string()));
     }
-    let max_fee_per_gas = natural("max_fee_per_gas", &request.max_fee_per_gas)?;
-    let max_priority_fee_per_gas = natural("max_priority_fee_per_gas", &request.max_priority_fee_per_gas)?;
-    if max_priority_fee_per_gas > max_fee_per_gas {
-        return Err(Error::InvalidArgument(
-            "max_priority_fee_per_gas exceeds max_fee_per_gas".to_string(),
-        ));
-    }
+    let (max_fee_per_gas, max_priority_fee_per_gas) =
+        validate_fees(&request.max_fee_per_gas, &request.max_priority_fee_per_gas)?;
 
     let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, request.account).await?;
     let from = address_from_public_key(&public_key)?;
@@ -566,32 +679,40 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
         max_fee_per_gas,
         gas_limit: WITHDRAWAL_GAS,
         to: token,
+        value: 0,
         data: erc20_transfer(&to, amount),
     };
-    let signature = payments::sign_with_deposit_key(
-        &config.ecdsa_key_name,
-        DERIVATION_TAG,
-        request.account,
-        transaction.signing_hash(),
-    )
-    .await?;
-    let raw = transaction
-        .signed(&signature, &public_key)
-        .map_err(Error::PaymentFailed)?;
-    let tx_hash = format!("0x{}", hex::encode(keccak256(&raw)));
-    let send = transform_context_from_query(SEND_TRANSFORM_METHOD.to_string(), Vec::new());
-    rpc_with::<Value>(
-        &config,
-        "eth_sendRawTransaction",
-        json!([format!("0x{}", hex::encode(&raw))]),
-        send,
-    )
-    .await
-    .map_err(|reason| Error::PaymentFailed(format!("transaction {tx_hash} with nonce {}: {reason}", request.nonce)))?;
-    Ok(Withdrawal {
-        from: checksummed(&from),
-        tx_hash,
-    })
+    sign_and_send(&config, request.account, &public_key, &from, &transaction).await
+}
+
+/// Sweeps native ETH from `request.account`'s deposit address to an externally owned account
+/// `request.to`: verifies `request.to` has empty bytecode via `eth_getCode`, reads the deposit
+/// address's `"latest"` balance, subtracts `21_000 * request.max_fee_per_gas`, refuses before
+/// signing if nothing remains, and signs and broadcasts an EIP-1559 21,000-gas transfer.
+pub async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
+    let config = payments_config()?;
+    let to = validate_withdrawal_target(request.account, &request.to)?;
+    let (max_fee_per_gas, max_priority_fee_per_gas) =
+        validate_fees(&request.max_fee_per_gas, &request.max_priority_fee_per_gas)?;
+    let max_gas_cost = eth_max_gas_cost(max_fee_per_gas)?;
+
+    let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, request.account).await?;
+    let from = address_from_public_key(&public_key)?;
+    check_chain(&config).await?;
+    require_eoa(&config, &to).await?;
+    let balance = eth_balance(&config, &from).await?;
+    let value = eth_sweep_value(balance, max_gas_cost, &from)?;
+    let transaction = Eip1559Transaction {
+        chain_id: config.chain_id,
+        nonce: request.nonce,
+        max_priority_fee_per_gas,
+        max_fee_per_gas,
+        gas_limit: ETH_TRANSFER_GAS,
+        to,
+        value,
+        data: Vec::new(),
+    };
+    sign_and_send(&config, request.account, &public_key, &from, &transaction).await
 }
 
 #[cfg(test)]
@@ -726,5 +847,96 @@ mod tests {
             parse_claim_tx_hashes(&too_many),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn eth_max_gas_cost_rejects_zero_and_overflow() {
+        assert!(matches!(eth_max_gas_cost(0), Err(Error::InvalidArgument(_))));
+        assert_eq!(eth_max_gas_cost(1), Ok(u128::from(ETH_TRANSFER_GAS)));
+        assert_eq!(eth_max_gas_cost(10_000_000_000), Ok(210_000_000_000_000));
+        let max_valid = u128::MAX / u128::from(ETH_TRANSFER_GAS);
+        assert_eq!(
+            eth_max_gas_cost(max_valid),
+            Ok(max_valid * u128::from(ETH_TRANSFER_GAS))
+        );
+        assert!(matches!(
+            eth_max_gas_cost(max_valid + 1),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn eth_sweep_value_requires_balance_above_gas_cost() {
+        let from = parse_address("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf").unwrap();
+        let gas_cost = 210_000_000_000_000_u128;
+        assert!(matches!(
+            eth_sweep_value(0, gas_cost, &from),
+            Err(Error::PaymentFailed(_))
+        ));
+        assert!(matches!(
+            eth_sweep_value(gas_cost - 1, gas_cost, &from),
+            Err(Error::PaymentFailed(_))
+        ));
+        assert!(matches!(
+            eth_sweep_value(gas_cost, gas_cost, &from),
+            Err(Error::PaymentFailed(_))
+        ));
+        assert_eq!(eth_sweep_value(gas_cost + 1, gas_cost, &from), Ok(1));
+        assert_eq!(
+            eth_sweep_value(1_000_000_000_000_000_000, gas_cost, &from),
+            Ok(999_790_000_000_000_000)
+        );
+    }
+
+    #[test]
+    fn withdrawal_validation_rejects_bad_targets_and_fees() {
+        let alice = Principal::self_authenticating([1]);
+        let treasury = "0x000000000000000000000000000000000000dEaD";
+        assert!(validate_withdrawal_target(alice, treasury).is_ok());
+        assert!(matches!(
+            validate_withdrawal_target(alice, "0x0000000000000000000000000000000000000000"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_withdrawal_target(alice, "treasury"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_withdrawal_target(alice, "0x1234"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_withdrawal_target(Principal::anonymous(), treasury),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        assert_eq!(validate_fees(&Nat::from(10_u64), &Nat::from(1_u64)), Ok((10, 1)));
+        assert_eq!(validate_fees(&Nat::from(10_u64), &Nat::from(10_u64)), Ok((10, 10)));
+        assert!(matches!(
+            validate_fees(&Nat::from(10_u64), &Nat::from(11_u64)),
+            Err(Error::InvalidArgument(_))
+        ));
+        let over_u128 = Nat::from(u128::MAX) + Nat::from(1_u64);
+        assert!(matches!(
+            validate_fees(&over_u128, &Nat::from(0_u64)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn eoa_code_check_accepts_empty_and_rejects_contracts_and_malformed() {
+        let to = parse_address("0x000000000000000000000000000000000000dEaD").unwrap();
+        assert_eq!(validate_eoa_code("0x", &to), Ok(()));
+        assert!(matches!(
+            validate_eoa_code("0x6000", &to),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_eoa_code("0xef01001111111111111111111111111111111111111111", &to),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(validate_eoa_code("", &to), Err(Error::PaymentFailed(_))));
+        assert!(matches!(validate_eoa_code("0x0", &to), Err(Error::PaymentFailed(_))));
+        assert!(matches!(validate_eoa_code("0xzz", &to), Err(Error::PaymentFailed(_))));
     }
 }

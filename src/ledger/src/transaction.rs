@@ -7,7 +7,7 @@ const EIP_1559_TYPE: u8 = 0x02;
 /// keccak256("transfer(address,uint256)")[..4].
 const TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 
-/// A contract call that sends no ETH.
+/// An EIP-1559 transaction.
 pub struct Eip1559Transaction {
     pub chain_id: u64,
     pub nonce: u64,
@@ -15,6 +15,7 @@ pub struct Eip1559Transaction {
     pub max_fee_per_gas: u128,
     pub gas_limit: u64,
     pub to: [u8; 20],
+    pub value: u128,
     pub data: Vec<u8>,
 }
 
@@ -27,7 +28,7 @@ impl Eip1559Transaction {
             rlp_uint(self.max_fee_per_gas),
             rlp_uint(self.gas_limit.into()),
             rlp_bytes(&self.to),
-            rlp_uint(0),
+            rlp_uint(self.value),
             rlp_bytes(&self.data),
             rlp_list(&[]),
         ]
@@ -155,6 +156,7 @@ mod tests {
             max_fee_per_gas: 10_000_000_000,
             gas_limit: 100_000,
             to: token,
+            value: 0,
             data: erc20_transfer(&to, 25_000_000),
         };
         let signature: Signature = key.sign_prehash(&transaction.signing_hash()).unwrap();
@@ -180,5 +182,47 @@ mod tests {
             .as_bytes()
             .to_vec();
         assert!(transaction.signed(&signature.to_bytes(), &other_key).is_err());
+    }
+
+    #[test]
+    fn native_eth_transfer_encodes_value_and_empty_data() {
+        let key = SigningKey::from_slice(
+            &hex::decode("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80").unwrap(),
+        )
+        .unwrap();
+        let public_key = key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
+        let to = crate::ethereum::parse_address("0x000000000000000000000000000000000000dEaD").unwrap();
+        let value = 1_000_000_000_000_000_000_u128 - 21_000 * 10_000_000_000;
+        let transaction = Eip1559Transaction {
+            chain_id: 31337,
+            nonce: 1,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 10_000_000_000,
+            gas_limit: 21_000,
+            to,
+            value,
+            data: Vec::new(),
+        };
+        let fields = transaction.fields();
+        assert_eq!(fields[4], rlp_uint(21_000));
+        assert_eq!(fields[6], rlp_uint(value));
+        assert_eq!(fields[7], [0x80]);
+
+        let signature: Signature = key.sign_prehash(&transaction.signing_hash()).unwrap();
+        let signed = transaction.signed(&signature.to_bytes(), &public_key).unwrap();
+        assert_eq!(signed[0], EIP_1559_TYPE);
+
+        let (r, s) = signature.split_scalars();
+        let high_s = Signature::from_scalars(r, -s).unwrap();
+        assert_eq!(transaction.signed(&high_s.to_bytes(), &public_key).unwrap(), signed);
+
+        let zero_value = Eip1559Transaction {
+            value: 0,
+            ..transaction
+        };
+        assert_ne!(
+            zero_value.signing_hash(),
+            Eip1559Transaction { value: 1, ..zero_value }.signing_hash()
+        );
     }
 }

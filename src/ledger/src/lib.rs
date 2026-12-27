@@ -21,7 +21,7 @@ use ic_stable_structures::{
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
     PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR,
-    WithdrawRequest, WithdrawResult,
+    WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -273,6 +273,14 @@ async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
 async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     require_controller("withdraw")?;
     ethereum::withdraw(request).await
+}
+
+/// Sweeps native ETH from a deposit address to an externally owned Ethereum account, leaving only
+/// the EIP-1559 21,000-gas maximum fee. Only a controller may.
+#[update]
+async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
+    require_controller("withdraw ETH")?;
+    ethereum::withdraw_eth(request).await
 }
 
 #[query(hidden = true)]
