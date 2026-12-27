@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BasePayments, Error, EthereumPayments, PaymentChain, PurchaseResult, Stablecoin, WatcherWebhookConfig,
-    WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
+    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, Error, EthereumPayments, PaymentChain, PurchaseResult,
+    Stablecoin, WatcherWebhookConfig, WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -288,7 +288,9 @@ pub async fn caller_deposit_address() -> Result<String, Error> {
     let buyer = payments::buyer()?;
     let key_name = deposit_key_name()?;
     let address = deposit_address(&key_name, buyer).await?;
-    let newly_recorded = payments::record_deposit_address(address, buyer)?;
+    let exempt = ic_cdk::api::is_controller(&buyer)
+        || crate::balance_i64(buyer).is_some_and(|balance| balance >= crate::CLAIM_FEE);
+    let newly_recorded = payments::register_deposit_address(address, buyer, exempt, ic_cdk::api::time())?;
     if newly_recorded && let Some(webhook) = payments::watcher_webhook_config() {
         notify_watcher_webhook(&webhook, buyer, &address).await;
     }
@@ -613,7 +615,11 @@ async fn verify_and_credit_deposits(
             deposits.push(key);
         }
     }
-    payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee)
+    let result = payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee);
+    if result.is_ok() {
+        let _ = payments::record_deposit_address(address, account);
+    }
+    result
 }
 
 /// Credits the caller for finalized stablecoin transfers to its deposit address on `chain` in
@@ -667,8 +673,9 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
 
 /// Delegated variant of [`claim_on`] for a controller or the configured claimer: verifies finalized
 /// transfers to `account`'s deposit address and credits them atomically without charging
-/// `POINTLESS_CLAIM_FEE` or touching the self-serve rate limiter.
-pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseResult {
+/// `POINTLESS_CLAIM_FEE` or touching the self-serve rate limiter. Returns only the credited amount
+/// so the claimer does not learn the account's private balance.
+pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
     if account == Principal::anonymous() {
         return Err(Error::InvalidArgument(
             "the anonymous principal cannot hold credits".to_string(),
@@ -677,7 +684,10 @@ pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Ve
     let config = chain_config(chain)?;
     let hashes = parse_claim_tx_hashes(&tx_hashes)?;
     let stablecoins = stablecoin_contracts(&config)?;
-    verify_and_credit_deposits(account, chain, &config, &stablecoins, &hashes, false).await
+    let purchase = verify_and_credit_deposits(account, chain, &config, &stablecoins, &hashes, false).await?;
+    Ok(DelegatedPurchase {
+        credited: purchase.credited,
+    })
 }
 
 async fn finalized_height(config: &ChainConfig) -> Result<u64, Error> {

@@ -25,11 +25,11 @@ use pocket_ic::{
 use serde_json::{Value, json};
 use teevm_ledger_api::{
     BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
-    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DepositAddressEntry, DepositAddressResult,
-    DepositAddressesResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig,
-    PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SetWatcherWebhookResult,
-    SettleRequest, Stablecoin, TEEVM_ID_VAR, WatcherWebhookConfig, WatcherWebhookResult, WithdrawEthRequest,
-    WithdrawRequest, WithdrawResult,
+    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchase, DelegatedPurchaseResult,
+    DepositAddressEntry, DepositAddressResult, DepositAddressesResult, Error, EthereumPayments, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult,
+    SetPaymentConfigResult, SetWatcherWebhookResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WatcherWebhookConfig,
+    WatcherWebhookResult, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -70,6 +70,12 @@ fn purchase(credited: u64, balance: i64) -> PurchaseResult {
     Ok(Purchase {
         credited: Nat::from(credited),
         balance: Int::from(balance),
+    })
+}
+
+fn delegated_purchase(credited: u64) -> DelegatedPurchaseResult {
+    Ok(DelegatedPurchase {
+        credited: Nat::from(credited),
     })
 }
 
@@ -272,7 +278,7 @@ impl Ledger {
         .0
     }
 
-    fn claim_for(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+    fn claim_for(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> DelegatedPurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
         self.call_answering_outcalls(sender, "claim_deposits_for", (account, tx_hashes), None)
             .0
@@ -284,7 +290,7 @@ impl Ledger {
         account: Principal,
         chain: PaymentChain,
         tx_hashes: &[&str],
-    ) -> PurchaseResult {
+    ) -> DelegatedPurchaseResult {
         let request = ClaimDepositsForRequest {
             account,
             chain,
@@ -294,7 +300,12 @@ impl Ledger {
             .0
     }
 
-    fn claim_for_seeing_no_outcall(&self, sender: Principal, account: Principal, tx_hashes: &[&str]) -> PurchaseResult {
+    fn claim_for_seeing_no_outcall(
+        &self,
+        sender: Principal,
+        account: Principal,
+        tx_hashes: &[&str],
+    ) -> DelegatedPurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
         self.call_seeing_no_outcall(sender, "claim_deposits_for", (account, tx_hashes))
     }
@@ -304,7 +315,7 @@ impl Ledger {
         account: Principal,
         watcher: Principal,
         tx_hashes: &[&str],
-    ) -> (PurchaseResult, PurchaseResult) {
+    ) -> (PurchaseResult, DelegatedPurchaseResult) {
         let hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
         let manual = self
             .pic
@@ -327,7 +338,7 @@ impl Ledger {
         let client = reqwest::blocking::Client::new();
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut manual_reply: Option<PurchaseResult> = None;
-        let mut delegated_reply: Option<PurchaseResult> = None;
+        let mut delegated_reply: Option<DelegatedPurchaseResult> = None;
         loop {
             if manual_reply.is_none()
                 && let Some(reply) = self.pic.ingress_status(manual.clone())
@@ -1174,7 +1185,7 @@ fn new_account_claim_rate_limit_blocks_throwaway_spam_and_survives_upgrade() {
     ));
     assert_eq!(ledger.credits(after_upgrade), None);
 
-    ledger.pic.advance_time(Duration::from_secs(60));
+    ledger.pic.advance_time(Duration::from_secs(100));
     let deposit_111 = ledger.deposit_address(after_upgrade);
     let tx_111 = anvil.send_tokens(USDC, &deposit_111, 10_000_000);
     anvil.finalize();
@@ -3066,14 +3077,24 @@ fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_s
 
     assert_eq!(
         ledger.claim_for(watcher, alice, &[&eth_usdc_12, &eth_usdc_12]),
-        purchase(12 * DOLLAR, 12 * DOLLAR as i64),
+        delegated_purchase(12 * DOLLAR),
         "brand-new 0-balance account is credited immediately without cooldown or fee, with intra-batch dedup"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(12 * DOLLAR as i64)));
+    let watcher_balance_query: BalanceResult =
+        query_candid_as::<_, (BalanceResult,)>(&ledger.pic, ledger.id, watcher, "balance_of", (alice,))
+            .unwrap()
+            .0;
+    assert!(
+        matches!(watcher_balance_query, Err(Error::Unauthorized(_))),
+        "watcher remains denied balance_of and delegated claim omits balance"
     );
     assert_eq!(
         ledger.claim_for_on(ledger.controller, alice, PaymentChain::Ethereum, &[&eth_usdt_11]),
-        purchase(11 * DOLLAR, 23 * DOLLAR as i64),
+        delegated_purchase(11 * DOLLAR),
         "controller can call claim_deposits_for_on for Ethereum USDT"
     );
+    assert_eq!(ledger.credits(alice), Some(Int::from(23 * DOLLAR as i64)));
 
     assert_eq!(ledger.claim_for(watcher, alice, &[&bogus]), Err(Error::NothingToClaim));
     assert_eq!(
@@ -3105,20 +3126,23 @@ fn delegated_claim_credits_ethereum_and_base_without_fees_and_dedups_with_self_s
     assert_eq!(ledger.credits(bob), None);
     assert_eq!(
         ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_bob_10]),
-        purchase(10 * DOLLAR, 10 * DOLLAR as i64),
+        delegated_purchase(10 * DOLLAR),
         "brand-new 0-balance account is credited on Base with no fee"
     );
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR as i64)));
     assert_eq!(
         ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_bob_14]),
-        purchase(14 * DOLLAR, 24 * DOLLAR as i64),
+        delegated_purchase(14 * DOLLAR),
         "consecutive delegated Base claims bypass cooldown"
     );
+    assert_eq!(ledger.credits(bob), Some(Int::from(24 * DOLLAR as i64)));
 
     assert_eq!(
         ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_alice_13]),
-        purchase(13 * DOLLAR, alice_after_manual_eth + 13 * DOLLAR as i64)
+        delegated_purchase(13 * DOLLAR)
     );
     let alice_after_delegated_base = alice_after_manual_eth + 13 * DOLLAR as i64;
+    assert_eq!(ledger.credits(alice), Some(Int::from(alice_after_delegated_base)));
     assert_eq!(
         ledger.claim_on(alice, PaymentChain::Base, &[&base_alice_13]),
         Err(Error::NothingToClaim),
@@ -3251,11 +3275,11 @@ fn upgrade_from_c15fc01_preserves_dual_chain_claims_and_enables_watcher() {
     base_anvil.finalize();
     assert_eq!(
         ledger.claim_for(watcher, bob, &[&eth_post]),
-        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+        delegated_purchase(10 * DOLLAR)
     );
     assert_eq!(
         ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&base_post]),
-        purchase(11 * DOLLAR, 21 * DOLLAR as i64)
+        delegated_purchase(11 * DOLLAR)
     );
 
     ledger
@@ -3441,4 +3465,146 @@ fn deposit_address_webhook_fires_once_per_new_address_and_degrades_gracefully() 
     );
     let rotated_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(alice, "deposit_address", ());
     assert_eq!(rotated_repeat, Ok(alice_rotated));
+}
+
+#[test]
+fn deposit_address_spam_is_rate_limited_for_webhook_outcalls_and_index_growth() {
+    use pocket_ic::common::rest::CanisterHttpRequest;
+
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(ethereum_payments("https://eth.example"));
+
+    let secret = "whsec_abuse_test_9kL3mP7vQ2wR8zN5";
+    let webhook_url = "https://watcher.example.com/v1/register";
+    assert_eq!(
+        ledger.set_watcher_webhook(
+            ledger.controller,
+            Some(WatcherWebhookConfig {
+                url: webhook_url.to_string(),
+                bearer_token: secret.to_string(),
+            }),
+        ),
+        Ok(())
+    );
+
+    let call_deposit_ok = |account: Principal| -> (String, Vec<CanisterHttpRequest>) {
+        let message = ledger
+            .pic
+            .submit_call(ledger.id, account, "deposit_address", encode_args(()).unwrap())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = Vec::new();
+        loop {
+            if let Some(reply) = ledger.pic.ingress_status(message.clone()) {
+                let result: DepositAddressResult = decode_one(&reply.unwrap()).unwrap();
+                return (result.unwrap(), seen);
+            }
+            for req in ledger.pic.get_canister_http() {
+                seen.push(req.clone());
+                ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                    subnet_id: req.subnet_id,
+                    request_id: req.request_id,
+                    response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"ok":true}"#.to_vec(),
+                    }),
+                    additional_responses: Vec::new(),
+                });
+            }
+            assert!(Instant::now() < deadline, "deposit_address did not finish");
+            ledger.pic.tick();
+        }
+    };
+
+    let mut first_addr = String::new();
+    for i in 0u8..30 {
+        let spammer = Principal::self_authenticating([0xD0, i]);
+        let (addr, reqs) = call_deposit_ok(spammer);
+        assert_eq!(reqs.len(), 1);
+        if i == 0 {
+            first_addr = addr;
+        }
+    }
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        30
+    );
+
+    let blocked = Principal::self_authenticating([0xD0, 30]);
+    let blocked_result: DepositAddressResult = ledger.call_seeing_no_outcall(blocked, "deposit_address", ());
+    let blocked_addr = blocked_result
+        .expect("throttled deposit_address must still return the address while skipping webhook and index write");
+    assert!(blocked_addr.starts_with("0x") && blocked_addr.len() == 42);
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        30,
+        "rate-limited spammer must not grow the deposit address index"
+    );
+
+    let repeat_first: DepositAddressResult =
+        ledger.call_seeing_no_outcall(Principal::self_authenticating([0xD0, 0]), "deposit_address", ());
+    assert_eq!(
+        repeat_first,
+        Ok(first_addr),
+        "already-indexed principals are never blocked by the rate limiter"
+    );
+
+    let funded = Principal::self_authenticating([0xD1, 1]);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: funded,
+            amount: Nat::from(POINTLESS_CLAIM_FEE),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(POINTLESS_CLAIM_FEE)));
+    let (funded_addr, funded_reqs) = call_deposit_ok(funded);
+    assert_eq!(funded_reqs.len(), 1, "funded account bypasses unpaid spam throttle");
+    let funded_repeat: DepositAddressResult = ledger.call_seeing_no_outcall(funded, "deposit_address", ());
+    assert_eq!(funded_repeat, Ok(funded_addr));
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        31
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(20));
+    let (unblocked_addr, unblocked_reqs) = call_deposit_ok(blocked);
+    assert_eq!(unblocked_addr, blocked_addr);
+    assert_eq!(unblocked_reqs.len(), 1);
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        32
+    );
+
+    let blocked_next = Principal::self_authenticating([0xD0, 31]);
+    let blocked_next_res: DepositAddressResult = ledger.call_seeing_no_outcall(blocked_next, "deposit_address", ());
+    assert!(blocked_next_res.is_ok());
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        32
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    let blocked_after_upgrade: DepositAddressResult =
+        ledger.call_seeing_no_outcall(blocked_next, "deposit_address", ());
+    assert!(blocked_after_upgrade.is_ok());
+    assert_eq!(
+        ledger.deposit_addresses_since(ledger.controller, 0, 500).unwrap().len(),
+        32,
+        "rate limit state survives upgrade and still blocks webhook outcalls and index growth"
+    );
 }

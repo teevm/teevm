@@ -101,15 +101,13 @@ impl Storable for NewAccountRateLimit {
 }
 
 impl NewAccountRateLimit {
-    fn try_acquire(&mut self, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+    fn try_acquire(&mut self, now_ns: u64, outcalls: u64, error_message: &str) -> Result<u64, Error> {
         let increment_ns = outcalls.saturating_mul(NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
         let base = self.tat_ns.max(now_ns);
         let next_tat = u128::from(base) + u128::from(increment_ns);
         let limit = u128::from(now_ns) + u128::from(NEW_ACCOUNT_BURST_WINDOW_NS);
         if next_tat > limit {
-            return Err(Error::PaymentFailed(
-                "too many unpaid claims; try again later".to_string(),
-            ));
+            return Err(Error::PaymentFailed(error_message.to_string()));
         }
         self.tat_ns = u64::try_from(next_tat).unwrap_or(u64::MAX);
         Ok(increment_ns)
@@ -362,6 +360,51 @@ pub fn set_claimer(claimer: Option<Principal>) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_port(port: &str) -> Result<(), Error> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url has an invalid port".to_string(),
+        ));
+    }
+    port.parse::<u16>()
+        .map_err(|_| Error::InvalidArgument("watcher webhook url port is out of range".to_string()))?;
+    Ok(())
+}
+
+fn validate_hostname(host: &str) -> Result<(), Error> {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url has an invalid host".to_string(),
+        ));
+    }
+    let mut all_numeric = true;
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(Error::InvalidArgument(
+                "watcher webhook url has an invalid host".to_string(),
+            ));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(Error::InvalidArgument(
+                "watcher webhook url has an invalid host".to_string(),
+            ));
+        }
+        if !bytes.iter().all(|b| b.is_ascii_digit()) {
+            all_numeric = false;
+        }
+    }
+    if all_numeric && host.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url has an invalid IPv4 host".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_watcher_webhook(config: &WatcherWebhookConfig) -> Result<(), Error> {
     if config.url.len() > MAX_WATCHER_WEBHOOK_URL_LEN {
         return Err(Error::InvalidArgument(format!(
@@ -373,29 +416,63 @@ fn validate_watcher_webhook(config: &WatcherWebhookConfig) -> Result<(), Error> 
             "watcher webhook url must start with https://".to_string(),
         ));
     };
-    if rest.is_empty()
-        || config
-            .url
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if rest.is_empty() || !config.url.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
         return Err(Error::InvalidArgument(
             "watcher webhook url must be a valid https:// URL".to_string(),
         ));
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-    let host_without_port = if host.starts_with('[') {
-        host.split_once(']')
-            .map(|(h, _)| h.trim_start_matches('['))
-            .unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
-    };
-    if host_without_port.is_empty() {
+    let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split_at];
+    let suffix = &rest[split_at..];
+    if suffix.contains('#') {
         return Err(Error::InvalidArgument(
-            "watcher webhook url must include a host".to_string(),
+            "watcher webhook url must not contain a fragment".to_string(),
         ));
+    }
+    if suffix
+        .bytes()
+        .any(|b| matches!(b, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'))
+    {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url contains invalid path or query characters".to_string(),
+        ));
+    }
+    if authority.is_empty() || authority.contains('@') {
+        return Err(Error::InvalidArgument(
+            "watcher webhook url must have a host without userinfo".to_string(),
+        ));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, after_close)) = after_open.split_once(']') else {
+            return Err(Error::InvalidArgument(
+                "watcher webhook url has an unclosed IPv6 host".to_string(),
+            ));
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(Error::InvalidArgument(
+                "watcher webhook url has an invalid IPv6 host".to_string(),
+            ));
+        }
+        if !after_close.is_empty() {
+            let Some(port) = after_close.strip_prefix(':') else {
+                return Err(Error::InvalidArgument(
+                    "watcher webhook url has invalid characters after IPv6 host".to_string(),
+                ));
+            };
+            validate_port(port)?;
+        }
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err(Error::InvalidArgument(
+                "watcher webhook url has an invalid host".to_string(),
+            ));
+        }
+        if let Some((host, port)) = authority.split_once(':') {
+            validate_hostname(host)?;
+            validate_port(port)?;
+        } else {
+            validate_hostname(authority)?;
+        }
     }
     if config.bearer_token.is_empty() {
         return Err(Error::InvalidArgument(
@@ -407,13 +484,9 @@ fn validate_watcher_webhook(config: &WatcherWebhookConfig) -> Result<(), Error> 
             "watcher webhook bearer_token exceeds {MAX_WATCHER_WEBHOOK_TOKEN_LEN} bytes"
         )));
     }
-    if config
-        .bearer_token
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
+    if !config.bearer_token.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
         return Err(Error::InvalidArgument(
-            "watcher webhook bearer_token must not contain whitespace or control characters".to_string(),
+            "watcher webhook bearer_token must contain printable non-whitespace ASCII only".to_string(),
         ));
     }
     Ok(())
@@ -435,17 +508,22 @@ pub fn watcher_webhook_config() -> Option<WatcherWebhookConfig> {
     WATCHER_WEBHOOK.with_borrow(|stored| stored.get().0.clone())
 }
 
+fn is_deposit_address_recorded(address: &[u8; 20], account: Principal) -> Result<bool, Error> {
+    match DEPOSIT_ADDRESS_OWNERS.with_borrow(|owners| owners.get(address)) {
+        None => Ok(false),
+        Some(existing) if existing == account => Ok(true),
+        Some(_) => Err(Error::PaymentFailed(
+            "deposit address is already indexed for another account".to_string(),
+        )),
+    }
+}
+
 /// Records `(address, account)` in the deposit address index and append-only sequence log if not
 /// already recorded for `account`. Returns `Ok(true)` if newly inserted, `Ok(false)` if already
 /// indexed for `account`.
 pub fn record_deposit_address(address: [u8; 20], account: Principal) -> Result<bool, Error> {
-    if let Some(existing) = DEPOSIT_ADDRESS_OWNERS.with_borrow(|owners| owners.get(&address)) {
-        if existing == account {
-            return Ok(false);
-        }
-        return Err(Error::PaymentFailed(
-            "deposit address is already indexed for another account".to_string(),
-        ));
+    if is_deposit_address_recorded(&address, account)? {
+        return Ok(false);
     }
     let next_seq = DEPOSIT_ADDRESS_LOG.with_borrow(|log| match log.last_key_value() {
         None => Ok(0),
@@ -460,6 +538,34 @@ pub fn record_deposit_address(address: [u8; 20], account: Principal) -> Result<b
         log.insert(next_seq, StoredDepositAddress { address, account });
     });
     Ok(true)
+}
+
+/// Atomically checks idempotency, enforces `NEW_ACCOUNT_RATE_LIMIT` for callers that are neither
+/// controllers nor funded accounts (`balance >= CLAIM_FEE`), and records `(address, account)`.
+/// Returns `Ok(true)` if newly inserted, `Ok(false)` if already indexed or skipped because the
+/// global new-account rate limit is currently exhausted (leaving onboarding unblocked while
+/// preventing unbounded index growth and paid webhook outcalls).
+pub fn register_deposit_address(
+    address: [u8; 20],
+    account: Principal,
+    exempt_from_rate_limit: bool,
+    now_ns: u64,
+) -> Result<bool, Error> {
+    if is_deposit_address_recorded(&address, account)? {
+        return Ok(false);
+    }
+    if DEPOSIT_ADDRESS_LOG
+        .with_borrow(|log| log.last_key_value().map(|(seq, _)| seq))
+        .is_some_and(|last_seq| last_seq.checked_add(1).is_none())
+    {
+        return Err(Error::PaymentFailed("deposit address sequence overflow".to_string()));
+    }
+    if !exempt_from_rate_limit
+        && acquire_new_account_outcall_slot(now_ns, 1, "too many new deposit addresses; try again later").is_err()
+    {
+        return Ok(false);
+    }
+    record_deposit_address(address, account)
 }
 
 /// Returns indexed deposit addresses with `seq >= since_seq`, clamped to
@@ -651,14 +757,18 @@ pub fn is_credited(deposit: &ClaimedDeposit) -> bool {
     }
 }
 
-pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
-    NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow(|cooldowns| cooldowns.check(account, now_ns))?;
-    let reserved = NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
+pub fn acquire_new_account_outcall_slot(now_ns: u64, outcalls: u64, error_message: &str) -> Result<u64, Error> {
+    NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
         let mut state = *stored.get();
-        let reserved = state.try_acquire(now_ns, outcalls)?;
+        let reserved = state.try_acquire(now_ns, outcalls, error_message)?;
         stored.set(state);
         Ok(reserved)
-    })?;
+    })
+}
+
+pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
+    NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow(|cooldowns| cooldowns.check(account, now_ns))?;
+    let reserved = acquire_new_account_outcall_slot(now_ns, outcalls, "too many unpaid claims; try again later")?;
     NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow_mut(|cooldowns| cooldowns.record(account, now_ns));
     Ok(reserved)
 }
@@ -1315,32 +1425,41 @@ mod tests {
         let mut limiter = NewAccountRateLimit::default();
         let t0 = 1_000_000_000_000u64;
         for _ in 0..10 {
-            let reserved = limiter.try_acquire(t0, 3).unwrap();
+            let reserved = limiter.try_acquire(t0, 3, "rate limited").unwrap();
             assert_eq!(reserved, 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
         }
-        assert!(matches!(limiter.try_acquire(t0, 3), Err(Error::PaymentFailed(_))));
+        assert!(matches!(
+            limiter.try_acquire(t0, 3, "rate limited"),
+            Err(Error::PaymentFailed(_))
+        ));
 
         let almost_ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1;
         assert!(matches!(
-            limiter.try_acquire(almost_ready, 3),
+            limiter.try_acquire(almost_ready, 3, "rate limited"),
             Err(Error::PaymentFailed(_))
         ));
 
         let ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
-        let reserved = limiter.try_acquire(ready, 3).unwrap();
-        assert!(matches!(limiter.try_acquire(ready, 3), Err(Error::PaymentFailed(_))));
+        let reserved = limiter.try_acquire(ready, 3, "rate limited").unwrap();
+        assert!(matches!(
+            limiter.try_acquire(ready, 3, "rate limited"),
+            Err(Error::PaymentFailed(_))
+        ));
 
         limiter.refund(reserved);
-        limiter.try_acquire(ready, 3).unwrap();
+        limiter.try_acquire(ready, 3, "rate limited").unwrap();
 
         let later = ready + NEW_ACCOUNT_BURST_WINDOW_NS * 2;
-        limiter.try_acquire(later, 22).unwrap();
-        assert!(matches!(limiter.try_acquire(later, 9), Err(Error::PaymentFailed(_))));
-        limiter.try_acquire(later, 8).unwrap();
+        limiter.try_acquire(later, 22, "rate limited").unwrap();
+        assert!(matches!(
+            limiter.try_acquire(later, 9, "rate limited"),
+            Err(Error::PaymentFailed(_))
+        ));
+        limiter.try_acquire(later, 8, "rate limited").unwrap();
 
         let mut near_max = NewAccountRateLimit { tat_ns: u64::MAX - 1 };
         assert!(matches!(
-            near_max.try_acquire(u64::MAX - 1, 3),
+            near_max.try_acquire(u64::MAX - 1, 3, "rate limited"),
             Ok(reserved) if reserved == 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS
         ));
         assert_eq!(near_max.tat_ns, u64::MAX);
@@ -1538,6 +1657,58 @@ mod tests {
                 bearer_token: token.to_string(),
             },
             WatcherWebhookConfig {
+                url: "https://watcher.example.com:bad/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com:/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com:0/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com:0443/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com:65536/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com:443:443/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://[2001:db8::1]garbage/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://[not-ipv6]/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://999.999.999.999/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://user:pass@watcher.example.com/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com/register#frag".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher.example.com/register\\bad".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
+                url: "https://watcher..example.com/register".to_string(),
+                bearer_token: token.to_string(),
+            },
+            WatcherWebhookConfig {
                 url: "https://watcher.example.com/register\r\nX-Injected: 1".to_string(),
                 bearer_token: token.to_string(),
             },
@@ -1576,6 +1747,22 @@ mod tests {
         assert_eq!(watcher_webhook_url(), Some(valid.url.clone()));
         assert_eq!(watcher_webhook_config(), Some(valid));
 
+        for valid_url in [
+            "https://watcher.example.com:8443/register?v=1",
+            "https://127.0.0.1:8443/register",
+            "https://[2001:db8::1]:8443/register",
+            "https://[2001:db8::1]/register",
+        ] {
+            assert_eq!(
+                set_watcher_webhook(Some(WatcherWebhookConfig {
+                    url: valid_url.to_string(),
+                    bearer_token: token.to_string(),
+                })),
+                Ok(()),
+                "{valid_url}"
+            );
+        }
+
         let stored_bytes = StoredWatcherWebhookConfig(watcher_webhook_config())
             .to_bytes()
             .into_owned();
@@ -1587,5 +1774,59 @@ mod tests {
         assert_eq!(set_watcher_webhook(None), Ok(()));
         assert_eq!(watcher_webhook_url(), None);
         assert_eq!(watcher_webhook_config(), None);
+    }
+
+    #[test]
+    fn register_deposit_address_rate_limits_unfunded_spam_and_allows_repeats_and_exempt() {
+        DEPOSIT_ADDRESS_OWNERS.with_borrow_mut(|owners| owners.clear_new());
+        DEPOSIT_ADDRESS_LOG.with_borrow_mut(|log| log.clear_new());
+        NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| stored.set(NewAccountRateLimit::default()));
+
+        let t0 = 2_000_000_000_000u64;
+        for i in 0..NEW_ACCOUNT_OUTCALL_BURST {
+            let mut addr = [0u8; 20];
+            addr[12..].copy_from_slice(&i.to_be_bytes());
+            let owner = Principal::self_authenticating(i.to_be_bytes());
+            assert_eq!(register_deposit_address(addr, owner, false, t0), Ok(true));
+        }
+
+        let blocked_addr = [0xEE; 20];
+        let blocked_owner = Principal::self_authenticating([0xEE]);
+        assert_eq!(
+            register_deposit_address(blocked_addr, blocked_owner, false, t0),
+            Ok(false)
+        );
+        assert_eq!(deposit_address_owner(&blocked_addr), None);
+        assert_eq!(
+            deposit_addresses_since(0, 500).len(),
+            NEW_ACCOUNT_OUTCALL_BURST as usize
+        );
+
+        let repeat_addr = [0u8; 20];
+        let repeat_owner = Principal::self_authenticating(0u64.to_be_bytes());
+        assert_eq!(
+            register_deposit_address(repeat_addr, repeat_owner, false, t0),
+            Ok(false)
+        );
+
+        let exempt_addr = [0xDD; 20];
+        let exempt_owner = Principal::self_authenticating([0xDD]);
+        assert_eq!(register_deposit_address(exempt_addr, exempt_owner, true, t0), Ok(true));
+        assert_eq!(deposit_address_owner(&exempt_addr), Some(exempt_owner));
+
+        assert_eq!(
+            register_deposit_address(
+                blocked_addr,
+                blocked_owner,
+                false,
+                t0 + NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            register_deposit_address(blocked_addr, blocked_owner, false, t0 + NEW_ACCOUNT_OUTCALL_INTERVAL_NS),
+            Ok(true)
+        );
+        assert_eq!(deposit_address_owner(&blocked_addr), Some(blocked_owner));
     }
 }

@@ -203,6 +203,16 @@ pub struct Purchase {
 
 pub type PurchaseResult = Result<Purchase, Error>;
 
+/// Result of a delegated claim (`claim_deposits_for` / `claim_deposits_for_on`). Omits the target
+/// account's balance so a liveness-only claimer does not learn private balance state.
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DelegatedPurchase {
+    /// Microcents added to the target account's balance.
+    pub credited: Nat,
+}
+
+pub type DelegatedPurchaseResult = Result<DelegatedPurchase, Error>;
+
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stablecoin {
     Usdc,

@@ -23,10 +23,10 @@ use pocket_ic::{
 };
 use teevm_ledger_api::{
     BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
-    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DepositAddressesResult, Error,
-    EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult,
-    PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SetWatcherWebhookResult, TEEVM_ID_VAR,
-    WatcherWebhookConfig, WatcherWebhookResult,
+    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchaseResult,
+    DepositAddressesResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig,
+    PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SetWatcherWebhookResult,
+    TEEVM_ID_VAR, WatcherWebhookConfig, WatcherWebhookResult,
 };
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -193,7 +193,7 @@ impl Ledger {
         sender: Principal,
         account: Principal,
         tx_hashes: Vec<String>,
-    ) -> PurchaseResult {
+    ) -> DelegatedPurchaseResult {
         let message = self
             .pic
             .submit_call(
@@ -221,7 +221,7 @@ impl Ledger {
         account: Principal,
         chain: PaymentChain,
         tx_hashes: Vec<String>,
-    ) -> PurchaseResult {
+    ) -> DelegatedPurchaseResult {
         let request = ClaimDepositsForRequest {
             account,
             chain,
@@ -1087,6 +1087,18 @@ fn set_watcher_webhook_and_query_enforce_auth_https_and_token_redaction() {
         )
         .unwrap_err();
     assert!(matches!(empty_token_err, Error::InvalidArgument(_)));
+
+    let bad_port_err = ledger
+        .set_watcher_webhook(
+            ledger.controller,
+            Some(WatcherWebhookConfig {
+                url: "https://watcher.example.com:bad/deposit-addresses".to_string(),
+                bearer_token: secret.to_string(),
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_port_err, Error::InvalidArgument(_)));
+    assert!(!format!("{bad_port_err:?}").contains(secret));
 
     assert_eq!(
         ledger.set_watcher_webhook(ledger.controller, Some(valid.clone())),

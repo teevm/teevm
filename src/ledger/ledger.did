@@ -107,6 +107,11 @@ type Purchase = record {
   balance : int;
 };
 type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type DelegatedPurchase = record {
+  // Microcents added to the target account's balance.
+  credited : nat;
+};
+type DelegatedPurchaseResult = variant { Ok : DelegatedPurchase; Err : Error };
 type Stablecoin = variant { Usdc; Usdt };
 // Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
 // least the gas limit times `max_fee_per_gas`.
@@ -195,15 +200,22 @@ service : {
   claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
   // Delegated Ethereum claim for account: credits finalized USDC/USDT transfers to account's
   // deposit address without charging POINTLESS_CLAIM_FEE or applying self-serve rate limits.
+  // Returns only the credited amount so the claimer does not learn private balances.
   // Only a controller or the configured claimer may call this.
-  claim_deposits_for : (principal, vec text) -> (PurchaseResult);
+  claim_deposits_for : (principal, vec text) -> (DelegatedPurchaseResult);
   // Delegated multi-chain claim for request.account: credits finalized stablecoin transfers on
   // request.chain (Ethereum USDC/USDT or Base USDC) to request.account's deposit address without
-  // charging POINTLESS_CLAIM_FEE or applying self-serve rate limits. Only a controller or the
-  // configured claimer may call this.
-  claim_deposits_for_on : (ClaimDepositsForRequest) -> (PurchaseResult);
+  // charging POINTLESS_CLAIM_FEE or applying self-serve rate limits. Returns only the credited
+  // amount so the claimer does not learn private balances. Only a controller or the configured
+  // claimer may call this.
+  claim_deposits_for_on : (ClaimDepositsForRequest) -> (DelegatedPurchaseResult);
   // Returns the configured delegated claimer principal. Only a controller may.
   claimer : () -> (ClaimerResult) query;
+  // Returns the caller's EVM deposit address, indexing it idempotently on first use and optionally
+  // notifying the configured watcher webhook (best-effort). First-time registrations for callers
+  // that are neither controllers nor funded accounts (balance >= POINTLESS_CLAIM_FEE) are bounded
+  // by the global new-account rate limiter; when throttled, the address is still returned without
+  // writing to the index or firing a webhook outcall.
   deposit_address : () -> (DepositAddressResult);
   // Returns indexed deposit addresses with sequence number >= since_seq, clamped to 500 entries.
   // Only a controller or the configured claimer may call this.

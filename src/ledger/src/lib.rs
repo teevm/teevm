@@ -20,8 +20,8 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
-    DepositAddressResult, DepositAddressesResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain,
-    PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult,
+    DelegatedPurchaseResult, DepositAddressResult, DepositAddressesResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult,
     SetWatcherWebhookResult, SettleRequest, TEEVM_ID_VAR, WatcherWebhookConfig, WatcherWebhookResult,
     WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
@@ -313,6 +313,11 @@ fn deposit_addresses_since(since_seq: u64, limit: u32) -> DepositAddressesResult
     Ok(payments::deposit_addresses_since(since_seq, limit))
 }
 
+/// Returns the caller's EVM deposit address, indexing it idempotently on first use and optionally
+/// notifying the configured watcher webhook (best-effort). First-time registrations for callers
+/// that are neither controllers nor funded accounts (`balance >= POINTLESS_CLAIM_FEE`) are bounded
+/// by the global new-account GCRA rate limiter; when throttled, the address is still returned
+/// without writing to the index or firing a webhook outcall.
 #[update]
 async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
@@ -343,19 +348,21 @@ async fn claim_deposits_on(request: ClaimDepositsRequest) -> PurchaseResult {
 
 /// Delegated Ethereum claim for `account`: credits finalized USDC/USDT transfers to `account`'s
 /// deposit address without charging `POINTLESS_CLAIM_FEE` or applying self-serve rate limits.
-/// Only a controller or the configured claimer may call this.
+/// Returns only the credited amount so the claimer does not learn private balances. Only a
+/// controller or the configured claimer may call this.
 #[update]
-async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> PurchaseResult {
+async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
     require_controller_or_claimer("claim deposits for an account")?;
     ethereum::claim_for_on(account, PaymentChain::Ethereum, tx_hashes).await
 }
 
 /// Delegated multi-chain claim for `request.account`: credits finalized stablecoin transfers on
 /// `request.chain` (`Ethereum` USDC/USDT or `Base` USDC) to `request.account`'s deposit address
-/// without charging `POINTLESS_CLAIM_FEE` or applying self-serve rate limits. Only a controller or
-/// the configured claimer may call this.
+/// without charging `POINTLESS_CLAIM_FEE` or applying self-serve rate limits. Returns only the
+/// credited amount so the claimer does not learn private balances. Only a controller or the
+/// configured claimer may call this.
 #[update]
-async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> PurchaseResult {
+async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> DelegatedPurchaseResult {
     require_controller_or_claimer("claim deposits for an account")?;
     ethereum::claim_for_on(request.account, request.chain, request.tx_hashes).await
 }
