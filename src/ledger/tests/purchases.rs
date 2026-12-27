@@ -584,6 +584,7 @@ fn buying_with_usdc_and_usdt_on_an_anvil_devnet() {
     let alice_before = -fee();
     let mixed: u64 = 1_050_000_100;
     assert_eq!(ledger.credits(alice), Some(Int::from(alice_before)));
+    ledger.pic.advance_time(Duration::from_secs(60));
     assert_eq!(
         ledger.claim(
             alice,
@@ -706,6 +707,7 @@ fn a_transaction_that_added_nothing_can_be_claimed_once_the_config_is_corrected(
     assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
 
     ledger.configure(ethereum_payments(&anvil.url));
+    ledger.pic.advance_time(Duration::from_secs(60));
     assert_eq!(
         ledger.claim(alice, &[&usdc]),
         purchase(10 * DOLLAR, 10 * DOLLAR as i64 - fee())
@@ -895,8 +897,18 @@ fn a_new_account_can_self_serve_first_claim_without_a_controller_grant() {
 #[test]
 fn new_account_claim_rate_limit_blocks_throwaway_spam_and_survives_upgrade() {
     let (anvil, ledger) = ledger_on_devnet();
-    let existing = principal(30);
-    ledger.open_at_zero(existing);
+    let prepaid = principal(30);
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: prepaid,
+            amount: Nat::from(POINTLESS_CLAIM_FEE),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(POINTLESS_CLAIM_FEE)));
+    let broke = principal(31);
+    ledger.open_at_zero(broke);
     let bogus = format!("0x{}", "ef".repeat(32));
 
     let noisy = principal(99);
@@ -920,8 +932,19 @@ fn new_account_claim_rate_limit_blocks_throwaway_spam_and_survives_upgrade() {
     ));
     assert_eq!(ledger.credits(blocked), None);
 
-    assert_eq!(ledger.claim(existing, &[&bogus]), Err(Error::NothingToClaim));
-    assert_eq!(ledger.credits(existing), Some(Int::from(-fee())));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(broke, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(broke), Some(Int::from(0)));
+
+    assert_eq!(ledger.claim(prepaid, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(prepaid), Some(Int::from(0)));
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(prepaid, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(ledger.credits(prepaid), Some(Int::from(0)));
 
     ledger
         .pic
@@ -1140,4 +1163,59 @@ fn an_upgrade_from_f6c57a6_preserves_all_stable_memories_and_enables_self_serve_
         Err(Error::PaymentFailed(_))
     ));
     assert_eq!(ledger.credits(dave), None);
+}
+
+#[test]
+fn a_broke_self_opened_account_is_rate_limited_and_can_recover_with_a_real_deposit() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(60);
+    let deposit = ledger.deposit_address(alice);
+
+    let first_tx = anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&first_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+
+    let spent: BalanceResult = ledger.call(
+        ledger.teevm,
+        "charge",
+        (ChargeRequest {
+            account: alice,
+            amount: Nat::from(10 * DOLLAR),
+        },),
+    );
+    assert_eq!(spent, Ok(Int::from(0)));
+
+    let bogus = format!("0x{}", "fa".repeat(32));
+    assert_eq!(ledger.claim(alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(ledger.credits(alice), Some(Int::from(-fee())));
+
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(alice, &[&bogus]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(
+        ledger.credits(alice),
+        Some(Int::from(-fee())),
+        "a broke self-opened account cannot spam unpaid outcalls past the per-principal cooldown"
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(60));
+    let recovery_tx = anvil.send_tokens(USDC, &deposit, 10_000_000);
+    anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&recovery_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64 - fee())
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64 - fee())));
+
+    assert_eq!(ledger.claim(alice, &[&bogus]), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim(alice, &[&bogus]),
+        Err(Error::NothingToClaim),
+        "once prepaid again, repeated claims pay POINTLESS_CLAIM_FEE without hitting the unpaid-claim cooldown"
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(10 * DOLLAR as i64 - 3 * fee())));
 }

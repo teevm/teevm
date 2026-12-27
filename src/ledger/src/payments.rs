@@ -15,12 +15,12 @@ const CONFIG_MEMORY: MemoryId = MemoryId::new(1);
 const CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(2);
 const NEW_ACCOUNT_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(7);
 
-/// Global GCRA spacing per HTTPS outcall for brand-new (unopened) account claims.
+/// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
-/// Global burst capacity in HTTPS outcalls for brand-new account claims.
+/// Global burst capacity in HTTPS outcalls for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_BURST: u64 = 30;
 const NEW_ACCOUNT_BURST_WINDOW_NS: u64 = NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
-/// Per-principal cooldown for brand-new (unopened) account claims.
+/// Per-principal cooldown for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS: u64 = 60_000_000_000;
 const MAX_TRACKED_NEW_PRINCIPALS: usize = 128;
 
@@ -39,7 +39,7 @@ impl NewAccountPrincipalCooldowns {
             .any(|&(principal, until_ns)| principal == account && now_ns < until_ns)
         {
             return Err(Error::PaymentFailed(
-                "new-account claim cooldown active; try again later".to_string(),
+                "unpaid claim cooldown active; try again later".to_string(),
             ));
         }
         Ok(())
@@ -99,7 +99,7 @@ impl NewAccountRateLimit {
         let limit = u128::from(now_ns) + u128::from(NEW_ACCOUNT_BURST_WINDOW_NS);
         if next_tat > limit {
             return Err(Error::PaymentFailed(
-                "too many new-account claims; try again later".to_string(),
+                "too many unpaid claims; try again later".to_string(),
             ));
         }
         self.tat_ns = u64::try_from(next_tat).unwrap_or(u64::MAX);

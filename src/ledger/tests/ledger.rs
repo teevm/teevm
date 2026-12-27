@@ -614,11 +614,21 @@ fn a_pointless_claim_charges_zero_and_negative_balances() {
         Err(Error::PaymentFailed(_))
     ));
     assert_eq!(ledger.balance(bob), Some(Int::from(-fee())), "a zero balance pays");
+    assert!(matches!(
+        ledger.claim_seeing_no_outcall(bob, vec![hash.clone()]),
+        Err(Error::PaymentFailed(_))
+    ));
+    assert_eq!(
+        ledger.balance(bob),
+        Some(Int::from(-fee())),
+        "a rate-limited underfunded claim does not debit again"
+    );
+    ledger.pic.advance_time(Duration::from_secs(60));
     assert!(matches!(ledger.claim(bob, vec![hash]), Err(Error::PaymentFailed(_))));
     assert_eq!(
         ledger.balance(bob),
         Some(Int::from(-2 * fee())),
-        "a negative balance pays again"
+        "a negative balance pays again after cooldown"
     );
     assert!(matches!(ledger.charge(teevm, bob, 1), Err(Error::InvalidArgument(_))));
     assert_eq!(

@@ -140,9 +140,10 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec 
    Your first qualifying claim (`>= $10`) opens and funds your account automatically without a
    controller grant. Below-minimum (`PurchaseTooSmall`) or unfinalized (`NothingToClaim`) claims do
    not create an account and do not mark transfers as credited, so you can wait for finality or top
-   up and claim again. New-account claims enforce a 60-second per-principal cooldown and a global
-   rate limit; once an account exists, valid `claim_deposits` calls that credit nothing keep a
-   `$0.25` pointless-claim fee (refunded in the same write when any transfer credits).
+   up and claim again. Claims from new accounts (and existing accounts with less than `$0.25`
+   prepaid balance) enforce a 60-second per-principal cooldown and a global rate limit; once an
+   account exists, valid `claim_deposits` calls that credit nothing keep a `$0.25` pointless-claim
+   fee (refunded in the same write when any transfer credits).
 
 5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_100_000_000` = `$11.00`):
 

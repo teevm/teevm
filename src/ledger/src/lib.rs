@@ -259,9 +259,10 @@ async fn deposit_address() -> DepositAddressResult {
 /// credited once. Anonymous callers are refused with `Unauthorized`, unconfigured payments return
 /// `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected before any debit,
 /// rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE` before outcalls
-/// (even when the balance is zero or negative), and a credit adds the fee back. A caller with no
-/// account may self-serve its first claim under a per-principal cooldown and global new-account
-/// rate limit, opening the account only when a claim credits at least the minimum purchase.
+/// (even when the balance is zero or negative), and a credit adds the fee back. Claims that cannot
+/// prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts, or existing accounts
+/// with balance below `POINTLESS_CLAIM_FEE`) are gated by a per-principal cooldown and global
+/// rate limit; a qualifying credit opens or recovers the account and refunds the rate-limit slot.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
     ethereum::claim(tx_hashes).await
@@ -361,8 +362,8 @@ fn credited_balance(account: Principal, amount: i64) -> Result<i64, Error> {
         .ok_or_else(|| Error::InvalidArgument("the balance would not fit in 64 bits".to_string()))
 }
 
-pub(crate) fn has_account(account: Principal) -> bool {
-    BALANCES.with_borrow(|balances| balances.contains_key(&account))
+pub(crate) fn balance_i64(account: Principal) -> Option<i64> {
+    BALANCES.with_borrow(|balances| balances.get(&account).map(|balance| balance.0))
 }
 
 pub(crate) fn credit(account: Principal, amount: i64) -> BalanceResult {
@@ -426,7 +427,7 @@ pub(crate) fn credit_existing(account: Principal, amount: i64) -> BalanceResult 
     })
 }
 
-const CLAIM_FEE: i64 = {
+pub(crate) const CLAIM_FEE: i64 = {
     assert!(POINTLESS_CLAIM_FEE <= i64::MAX as u64);
     POINTLESS_CLAIM_FEE as i64
 };

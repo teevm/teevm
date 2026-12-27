@@ -378,7 +378,7 @@ fn trimmed(body: &[u8], keep: &str) -> Option<Vec<u8>> {
 }
 
 enum ClaimCharge {
-    ExistingAccount,
+    ExistingAccount { reserved_ns: Option<u64> },
     NewAccount { reserved_ns: u64 },
 }
 
@@ -404,8 +404,9 @@ fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
 /// Credits the caller for finalized USDC and USDT transfers to its deposit address in `tx_hashes`
 /// once each if their total reaches the minimum purchase. Validates `tx_hashes` before any debit,
 /// rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account before
-/// outcalls and refunds it when any transfer is credited; gates brand-new accounts with the global
-/// new-account rate limit instead and opens the account only on a qualifying credit.
+/// outcalls and refunds it when any transfer is credited; gates claims without enough prepaid
+/// balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing accounts)
+/// with the per-principal cooldown and global rate limit, refunding the slot on a qualifying credit.
 pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
     let config = payments_config()?;
@@ -414,13 +415,28 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
         parse_address(&config.usdc_contract)?,
         parse_address(&config.usdt_contract)?,
     ];
-    let claim_charge = if crate::has_account(buyer) {
-        crate::charge_pointless_claim(buyer)?;
-        ClaimCharge::ExistingAccount
-    } else {
-        let outcalls = 2 + hashes.len() as u64;
-        let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
-        ClaimCharge::NewAccount { reserved_ns }
+    let outcalls = 2 + hashes.len() as u64;
+    let claim_charge = match crate::balance_i64(buyer) {
+        Some(balance) if balance >= crate::CLAIM_FEE => {
+            crate::charge_pointless_claim(buyer)?;
+            ClaimCharge::ExistingAccount { reserved_ns: None }
+        }
+        Some(balance) => {
+            if balance.checked_sub(crate::CLAIM_FEE).is_none() {
+                return Err(Error::InvalidArgument(
+                    "the pointless-claim fee would not fit in a 64-bit balance".to_string(),
+                ));
+            }
+            let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
+            crate::charge_pointless_claim(buyer)?;
+            ClaimCharge::ExistingAccount {
+                reserved_ns: Some(reserved_ns),
+            }
+        }
+        None => {
+            let reserved_ns = payments::acquire_new_account_claim_slot(buyer, ic_cdk::api::time(), outcalls)?;
+            ClaimCharge::NewAccount { reserved_ns }
+        }
     };
     let address = deposit_address(&config, buyer).await?;
     check_chain(&config).await?;
@@ -469,12 +485,16 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             deposits.push(key);
         }
     }
-    let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount);
+    let refund_claim_fee = matches!(claim_charge, ClaimCharge::ExistingAccount { .. });
     let result = payments::credit_claimed_deposits(buyer, &deposits, credited, refund_claim_fee);
-    if result.is_ok()
-        && let ClaimCharge::NewAccount { reserved_ns } = claim_charge
-    {
-        payments::refund_new_account_claim_slot(buyer, reserved_ns);
+    if result.is_ok() {
+        let reserved_ns = match claim_charge {
+            ClaimCharge::ExistingAccount { reserved_ns } => reserved_ns,
+            ClaimCharge::NewAccount { reserved_ns } => Some(reserved_ns),
+        };
+        if let Some(reserved_ns) = reserved_ns {
+            payments::refund_new_account_claim_slot(buyer, reserved_ns);
+        }
     }
     result
 }
