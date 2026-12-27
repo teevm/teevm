@@ -344,22 +344,37 @@ gas cost, and signs and broadcasts a 21,000-gas EIP-1559 transfer with empty cal
 `transform_send`. Retrying an uncertain broadcast for either method with the same nonce cannot
 double-send.
 
-**Delegated claims and planned deposit watcher (Cloudflare Worker).** `deposit_address` is a pure
+**Delegated claims and deposit watcher (Cloudflare Worker).** `deposit_address` is a pure
 derivation with no index write, rate limiter, or outcall. To support automatic deposit crediting
 without putting watching logic or webhook state in the ledger canister, the ledger exposes
-`set_claimer` / `claimer` (controller-only) and delegated `claim_deposits_for` /
-`claim_deposits_for_on` (callable only by a controller or the configured claimer; charges no
-`POINTLESS_CLAIM_FEE`, skips self-serve rate limits, and returns only `DelegatedPurchase { credited }`
-so the claimer never learns private account balances). The planned Cloudflare Worker watcher works
-as follows:
+`set_claimer` / `claimer` / `deposit_root_key` (controller-only) and delegated
+`claim_deposits_for` / `claim_deposits_for_on` (callable only by a controller or the configured
+claimer; charges no `POINTLESS_CLAIM_FEE`, skips self-serve rate limits, and returns only
+`DelegatedPurchase { credited }` so the claimer never learns private account balances). Uncached
+calls from the configured claimer are bounded by a dedicated global GCRA rate limiter stored in
+stable memory (`MemoryId(12)`, 120-outcall burst, 2 s per outcall) to cap canister HTTPS outcall
+cycles; cached replays in `MemoryId(11)` still short-circuit with zero outcalls before touching the
+GCRA, and controller calls are not blocked by a saturated claimer bucket.
 
-- After calling `deposit_address()`, clients call the Worker's `POST /watch {principal}`.
-- The Worker derives the deposit address offline from the ledger's root secp256k1 public key and
-  chain code using the non-hardened derivation path `["eth-deposit", principal]` under the ledger
-  canister ID, so a client cannot register an arbitrary EVM address.
-- The Worker subscribes that derived address to Alchemy Address Activity, waits for finality in a
-  Cloudflare Workflow, and then calls `claim_deposits_for_on` on the ledger canister as the
-  configured claimer.
+The Cloudflare Worker and Workflow live in `workers/deposit-watcher/`:
+
+- After calling `deposit_address()`, the Rust client, CLI, Rust SDK, and WASI P3 SDK call the
+  Worker's `POST /watch {principal}` best-effort against the hardcoded mainnet Worker URL (with a
+  build-time `TEEVM_DEPOSIT_WATCHER_URL` override available only under `test-overrides`).
+- `POST /watch` is rate-limited per client IP, validates the non-anonymous principal, derives the
+  deposit address offline from `LEDGER_ROOT_PUBLIC_KEY` and `LEDGER_ROOT_CHAIN_CODE` using IC
+  extended BIP-32 non-hardened secp256k1 derivation (`["eth-deposit", principal bytes]`), registers
+  it on the configured Alchemy Address Activity webhooks via
+  `PATCH /api/update-webhook-addresses`, and records `address -> principal` in KV idempotently.
+- Incoming webhooks (`/webhook/ethereum`, `/webhook/base`, `/webhook`) verify the
+  `X-Alchemy-Signature` HMAC-SHA256 in constant time over the raw request bytes before parsing
+  JSON, filter non-removed accepted stablecoin transfers to watched addresses, and schedule an
+  idempotent `DepositClaimWorkflow` keyed deterministically by `(chain, txHash, principal)`.
+- `DepositClaimWorkflow` sleeps until finality (`step.sleep`, 15 minutes default for Ethereum and
+  Base, plus one optional 5-minute late-finality retry if the first claim returns
+  `NothingToClaim`), then calls `claim_deposits_for_on` as the claimer identity loaded from Worker
+  secrets (`ALCHEMY_NOTIFY_TOKEN`, `ALCHEMY_ETH_SIGNING_KEY`, `ALCHEMY_BASE_SIGNING_KEY`, and
+  `CLAIMER_IDENTITY_PEM`).
 - **Trust assumption:** the Worker only affects liveness. The ledger canister independently
   re-verifies every finalized stablecoin transfer on-chain before crediting, and users can always
   claim directly through `claim_deposits` / `claim_deposits_on` via the canister API or the Rust

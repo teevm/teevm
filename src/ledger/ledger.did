@@ -88,6 +88,11 @@ type ChargerSetResult = variant { Ok; Err : Error };
 type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
 // The caller's EVM deposit address (shared across Ethereum and Base).
 type DepositAddressResult = variant { Ok : text; Err : Error };
+type DepositRootKey = record {
+  public_key : blob;
+  chain_code : blob;
+};
+type DepositRootKeyResult = variant { Ok : DepositRootKey; Err : Error };
 type Purchase = record {
   // Microcents added to the caller's balance.
   credited : nat;
@@ -202,6 +207,9 @@ service : {
   // Returns the configured delegated claimer principal. Only a controller may.
   claimer : () -> (ClaimerResult) query;
   deposit_address : () -> (DepositAddressResult);
+  // Returns the ledger's root threshold ECDSA public key and chain code for offline
+  // deposit-address derivation. Only a controller may.
+  deposit_root_key : () -> (DepositRootKeyResult);
   // Only a controller may.
   grant : (GrantRequest) -> (BalanceResult);
   // Only a controller may. The stored rpc_url may contain an API key, so other callers are refused.

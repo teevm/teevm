@@ -23,6 +23,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use core::convert::Infallible;
 
@@ -33,15 +34,17 @@ use rand_core::{TryCryptoRng, TryRng};
 use teevm_core::{Client, Transport, TransportError};
 use zeroize::Zeroize;
 
+#[cfg(feature = "test-overrides")]
+pub use teevm_core::CUSTOM_DEPOSIT_WATCHER_URL;
 pub use teevm_core::{
     ATTESTATION_KEY_LEN, ArgumentError, BuiltDeploy, ClientError, Error as CanisterError, FnDsaSignature, IdBytes,
-    LedgerError, MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
-    MAINNET_TEEVM_PRINCIPAL, MAX_CLAIM_TRANSACTIONS, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedRun, Prices,
-    Principal, Purchase, RootKey, RunOptions, SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce,
-    VerificationFailure, VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable,
-    immutable_auto, immutable_xz, mainnet_signer, mainnet_teevm, module_hash, signed_message, updatable_first,
-    updatable_replace, updatable_vk, validate_tx_hash, validate_tx_hashes, verify_deploy, verify_pinned_proof,
-    verify_public_keys, verify_stdout,
+    LedgerError, MAINNET_ATTESTATION_KEY, MAINNET_DEPOSIT_WATCHER_URL, MAINNET_ROOT_KEY, MAINNET_SIGNER,
+    MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, MAX_CLAIM_TRANSACTIONS, ModuleMetadata, Nonce,
+    PINNED_ATTESTATION_KEY, PINNED_DEPOSIT_WATCHER_URL, PinnedRun, Prices, Principal, Purchase, RootKey, RunOptions,
+    SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure, VerifiedPublicKeys,
+    VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, immutable_auto, immutable_xz,
+    mainnet_signer, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace, updatable_vk,
+    validate_tx_hash, validate_tx_hashes, verify_deploy, verify_pinned_proof, verify_public_keys, verify_stdout,
 };
 #[cfg(feature = "check-guest")]
 pub use teevm_core::{GuestCheckError, GuestInfo, check_guest};
@@ -95,6 +98,8 @@ pub fn identity_secp256k1(mut secret: [u8; 32]) -> Result<Arc<dyn Identity>, Ide
 struct AgentTransport {
     agent: Agent,
     caller: Principal,
+    watcher_http: reqwest::Client,
+    watcher_url: Option<String>,
 }
 
 impl Transport for AgentTransport {
@@ -119,6 +124,29 @@ impl Transport for AgentTransport {
             .await
             .map_err(|error| TransportError::new(error.to_string()))
     }
+
+    async fn watch_deposit_address(&self, principal: Principal) -> Result<(), TransportError> {
+        let Some(base_url) = self.watcher_url.as_deref() else {
+            return Ok(());
+        };
+        let endpoint = teevm_core::watch_endpoint(base_url);
+        let body = teevm_core::watch_request_body(principal);
+        let response = self
+            .watcher_http
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| TransportError::new(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(TransportError::new(format!(
+                "deposit watcher returned HTTP {}",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Native teeVM client.
@@ -138,6 +166,7 @@ impl TeevmClient {
             principal(MAINNET_LEDGER),
             RootKey::mainnet(),
             identity,
+            non_empty_watcher_url(PINNED_DEPOSIT_WATCHER_URL),
         )
     }
 
@@ -155,7 +184,14 @@ impl TeevmClient {
         root_key: RootKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
-        Self::connect(url, teevm, ledger, root_key, identity)
+        Self::connect(
+            url,
+            teevm,
+            ledger,
+            root_key,
+            identity,
+            CUSTOM_DEPOSIT_WATCHER_URL.map(str::to_string),
+        )
     }
 
     fn connect(
@@ -164,8 +200,9 @@ impl TeevmClient {
         ledger: Principal,
         root_key: RootKey,
         identity: Arc<dyn Identity>,
+        watcher_url: Option<String>,
     ) -> Result<Self, ClientError> {
-        let transport = build_transport(url, root_key, identity)?;
+        let transport = build_transport(url, root_key, identity, watcher_url)?;
         Ok(Self {
             inner: Client::new(transport, teevm, ledger),
         })
@@ -319,7 +356,21 @@ fn principal(text: &str) -> Principal {
     Principal::from_text(text).unwrap_or_else(|_| panic!("canister id {text}"))
 }
 
-fn build_transport(url: &str, root_key: RootKey, identity: Arc<dyn Identity>) -> Result<AgentTransport, ClientError> {
+fn non_empty_watcher_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn build_transport(
+    url: &str,
+    root_key: RootKey,
+    identity: Arc<dyn Identity>,
+    watcher_url: Option<String>,
+) -> Result<AgentTransport, ClientError> {
     url::Url::parse(url).map_err(|error| ClientError::Transport(error.to_string()))?;
     let agent = Agent::builder()
         .with_url(url)
@@ -328,7 +379,17 @@ fn build_transport(url: &str, root_key: RootKey, identity: Arc<dyn Identity>) ->
         .map_err(|error| ClientError::Transport(error.to_string()))?;
     agent.set_root_key(root_key.as_bytes().to_vec());
     let caller = agent.get_principal().map_err(ClientError::Transport)?;
-    Ok(AgentTransport { agent, caller })
+    let watcher_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|error| ClientError::Transport(error.to_string()))?;
+    Ok(AgentTransport {
+        agent,
+        caller,
+        watcher_http,
+        watcher_url,
+    })
 }
 
 /// Native client for the teeVM remote signer canister (`7rqb7-fqaaa-aaaay-aafsa-cai`).
@@ -364,7 +425,7 @@ impl SignerClient {
         root_key: RootKey,
         identity: Arc<dyn Identity>,
     ) -> Result<Self, ClientError> {
-        let transport = build_transport(url, root_key, identity)?;
+        let transport = build_transport(url, root_key, identity, None)?;
         Ok(Self {
             inner: teevm_core::SignerClient::new(transport, signer),
         })

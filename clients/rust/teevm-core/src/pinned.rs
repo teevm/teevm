@@ -43,6 +43,33 @@ pub const MAINNET_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::MAINNE
 /// holds that build-time key instead.
 pub const PINNED_ATTESTATION_KEY: [u8; ATTESTATION_KEY_LEN] = generated::PINNED_ATTESTATION_KEY;
 
+/// Mainnet deposit-watcher Worker base URL.
+pub const MAINNET_DEPOSIT_WATCHER_URL: &str = generated::MAINNET_DEPOSIT_WATCHER_URL;
+
+/// Build-time deposit-watcher Worker base URL for mainnet sessions.
+///
+/// Equals [`MAINNET_DEPOSIT_WATCHER_URL`] in production builds. When compiled with the
+/// `test-overrides` feature and `TEEVM_DEPOSIT_WATCHER_URL` set at build time, holds
+/// that override instead.
+pub const PINNED_DEPOSIT_WATCHER_URL: &str = generated::PINNED_DEPOSIT_WATCHER_URL;
+
+/// Build-time deposit-watcher override URL for custom/PocketIC test sessions.
+///
+/// `Some` only when compiled with `test-overrides` and a non-empty
+/// `TEEVM_DEPOSIT_WATCHER_URL` build-time override.
+#[cfg(feature = "test-overrides")]
+pub const CUSTOM_DEPOSIT_WATCHER_URL: Option<&str> = generated::CUSTOM_DEPOSIT_WATCHER_URL;
+
+/// Returns the `POST /watch` endpoint URL for a deposit-watcher base URL.
+pub fn watch_endpoint(base_url: &str) -> String {
+    format!("{}/watch", base_url.trim_end_matches('/'))
+}
+
+/// Returns the JSON request body for `POST /watch`.
+pub fn watch_request_body(principal: Principal) -> String {
+    format!(r#"{{"principal":"{}"}}"#, principal.to_text())
+}
+
 #[cfg(not(feature = "test-overrides"))]
 const _: () = {
     let mut i = 0;
@@ -50,6 +77,15 @@ const _: () = {
         assert!(PINNED_ATTESTATION_KEY[i] == MAINNET_ATTESTATION_KEY[i]);
         i += 1;
     }
+    let pinned_url = PINNED_DEPOSIT_WATCHER_URL.as_bytes();
+    let mainnet_url = MAINNET_DEPOSIT_WATCHER_URL.as_bytes();
+    assert!(pinned_url.len() == mainnet_url.len());
+    let mut j = 0;
+    while j < mainnet_url.len() {
+        assert!(pinned_url[j] == mainnet_url[j]);
+        j += 1;
+    }
+    assert!(generated::CUSTOM_DEPOSIT_WATCHER_URL.is_none());
 };
 
 #[cfg(test)]
@@ -80,6 +116,43 @@ mod tests {
             assert_ne!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
         } else {
             assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
+        }
+    }
+
+    #[test]
+    fn deposit_watcher_url_and_helpers_match_build_mode() {
+        assert!(MAINNET_DEPOSIT_WATCHER_URL.starts_with("https://"));
+        assert!(!MAINNET_DEPOSIT_WATCHER_URL.ends_with('/'));
+        assert_eq!(
+            watch_endpoint("https://watcher.example/"),
+            "https://watcher.example/watch"
+        );
+        assert_eq!(
+            watch_endpoint("https://watcher.example"),
+            "https://watcher.example/watch"
+        );
+        let principal = Principal::from_text(MAINNET_TEEVM).unwrap();
+        assert_eq!(
+            watch_request_body(principal),
+            format!(r#"{{"principal":"{MAINNET_TEEVM}"}}"#)
+        );
+        #[cfg(not(feature = "test-overrides"))]
+        assert_eq!(PINNED_DEPOSIT_WATCHER_URL, MAINNET_DEPOSIT_WATCHER_URL);
+        #[cfg(feature = "test-overrides")]
+        match option_env!("TEEVM_DEPOSIT_WATCHER_URL") {
+            Some(value) if !value.trim().is_empty() => {
+                let normalized = value.trim().trim_end_matches('/');
+                assert_eq!(PINNED_DEPOSIT_WATCHER_URL, normalized);
+                assert_eq!(CUSTOM_DEPOSIT_WATCHER_URL, Some(normalized));
+            }
+            Some(_) => {
+                assert_eq!(PINNED_DEPOSIT_WATCHER_URL, "");
+                assert_eq!(CUSTOM_DEPOSIT_WATCHER_URL, None);
+            }
+            None => {
+                assert_eq!(PINNED_DEPOSIT_WATCHER_URL, MAINNET_DEPOSIT_WATCHER_URL);
+                assert_eq!(CUSTOM_DEPOSIT_WATCHER_URL, None);
+            }
         }
     }
 }

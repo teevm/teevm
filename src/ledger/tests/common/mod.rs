@@ -88,3 +88,21 @@ pub fn ledger_c15fc01_wasm() -> Vec<u8> {
         )
     })
 }
+
+/// The ledger wasm at 6352d58 (main with claimer and credited-tx cache, prior to delegated rate limit).
+/// `scripts/test.sh` builds it and sets `TEEVM_LEDGER_6352D58_WASM`.
+#[allow(dead_code)]
+pub fn ledger_6352d58_wasm() -> Vec<u8> {
+    let path = std::env::var_os("TEEVM_LEDGER_6352D58_WASM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/wasm32-unknown-unknown/release/teevm_ledger_6352d58.wasm")
+        });
+    std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run scripts/test.sh or set TEEVM_LEDGER_6352D58_WASM",
+            path.display()
+        )
+    })
+}

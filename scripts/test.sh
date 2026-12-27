@@ -100,6 +100,28 @@ if [[ ! -f "$ledger_c15fc01_wasm" || "$(cat "$ledger_c15fc01_stamp" 2>/dev/null 
 fi
 export TEEVM_LEDGER_C15FC01_WASM="$PWD/$ledger_c15fc01_wasm"
 
+# The ledger at 6352d58 (main with claimer Memory 10 and credited-tx cache Memory 11, prior to
+# delegated-claim GCRA Memory 12), so upgrade tests can verify a clean upgrade from main.
+ledger_6352d58_rev=6352d585d87a21cf1f9c183bef4fbf35eb98a6b8
+ledger_6352d58_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_6352d58.wasm"
+ledger_6352d58_stamp="target/teevm-ledger-6352d58.rev"
+if [[ ! -f "$ledger_6352d58_wasm" || "$(cat "$ledger_6352d58_stamp" 2>/dev/null || true)" != "$ledger_6352d58_rev" ]]; then
+    ledger_6352d58_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-6352d58.XXXXXX")
+    cleanup_ledger_6352d58() {
+        git worktree remove --force "$ledger_6352d58_root/src" 2>/dev/null || true
+        rm -rf "$ledger_6352d58_root"
+    }
+    trap cleanup_ledger_6352d58 EXIT
+    git worktree add --detach "$ledger_6352d58_root/src" "$ledger_6352d58_rev"
+    cargo build --release --locked --manifest-path "$ledger_6352d58_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_6352d58_root/target"
+    mkdir -p "$(dirname "$ledger_6352d58_wasm")"
+    cp "$ledger_6352d58_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_6352d58_wasm"
+    printf '%s\n' "$ledger_6352d58_rev" > "$ledger_6352d58_stamp"
+    cleanup_ledger_6352d58
+    trap - EXIT
+fi
+export TEEVM_LEDGER_6352D58_WASM="$PWD/$ledger_6352d58_wasm"
+
 # teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec
 prior_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"
@@ -150,6 +172,10 @@ fi
 
 source scripts/pocket-ic-cleanup.sh
 pocket_ic_cleanup_enable
+
+if [[ ! -d workers/deposit-watcher/node_modules ]]; then
+    npm ci --prefix workers/deposit-watcher --no-fund --no-audit
+fi
 
 bash scripts/test-pocket-ic-cleanup.sh
 bash scripts/test-deploy-guards.sh

@@ -16,19 +16,30 @@ use std::{
 };
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
-use common::{ledger_base_wasm, ledger_c15fc01_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm, principal};
+use common::{
+    ledger_6352d58_wasm, ledger_base_wasm, ledger_c15fc01_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm,
+    principal,
+};
+use hmac::{Hmac, KeyInit, Mac};
+use k256::{
+    ProjectivePoint, PublicKey, Scalar,
+    elliptic_curve::{CurveAffine, PrimeField, sec1::ToSec1Point},
+};
 use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder,
     common::rest::{CanisterHttpReject, CanisterHttpReply, CanisterHttpResponse, MockCanisterHttpResponse},
     query_candid_as, update_candid_as,
 };
 use serde_json::{Value, json};
+use sha2::Sha512;
+use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
     BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
     ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchase, DelegatedPurchaseResult,
-    DepositAddressResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig,
-    PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest, Stablecoin,
-    TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    DepositAddressResult, DepositRootKeyResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
+    PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult,
+    SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest,
+    WithdrawResult,
 };
 
 /// A threshold ECDSA key on PocketIC's test key subnet.
@@ -285,6 +296,21 @@ impl Ledger {
     ) -> DelegatedPurchaseResult {
         let tx_hashes: Vec<String> = tx_hashes.iter().map(|hash| (*hash).to_string()).collect();
         self.call_seeing_no_outcall(sender, "claim_deposits_for", (account, tx_hashes))
+    }
+
+    fn claim_for_on_seeing_no_outcall(
+        &self,
+        sender: Principal,
+        account: Principal,
+        chain: PaymentChain,
+        tx_hashes: &[&str],
+    ) -> DelegatedPurchaseResult {
+        let request = ClaimDepositsForRequest {
+            account,
+            chain,
+            tx_hashes: tx_hashes.iter().map(|hash| (*hash).to_string()).collect(),
+        };
+        self.call_seeing_no_outcall(sender, "claim_deposits_for_on", (request,))
     }
 
     fn claim_concurrent_manual_and_delegated(
@@ -3512,4 +3538,271 @@ fn correcting_token_contract_does_not_hide_uncredited_transfer_in_cached_tx() {
         "self-serve replay after delegated completion waives the fee with zero outcalls"
     );
     assert_eq!(ledger.credits(bob), Some(Int::from(20 * DOLLAR as i64)));
+}
+
+fn ckd_secp256k1(idx: &[u8], input: &[u8], chain_code: &[u8; 32]) -> ([u8; 32], Scalar) {
+    let mut mac = Hmac::<Sha512>::new_from_slice(chain_code).expect("HMAC-SHA512 accepts 32-byte key");
+    mac.update(input);
+    mac.update(idx);
+    let out: [u8; 64] = mac.finalize().into_bytes().into();
+    let next_chain_code: [u8; 32] = out[32..].try_into().expect("32-byte chain code");
+    let scalar_bytes: [u8; 32] = out[..32].try_into().expect("32-byte scalar");
+    let offset = Scalar::from_repr(scalar_bytes.into());
+    if bool::from(offset.is_none()) {
+        let mut next_input = [0u8; 33];
+        next_input[0] = 0x01;
+        next_input[1..].copy_from_slice(&next_chain_code);
+        ckd_secp256k1(idx, &next_input, chain_code)
+    } else {
+        (next_chain_code, offset.unwrap())
+    }
+}
+
+fn derive_deposit_address_offline(root_public_key: &[u8], root_chain_code: &[u8], account: Principal) -> String {
+    let mut point = ProjectivePoint::from(PublicKey::from_sec1_bytes(root_public_key).unwrap().as_affine());
+    let mut chain_code: [u8; 32] = root_chain_code.try_into().expect("32-byte root chain code");
+    for segment in [b"eth-deposit".as_slice(), account.as_slice()] {
+        let mut ckd_input: [u8; 33] = point
+            .to_affine()
+            .to_sec1_point(true)
+            .as_bytes()
+            .try_into()
+            .expect("33-byte compressed point");
+        loop {
+            let (next_chain_code, offset) = ckd_secp256k1(segment, &ckd_input, &chain_code);
+            let next_point = (point + ProjectivePoint::GENERATOR * offset).to_affine();
+            if !bool::from(next_point.is_identity()) {
+                point = ProjectivePoint::from(next_point);
+                chain_code = next_chain_code;
+                break;
+            }
+            ckd_input[0] = 0x01;
+            ckd_input[1..].copy_from_slice(&next_chain_code);
+        }
+    }
+    let uncompressed = point.to_affine().to_sec1_point(false);
+    let digest = Keccak256::digest(&uncompressed.as_bytes()[1..]);
+    let address: [u8; 20] = digest[12..].try_into().expect("20-byte EVM address");
+    let lower = hex::encode(address);
+    let checksum_hash = hex::encode(Keccak256::digest(lower.as_bytes()));
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (ch, nibble) in lower.chars().zip(checksum_hash.chars()) {
+        if ch.is_ascii_lowercase() && nibble.to_digit(16).unwrap() >= 8 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[test]
+fn offline_derivation_matches_canister_deposit_address_in_pocket_ic() {
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(ethereum_payments("https://example.invalid"));
+
+    let (non_controller_root,): (DepositRootKeyResult,) =
+        update_candid_as(&ledger.pic, ledger.id, principal(1), "deposit_root_key", ()).unwrap();
+    assert!(matches!(non_controller_root, Err(Error::Unauthorized(_))));
+
+    let (root,): (DepositRootKeyResult,) =
+        update_candid_as(&ledger.pic, ledger.id, ledger.controller, "deposit_root_key", ()).unwrap();
+    let root = root.unwrap();
+    assert_eq!(root.public_key.len(), 33);
+    assert_eq!(root.chain_code.len(), 32);
+
+    let principals = vec![
+        Principal::from_slice(&[0x01]),
+        ledger.id,
+        principal(1),
+        principal(2),
+        principal(0x55),
+        Principal::self_authenticating([0xab; 32]),
+    ];
+
+    let mut expected_pairs = Vec::with_capacity(principals.len());
+    for account in principals {
+        let canister_address = ledger.deposit_address(account);
+        let rust_offline = derive_deposit_address_offline(&root.public_key, &root.chain_code, account);
+        assert_eq!(
+            rust_offline,
+            canister_address,
+            "Rust offline derivation must match canister deposit_address() for {}",
+            account.to_text()
+        );
+        expected_pairs.push((account.to_text(), canister_address));
+    }
+
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/deposit-watcher");
+    if worker_dir.join("node_modules").is_dir() {
+        let root_pub_hex = hex::encode(&root.public_key);
+        let root_cc_hex = hex::encode(&root.chain_code);
+        let payload = serde_json::to_string(&expected_pairs).unwrap();
+        let script = r#"
+import { Principal } from "@icp-sdk/core/principal";
+import { deriveDepositAddress } from "./src/derivation.ts";
+const rootPub = process.env.ROOT_PUB;
+const rootCc = process.env.ROOT_CC;
+const pairs = JSON.parse(process.env.PAIRS);
+for (const [principalText, expected] of pairs) {
+  const actual = deriveDepositAddress(rootPub, rootCc, Principal.fromText(principalText).toUint8Array());
+  if (actual !== expected) {
+    console.error(`mismatch for ${principalText}: worker=${actual} canister=${expected}`);
+    process.exit(1);
+  }
+}
+"#;
+        let output = Command::new("node")
+            .current_dir(&worker_dir)
+            .args(["--input-type=module", "-e", script])
+            .env("ROOT_PUB", root_pub_hex)
+            .env("ROOT_CC", root_cc_hex)
+            .env("PAIRS", payload)
+            .output()
+            .expect("invoke node to verify Worker TypeScript derivation");
+        assert!(
+            output.status.success(),
+            "Worker derivation.ts mismatch: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn delegated_claim_rate_limit_caps_claimer_outcalls_and_persists_across_upgrade() {
+    let (anvil, ledger) = ledger_on_devnet();
+    let alice = principal(1);
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+
+    let alice_addr = ledger.deposit_address(alice);
+    let cached_tx = anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    let later_tx = anvil.send_tokens(USDC, &alice_addr, 11_000_000);
+    let controller_tx = anvil.send_tokens(USDC, &alice_addr, 12_000_000);
+    anvil.finalize();
+
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&cached_tx]),
+        delegated_purchase(10 * DOLLAR)
+    );
+
+    for batch in 0u8..5 {
+        let hashes: Vec<String> = (0u8..20)
+            .map(|i| format!("0x{:02x}{:02x}{}", batch + 1, i, "00".repeat(30)))
+            .collect();
+        let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+        assert_eq!(ledger.claim_for(watcher, alice, &refs), Err(Error::NothingToClaim));
+    }
+    let tail_hashes: Vec<String> = (0u8..5).map(|i| format!("0x09{:02x}{}", i, "00".repeat(30))).collect();
+    let tail_refs: Vec<&str> = tail_hashes.iter().map(String::as_str).collect();
+    assert_eq!(ledger.claim_for(watcher, alice, &tail_refs), Err(Error::NothingToClaim));
+
+    let limited = ledger.claim_for_seeing_no_outcall(watcher, alice, &[&later_tx]);
+    assert!(
+        matches!(limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims")),
+        "expected delegated rate limit rejection with zero outcalls, got {limited:?}"
+    );
+
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&cached_tx]),
+        Err(Error::NothingToClaim)
+    );
+
+    assert_eq!(
+        ledger.claim_for(ledger.controller, alice, &[&controller_tx]),
+        delegated_purchase(12 * DOLLAR)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+    let still_limited = ledger.claim_for_seeing_no_outcall(watcher, alice, &[&later_tx]);
+    assert!(
+        matches!(still_limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims")),
+        "rate limit must persist across upgrade, got {still_limited:?}"
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(6));
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&later_tx]),
+        delegated_purchase(11 * DOLLAR)
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(33 * DOLLAR as i64)));
+}
+
+#[test]
+fn upgrade_from_6352d58_preserves_state_and_enables_delegated_rate_limit() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_6352d58_wasm());
+    let dual = dual_chain_payments(&eth_anvil.url, &base_anvil.url);
+    ledger.configure(dual.clone());
+
+    let alice = principal(1);
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+
+    let alice_addr = ledger.deposit_address(alice);
+    let eth_pre = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    eth_anvil.finalize();
+    let base_pre = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_pre]),
+        delegated_purchase(10 * DOLLAR)
+    );
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_pre]),
+        delegated_purchase(12 * DOLLAR)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(22 * DOLLAR as i64)));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(dual));
+
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&eth_pre]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger.claim_for_on_seeing_no_outcall(watcher, alice, PaymentChain::Base, &[&base_pre]),
+        Err(Error::NothingToClaim)
+    );
+
+    let eth_post = eth_anvil.send_tokens(USDC, &alice_addr, 15_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_post]),
+        delegated_purchase(15 * DOLLAR)
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(37 * DOLLAR as i64)));
 }

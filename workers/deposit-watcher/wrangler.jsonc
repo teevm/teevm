@@ -1,0 +1,65 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "teevm-deposit-watcher",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "WATCHED_ADDRESSES",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "workflows": [
+    {
+      "name": "deposit-claim-workflow",
+      "binding": "DEPOSIT_CLAIM_WORKFLOW",
+      "class_name": "DepositClaimWorkflow"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "WATCH_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    }
+  ],
+  "secrets": {
+    "required": [
+      "ALCHEMY_NOTIFY_TOKEN",
+      "ALCHEMY_ETH_SIGNING_KEY",
+      "ALCHEMY_BASE_SIGNING_KEY",
+      "CLAIMER_IDENTITY_PEM"
+    ]
+  },
+  "vars": {
+    "IC_HOST": "https://ic0.app",
+    "IC_ROOT_KEY": "",
+    "LEDGER_CANISTER_ID": "thdmq-qqaaa-aaaay-aae4a-cai",
+    "ETH_USDC_CONTRACT": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "ETH_USDT_CONTRACT": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+    "BASE_USDC_CONTRACT": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "ETH_FINALITY_DELAY_SECONDS": "900",
+    "BASE_FINALITY_DELAY_SECONDS": "900",
+    "LATE_FINALITY_RETRY_DELAY_SECONDS": "300",
+    "ALCHEMY_API_BASE_URL": "https://dashboard.alchemy.com",
+    "LEDGER_ROOT_PUBLIC_KEY": "",
+    "LEDGER_ROOT_CHAIN_CODE": "",
+    "ALCHEMY_ETH_WEBHOOK_ID": "",
+    "ALCHEMY_BASE_WEBHOOK_ID": ""
+  }
+}

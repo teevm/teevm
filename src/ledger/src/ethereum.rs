@@ -13,8 +13,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, Error, EthereumPayments, PaymentChain, Purchase,
-    PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest, WithdrawResult, Withdrawal,
+    BasePayments, DelegatedPurchase, DelegatedPurchaseResult, DepositRootKey, DepositRootKeyResult, Error,
+    EthereumPayments, PaymentChain, Purchase, PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest,
+    WithdrawResult, Withdrawal,
 };
 
 use crate::{
@@ -221,6 +222,12 @@ pub async fn caller_deposit_address() -> Result<String, Error> {
     let buyer = payments::buyer()?;
     let key_name = deposit_key_name()?;
     Ok(checksummed(&deposit_address(&key_name, buyer).await?))
+}
+
+pub async fn deposit_root_key() -> DepositRootKeyResult {
+    let key_name = deposit_key_name()?;
+    let (public_key, chain_code) = payments::deposit_root_public_key(&key_name).await?;
+    Ok(DepositRootKey { public_key, chain_code })
 }
 
 /// A path segment or query value at least this long is treated as an API key when an error quotes it.
@@ -651,11 +658,25 @@ pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseRe
     }
 }
 
+/// Who authorized a delegated claim call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegatedCaller {
+    Controller,
+    Claimer,
+}
+
 /// Delegated variant of [`claim_on`] for a controller or the configured claimer: verifies finalized
 /// transfers to `account`'s deposit address and credits them atomically without charging
-/// `POINTLESS_CLAIM_FEE` or touching the self-serve rate limiter. Returns only the credited amount
-/// so the claimer does not learn the account's private balance.
-pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
+/// `POINTLESS_CLAIM_FEE` or touching the self-serve rate limiter. Uncached calls from the
+/// configured claimer are bounded by the delegated-claim GCRA rate limiter to cap HTTPS outcall
+/// cycles. Returns only the credited amount so the claimer does not learn the account's private
+/// balance.
+pub async fn claim_for_on(
+    caller: DelegatedCaller,
+    account: Principal,
+    chain: PaymentChain,
+    tx_hashes: Vec<String>,
+) -> DelegatedPurchaseResult {
     if account == Principal::anonymous() {
         return Err(Error::InvalidArgument(
             "the anonymous principal cannot hold credits".to_string(),
@@ -670,6 +691,10 @@ pub async fn claim_for_on(account: Principal, chain: PaymentChain, tx_hashes: Ve
         .all(|hash| payments::is_tx_credited_to(config_fingerprint, hash, account))
     {
         return Err(Error::NothingToClaim);
+    }
+    if caller == DelegatedCaller::Claimer {
+        let outcalls = 2 + hashes.len() as u64;
+        payments::acquire_delegated_claim_slot(ic_cdk::api::time(), outcalls)?;
     }
     match verify_and_credit_deposits(
         account,

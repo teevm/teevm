@@ -1,17 +1,19 @@
 use candid::Principal;
 use teevm_core::{Transport, TransportError};
 
+use crate::http::post_json;
 use crate::ic::IcHttp;
 
 /// [`Transport`] over IC HTTP v2 and v3.
 pub(crate) struct WasiTransport {
     http: IcHttp,
+    watcher_url: Option<String>,
 }
 
 impl WasiTransport {
-    /// Wraps an IC HTTP client.
-    pub(crate) fn new(http: IcHttp) -> Self {
-        Self { http }
+    /// Wraps an IC HTTP client and optional deposit-watcher base URL.
+    pub(crate) fn new(http: IcHttp, watcher_url: Option<String>) -> Self {
+        Self { http, watcher_url }
     }
 }
 
@@ -32,5 +34,23 @@ impl Transport for WasiTransport {
             .update(canister, method, args)
             .await
             .map_err(|error| TransportError::new(error.to_string()))
+    }
+
+    async fn watch_deposit_address(&self, principal: Principal) -> Result<(), TransportError> {
+        let Some(base_url) = self.watcher_url.as_deref() else {
+            return Ok(());
+        };
+        let endpoint = teevm_core::watch_endpoint(base_url);
+        let body = teevm_core::watch_request_body(principal).into_bytes();
+        let response = post_json(&endpoint, body)
+            .await
+            .map_err(|error| TransportError::new(error.to_string()))?;
+        if !(200..300).contains(&response.status) {
+            return Err(TransportError::new(format!(
+                "deposit watcher returned HTTP {}",
+                response.status
+            )));
+        }
+        Ok(())
     }
 }
