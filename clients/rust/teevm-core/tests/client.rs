@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use candid::{Principal, encode_args};
+use candid::{Int, Nat, Principal, encode_args};
 use ed25519_dalek::Signer as _;
 use fn_dsa::{
     DomainContext, FN_DSA_LOGN_1024, HASH_ID_RAW, KeyPairGenerator as _, KeyPairGenerator1024, SigningKey as _,
@@ -19,10 +19,11 @@ use rand_chacha_010::ChaCha20Rng;
 use rand_chacha_010::rand_core::SeedableRng as _;
 use serde_bytes::ByteBuf;
 use teevm_core::{
-    ArgumentError, Client, ClientError, MAINNET_ATTESTATION_KEY, Nonce, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT,
-    PrepareRequest, PrepareResponse, PrepareResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunOptions,
-    RunRequest, RunResponse, RunResult, STDOUT_LIMIT, SignatureScheme, SigningNonce, Transport, TransportError,
-    VerificationFailure, Vk, public_keys_message,
+    ArgumentError, Client, ClientError, DepositAddressResult, LedgerError, MAINNET_ATTESTATION_KEY,
+    MAX_CLAIM_TRANSACTIONS, Nonce, PINNED_ATTESTATION_KEY, PUBLIC_KEYS_CONTEXT, PrepareRequest, PrepareResponse,
+    PrepareResult, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, Purchase, PurchaseResponse, PurchaseResult,
+    RunOptions, RunRequest, RunResponse, RunResult, STDOUT_LIMIT, SignatureScheme, SigningNonce, Transport,
+    TransportError, VerificationFailure, Vk, public_keys_message, validate_tx_hash, validate_tx_hashes,
 };
 
 type Kem = MlKem1024P384;
@@ -604,4 +605,290 @@ fn pinned_client_skips_attestation_key_query_and_rejects_key_swap() {
     assert_eq!(verified.keys()[&SignatureScheme::Ed25519], ready.public_key);
     let ok_calls: Vec<String> = ok_log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
     assert_eq!(ok_calls, vec!["public_keys"]);
+}
+
+struct RecordedCall {
+    is_update: bool,
+    canister: Principal,
+    method: String,
+    args: Vec<u8>,
+}
+
+struct LedgerMock {
+    caller: Principal,
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    replies: BTreeMap<String, Vec<u8>>,
+}
+
+impl Transport for LedgerMock {
+    fn caller(&self) -> Principal {
+        self.caller
+    }
+
+    async fn query(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.record(false, canister, method, args)
+    }
+
+    async fn update(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, TransportError> {
+        self.record(true, canister, method, args)
+    }
+}
+
+impl LedgerMock {
+    fn record(
+        &self,
+        is_update: bool,
+        canister: Principal,
+        method: &str,
+        args: &[u8],
+    ) -> Result<Vec<u8>, TransportError> {
+        self.calls.lock().unwrap().push(RecordedCall {
+            is_update,
+            canister,
+            method: method.to_string(),
+            args: args.to_vec(),
+        });
+        self.replies
+            .get(method)
+            .cloned()
+            .ok_or_else(|| TransportError::new(method))
+    }
+}
+
+#[test]
+fn deposit_address_calls_ledger_update_and_handles_errors() {
+    let caller = Principal::self_authenticating([7u8; 32]);
+    let teevm = Principal::from_slice(&[1]);
+    let ledger = Principal::from_slice(&[2]);
+    let expected = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(
+        LedgerMock {
+            caller,
+            calls: Arc::clone(&calls),
+            replies: BTreeMap::from([(
+                "deposit_address".to_string(),
+                encode_args((DepositAddressResult::Ok(expected.clone()),)).unwrap(),
+            )]),
+        },
+        teevm,
+        ledger,
+    );
+    let address = pollster::block_on(client.deposit_address()).unwrap();
+    assert_eq!(address, expected);
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].is_update);
+    assert_eq!(recorded[0].canister, ledger);
+    assert_eq!(recorded[0].method, "deposit_address");
+    assert_eq!(recorded[0].args, encode_args(()).unwrap());
+    drop(recorded);
+
+    let err_client = Client::new(
+        LedgerMock {
+            caller,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            replies: BTreeMap::from([(
+                "deposit_address".to_string(),
+                encode_args((DepositAddressResult::Err(LedgerError::NotAccepted(
+                    "Ethereum payments are not configured".to_string(),
+                )),))
+                .unwrap(),
+            )]),
+        },
+        teevm,
+        ledger,
+    );
+    assert_eq!(
+        pollster::block_on(err_client.deposit_address()).unwrap_err(),
+        ClientError::Ledger(LedgerError::NotAccepted(
+            "Ethereum payments are not configured".to_string()
+        ))
+    );
+
+    let anon_calls = Arc::new(Mutex::new(Vec::new()));
+    let anon_client = Client::new(
+        LedgerMock {
+            caller: Principal::anonymous(),
+            calls: Arc::clone(&anon_calls),
+            replies: BTreeMap::new(),
+        },
+        teevm,
+        ledger,
+    );
+    assert_eq!(
+        pollster::block_on(anon_client.deposit_address()).unwrap_err(),
+        ClientError::Argument(ArgumentError::Anonymous)
+    );
+    assert!(anon_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn claim_deposits_validates_locally_and_decodes_purchase_and_errors() {
+    let caller = Principal::self_authenticating([7u8; 32]);
+    let teevm = Principal::from_slice(&[1]);
+    let ledger = Principal::from_slice(&[2]);
+    let tx_upper = format!("0x{}", "AB".repeat(32));
+    let tx_lower = format!("0x{}", "ab".repeat(32));
+    let tx_two = format!("0x{}", "cd".repeat(32));
+
+    assert_eq!(validate_tx_hash(&tx_upper), Ok(tx_lower.clone()));
+    for bad in [
+        "",
+        "0x",
+        "0x12",
+        &"ab".repeat(32),
+        &format!("0X{}", "ab".repeat(32)),
+        &format!("0x{}", "ab".repeat(31)),
+        &format!("0x{}a", "ab".repeat(32)),
+        &format!("0x{}zz", "ab".repeat(31)),
+        &format!("0x{}é", "a".repeat(62)),
+    ] {
+        assert_eq!(validate_tx_hash(bad), Err(ArgumentError::InvalidTxHash), "{bad}");
+    }
+
+    let twenty: Vec<String> = (0..MAX_CLAIM_TRANSACTIONS)
+        .map(|index| format!("0x{index:064x}"))
+        .collect();
+    let mut twenty_with_dup = twenty.clone();
+    twenty_with_dup.push(twenty[0].to_ascii_uppercase().replace("0X", "0x"));
+    assert_eq!(validate_tx_hashes(&twenty_with_dup).unwrap(), twenty);
+
+    let twenty_one: Vec<String> = (0..=MAX_CLAIM_TRANSACTIONS)
+        .map(|index| format!("0x{index:064x}"))
+        .collect();
+    assert_eq!(
+        validate_tx_hashes(&twenty_one).unwrap_err(),
+        ArgumentError::TooManyTxHashes {
+            got: MAX_CLAIM_TRANSACTIONS + 1,
+            limit: MAX_CLAIM_TRANSACTIONS,
+        }
+    );
+
+    let local_calls = Arc::new(Mutex::new(Vec::new()));
+    let local_client = Client::new(
+        LedgerMock {
+            caller,
+            calls: Arc::clone(&local_calls),
+            replies: BTreeMap::new(),
+        },
+        teevm,
+        ledger,
+    );
+    assert_eq!(
+        pollster::block_on(local_client.claim_deposits::<&str>(&[])).unwrap_err(),
+        ClientError::Argument(ArgumentError::EmptyTxHashes)
+    );
+    assert_eq!(
+        pollster::block_on(local_client.claim_deposits(&["0x12"])).unwrap_err(),
+        ClientError::Argument(ArgumentError::InvalidTxHash)
+    );
+    assert_eq!(
+        pollster::block_on(local_client.claim_deposits(&twenty_one)).unwrap_err(),
+        ClientError::Argument(ArgumentError::TooManyTxHashes {
+            got: MAX_CLAIM_TRANSACTIONS + 1,
+            limit: MAX_CLAIM_TRANSACTIONS,
+        })
+    );
+    assert!(local_calls.lock().unwrap().is_empty());
+
+    let anon_calls = Arc::new(Mutex::new(Vec::new()));
+    let anon_client = Client::new(
+        LedgerMock {
+            caller: Principal::anonymous(),
+            calls: Arc::clone(&anon_calls),
+            replies: BTreeMap::new(),
+        },
+        teevm,
+        ledger,
+    );
+    assert_eq!(
+        pollster::block_on(anon_client.claim_deposits(&[&tx_lower])).unwrap_err(),
+        ClientError::Argument(ArgumentError::Anonymous)
+    );
+    assert!(anon_calls.lock().unwrap().is_empty());
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let client = Client::new(
+        LedgerMock {
+            caller,
+            calls: Arc::clone(&calls),
+            replies: BTreeMap::from([(
+                "claim_deposits".to_string(),
+                encode_args((PurchaseResult::Ok(PurchaseResponse {
+                    credited: Nat::from(1_000_000_000u64),
+                    balance: Int::from(1_250_000_000i64),
+                }),))
+                .unwrap(),
+            )]),
+        },
+        teevm,
+        ledger,
+    );
+    let purchase = pollster::block_on(client.claim_deposits(&[&tx_upper, &tx_two, &tx_lower])).unwrap();
+    assert_eq!(
+        purchase,
+        Purchase {
+            credited: 1_000_000_000,
+            balance: 1_250_000_000,
+        }
+    );
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].is_update);
+    assert_eq!(recorded[0].canister, ledger);
+    assert_eq!(recorded[0].method, "claim_deposits");
+    let (sent_hashes,): (Vec<String>,) = candid::decode_args(&recorded[0].args).unwrap();
+    assert_eq!(sent_hashes, vec![tx_lower.clone(), tx_two]);
+    drop(recorded);
+
+    for ledger_error in [
+        LedgerError::NoAccount,
+        LedgerError::NothingToClaim,
+        LedgerError::PurchaseTooSmall(Nat::from(600_000_000u64)),
+        LedgerError::NotAccepted("disabled".to_string()),
+        LedgerError::PaymentFailed("rpc failed".to_string()),
+        LedgerError::InvalidArgument("bad".to_string()),
+        LedgerError::Unauthorized("denied".to_string()),
+    ] {
+        let err_client = Client::new(
+            LedgerMock {
+                caller,
+                calls: Arc::new(Mutex::new(Vec::new())),
+                replies: BTreeMap::from([(
+                    "claim_deposits".to_string(),
+                    encode_args((PurchaseResult::Err(ledger_error.clone()),)).unwrap(),
+                )]),
+            },
+            teevm,
+            ledger,
+        );
+        let got = pollster::block_on(err_client.claim_deposits(&[&tx_lower])).unwrap_err();
+        assert_eq!(got, ClientError::Ledger(ledger_error.clone()));
+        if let LedgerError::PurchaseTooSmall(_) = ledger_error {
+            assert!(got.to_string().contains("600000000"), "{got}");
+        }
+    }
+
+    let overflow_client = Client::new(
+        LedgerMock {
+            caller,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            replies: BTreeMap::from([(
+                "claim_deposits".to_string(),
+                encode_args((PurchaseResult::Ok(PurchaseResponse {
+                    credited: Nat::from(u128::from(u64::MAX) + 1),
+                    balance: Int::from(1i64),
+                }),))
+                .unwrap(),
+            )]),
+        },
+        teevm,
+        ledger,
+    );
+    assert_eq!(
+        pollster::block_on(overflow_client.claim_deposits(&[&tx_lower])).unwrap_err(),
+        ClientError::BalanceRange
+    );
 }

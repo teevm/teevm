@@ -92,24 +92,36 @@ Every paid call (`deploy`, `prepare`, `public_keys`, and `run`) is charged to th
 authenticated principal in USD credits held by a companion ledger canister
 (`thdmq-qqaaa-aaaay-aae4a-cai` on mainnet). Any non-anonymous principal can self-serve open and
 fund an account by sending USDC or USDT on Ethereum mainnet ($10 minimum) to its address from
-`deposit_address` and claiming finalized transaction hashes with `claim_deposits`. Ledger
-controllers can also grant credits directly. `deploy` charges a fixed base plus per-byte fee,
-`prepare` defaults to `$0.00` (folded into `run`), and `public_keys` and `run` bill for the
-instructions executed. Call the `prices` query to read the current rates.
+`deposit_address` (`teevm deposit-address`) and claiming finalized transaction hashes with
+`claim_deposits` (`teevm claim <tx_hash>...`); for an existing account, the ledger keeps a `$0.25`
+pointless-claim fee whenever a claim adds no credit (including below-minimum finalized transfers,
+repeated or unfinalized transactions, and failed network reads). Ledger controllers can also grant
+credits directly. `deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00`
+(folded into `run`), and `public_keys` and `run` bill for the instructions executed. Call the
+`prices` query to read the current rates.
 
 ## Mainnet onboarding
 
 To fund a new principal on mainnet and run a guest program:
 
-1. **Create a non-anonymous ICP identity** (anonymous callers cannot hold credits or claim deposits):
+1. **Create a non-anonymous PEM-backed ICP identity** (anonymous callers cannot hold credits or
+   claim deposits; `icp identity new` defaults to `--storage keyring`, which has no PEM on disk):
 
 ```bash
-icp identity new alice
-icp identity default alice
+icp identity new alice --storage plaintext && icp identity default alice
 icp identity principal
 ```
 
+   Alternatively, use `--storage password` and pass `--identity-password-file` to `teevm`, or
+   export an existing keyring identity with `icp identity export <name>`.
+
 2. **Get your Ethereum deposit address** from the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`):
+
+```bash
+teevm --identity alice deposit-address
+```
+
+   Or directly with `icp`:
 
 ```bash
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
@@ -134,6 +146,12 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
 4. **Claim your deposit(s)** with the `0x`-prefixed Ethereum transaction hash(es):
 
 ```bash
+teevm --identity alice claim 0x<tx-hash>
+```
+
+   Or directly with `icp`:
+
+```bash
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
 ```
 
@@ -142,19 +160,21 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec 
    not create an account and do not mark transfers as credited, so you can wait for finality or top
    up and claim again. Claims from new accounts (and existing accounts with less than `$0.25`
    prepaid balance) enforce a 60-second per-principal cooldown and a global rate limit; once an
-   account exists, valid `claim_deposits` calls that credit nothing keep a `$0.25` pointless-claim
-   fee (refunded in the same write when any transfer credits).
+   account exists, valid `claim_deposits` calls that add no credit (including below-minimum
+   finalized transfers, repeated or unfinalized transactions, and failed network reads) keep a
+   `$0.25` pointless-claim fee (refunded in the same write when any transfer credits), so retrying
+   errors can spend credits.
 
 5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_100_000_000` = `$11.00`):
 
 ```bash
-icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principal \"$(icp identity principal)\")"
+teevm --identity alice balance
 ```
 
-   Or with the installed `teevm` CLI:
+   Or directly with `icp`:
 
 ```bash
-teevm --identity alice balance
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai balance_of "(principal \"$(icp identity principal)\")"
 ```
 
 6. **Build, deploy, and run a guest on teeVM** (`tacke-5iaaa-aaaay-aae4q-cai` on mainnet; install

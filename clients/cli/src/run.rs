@@ -90,7 +90,8 @@ pub async fn main() -> Result<(), String> {
 }
 
 async fn network(flags: Flags, command: Command) -> Result<(), String> {
-    let session = open_session(&flags)?;
+    let require_authenticated = !matches!(command, Command::Prices);
+    let session = open_session(&flags, require_authenticated)?;
     match command {
         Command::PublicKey {
             vk,
@@ -125,6 +126,18 @@ async fn network(flags: Flags, command: Command) -> Result<(), String> {
         Command::LedgerBalance => {
             let balance = session.ledger_balance().await.map_err(|error| error.to_string())?;
             println!("balance {balance}");
+        }
+        Command::DepositAddress => {
+            let address = session.deposit_address().await.map_err(|error| error.to_string())?;
+            println!("deposit-address {address}");
+        }
+        Command::Claim { tx_hashes } => {
+            let purchase = session
+                .claim_deposits(&tx_hashes)
+                .await
+                .map_err(|error| error.to_string())?;
+            println!("credited {}", purchase.credited);
+            println!("balance {}", purchase.balance);
         }
         Command::Deploy { wasm, gzip, xz } => {
             let bytes = std::fs::read(&wasm).map_err(|error| format!("read {wasm}: {error}"))?;
@@ -197,7 +210,7 @@ async fn sign_deploy_remote(
     out: Option<&Path>,
     allow_oversized: bool,
 ) -> Result<crate::offline::SignDeployOutput, String> {
-    let loaded = load_detailed(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    let loaded = load_detailed(flags.identity.as_deref(), flags.identity_password_file.as_deref(), true)?;
     let mut protected_inputs: Vec<(&str, &Path)> = Vec::new();
     if let Some(pem_path) = loaded.pem_path.as_deref() {
         protected_inputs.push(("--identity", pem_path));
@@ -260,7 +273,7 @@ async fn signer_network(flags: &Flags, command: SignerCommand) -> Result<(), Str
 }
 
 fn open_signer_session(flags: &Flags) -> Result<SignerSession, String> {
-    let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+    let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref(), true)?;
     open_signer_session_with_identity(flags, identity)
 }
 
@@ -288,8 +301,12 @@ fn open_signer_session_with_identity(flags: &Flags, identity: Identity) -> Resul
     }
 }
 
-fn open_session(flags: &Flags) -> Result<Session, String> {
-    let identity = load(flags.identity.as_deref(), flags.identity_password_file.as_deref())?;
+fn open_session(flags: &Flags, require_authenticated: bool) -> Result<Session, String> {
+    let identity = load(
+        flags.identity.as_deref(),
+        flags.identity_password_file.as_deref(),
+        require_authenticated,
+    )?;
     #[cfg(feature = "test-overrides")]
     {
         let url = flags.url.clone().ok_or("--url is required")?;

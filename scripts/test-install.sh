@@ -151,6 +151,35 @@ if [[ "$missing_out" == *"ic0.app"* || "$default_out" == *"ic0.app"* ]]; then
     exit 1
 fi
 
+icp_empty=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-empty.XXXXXX")
+icp_anon=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-anon.XXXXXX")
+mkdir -p "$icp_anon/identity"
+printf '%s\n' '{"v":1,"default":"anonymous"}' > "$icp_anon/identity/identity_defaults.json"
+sample_tx="0x$(printf '%064d' 1)"
+check_auth_guidance() {
+    local empty_id_out empty_id_status anon_id_out anon_id_status
+    set +e
+    empty_id_out=$(ICP_HOME="$icp_empty" "$prefix/bin/teevm" "$@" 2>&1)
+    empty_id_status=$?
+    anon_id_out=$(ICP_HOME="$icp_anon" "$prefix/bin/teevm" "$@" 2>&1)
+    anon_id_status=$?
+    set -e
+    if [[ "$empty_id_status" -eq 0 || "$empty_id_out" != *"icp identity new <name> --storage plaintext && icp identity default <name>"* || "$empty_id_out" == *"ic0.app"* ]]; then
+        echo "expected missing identity guidance for '$*':" >&2
+        echo "$empty_id_out" >&2
+        exit 1
+    fi
+    if [[ "$anon_id_status" -eq 0 || "$anon_id_out" != *"icp identity new <name> --storage plaintext && icp identity default <name>"* || "$anon_id_out" == *"ic0.app"* ]]; then
+        echo "expected anonymous identity guidance for '$*':" >&2
+        echo "$anon_id_out" >&2
+        exit 1
+    fi
+}
+check_auth_guidance balance
+check_auth_guidance deposit-address
+check_auth_guidance claim "$sample_tx"
+rm -rf "$icp_empty" "$icp_anon"
+
 icp_offline=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-offline.XXXXXX")
 icp_bin=$(mktemp -d "${TMPDIR:-/tmp}/teevm-icp-bin.XXXXXX")
 export_tmp=$(mktemp -d "${TMPDIR:-/tmp}/teevm-export-tmp.XXXXXX")

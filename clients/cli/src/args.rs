@@ -47,6 +47,13 @@ pub enum Command {
     Prices,
     /// Read the caller's ledger balance.
     LedgerBalance,
+    /// Read the caller's Ethereum deposit address.
+    DepositAddress,
+    /// Claim finalized Ethereum stablecoin deposits.
+    Claim {
+        /// Validated, deduplicated `0x`-prefixed 32-byte transaction hashes.
+        tx_hashes: Vec<String>,
+    },
     /// Deploy an immutable module.
     Deploy {
         /// Wasm path (raw, gzipped, or xz-compressed).
@@ -286,6 +293,11 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
             expect_flags(&args[1..], &[], &[])?;
             Ok(Command::LedgerBalance)
         }
+        "deposit-address" => {
+            expect_flags(&args[1..], &[], &[])?;
+            Ok(Command::DepositAddress)
+        }
+        "claim" => parse_claim(&args[1..]),
         "public-key" => {
             expect_flags(&args[1..], &["--vk", "--signing-nonce", "--scheme"], &[])?;
             Ok(Command::PublicKey {
@@ -350,6 +362,41 @@ fn parse_check(args: &[String]) -> Result<Command, String> {
     expect_flags(args, &["--wasm"], &[])?;
     let wasm = single_required(args, "--wasm")?;
     Ok(Command::Check { wasm })
+}
+
+fn parse_claim(args: &[String]) -> Result<Command, String> {
+    const MAX_CLAIM_TRANSACTIONS: usize = 20;
+    if args.is_empty() {
+        return Err("claim requires at least one transaction hash".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tx_hashes = Vec::new();
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg}"));
+        }
+        let Some(hex) = arg.strip_prefix("0x") else {
+            return Err(format!(
+                "invalid transaction hash {arg}: expected 0x followed by 64 hex characters"
+            ));
+        };
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "invalid transaction hash {arg}: expected 0x followed by 64 hex characters"
+            ));
+        }
+        let normalized = format!("0x{}", hex.to_ascii_lowercase());
+        if seen.insert(normalized.clone()) {
+            tx_hashes.push(normalized);
+        }
+    }
+    if tx_hashes.len() > MAX_CLAIM_TRANSACTIONS {
+        return Err(format!(
+            "claim accepts at most {MAX_CLAIM_TRANSACTIONS} distinct transaction hashes, got {}",
+            tx_hashes.len()
+        ));
+    }
+    Ok(Command::Claim { tx_hashes })
 }
 
 fn parse_keygen(args: &[String]) -> Result<Command, String> {
@@ -607,6 +654,8 @@ pub fn help(topic: Option<&str>) -> &'static str {
         Some("public-key") => HELP_PUBLIC_KEY,
         Some("prices") => HELP_PRICES,
         Some("balance") => HELP_LEDGER,
+        Some("deposit-address") => HELP_DEPOSIT_ADDRESS,
+        Some("claim") => HELP_CLAIM,
         Some("deploy") => HELP_DEPLOY,
         Some("prepare") => HELP_PREPARE,
         Some("run") => HELP_RUN,
@@ -637,6 +686,8 @@ Commands:
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
   balance              Read the caller's ledger balance.
+  deposit-address      Read the caller's Ethereum deposit address.
+  claim                Claim finalized Ethereum USDC/USDT deposits.
   deploy               Deploy an immutable Wasm module.
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
@@ -671,6 +722,8 @@ Commands:
   public-key           Fetch and verify scheme public keys.
   prices               Read the prices query.
   balance              Read the caller's ledger balance.
+  deposit-address      Read the caller's Ethereum deposit address.
+  claim                Claim finalized Ethereum USDC/USDT deposits.
   deploy               Deploy an immutable Wasm module.
   prepare              Draw the HPKE input key for a prepare nonce.
   run                  Seal stdin or a file, run the guest, and verify signatures.
@@ -703,6 +756,26 @@ const HELP_LEDGER: &str = "\
 teevm balance
 
 Prints the caller's ledger balance in microcents.
+";
+
+const HELP_DEPOSIT_ADDRESS: &str = "\
+teevm deposit-address
+
+Prints the caller's EIP-55 checksummed Ethereum deposit address for USDC and USDT credits.
+Requires a non-anonymous identity.
+";
+
+const HELP_CLAIM: &str = "\
+teevm claim <tx_hash>...
+
+Claims finalized USDC and USDT transfers sent to the caller's deposit address and prints
+`credited` and `balance` in microcents. Accepts 1 to 20 distinct 0x-prefixed 32-byte
+transaction hashes. Requires a non-anonymous identity; a qualifying first claim opens and
+funds an account self-serve (rate-limited for new or underfunded accounts).
+Uncredited finalized transfers in the claim must total at least $10 (1000000000 microcents).
+For an existing account, the ledger keeps a $0.25 (25000000 microcents) fee whenever a claim
+adds no credit, including below-minimum transfers, already-credited or unfinalized
+transactions, and failed network reads, so retrying a failing claim spends credits.
 ";
 
 const HELP_DEPLOY: &str = "\
@@ -1297,5 +1370,108 @@ mod tests {
                 .contains("cannot both be set")
         );
         assert!(help(Some("deploy")).contains("--xz"));
+    }
+
+    #[test]
+    fn deposit_address_and_claim_argument_parsing_and_help() {
+        let tx_a_upper = format!("0x{}", "AB".repeat(32));
+        let tx_a_lower = format!("0x{}", "ab".repeat(32));
+        let tx_b = format!("0x{}", "cd".repeat(32));
+
+        let deposit = parse(&argv(&["teevm", "--identity", "alice", "deposit-address"])).unwrap();
+        assert_eq!(deposit.flags.identity.as_deref(), Some("alice"));
+        assert_eq!(deposit.command, Command::DepositAddress);
+        assert!(
+            parse(&argv(&["teevm", "deposit-address", "extra"]))
+                .unwrap_err()
+                .contains("unexpected argument extra")
+        );
+        assert!(
+            parse(&argv(&["teevm", "deposit-address", "--unknown"]))
+                .unwrap_err()
+                .contains("unknown flag --unknown")
+        );
+
+        let claimed = parse(&argv(&[
+            "teevm",
+            "--identity",
+            "alice",
+            "claim",
+            &tx_a_upper,
+            &tx_b,
+            &tx_a_lower,
+        ]))
+        .unwrap();
+        assert_eq!(claimed.flags.identity.as_deref(), Some("alice"));
+        assert_eq!(
+            claimed.command,
+            Command::Claim {
+                tx_hashes: vec![tx_a_lower.clone(), tx_b],
+            }
+        );
+
+        assert!(
+            parse(&argv(&["teevm", "claim"]))
+                .unwrap_err()
+                .contains("at least one transaction hash")
+        );
+        assert!(
+            parse(&argv(&["teevm", "claim", "--bad"]))
+                .unwrap_err()
+                .contains("unknown flag --bad")
+        );
+        for bad in [
+            "",
+            "0x",
+            "0x12",
+            &"ab".repeat(32),
+            &format!("0X{}", "ab".repeat(32)),
+            &format!("0x{}", "ab".repeat(31)),
+            &format!("0x{}a", "ab".repeat(32)),
+            &format!("0x{}zz", "ab".repeat(31)),
+            &format!("0x{}é", "a".repeat(62)),
+        ] {
+            let err = parse(&argv(&["teevm", "claim", bad])).unwrap_err();
+            assert!(err.contains("invalid transaction hash"), "{bad}: {err}");
+        }
+
+        let mut twenty_one_with_dup: Vec<String> = vec!["teevm".to_string(), "claim".to_string()];
+        for index in 0..20usize {
+            twenty_one_with_dup.push(format!("0x{index:064x}"));
+        }
+        twenty_one_with_dup.push(format!("0x{:064X}", 0usize));
+        match parse(&twenty_one_with_dup).unwrap().command {
+            Command::Claim { tx_hashes } => assert_eq!(tx_hashes.len(), 20),
+            other => panic!("{other:?}"),
+        }
+
+        let mut twenty_one_distinct: Vec<String> = vec!["teevm".to_string(), "claim".to_string()];
+        for index in 0..21usize {
+            twenty_one_distinct.push(format!("0x{index:064x}"));
+        }
+        assert!(
+            parse(&twenty_one_distinct)
+                .unwrap_err()
+                .contains("at most 20 distinct transaction hashes")
+        );
+
+        assert!(help(None).contains("\n  deposit-address "));
+        assert!(help(None).contains("\n  claim "));
+        assert!(help(Some("deposit-address")).contains("teevm deposit-address"));
+        assert!(help(Some("claim")).contains("teevm claim <tx_hash>..."));
+        assert!(help(Some("claim")).contains("$10"));
+        assert!(help(Some("claim")).contains("$0.25"));
+        assert_eq!(
+            parse(&argv(&["teevm", "help", "deposit-address"])).unwrap().command,
+            Command::Help {
+                topic: Some("deposit-address".to_string()),
+            }
+        );
+        assert_eq!(
+            parse(&argv(&["teevm", "help", "claim"])).unwrap().command,
+            Command::Help {
+                topic: Some("claim".to_string()),
+            }
+        );
     }
 }

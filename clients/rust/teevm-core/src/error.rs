@@ -106,6 +106,20 @@ pub enum ArgumentError {
         /// Limit in bytes.
         limit: usize,
     },
+    /// `claim_deposits` was called with no transaction hashes.
+    #[error("at least one transaction hash is required")]
+    EmptyTxHashes,
+    /// A transaction hash was not `0x` followed by 64 hex characters.
+    #[error("transaction hash must be 0x followed by 64 hex characters")]
+    InvalidTxHash,
+    /// `claim_deposits` was called with more than `MAX_CLAIM_TRANSACTIONS` distinct hashes.
+    #[error("a claim may name at most {limit} distinct transactions, got {got}")]
+    TooManyTxHashes {
+        /// Number of distinct hashes supplied.
+        got: usize,
+        /// Maximum distinct hashes allowed.
+        limit: usize,
+    },
     /// A paid method was called as the anonymous principal.
     #[error("anonymous principal cannot call a paid method")]
     Anonymous,
@@ -211,7 +225,7 @@ pub enum ClientError {
     #[cfg(feature = "prove")]
     #[error("prepare: {0:?}")]
     Prepare(crate::types::PrepareError),
-    /// Ledger `balance_of` returned an error.
+    /// Ledger canister returned an error.
     #[cfg(feature = "prove")]
     #[error("ledger: {0}")]
     Ledger(#[from] crate::types::LedgerError),
@@ -222,7 +236,7 @@ pub enum ClientError {
     /// An offline check failed.
     #[error(transparent)]
     Verification(#[from] VerificationFailure),
-    /// Ledger balance did not fit in `i64`.
+    /// Ledger balance or credited amount did not fit in its integer range.
     #[cfg(feature = "prove")]
     #[error("balance does not fit in i64")]
     BalanceRange,
@@ -258,7 +272,7 @@ impl std::fmt::Display for crate::types::LedgerError {
             | Self::PaymentFailed(text) => f.write_str(text),
             Self::NoAccount => f.write_str("no account"),
             Self::NothingToClaim => f.write_str("nothing to claim"),
-            Self::PurchaseTooSmall(_) => f.write_str("purchase too small"),
+            Self::PurchaseTooSmall(amount) => write!(f, "purchase too small ({} microcents)", amount.0),
         }
     }
 }

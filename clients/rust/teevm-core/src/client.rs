@@ -12,8 +12,8 @@ use crate::seal::seal;
 use crate::signature::{ecdsa_prehash_is_zero, verify_public_keys, verify_stdout};
 use crate::transport::{Transport, TransportError};
 use crate::types::{
-    BalanceResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult, Prices,
-    PublicKeyRequest, PublicKeyResult, RunRequest, RunResult, SignatureScheme,
+    BalanceResult, DepositAddressResult, Error, ModuleMetadata, ModuleMetadataResult, PrepareRequest, PrepareResult,
+    Prices, PublicKeyRequest, PublicKeyResult, Purchase, PurchaseResult, RunRequest, RunResult, SignatureScheme,
 };
 use crate::verified::{VerifiedPublicKeys, VerifiedRun};
 use zeroize::Zeroizing;
@@ -31,6 +31,9 @@ pub struct Client<T> {
 
 /// Maximum `expected_stdout` length accepted by [`Client::run`], in bytes.
 pub const STDOUT_LIMIT: usize = 1024 * 1024;
+
+/// Maximum number of distinct transaction hashes accepted by [`Client::claim_deposits`].
+pub const MAX_CLAIM_TRANSACTIONS: usize = 20;
 
 /// Optional fields for [`Client::run_with`].
 ///
@@ -79,7 +82,7 @@ where
     ///
     /// The reply is not decoded and not certified.
     pub async fn update_raw(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.transport.update(canister, method, args).await.map_err(transport)
+        self.update_canister(canister, method, args).await
     }
 
     /// Principal that [`Transport::caller`] reports.
@@ -113,6 +116,43 @@ where
         let result: BalanceResult = decode(&bytes)?;
         let balance = result?;
         i64::try_from(&balance.0).map_err(|_| ClientError::BalanceRange)
+    }
+
+    /// The caller's Ethereum deposit address for USDC and USDT credits.
+    ///
+    /// The caller must not be anonymous.
+    pub async fn deposit_address(&self) -> Result<String, ClientError> {
+        self.paid()?;
+        let bytes = self
+            .update_canister(self.ledger, "deposit_address", &empty_args()?)
+            .await?;
+        let result: DepositAddressResult = decode(&bytes)?;
+        result.map_err(ClientError::Ledger)
+    }
+
+    /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    ///
+    /// Accepts 1 to [`MAX_CLAIM_TRANSACTIONS`] distinct `0x`-prefixed 32-byte transaction hashes.
+    /// The caller must not be anonymous; a qualifying first claim opens and funds a new ledger
+    /// account self-serve (rate-limited for new or underfunded accounts).
+    ///
+    /// Uncredited finalized transfers in the claim must total at least $10 (`1_000_000_000`
+    /// microcents). For an existing account, the ledger debits a $0.25 (`25_000_000` microcents)
+    /// pointless-claim fee up front and refunds it only when the claim credits the account; a
+    /// claim that adds no credit (including a below-minimum finalized transfer returning
+    /// `PurchaseTooSmall`, repeated or unfinalized transactions, or a failed network read) keeps
+    /// the fee, so retrying errors can spend credits.
+    pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, ClientError> {
+        self.paid()?;
+        let hashes = validate_tx_hashes(tx_hashes)?;
+        let bytes = self
+            .update_canister(self.ledger, "claim_deposits", &encode(&hashes)?)
+            .await?;
+        let result: PurchaseResult = decode(&bytes)?;
+        let purchase = result?;
+        let credited = u64::try_from(&purchase.credited.0).map_err(|_| ClientError::BalanceRange)?;
+        let balance = i64::try_from(&purchase.balance.0).map_err(|_| ClientError::BalanceRange)?;
+        Ok(Purchase { credited, balance })
     }
 
     /// Uncertified query.
@@ -349,7 +389,11 @@ where
     }
 
     async fn update(&self, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
-        self.transport.update(self.teevm, method, args).await.map_err(transport)
+        self.update_canister(self.teevm, method, args).await
+    }
+
+    async fn update_canister(&self, canister: Principal, method: &str, args: &[u8]) -> Result<Vec<u8>, ClientError> {
+        self.transport.update(canister, method, args).await.map_err(transport)
     }
 }
 
@@ -403,4 +447,37 @@ pub fn check_expected_stdout(
         None if needs_ecdsa => Err(ArgumentError::EcdsaRequired),
         None => Ok(()),
     }
+}
+
+/// Validates a `0x`-prefixed 32-byte Ethereum transaction hash and normalizes it to lowercase hex.
+pub fn validate_tx_hash(text: &str) -> Result<String, ArgumentError> {
+    let Some(hex) = text.strip_prefix("0x") else {
+        return Err(ArgumentError::InvalidTxHash);
+    };
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ArgumentError::InvalidTxHash);
+    }
+    Ok(format!("0x{}", hex.to_ascii_lowercase()))
+}
+
+/// Validates and deduplicates transaction hashes for [`Client::claim_deposits`].
+pub fn validate_tx_hashes<S: AsRef<str>>(tx_hashes: &[S]) -> Result<Vec<String>, ArgumentError> {
+    if tx_hashes.is_empty() {
+        return Err(ArgumentError::EmptyTxHashes);
+    }
+    let mut seen = BTreeSet::new();
+    let mut distinct = Vec::new();
+    for hash in tx_hashes {
+        let normalized = validate_tx_hash(hash.as_ref())?;
+        if seen.insert(normalized.clone()) {
+            distinct.push(normalized);
+        }
+    }
+    if distinct.len() > MAX_CLAIM_TRANSACTIONS {
+        return Err(ArgumentError::TooManyTxHashes {
+            got: distinct.len(),
+            limit: MAX_CLAIM_TRANSACTIONS,
+        });
+    }
+    Ok(distinct)
 }

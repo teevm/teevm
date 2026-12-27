@@ -147,6 +147,14 @@ export interface GuestInfo {
   initialPages: number;
 }
 
+/** Credited amount and resulting balance from `claimDeposits`, in microcents. */
+export interface Purchase {
+  /** Microcents added to the caller's balance. */
+  credited: bigint;
+  /** Caller's balance in microcents afterwards. */
+  balance: bigint;
+}
+
 /**
  * Opens a mainnet session verified against this build's pinned attestation key. Returns the caller principal.
  * @throws Error when the identity is invalid.
@@ -180,6 +188,22 @@ export function prices(): Promise<PricesResult>;
  * @throws Error when the query fails.
  */
 export function ledgerBalance(): Promise<bigint>;
+
+/**
+ * Returns the caller's Ethereum deposit address for USDC and USDT credits.
+ * @throws Error when the update fails.
+ */
+export function depositAddress(): Promise<string>;
+
+/**
+ * Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+ * Uncredited finalized transfers must total at least $10 (1_000_000_000 microcents).
+ * The ledger keeps a $0.25 (25_000_000 microcents) fee whenever a claim adds no credit,
+ * including below-minimum transfers, repeated or unfinalized transactions, and failed
+ * network reads, so retrying errors can spend credits.
+ * @throws Error when the transaction hashes are invalid or the update fails.
+ */
+export function claimDeposits(txHashes: string[]): Promise<Purchase>;
 
 /**
  * Calls `prepare` and returns the HPKE public key.

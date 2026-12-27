@@ -70,6 +70,28 @@ if (prices.runReservation !== 100000000n) {
   throw new Error(`unexpected run reservation ${prices.runReservation}`);
 }
 
+const depositAddress = await api.depositAddress();
+if (!/^0x[0-9a-fA-F]{40}$/.test(depositAddress)) {
+  throw new Error(`unexpected depositAddress ${depositAddress}`);
+}
+const depositAddressAgain = await api.depositAddress();
+if (depositAddressAgain !== depositAddress) {
+  throw new Error(`depositAddress not stable: ${depositAddress} vs ${depositAddressAgain}`);
+}
+const balanceBeforeBadClaim = await api.ledgerBalance();
+let badClaimRejected = false;
+try {
+  await api.claimDeposits(["0x12"]);
+} catch (error) {
+  badClaimRejected = /0x followed by 64 hex/.test(error?.payload ?? error?.message ?? String(error));
+}
+if (!badClaimRejected) {
+  throw new Error("claimDeposits accepted invalid tx hash");
+}
+if ((await api.ledgerBalance()) !== balanceBeforeBadClaim) {
+  throw new Error("invalid local claimDeposits changed ledger balance");
+}
+
 const vk = await api.deploy(guest, false);
 if (hex(vk) !== hex(guestInfo.vk)) {
   throw new Error(`deploy vk ${hex(vk)} did not match checkGuest vk ${hex(guestInfo.vk)}`);
@@ -133,6 +155,23 @@ try {
 }
 if (!rejected) {
   throw new Error("verifyPinnedProof accepted tampered stdout");
+}
+
+await api.open({
+  url: process.env.TEEVM_URL,
+  canisterId: process.env.TEEVM_CANISTER,
+  ledgerId: process.env.TEEVM_UNCONFIGURED_LEDGER,
+  identity: { tag: "ed25519", val: bytes("51".repeat(32)) },
+  rootKey: bytes(process.env.TEEVM_ROOT_KEY),
+});
+let notAcceptedRejected = false;
+try {
+  await api.claimDeposits([`0x${"ab".repeat(32)}`]);
+} catch (error) {
+  notAcceptedRejected = /Ethereum payments are not configured/.test(error?.payload ?? error?.message ?? String(error));
+}
+if (!notAcceptedRejected) {
+  throw new Error("claimDeposits on unconfigured ledger did not return NotAccepted");
 }
 
 component._util.stop();

@@ -51,18 +51,17 @@ Network commands talk to mainnet (`https://ic0.app`, teeVM canister `tacke-5iaaa
 To open and fund a new account self-serve on mainnet before running paid CLI commands:
 
 ```bash
-icp identity new alice
-icp identity default alice
-icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
+icp identity new alice --storage plaintext && icp identity default alice
+teevm --identity alice deposit-address
 # Send USDC or USDT on Ethereum mainnet to that address and wait for finality (~15 min).
 # Minimum claim is $10; for deploy + run in one claim, leave $10 available after deploy (e.g. $11 for a small guest).
-icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
+teevm --identity alice claim 0x<tx-hash>
 teevm --identity alice balance
 ```
 
 See [Mainnet onboarding](../../README.md#mainnet-onboarding) for the full flow.
 
-`--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519 (and SEC1 `EC PRIVATE KEY` PEM for secp256k1). `icp identity new` writes secp256k1. Password-protected identities need `--identity-password-file`, or the wrapper can export a temporary PEM with `icp identity export`. Keyring identities have no PEM on disk. The wrapper exports those through `icp` when `icp` is on `PATH`.
+`--identity` accepts PKCS#8 PEM for secp256k1 and Ed25519 (and SEC1 `EC PRIVATE KEY` PEM for secp256k1). `icp identity new` defaults to `--storage keyring`, which has no PEM on disk. To create and select a PEM-backed identity, run `icp identity new <name> --storage plaintext && icp identity default <name>`, or create a password-protected PEM with `icp identity new <name> --storage password && icp identity default <name>` and pass `--identity-password-file`. For an existing keyring identity, run `icp identity export <name>` or let the `teevm` wrapper export a temporary PEM when `icp` is on `PATH`. Commands that require a non-anonymous caller (`balance`, `deposit-address`, `claim`, `public-key`, `deploy`, `prepare`, `run`, `signer`, and `sign --remote-signer`) fail up front with setup instructions when no non-anonymous identity is configured.
 
 ## Immutable programs
 
@@ -135,6 +134,10 @@ teevm --identity alice prices
 
 teevm --identity alice balance
 
+teevm --identity alice deposit-address
+
+teevm --identity alice claim <0x-tx-hash>...
+
 teevm --identity alice public-key --vk <vk-hex>
 
 teevm --identity alice prepare --vk <vk-hex> --nonce <nonce-hex>
@@ -156,7 +159,7 @@ teevm --identity alice signer public-key --identifier my-app
 teevm --identity alice signer sign --identifier my-app --digest <64-hex-digest>
 ```
 
-`prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
+`deposit-address` prints `deposit-address <0x...>` with the caller's EIP-55 checksummed Ethereum deposit address for USDC and USDT credits. `claim <0x-tx-hash>...` validates 1 to 20 distinct `0x`-prefixed 32-byte transaction hashes, claims finalized USDC and USDT transfers sent to that deposit address, and prints `credited <microcents>` and `balance <microcents>`. Uncredited finalized transfers in a claim must total at least $10 (`1000000000` microcents); if a claim adds no credit (including a below-minimum finalized transfer, repeated or unfinalized transactions, or a failed network read), the ledger keeps a $0.25 (`25000000` microcents) pointless-claim fee, so retrying errors can spend credits. `prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
 
 ## Remote signer
 

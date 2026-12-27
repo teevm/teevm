@@ -325,7 +325,7 @@ pub enum Error {
     BillingFailed(String),
 }
 
-/// Ledger `balance_of` errors. Variant set matches the ledger so a reply decodes.
+/// Ledger canister errors. Variant set matches the ledger so a reply decodes.
 #[cfg(feature = "prove")]
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum LedgerError {
@@ -348,3 +348,31 @@ pub enum LedgerError {
 /// Candid result of the ledger `balance_of` query.
 #[cfg(feature = "prove")]
 pub type BalanceResult = Result<Int, LedgerError>;
+
+/// Candid result of the ledger `deposit_address` method.
+#[cfg(feature = "prove")]
+pub type DepositAddressResult = Result<String, LedgerError>;
+
+/// Candid success reply of the ledger `claim_deposits` method.
+#[cfg(feature = "prove")]
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PurchaseResponse {
+    /// Microcents added to the caller's balance.
+    pub credited: Nat,
+    /// Caller's balance in microcents afterwards.
+    pub balance: Int,
+}
+
+/// Candid result of the ledger `claim_deposits` method.
+#[cfg(feature = "prove")]
+pub type PurchaseResult = Result<PurchaseResponse, LedgerError>;
+
+/// Credited amount and resulting balance from [`crate::Client::claim_deposits`], in microcents.
+#[cfg(feature = "prove")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Purchase {
+    /// Microcents added to the caller's balance.
+    pub credited: u64,
+    /// Caller's balance in microcents afterwards.
+    pub balance: i64,
+}

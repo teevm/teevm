@@ -95,7 +95,10 @@ pub use certificate::{
     verify_certificate,
 };
 #[cfg(feature = "prove")]
-pub use client::{Client, RunOptions, STDOUT_LIMIT, check_expected_stdout};
+pub use client::{
+    Client, MAX_CLAIM_TRANSACTIONS, RunOptions, STDOUT_LIMIT, check_expected_stdout, validate_tx_hash,
+    validate_tx_hashes,
+};
 #[cfg(all(feature = "prove", feature = "sign"))]
 pub use deploy::updatable_sign_falcon;
 #[cfg(feature = "prove")]
@@ -137,10 +140,10 @@ pub use transport::{Transport, TransportError};
 pub use types::SignatureScheme;
 #[cfg(feature = "prove")]
 pub use types::{
-    AttestationKeyResponse, AttestationKeyResult, BalanceResult, DeployRequest, DeployResponse, DeployResult, Error,
-    LedgerError, ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult, PrepareError, PrepareRequest,
-    PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResponse, PublicKeyResult, RunRequest,
-    RunResponse, RunResult, Signed,
+    AttestationKeyResponse, AttestationKeyResult, BalanceResult, DeployRequest, DeployResponse, DeployResult,
+    DepositAddressResult, Error, LedgerError, ModuleMetadata, ModuleMetadataRequest, ModuleMetadataResult,
+    PrepareError, PrepareRequest, PrepareResponse, PrepareResult, Prices, PublicKeyRequest, PublicKeyResponse,
+    PublicKeyResult, Purchase, PurchaseResponse, PurchaseResult, RunRequest, RunResponse, RunResult, Signed,
 };
 #[cfg(feature = "ic-cert")]
 pub use verified::VerifiedAttestationKey;

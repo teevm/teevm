@@ -53,7 +53,7 @@ pub use offline::{
 #[cfg(feature = "prove")]
 pub use offline::{check_guest, now_ns};
 #[cfg(feature = "prove")]
-pub use teevm_core::GuestInfo;
+pub use teevm_core::{GuestInfo, Purchase};
 
 #[cfg(all(feature = "prove", target_os = "wasi", target_env = "p3"))]
 pub use session::{PublicKeys, RunOutput, Session, SignerSession};

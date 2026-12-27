@@ -35,12 +35,13 @@ use zeroize::Zeroize;
 
 pub use teevm_core::{
     ATTESTATION_KEY_LEN, ArgumentError, BuiltDeploy, ClientError, Error as CanisterError, FnDsaSignature, IdBytes,
-    MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
-    MAINNET_TEEVM_PRINCIPAL, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedRun, Prices, Principal, RootKey,
-    RunOptions, SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce, VerificationFailure,
-    VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable, immutable_auto,
-    immutable_xz, mainnet_signer, mainnet_teevm, module_hash, signed_message, updatable_first, updatable_replace,
-    updatable_vk, verify_deploy, verify_pinned_proof, verify_public_keys, verify_stdout,
+    LedgerError, MAINNET_ATTESTATION_KEY, MAINNET_ROOT_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
+    MAINNET_TEEVM_PRINCIPAL, MAX_CLAIM_TRANSACTIONS, ModuleMetadata, Nonce, PINNED_ATTESTATION_KEY, PinnedRun, Prices,
+    Principal, Purchase, RootKey, RunOptions, SIGNER_MAX_IDENTIFIER_LEN, STDOUT_LIMIT, SignatureScheme, SigningNonce,
+    VerificationFailure, VerifiedPublicKeys, VerifiedRun, Vk, attestation_key_hash, check_expected_stdout, immutable,
+    immutable_auto, immutable_xz, mainnet_signer, mainnet_teevm, module_hash, signed_message, updatable_first,
+    updatable_replace, updatable_vk, validate_tx_hash, validate_tx_hashes, verify_deploy, verify_pinned_proof,
+    verify_public_keys, verify_stdout,
 };
 #[cfg(feature = "check-guest")]
 pub use teevm_core::{GuestCheckError, GuestInfo, check_guest};
@@ -185,6 +186,24 @@ impl TeevmClient {
     /// Caller's ledger balance in microcents.
     pub async fn ledger_balance(&self) -> Result<i64, ClientError> {
         self.inner.ledger_balance().await
+    }
+
+    /// Caller's Ethereum deposit address for USDC and USDT credits.
+    pub async fn deposit_address(&self) -> Result<String, ClientError> {
+        self.inner.deposit_address().await
+    }
+
+    /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    ///
+    /// Accepts 1 to [`MAX_CLAIM_TRANSACTIONS`] distinct `0x`-prefixed 32-byte transaction hashes.
+    /// A qualifying first claim opens and funds a new account self-serve (rate-limited for new or
+    /// underfunded accounts). Uncredited finalized transfers must total at least $10
+    /// (`1_000_000_000` microcents); for an existing account, if a claim adds no credit
+    /// (including a below-minimum finalized transfer, repeated or unfinalized transactions, or a
+    /// failed network read), the ledger keeps a $0.25 (`25_000_000` microcents) pointless-claim
+    /// fee, so retrying errors can spend credits.
+    pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, ClientError> {
+        self.inner.claim_deposits(tx_hashes).await
     }
 
     /// Uncertified `module_metadata` query.
