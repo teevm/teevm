@@ -1,5 +1,5 @@
 //! teeVM's credit ledger: one USD balance per principal, in microcents. Controllers grant credits,
-//! and anyone can buy them with USDC or USDT on Ethereum.
+//! and anyone can buy them with USDC or USDT on Ethereum or USDC on Base.
 
 mod ethereum;
 mod payments;
@@ -11,7 +11,7 @@ use std::{borrow::Cow, cell::RefCell};
 use ic_dummy_getrandom_for_wasm as _;
 
 use candid::{Int, Nat, Principal};
-use ic_cdk::{query, update};
+use ic_cdk::{post_upgrade, query, update};
 use ic_cdk_management_canister::{HttpRequestResult, TransformArgs};
 use ic_stable_structures::{
     DefaultMemoryImpl, StableBTreeMap, Storable,
@@ -19,9 +19,9 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR,
-    WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsRequest, DepositAddressResult, Error, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult,
+    SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -148,6 +148,11 @@ fn memory(id: MemoryId) -> Memory {
     MEMORY_MANAGER.with_borrow(|manager| manager.get(id))
 }
 
+#[post_upgrade]
+fn post_upgrade() {
+    payments::sync_legacy_ethereum_chain();
+}
+
 fn require_controller(action: &str) -> Result<(), Error> {
     if ic_cdk::api::is_controller(&ic_cdk::api::msg_caller()) {
         Ok(())
@@ -241,6 +246,14 @@ fn set_payment_config(config: PaymentConfig) -> SetPaymentConfigResult {
     payments::set_config(config)
 }
 
+/// Attributes pre-upgrade Memory 2 claimed deposits to `chain_id` when payments were disabled
+/// before upgrading, allowing a controller to re-enable payment chains safely.
+#[update]
+fn set_legacy_ethereum_chain(chain_id: u64) -> SetPaymentConfigResult {
+    require_controller("attribute legacy Ethereum claims")?;
+    payments::set_legacy_ethereum_chain(chain_id)
+}
+
 /// Returns the stored payment config to a controller. Refuses all other callers with
 /// `Unauthorized` without revealing `rpc_url`.
 #[query]
@@ -254,21 +267,31 @@ async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
 }
 
-/// Credits the USDC and USDT the transactions `tx_hashes` sent to the caller's deposit address,
-/// once their blocks are finalized, if together they reach the minimum purchase. Each transfer is
-/// credited once. Anonymous callers are refused with `Unauthorized`, unconfigured payments return
-/// `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected before any debit,
-/// rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE` before outcalls
-/// (even when the balance is zero or negative), and a credit adds the fee back. Claims that cannot
-/// prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts, or existing accounts
-/// with balance below `POINTLESS_CLAIM_FEE`) are gated by a per-principal cooldown and global
-/// rate limit; a qualifying credit opens or recovers the account and refunds the rate-limit slot.
+/// Credits the USDC and USDT the Ethereum transactions `tx_hashes` sent to the caller's deposit
+/// address, once their blocks are finalized, if together they reach the minimum purchase. Each
+/// transfer is credited once. Anonymous callers are refused with `Unauthorized`, unconfigured
+/// payments return `NotAccepted`, and empty, malformed, or oversized `tx_hashes` are rejected
+/// before any debit, rate-limit check, or outcall. An existing account pays `POINTLESS_CLAIM_FEE`
+/// before outcalls (even when the balance is zero or negative), and a credit adds the fee back.
+/// Claims that cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts,
+/// or existing accounts with balance below `POINTLESS_CLAIM_FEE`) are gated by a per-principal
+/// cooldown and global rate limit; a qualifying credit opens or recovers the account and refunds
+/// the rate-limit slot.
 #[update]
 async fn claim_deposits(tx_hashes: Vec<String>) -> PurchaseResult {
-    ethereum::claim(tx_hashes).await
+    ethereum::claim_on(PaymentChain::Ethereum, tx_hashes).await
 }
 
-/// Sends USDC or USDT from a deposit address to any Ethereum address. Only a controller may.
+/// Credits finalized stablecoin deposits on `request.chain` (`Ethereum` USDC/USDT or `Base` USDC)
+/// sent to the caller's deposit address. Follows the same minimum purchase, deduplication,
+/// self-serve, rate-limit, and `POINTLESS_CLAIM_FEE` rules as `claim_deposits`.
+#[update]
+async fn claim_deposits_on(request: ClaimDepositsRequest) -> PurchaseResult {
+    ethereum::claim_on(request.chain, request.tx_hashes).await
+}
+
+/// Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
+/// (defaulting to Ethereum when `chain` is omitted). Only a controller may.
 #[update]
 async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
     require_controller("withdraw")?;
@@ -521,6 +544,106 @@ mod tests {
         let committed = include_str!("../ledger.did");
         service_equal(CandidSource::Text(committed), CandidSource::Text(&__export_service()))
             .expect("ledger.did is out of date; regenerate it with candid-extractor");
+    }
+
+    #[test]
+    fn candid_interface_is_backward_compatible_with_main() {
+        use candid_parser::types::subtype::{Gamma, OptReport, subtype_with_config};
+
+        let main_did = r#"
+type GrantRequest = record { account : principal; amount : nat };
+type ChargeRequest = record { account : principal; amount : nat };
+type SettleRequest = record { account : principal; reserved : nat; used : nat };
+type Error = variant {
+  Unauthorized : text;
+  InvalidArgument : text;
+  NoAccount;
+  NotAccepted : text;
+  PaymentFailed : text;
+  NothingToClaim;
+  PurchaseTooSmall : nat;
+};
+type BalanceResult = variant { Ok : int; Err : Error };
+type PaymentConfig = record { ethereum : opt EthereumPayments };
+type EthereumPayments = record {
+  rpc_url : text;
+  chain_id : nat64;
+  ecdsa_key_name : text;
+  usdc_contract : text;
+  usdt_contract : text;
+};
+type SetPaymentConfigResult = variant { Ok; Err : Error };
+type ChargerSetResult = variant { Ok; Err : Error };
+type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
+type DepositAddressResult = variant { Ok : text; Err : Error };
+type Purchase = record { credited : nat; balance : int };
+type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type Stablecoin = variant { Usdc; Usdt };
+type WithdrawRequest = record {
+  account : principal;
+  token : Stablecoin;
+  amount : nat;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+};
+type Withdrawal = record { from : text; tx_hash : text };
+type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
+service : {
+  balance_of : (principal) -> (BalanceResult) query;
+  charge : (ChargeRequest) -> (BalanceResult);
+  settle : (SettleRequest) -> (BalanceResult);
+  authorize_charger : (principal) -> (ChargerSetResult);
+  revoke_charger : (principal) -> (ChargerSetResult);
+  claim_deposits : (vec text) -> (PurchaseResult);
+  deposit_address : () -> (DepositAddressResult);
+  grant : (GrantRequest) -> (BalanceResult);
+  payment_config : () -> (PaymentConfigResult) query;
+  set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  withdraw : (WithdrawRequest) -> (WithdrawResult);
+}
+"#;
+        let (mut new_env, new_actor) = CandidSource::Text(include_str!("../ledger.did")).load().unwrap();
+        let (old_env, old_actor) = CandidSource::Text(main_did).load().unwrap();
+        let new_actor = new_actor.expect("new ledger.did defines a service");
+        let old_actor = old_actor.expect("main ledger.did defines a service");
+        let old_actor = new_env.merge_type(old_env, old_actor);
+        let mut gamma = Gamma::default();
+        subtype_with_config(OptReport::Error, &mut gamma, &new_env, &new_actor, &old_actor)
+            .expect("new ledger.did must remain a Candid subtype of main's ledger.did");
+    }
+
+    #[test]
+    fn legacy_withdraw_request_without_chain_decodes_with_chain_none() {
+        #[derive(candid::CandidType)]
+        struct LegacyWithdrawRequest {
+            account: Principal,
+            token: teevm_ledger_api::Stablecoin,
+            amount: Nat,
+            to: String,
+            max_fee_per_gas: Nat,
+            max_priority_fee_per_gas: Nat,
+            nonce: u64,
+        }
+
+        let legacy = LegacyWithdrawRequest {
+            account: account(1),
+            token: teevm_ledger_api::Stablecoin::Usdc,
+            amount: Nat::from(10_000_000u64),
+            to: format!("0x{}", "11".repeat(20)),
+            max_fee_per_gas: Nat::from(10_000_000_000u64),
+            max_priority_fee_per_gas: Nat::from(1_000_000_000u64),
+            nonce: 3,
+        };
+        let encoded = candid::encode_one(&legacy).unwrap();
+        let decoded: WithdrawRequest = candid::decode_one(&encoded).unwrap();
+        assert_eq!(decoded.account, legacy.account);
+        assert_eq!(decoded.token, legacy.token);
+        assert_eq!(decoded.amount, legacy.amount);
+        assert_eq!(decoded.to, legacy.to);
+        assert_eq!(decoded.nonce, 3);
+        assert_eq!(decoded.chain, None);
     }
 
     #[test]

@@ -55,6 +55,28 @@ if [[ ! -f "$ledger_f6c57a6_wasm" || "$(cat "$ledger_f6c57a6_stamp" 2>/dev/null 
 fi
 export TEEVM_LEDGER_F6C57A6_WASM="$PWD/$ledger_f6c57a6_wasm"
 
+# The ledger at 21993bd (main with Memory 7 rate limit, prior to Base USDC), so upgrade tests can
+# install that build with Ethereum config, claimed deposits, and rate-limit state, then upgrade.
+ledger_21993bd_rev=21993bd56bf23c21da6a0b21bee28728acb37f2c
+ledger_21993bd_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_21993bd.wasm"
+ledger_21993bd_stamp="target/teevm-ledger-21993bd.rev"
+if [[ ! -f "$ledger_21993bd_wasm" || "$(cat "$ledger_21993bd_stamp" 2>/dev/null || true)" != "$ledger_21993bd_rev" ]]; then
+    ledger_21993bd_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-21993bd.XXXXXX")
+    cleanup_ledger_21993bd() {
+        git worktree remove --force "$ledger_21993bd_root/src" 2>/dev/null || true
+        rm -rf "$ledger_21993bd_root"
+    }
+    trap cleanup_ledger_21993bd EXIT
+    git worktree add --detach "$ledger_21993bd_root/src" "$ledger_21993bd_rev"
+    cargo build --release --locked --manifest-path "$ledger_21993bd_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_21993bd_root/target"
+    mkdir -p "$(dirname "$ledger_21993bd_wasm")"
+    cp "$ledger_21993bd_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_21993bd_wasm"
+    printf '%s\n' "$ledger_21993bd_rev" > "$ledger_21993bd_stamp"
+    cleanup_ledger_21993bd
+    trap - EXIT
+fi
+export TEEVM_LEDGER_21993BD_WASM="$PWD/$ledger_21993bd_wasm"
+
 # teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec
 prior_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"

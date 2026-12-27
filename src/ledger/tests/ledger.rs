@@ -11,8 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use candid::{Int, Nat, Principal, decode_one, encode_args};
-use common::{ledger_base_wasm, ledger_wasm, principal};
+use candid::{CandidType, Int, Nat, Principal, decode_one, encode_args};
+use common::{ledger_base_wasm, ledger_main_wasm, ledger_wasm, principal};
 use ic_stable_structures::{
     DefaultMemoryImpl, StableBTreeMap, Storable,
     memory_manager::{MemoryId, MemoryManager},
@@ -22,8 +22,9 @@ use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, common::rest::BlobCompression, query_candid_as, update_candid_as,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, DOLLAR, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentConfig, PaymentConfigResult, PurchaseResult, SetPaymentConfigResult, TEEVM_ID_VAR,
+    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsRequest, DOLLAR, Error, EthereumPayments,
+    GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult,
+    SetPaymentConfigResult, TEEVM_ID_VAR,
 };
 
 fn unauthorized<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -163,6 +164,7 @@ fn ethereum_config() -> PaymentConfig {
             usdc_contract: format!("0x{}", "11".repeat(20)),
             usdt_contract: format!("0x{}", "22".repeat(20)),
         }),
+        base: None,
     }
 }
 
@@ -539,11 +541,83 @@ fn an_upgrade_from_8719e40_decodes_accounts_and_an_empty_payment_config() {
 
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
     assert_eq!(ledger.config().ethereum, None, "no payment config was stored");
+    assert_eq!(ledger.config().base, None);
     assert!(matches!(ledger.claim(alice, Vec::new()), Err(Error::NotAccepted(_))));
     assert_eq!(
         ledger.balance(alice),
         Some(Int::from(DOLLAR)),
         "payments off do not debit"
+    );
+}
+
+#[test]
+fn an_upgrade_from_main_preserves_ethereum_config_and_balances() {
+    #[derive(CandidType)]
+    struct MainPaymentConfig {
+        ethereum: Option<EthereumPayments>,
+    }
+
+    let alice = principal(3);
+    let ledger = Ledger::install_wasm(Some(principal(0x7E)), ledger_main_wasm());
+    let eth = EthereumPayments {
+        rpc_url: "https://eth.example".to_string(),
+        chain_id: 1,
+        ecdsa_key_name: "key_1".to_string(),
+        usdc_contract: format!("0x{}", "11".repeat(20)),
+        usdt_contract: format!("0x{}", "22".repeat(20)),
+    };
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (MainPaymentConfig {
+            ethereum: Some(eth.clone()),
+        },),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+    assert_eq!(ledger.grant(ledger.controller, alice, DOLLAR), Ok(Int::from(DOLLAR)));
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
+    assert_eq!(
+        ledger.config(),
+        PaymentConfig {
+            ethereum: Some(eth),
+            base: None,
+        }
+    );
+    let base_claim: PurchaseResult = update_candid_as::<_, (PurchaseResult,)>(
+        &ledger.pic,
+        ledger.id,
+        alice,
+        "claim_deposits_on",
+        (ClaimDepositsRequest {
+            chain: PaymentChain::Base,
+            tx_hashes: Vec::new(),
+        },),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        base_claim,
+        Err(Error::NotAccepted("Base payments are not configured".to_string()))
+    );
+    assert_eq!(
+        ledger.balance(alice),
+        Some(Int::from(DOLLAR)),
+        "unconfigured Base does not debit"
     );
 }
 

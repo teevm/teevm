@@ -263,7 +263,7 @@ only the guest instructions returned by `exec` (`ic0.performance_counter(0)` ins
 canister), excluding teeVM's own host slices for HPKE decrypt, guard, replenish, `raw_rand`, and
 signing. A trap before `settle` leaves the reservation in place.
 
-## Billing, ledger, and Ethereum purchases
+## Billing, ledger, and EVM purchases
 
 **Microcent arithmetic and prices.** Ledger balances are signed `i64` microcents ($10⁻⁸ USD, up to
 about $92 billion). Active prices live in stable memory (defaulting to `PRICES`), are returned by
@@ -298,40 +298,47 @@ positive, and subtracts `reserved` from `Reserved`. `revoke_charger` blocks new 
 allowing that principal to settle open reservations. `balance_of` answers only the account, a ledger
 controller, or teeVM.
 
-**Ethereum purchases and withdrawals.** Deposit addresses come from the ledger's threshold ECDSA key
-at derivation path `["eth-deposit", principal]`. Each USDC or USDT base unit buys 100 microcents
-($0.000001), with a $10 `MINIMUM_PURCHASE` and up to 20 transaction hashes per `claim_deposits`.
-`claim_deposits` rejects anonymous callers (`Unauthorized`), unconfigured payments (`NotAccepted`),
-and empty (`NothingToClaim`), malformed, or oversized (`InvalidArgument`) `tx_hashes` before any
-debit, rate-limit check, or outcall. For an existing account, `claim_deposits` debits
-`POINTLESS_CLAIM_FEE` ($0.25, 25,000,000 microcents) before calling `ecdsa_public_key` or HTTPS
-outcalls, keeping the fee if nothing is credited (including when the balance is zero or negative)
-and refunding it in the same write if any transfer is credited. A brand-new non-anonymous principal
-(absent from `BALANCES`) may self-serve its first claim without a prior controller grant. Any claim
-that cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts, and existing
-accounts whose balance is below `POINTLESS_CLAIM_FEE`) checks a bounded per-principal cooldown
-(60 s, up to 128 tracked principals) and then acquires `2 + distinct_hashes` outcall units from a
-global GCRA rate limiter (Memory 7; 30-outcall burst, 20 s per outcall) synchronously before any
-await, rejecting excess traffic with `PaymentFailed` before making outcalls or debiting the fee. A
+**EVM purchases and withdrawals (Ethereum and Base).** Deposit addresses come from the ledger's
+threshold ECDSA key at derivation path `["eth-deposit", principal]`. When both Ethereum and Base are
+configured, `set_payment_config` requires the same `ecdsa_key_name` and distinct `chain_id` values,
+so `deposit_address` returns the same `0x...` address across Ethereum (USDC/USDT) and Base mainnet
+(`chain_id = 8453`, Circle USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, 6 decimals). Each
+accepted stablecoin base unit buys 100 microcents ($0.000001), with a $10 `MINIMUM_PURCHASE` and up
+to 20 transaction hashes per claim (`claim_deposits` for Ethereum, `claim_deposits_on` for Ethereum
+or Base). Claims reject anonymous callers (`Unauthorized`), unconfigured chains (`NotAccepted`), and
+empty (`NothingToClaim`), malformed, or oversized (`InvalidArgument`) `tx_hashes` before any debit,
+rate-limit check, or outcall. For an existing account, claims debit `POINTLESS_CLAIM_FEE` ($0.25,
+25,000,000 microcents) before calling `ecdsa_public_key` or HTTPS outcalls, keeping the fee if
+nothing is credited (including when the balance is zero or negative) and refunding it in the same
+write if any transfer is credited. A brand-new non-anonymous principal (absent from `BALANCES`) may
+self-serve its first claim on Ethereum or Base without a prior controller grant. Any claim that
+cannot prepay `POINTLESS_CLAIM_FEE` from an existing balance (brand-new accounts, and existing
+accounts whose balance is below `POINTLESS_CLAIM_FEE`) checks a bounded per-principal cooldown (60
+s, up to 128 tracked principals) and then acquires `2 + distinct_hashes` outcall units from a global
+GCRA rate limiter (Memory 7; 30-outcall burst, 20 s per outcall) synchronously before any await,
+rejecting excess traffic with `PaymentFailed` before making outcalls or debiting the fee. A
 qualifying claim (`>= MINIMUM_PURCHASE`) opens or recovers the account, clears its per-principal
 cooldown, and refunds its global rate-limit reservation; a failed, empty, or below-minimum claim
 keeps both the cooldown and global rate-limit charge (and leaves no account in `BALANCES` for
-unopened principals). Claims check `eth_chainId`, read `eth_getBlockByNumber("finalized")` before fetching
-`eth_getTransactionReceipt` (preventing reorg races), and record `(tx_hash, log_index)` in one
-non-awaiting step. `transform_rpc` strips headers, keeps only required JSON fields, and sorts keys
-for replica consensus. `rpc_url` is returned only to controllers, and error paths strip paths,
-queries, userinfo, and API-key-like tokens, keeping only the host. `withdraw` signs an EIP-1559
-ERC-20 `transfer` (100,000 gas limit), normalizes `s` to low-S, recovers parity by key recovery, and
-broadcasts with `transform_send` treating `"already known"` responses as accepted. `withdraw_eth`
-recovers native ETH from a deposit address (for example, leftover gas after an ERC-20 withdrawal)
-to an externally owned account (EOA): after checking `eth_chainId`, it verifies via `eth_getCode` at
+unopened principals). Claims check `eth_chainId` against the configured `chain_id`, read
+`eth_getBlockByNumber("finalized")` before fetching `eth_getTransactionReceipt` (preventing reorg
+races), and record credited transfers in one non-awaiting step (`(tx_hash, log_index)` in Memory 2
+for Ethereum, `(chain_id, tx_hash, log_index)` in Memory 8 for non-Ethereum chains). `transform_rpc`
+strips headers, keeps only required JSON fields, and sorts keys for replica consensus. `rpc_url` is
+returned only to controllers, and error paths strip paths, queries, userinfo, and API-key-like
+tokens, keeping only the host. `withdraw` accepts an optional `chain` (defaulting to Ethereum; Base
+accepts `Usdc` only), signs an EIP-1559 ERC-20 `transfer` (100,000 gas limit) with the configured
+`chain_id`, normalizes `s` to low-S, recovers parity by key recovery, and broadcasts with
+`transform_send` treating `"already known"` responses as accepted. `withdraw_eth` recovers native
+ETH on Ethereum from a deposit address (for example, leftover gas after an ERC-20 withdrawal) to an
+externally owned account (EOA): after checking `eth_chainId`, it verifies via `eth_getCode` at
 `"latest"` that the recipient has empty bytecode (refusing contract recipients before signing so the
 fixed 21,000-gas transfer cannot fail on contract receive code while burning deposit gas), reads the
 deposit address's `"latest"` balance with `eth_getBalance`, deducts the EIP-1559 21,000-gas maximum
 fee (`21_000 * max_fee_per_gas`), refuses before signing if the balance does not exceed that maximum
 gas cost, and signs and broadcasts a 21,000-gas EIP-1559 transfer with empty calldata via
-`transform_send`. Retrying an uncertain broadcast for either method with the same Ethereum nonce
-cannot double-send.
+`transform_send`. Retrying an uncertain broadcast for either method with the same nonce cannot
+double-send.
 
 **Mainnet deployment and upgrades.** Production IDs live in `.icp/data/mappings/production.ids.json`
 on confidential subnet `re2t4-faa75-v3vhk-kdmdr-uyrkl-aik2l-ixd6u-p3fyr-zlfkc-6c5af-zae` under sole
@@ -409,10 +416,16 @@ without calling mainnet, run `./scripts/export-attestation-key.sh --from-capture
 - **Memory 4 (`ATTESTATION_KEY`):** CBOR `Cell<AttestationKeyRecord>` (`Unset` or
   `{"V0": {"public_key", "sealed_secret_key"}}`).
 
-**Ledger stable memory:** Memory 0 holds balances, Memory 1 payment config, Memory 2 credited
-deposit keys `(tx_hash || u32be(log_index))`, Memories 3 and 4 are retired (pre-charger records),
-Memory 5 authorized chargers, Memory 6 `Reserved(charger, account)`, and Memory 7 the 8-byte
-big-endian GCRA arrival time for the global new-account `claim_deposits` rate limiter.
+**Ledger stable memory:** Memory 0 holds balances, Memory 1 payment config (`ethereum` and optional
+`base`), Memory 2 credited Ethereum deposit keys `(tx_hash || u32be(log_index))`, Memories 3 and 4
+are retired (pre-charger records), Memory 5 authorized chargers, Memory 6 `Reserved(charger,
+account)`, Memory 7 the 8-byte big-endian GCRA arrival time for the global unpaid-claim rate
+limiter, Memory 8 chain-scoped non-Ethereum credited deposit keys
+`(u64be(chain_id) || tx_hash || u32be(log_index))`, and Memory 9 tracks the `chain_id` values
+recorded in Memory 2 so `set_payment_config` rejects moving a network with claim history between
+`ethereum` and `base` or changing `ethereum.chain_id` after claims exist. If a pre-upgrade ledger
+had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
+chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 
 **Updatable module checks.** `VK = BLAKE3(UTF-8(SignatureScheme::id()) || public_key)`, where
 `public_key` must decode under `signature_scheme`. With `previous_hash` null, the developer signs

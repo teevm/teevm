@@ -1,8 +1,8 @@
-//! Buying credits with USDC or USDT on Ethereum: each account gets an Ethereum deposit address under
-//! the ledger's threshold ECDSA key. A claim names transactions, and the ledger reads their receipts
-//! over JSON-RPC through HTTPS outcalls and credits the USDC and USDT they sent to the caller's
-//! address once their blocks are finalized. A controller withdraws the tokens with transactions the
-//! ledger signs with the same key.
+//! Buying credits with stablecoins on Ethereum (USDC/USDT) or Base (USDC): each account gets one
+//! shared EVM deposit address under the ledger's threshold ECDSA key. A claim names transactions, and
+//! the ledger reads their receipts over JSON-RPC through HTTPS outcalls and credits the accepted
+//! stablecoins sent to the caller's address once their blocks are finalized. A controller withdraws
+//! tokens with transactions the ledger signs with the same key.
 
 use candid::{Nat, Principal};
 use ic_cdk_management_canister::{
@@ -13,12 +13,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    Error, EthereumPayments, PurchaseResult, Stablecoin, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
-    Withdrawal,
+    BasePayments, Error, EthereumPayments, PaymentChain, PurchaseResult, Stablecoin, WithdrawEthRequest,
+    WithdrawRequest, WithdrawResult, Withdrawal,
 };
 
 use crate::{
-    payments,
+    payments::{self, ClaimedDeposit},
     transaction::{Eip1559Transaction, erc20_transfer, keccak256},
 };
 
@@ -80,10 +80,73 @@ struct Block {
     number: String,
 }
 
-fn payments_config() -> Result<EthereumPayments, Error> {
-    payments::config()
-        .ethereum
-        .ok_or_else(|| Error::NotAccepted("Ethereum payments are not configured".to_string()))
+#[derive(Clone, PartialEq, Eq)]
+struct ChainConfig {
+    chain: PaymentChain,
+    rpc_url: String,
+    chain_id: u64,
+    ecdsa_key_name: String,
+    usdc_contract: String,
+    usdt_contract: Option<String>,
+}
+
+impl ChainConfig {
+    fn from_ethereum(ethereum: EthereumPayments) -> Self {
+        Self {
+            chain: PaymentChain::Ethereum,
+            rpc_url: ethereum.rpc_url,
+            chain_id: ethereum.chain_id,
+            ecdsa_key_name: ethereum.ecdsa_key_name,
+            usdc_contract: ethereum.usdc_contract,
+            usdt_contract: Some(ethereum.usdt_contract),
+        }
+    }
+
+    fn from_base(base: BasePayments) -> Self {
+        Self {
+            chain: PaymentChain::Base,
+            rpc_url: base.rpc_url,
+            chain_id: base.chain_id,
+            ecdsa_key_name: base.ecdsa_key_name,
+            usdc_contract: base.usdc_contract,
+            usdt_contract: None,
+        }
+    }
+
+    fn claimed_deposit(&self, tx_hash: &[u8; 32], log_index: u32) -> ClaimedDeposit {
+        match self.chain {
+            PaymentChain::Ethereum => ClaimedDeposit::Ethereum {
+                chain_id: self.chain_id,
+                key: payments::deposit_key(tx_hash, log_index),
+            },
+            PaymentChain::Base => ClaimedDeposit::Chain(payments::chain_deposit_key(self.chain_id, tx_hash, log_index)),
+        }
+    }
+}
+
+fn chain_config(chain: PaymentChain) -> Result<ChainConfig, Error> {
+    let config = payments::config();
+    match chain {
+        PaymentChain::Ethereum => config
+            .ethereum
+            .map(ChainConfig::from_ethereum)
+            .ok_or_else(|| Error::NotAccepted("Ethereum payments are not configured".to_string())),
+        PaymentChain::Base => config
+            .base
+            .map(ChainConfig::from_base)
+            .ok_or_else(|| Error::NotAccepted("Base payments are not configured".to_string())),
+    }
+}
+
+fn deposit_key_name() -> Result<String, Error> {
+    let config = payments::config();
+    if let Some(ethereum) = config.ethereum {
+        return Ok(ethereum.ecdsa_key_name);
+    }
+    if let Some(base) = config.base {
+        return Ok(base.ecdsa_key_name);
+    }
+    Err(Error::NotAccepted("no payment chains are configured".to_string()))
 }
 
 pub fn parse_address(text: &str) -> Result<[u8; 20], Error> {
@@ -149,14 +212,15 @@ fn address_topic(address: &[u8; 20]) -> String {
     format!("0x{}{}", "0".repeat(24), hex::encode(address))
 }
 
-async fn deposit_address(config: &EthereumPayments, account: Principal) -> Result<[u8; 20], Error> {
-    let public_key = payments::deposit_public_key(&config.ecdsa_key_name, DERIVATION_TAG, account).await?;
+async fn deposit_address(ecdsa_key_name: &str, account: Principal) -> Result<[u8; 20], Error> {
+    let public_key = payments::deposit_public_key(ecdsa_key_name, DERIVATION_TAG, account).await?;
     address_from_public_key(&public_key)
 }
 
 pub async fn caller_deposit_address() -> Result<String, Error> {
     let buyer = payments::buyer()?;
-    Ok(checksummed(&deposit_address(&payments_config()?, buyer).await?))
+    let key_name = deposit_key_name()?;
+    Ok(checksummed(&deposit_address(&key_name, buyer).await?))
 }
 
 /// A path segment or query value at least this long is treated as an API key when an error quotes it.
@@ -279,7 +343,7 @@ fn redact_token(text: &str, token: &str) -> String {
 
 /// Makes a JSON-RPC call. `keep` lists the fields of an object result that the transform keeps.
 async fn rpc<T: DeserializeOwned>(
-    config: &EthereumPayments,
+    config: &ChainConfig,
     method: &str,
     params: Value,
     keep: &[&str],
@@ -293,7 +357,7 @@ async fn rpc<T: DeserializeOwned>(
 /// Makes a JSON-RPC call over HTTPS outcalls, redacting paths, queries, and API keys from
 /// any error message so only the host appears.
 async fn rpc_with<T: DeserializeOwned>(
-    config: &EthereumPayments,
+    config: &ChainConfig,
     method: &str,
     params: Value,
     transform: TransformContext,
@@ -404,20 +468,21 @@ fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
     Ok(hashes)
 }
 
-/// Credits the caller for finalized USDC and USDT transfers to its deposit address in `tx_hashes`
-/// once each if their total reaches the minimum purchase. Validates `tx_hashes` before any debit,
-/// rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account before
-/// outcalls and refunds it when any transfer is credited; gates claims without enough prepaid
-/// balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing accounts)
-/// with the per-principal cooldown and global rate limit, refunding the slot on a qualifying credit.
-pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
+/// Credits the caller for finalized stablecoin transfers to its deposit address on `chain` in
+/// `tx_hashes` once each if their total reaches the minimum purchase. Validates `tx_hashes` before
+/// any debit, rate-limit check, or outcall. Debits `POINTLESS_CLAIM_FEE` from an existing account
+/// before outcalls and refunds it when any transfer is credited; gates claims without enough
+/// prepaid balance to cover `POINTLESS_CLAIM_FEE` (brand-new accounts and underfunded existing
+/// accounts) with the per-principal cooldown and global rate limit, refunding the slot on a
+/// qualifying credit.
+pub async fn claim_on(chain: PaymentChain, tx_hashes: Vec<String>) -> PurchaseResult {
     let buyer = payments::buyer()?;
-    let config = payments_config()?;
+    let config = chain_config(chain)?;
     let hashes = parse_claim_tx_hashes(&tx_hashes)?;
-    let stablecoins = [
-        parse_address(&config.usdc_contract)?,
-        parse_address(&config.usdt_contract)?,
-    ];
+    let mut stablecoins = vec![parse_address(&config.usdc_contract)?];
+    if let Some(usdt_contract) = &config.usdt_contract {
+        stablecoins.push(parse_address(usdt_contract)?);
+    }
     let outcalls = 2 + hashes.len() as u64;
     let claim_charge = match crate::balance_i64(buyer) {
         Some(balance) if balance >= crate::CLAIM_FEE => {
@@ -441,7 +506,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             ClaimCharge::NewAccount { reserved_ns }
         }
     };
-    let address = deposit_address(&config, buyer).await?;
+    let address = deposit_address(&config.ecdsa_key_name, buyer).await?;
     check_chain(&config).await?;
     let finalized = finalized_height(&config).await?;
     let mut receipts = Vec::new();
@@ -456,7 +521,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
         receipts.extend(receipt.map(|receipt| (hash, receipt)));
     }
 
-    if payments::config().ethereum.as_ref() != Some(&config) {
+    if chain_config(chain).ok().as_ref() != Some(&config) {
         return Err(Error::PaymentFailed(
             "the payment config changed during the claim".to_string(),
         ));
@@ -478,7 +543,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
             }
             let index = u32::try_from(parse_quantity(&log.log_index)?)
                 .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
-            let key = payments::deposit_key(hash, index);
+            let key = config.claimed_deposit(hash, index);
             if payments::is_credited(&key) || deposits.contains(&key) {
                 continue;
             }
@@ -502,7 +567,7 @@ pub async fn claim(tx_hashes: Vec<String>) -> PurchaseResult {
     result
 }
 
-async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
+async fn finalized_height(config: &ChainConfig) -> Result<u64, Error> {
     let block: Block = rpc(config, "eth_getBlockByNumber", json!(["finalized", false]), &["number"])
         .await?
         .ok_or_else(|| Error::PaymentFailed("the endpoint has no finalized block".to_string()))?;
@@ -510,7 +575,7 @@ async fn finalized_height(config: &EthereumPayments) -> Result<u64, Error> {
         .map_err(|_| Error::PaymentFailed(format!("block {} is out of range", block.number)))
 }
 
-async fn check_chain(config: &EthereumPayments) -> Result<(), Error> {
+async fn check_chain(config: &ChainConfig) -> Result<(), Error> {
     let chain_id: String = rpc(config, "eth_chainId", json!([]), &[])
         .await?
         .ok_or_else(|| Error::PaymentFailed("eth_chainId returned nothing".to_string()))?;
@@ -527,7 +592,7 @@ fn natural(field: &str, value: &Nat) -> Result<u128, Error> {
     u128::try_from(&value.0).map_err(|_| Error::InvalidArgument(format!("{field} {value} is too large")))
 }
 
-async fn eth_balance(config: &EthereumPayments, address: &[u8; 20]) -> Result<u128, Error> {
+async fn eth_balance(config: &ChainConfig, address: &[u8; 20]) -> Result<u128, Error> {
     let balance: String = rpc(
         config,
         "eth_getBalance",
@@ -557,7 +622,7 @@ fn validate_eoa_code(code: &str, address: &[u8; 20]) -> Result<(), Error> {
     Ok(())
 }
 
-async fn require_eoa(config: &EthereumPayments, address: &[u8; 20]) -> Result<(), Error> {
+async fn require_eoa(config: &ChainConfig, address: &[u8; 20]) -> Result<(), Error> {
     let code: String = rpc(
         config,
         "eth_getCode",
@@ -615,7 +680,7 @@ fn eth_sweep_value(balance: u128, max_gas_cost: u128, from: &[u8; 20]) -> Result
 }
 
 async fn sign_and_send(
-    config: &EthereumPayments,
+    config: &ChainConfig,
     account: Principal,
     public_key: &[u8],
     from: &[u8; 20],
@@ -652,15 +717,21 @@ async fn sign_and_send(
     })
 }
 
-/// Sends `request.amount` of a stablecoin from `request.account`'s deposit address to `request.to`,
-/// in a transaction signed with the deposit key. Returns once a node takes the transaction; its
-/// receipt shows whether the transfer succeeded.
+/// Sends `request.amount` of an accepted stablecoin from `request.account`'s deposit address to
+/// `request.to` on the requested chain (defaulting to Ethereum), in a transaction signed with the
+/// deposit key. Returns once a node takes the transaction; its receipt shows whether the transfer
+/// succeeded.
 pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
-    let config = payments_config()?;
-    let token = parse_address(match request.token {
-        Stablecoin::Usdc => &config.usdc_contract,
-        Stablecoin::Usdt => &config.usdt_contract,
-    })?;
+    let chain = request.chain.unwrap_or(PaymentChain::Ethereum);
+    let config = chain_config(chain)?;
+    let token_contract = match request.token {
+        Stablecoin::Usdc => config.usdc_contract.as_str(),
+        Stablecoin::Usdt => config
+            .usdt_contract
+            .as_deref()
+            .ok_or_else(|| Error::InvalidArgument("USDT is not supported on Base".to_string()))?,
+    };
+    let token = parse_address(token_contract)?;
     let to = validate_withdrawal_target(request.account, &request.to)?;
     let amount = natural("amount", &request.amount)?;
     if amount == 0 {
@@ -690,7 +761,7 @@ pub async fn withdraw(request: WithdrawRequest) -> WithdrawResult {
 /// address's `"latest"` balance, subtracts `21_000 * request.max_fee_per_gas`, refuses before
 /// signing if nothing remains, and signs and broadcasts an EIP-1559 21,000-gas transfer.
 pub async fn withdraw_eth(request: WithdrawEthRequest) -> WithdrawResult {
-    let config = payments_config()?;
+    let config = chain_config(PaymentChain::Ethereum)?;
     let to = validate_withdrawal_target(request.account, &request.to)?;
     let (max_fee_per_gas, max_priority_fee_per_gas) =
         validate_fees(&request.max_fee_per_gas, &request.max_priority_fee_per_gas)?;
@@ -823,6 +894,21 @@ mod tests {
         let hidden = redact_endpoint(&format!("host/{dotted}/tail and ab%2Ecd%7Eef12"), &dotted_url);
         assert!(!hidden.contains(dotted), "{hidden}");
         assert!(!hidden.contains("ab%2Ecd%7Eef12"), "{hidden}");
+
+        let base_url = format!("https://base-mainnet.g.alchemy.com/v2/{key}");
+        let base_sanitized = outcall_failure("eth_chainId", &base_url, &format!("POST {base_url} timed out"));
+        assert!(!base_sanitized.contains(key), "{base_sanitized}");
+        assert!(
+            base_sanitized.contains("base-mainnet.g.alchemy.com"),
+            "{base_sanitized}"
+        );
+    }
+
+    #[test]
+    fn base_mainnet_usdc_constant_matches_eip_55() {
+        let parsed = parse_address(teevm_ledger_api::BASE_USDC_CONTRACT).unwrap();
+        assert_eq!(checksummed(&parsed), teevm_ledger_api::BASE_USDC_CONTRACT);
+        assert_eq!(teevm_ledger_api::BASE_CHAIN_ID, 8453);
     }
 
     #[test]

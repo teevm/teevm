@@ -91,14 +91,15 @@ the guest emitted that digest, proving knowledge of a preimage without revealing
 Every paid call (`deploy`, `prepare`, `public_keys`, and `run`) is charged to the caller's
 authenticated principal in USD credits held by a companion ledger canister
 (`thdmq-qqaaa-aaaay-aae4a-cai` on mainnet). Any non-anonymous principal can self-serve open and
-fund an account by sending USDC or USDT on Ethereum mainnet ($10 minimum) to its address from
-`deposit_address` (`teevm deposit-address`) and claiming finalized transaction hashes with
-`claim_deposits` (`teevm claim <tx_hash>...`); for an existing account, the ledger keeps a `$0.25`
-pointless-claim fee whenever a claim adds no credit (including below-minimum finalized transfers,
-repeated or unfinalized transactions, and failed network reads). Ledger controllers can also grant
-credits directly. `deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00`
-(folded into `run`), and `public_keys` and `run` bill for the instructions executed. Call the
-`prices` query to read the current rates.
+fund an account by sending USDC or USDT on Ethereum mainnet, or USDC on Base mainnet
+(`chain_id = 8453`, `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`), ($10 minimum) to its shared EVM
+address from `deposit_address` (`teevm deposit-address`) and claiming finalized transaction hashes
+with `claim_deposits` (`teevm claim <tx_hash>...` on Ethereum) or `claim_deposits_on` (Ethereum or
+Base); for an existing account, the ledger keeps a `$0.25` pointless-claim fee whenever a claim adds
+no credit (including below-minimum finalized transfers, repeated or unfinalized transactions, and
+failed network reads). Ledger controllers can also grant credits directly. `deploy` charges a fixed
+base plus per-byte fee, `prepare` defaults to `$0.00` (folded into `run`), and `public_keys` and
+`run` bill for the instructions executed. Call the `prices` query to read the current rates.
 
 ## Mainnet onboarding
 
@@ -115,7 +116,7 @@ icp identity principal
    Alternatively, use `--storage password` and pass `--identity-password-file` to `teevm`, or
    export an existing keyring identity with `icp identity export <name>`.
 
-2. **Get your Ethereum deposit address** from the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`):
+2. **Get your EVM deposit address** from the mainnet ledger (`thdmq-qqaaa-aaaay-aae4a-cai`; shared across Ethereum and Base):
 
 ```bash
 teevm --identity alice deposit-address
@@ -130,7 +131,7 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
    From a checkout of this repository, `-e production ledger` is equivalent to
    `--network ic thdmq-qqaaa-aaaay-aae4a-cai`.
 
-3. **Send USDC or USDT on Ethereum mainnet** to the returned `0x...` address:
+3. **Send USDC or USDT on Ethereum mainnet, or USDC on Base mainnet** (`chain_id = 8453`, `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`), to the returned `0x...` address:
    - The ledger's minimum claim is **$10.00** (`MINIMUM_PURCHASE`, across up to 20 transactions;
      1 base unit = `$0.000001` = `100` microcents).
    - Default live rates (check `teevm prices` for current values): `deploy` costs `$0.70` base
@@ -140,19 +141,24 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai deposit_address '()'
      `teevm run`) reserves `$10.00` up front before settling back to actual instructions used. To
      deploy and run a small guest in one claim without topping up, send enough to leave `$10.00`
      available after `deploy` (for example, `11 USDC` or `11 USDT`).
-   - **Wait for Ethereum finality** (roughly 15 minutes / 2 epochs after inclusion) before claiming.
-     Unfinalized transfers are not credited.
+   - **Wait for finality** (roughly 15 minutes / 2 epochs after inclusion on Ethereum or L1 finality
+     on Base) before claiming. Unfinalized transfers are not credited.
 
-4. **Claim your deposit(s)** with the `0x`-prefixed Ethereum transaction hash(es):
+4. **Claim your deposit(s)** with the `0x`-prefixed transaction hash(es):
 
 ```bash
+# Ethereum (USDC or USDT) via CLI
 teevm --identity alice claim 0x<tx-hash>
 ```
 
    Or directly with `icp`:
 
 ```bash
+# Ethereum (USDC or USDT)
 icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec { "0x<tx-hash>" })'
+
+# Base (USDC)
+icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits_on '(record { chain = variant { Base }; tx_hashes = vec { "0x<tx-hash>" } })'
 ```
 
    Your first qualifying claim (`>= $10`) opens and funds your account automatically without a
@@ -160,10 +166,9 @@ icp canister call --network ic thdmq-qqaaa-aaaay-aae4a-cai claim_deposits '(vec 
    not create an account and do not mark transfers as credited, so you can wait for finality or top
    up and claim again. Claims from new accounts (and existing accounts with less than `$0.25`
    prepaid balance) enforce a 60-second per-principal cooldown and a global rate limit; once an
-   account exists, valid `claim_deposits` calls that add no credit (including below-minimum
-   finalized transfers, repeated or unfinalized transactions, and failed network reads) keep a
-   `$0.25` pointless-claim fee (refunded in the same write when any transfer credits), so retrying
-   errors can spend credits.
+   account exists, valid claims that add no credit (including below-minimum finalized transfers,
+   repeated or unfinalized transactions, and failed network reads) keep a `$0.25` pointless-claim
+   fee (refunded in the same write when any transfer credits), so retrying errors can spend credits.
 
 5. **Check your balance** (in microcents; `100_000_000` = `$1.00`, e.g. `1_100_000_000` = `$11.00`):
 
