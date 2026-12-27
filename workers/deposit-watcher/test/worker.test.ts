@@ -940,6 +940,86 @@ describe("deposit-watcher worker", () => {
     }
   });
 
+  it("claims a qualifying group of new small deposits before using older waiting rows as fillers", async () => {
+    const waitingPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x98)).toText();
+    const deadHashes = Array.from({ length: 19 }, (_, i) => {
+      const hex = (0x10 + i).toString(16).padStart(2, "0");
+      return `0x${hex.repeat(32)}`;
+    });
+    const oldSmallHash = `0x${"70".repeat(32)}`;
+    const newSmallHashes = Array.from({ length: 20 }, (_, i) => {
+      const hex = (0x80 + i).toString(16).padStart(2, "0");
+      return `0x${hex.repeat(32)}`;
+    });
+    const runnerId1 = workflowRunnerId("Ethereum", waitingPrincipal, 1);
+    const runnerId2 = workflowRunnerId("Ethereum", waitingPrincipal, 2);
+    const prevRetries = env.UNFINALIZED_MAX_RETRIES;
+    env.UNFINALIZED_MAX_RETRIES = "1";
+    try {
+      const stub = pendingDepositsStub(env, "Ethereum", waitingPrincipal);
+      {
+        await using instance1 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId1);
+        await instance1.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "below_minimum", amount: "50000000" },
+          );
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on-1" },
+            { status: "below_minimum", amount: "50000000" },
+          );
+          await m.mockStepResult({ name: "query-credited-0" }, []);
+        });
+
+        await stub.recordDeposits(
+          "Ethereum",
+          waitingPrincipal,
+          [
+            ...deadHashes.map((txHash) => ({ txHash, amountBaseUnits: "10000000" })),
+            { txHash: oldSmallHash, amountBaseUnits: "500000" },
+          ],
+          "10000000",
+        );
+        await instance1.waitForStatus("complete");
+        expect(await instance1.getOutput()).toEqual({
+          status: "below_minimum",
+          amount: "50000000",
+        });
+      }
+
+      {
+        await using instance2 = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, runnerId2);
+        await instance2.modify(async (m) => {
+          await m.disableSleeps();
+          await m.mockStepResult(
+            { name: "claim-deposits-for-on" },
+            { status: "credited", credited: "1000000000" },
+          );
+        });
+
+        const second = await stub.recordDeposits(
+          "Ethereum",
+          waitingPrincipal,
+          newSmallHashes.map((txHash) => ({ txHash, amountBaseUnits: "500000" })),
+          "10000000",
+        );
+        expect(second).toEqual({ scheduled: 1, queued: 0, deduplicated: 0 });
+        await instance2.waitForStatus("complete");
+        expect(await instance2.getOutput()).toEqual({
+          status: "credited",
+          credited: "1000000000",
+        });
+        const remaining = await stub.listPending();
+        expect(remaining.map((entry) => entry.txHash).sort()).toEqual(
+          [...deadHashes, oldSmallHash].sort(),
+        );
+      }
+    } finally {
+      env.UNFINALIZED_MAX_RETRIES = prevRetries;
+    }
+  });
+
   it("enforces MAX_WATCHED_ADDRESSES cap on new registrations while still allowing already-watched principals", async () => {
     const registry = watchRegistryStub(env);
     const existingCount = await registry.countWatched();

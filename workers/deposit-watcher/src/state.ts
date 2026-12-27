@@ -127,7 +127,7 @@ function compareRowsByObservedAsc(a: DepositRow, b: DepositRow): number {
   return a.tx_hash.localeCompare(b.tx_hash);
 }
 
-function findFirstClaimableChunk(
+function selectBestBatch(
   rows: readonly DepositRow[],
   minDepositBaseUnits: bigint,
 ): DepositRow[] | null {
@@ -138,17 +138,52 @@ function findFirstClaimableChunk(
   if (isChunkClaimable(oldest, minDepositBaseUnits)) {
     return oldest;
   }
+  if (rows.length <= MAX_CLAIM_TRANSACTIONS) {
+    return null;
+  }
+  const topByValue = [...rows].sort(compareRowsByValueDesc).slice(0, MAX_CLAIM_TRANSACTIONS);
+  if (!isChunkClaimable(topByValue, minDepositBaseUnits)) {
+    return null;
+  }
+  topByValue.sort(compareRowsByObservedAsc);
+  return topByValue;
+}
 
+function findFirstClaimableChunk(
+  rows: readonly DepositRow[],
+  minDepositBaseUnits: bigint,
+): DepositRow[] | null {
   const nonWaiting = rows.filter((row) => row.waiting_for_more === 0);
   if (nonWaiting.length === 0) {
     return null;
   }
 
-  nonWaiting.sort(compareRowsByValueDesc);
-  const lead = nonWaiting[0]!;
-  const remaining = rows
-    .filter((row) => row.tx_hash !== lead.tx_hash)
-    .sort(compareRowsByValueDesc);
+  const nonWaitingBatch = selectBestBatch(nonWaiting, minDepositBaseUnits);
+  if (nonWaitingBatch) {
+    return nonWaitingBatch;
+  }
+
+  const waiting = rows.filter((row) => row.waiting_for_more !== 0);
+  if (waiting.length === 0) {
+    return null;
+  }
+
+  const sortedNonWaiting = [...nonWaiting].sort(compareRowsByValueDesc);
+  const sortedWaiting = [...waiting].sort(compareRowsByValueDesc);
+
+  if (sortedNonWaiting.length < MAX_CLAIM_TRANSACTIONS) {
+    const padded = [
+      ...sortedNonWaiting,
+      ...sortedWaiting.slice(0, MAX_CLAIM_TRANSACTIONS - sortedNonWaiting.length),
+    ];
+    if (isChunkClaimable(padded, minDepositBaseUnits)) {
+      padded.sort(compareRowsByObservedAsc);
+      return padded;
+    }
+  }
+
+  const lead = sortedNonWaiting[0]!;
+  const remaining = [...sortedNonWaiting.slice(1), ...sortedWaiting].sort(compareRowsByValueDesc);
   const candidate = [lead, ...remaining.slice(0, MAX_CLAIM_TRANSACTIONS - 1)];
   if (!isChunkClaimable(candidate, minDepositBaseUnits)) {
     return null;
@@ -460,7 +495,7 @@ export class PendingDeposits extends DurableObject<Env> {
 
       if (insertedAny) {
         this.ctx.storage.sql.exec(
-          "UPDATE deposits SET waiting_for_more = 0, next_attempt_at_ms = 0, retry_count = 0 WHERE status = 'pending'",
+          "UPDATE deposits SET waiting_for_more = 0, next_attempt_at_ms = 0 WHERE status = 'pending' AND retry_count = 0",
         );
       }
 
