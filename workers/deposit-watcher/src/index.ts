@@ -7,7 +7,7 @@ import {
 } from "./alchemy";
 import { deriveDepositAddress, parseWatchPrincipal } from "./derivation";
 import { PendingDeposits, WatchRegistry, type PendingTransferEntry } from "./state";
-import { DepositClaimWorkflow, pendingDepositsStub, scheduleReadyBatches } from "./workflow";
+import { DepositClaimWorkflow, pendingDepositsStub } from "./workflow";
 
 export { DepositClaimWorkflow, PendingDeposits, WatchRegistry };
 
@@ -373,19 +373,15 @@ async function handleWebhook(request: Request, env: Env, pathname: string): Prom
 
   for (const [principal, incoming] of incomingByPrincipal.entries()) {
     const stub = pendingDepositsStub(env, chainConfig.chain, principal);
-    const result = await stub.enqueueAndTakeBatches(
+    const result = await stub.recordDeposits(
       chainConfig.chain,
       principal,
       incoming,
       minDepositBaseUnits.toString(),
     );
-    queued += result.queuedCount;
-    deduplicated += result.duplicateCount;
-    if (result.batches.length > 0) {
-      const outcome = await scheduleReadyBatches(env, chainConfig.chain, principal, result.batches);
-      scheduled += outcome.scheduled;
-      deduplicated += outcome.deduplicated;
-    }
+    scheduled += result.scheduled;
+    queued += result.queued;
+    deduplicated += result.deduplicated;
   }
 
   return jsonResponse({ ok: true, scheduled, deduplicated, queued }, 200);

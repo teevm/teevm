@@ -6,59 +6,91 @@ import { bytesToHex } from "./derivation";
 
 const TEXT_ENCODER = new TextEncoder();
 const TX_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
+const WATCHDOG_ALARM_MS = 30_000;
 
 export const MAX_CLAIM_TRANSACTIONS = 20;
 
 export interface PendingTransferEntry {
   txHash: string;
   amountBaseUnits: string | null;
+  observedAtMs?: number;
 }
 
-export interface ReadyClaimBatch {
-  batchId: string;
-  entries: PendingTransferEntry[];
+export interface RecordDepositsResult {
+  scheduled: number;
+  queued: number;
+  deduplicated: number;
 }
 
-export interface EnqueueResult {
-  batches: ReadyClaimBatch[];
-  queuedCount: number;
-  duplicateCount: number;
-}
+export type NextBatchDecision =
+  | { action: "claim"; entries: PendingTransferEntry[] }
+  | { action: "sleep"; sleepSeconds: number }
+  | { action: "done" };
 
-export function normalizeClaimTxHashes(txHashes: readonly string[]): string[] {
-  const unique = new Set<string>();
-  for (const raw of txHashes) {
-    const normalized = raw.trim().toLowerCase();
-    if (!TX_HASH_PATTERN.test(normalized)) {
-      throw new Error("invalid transaction hash");
-    }
-    unique.add(normalized);
-  }
-  const sorted = [...unique].sort();
-  if (sorted.length === 0 || sorted.length > MAX_CLAIM_TRANSACTIONS) {
-    throw new Error("invalid transaction hash batch size");
-  }
-  return sorted;
-}
-
-export function computeWorkflowInstanceId(
+export function computeRunnerWorkflowId(
   chain: ChainName,
-  txHashes: readonly string[],
   principal: string,
+  generation: number,
 ): string {
-  const sorted = normalizeClaimTxHashes(txHashes);
-  const canonical = `${chain}:${sorted.join(",")}:${principal}`;
-  const digest = sha256(TEXT_ENCODER.encode(canonical));
-  return `claim-${chain.toLowerCase()}-${bytesToHex(digest).slice(0, 48)}`;
+  const digest = sha256(TEXT_ENCODER.encode(`${chain}:${principal}`));
+  return `claim-${chain.toLowerCase()}-${bytesToHex(digest).slice(0, 40)}-${generation}`;
 }
 
-type PendingRow = {
+export function isDuplicateWorkflowError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const message = error.message.toLowerCase();
+  return (
+    message.includes("already_exists") ||
+    message.includes("already exists") ||
+    message.includes("duplicate")
+  );
+}
+
+type DepositRow = {
   tx_hash: string;
   amount_base_units: string | null;
   observed_at_ms: number;
   status: string;
-  batch_id: string | null;
 };
+
+type RunnerRow = {
+  chain: string;
+  principal: string;
+  generation: number;
+  active_workflow_id: string | null;
+};
+
+function isChunkClaimable(rows: readonly DepositRow[], minDepositBaseUnits: bigint): boolean {
+  if (rows.length === 0) {
+    return false;
+  }
+  if (minDepositBaseUnits === 0n) {
+    return true;
+  }
+  let knownTotal = 0n;
+  for (const row of rows) {
+    if (row.amount_base_units === null) {
+      return true;
+    }
+    knownTotal += BigInt(row.amount_base_units);
+  }
+  return knownTotal >= minDepositBaseUnits;
+}
+
+function findFirstClaimableChunk(
+  rows: readonly DepositRow[],
+  minDepositBaseUnits: bigint,
+): DepositRow[] | null {
+  for (let offset = 0; offset < rows.length; offset += MAX_CLAIM_TRANSACTIONS) {
+    const chunk = rows.slice(offset, offset + MAX_CLAIM_TRANSACTIONS);
+    if (isChunkClaimable(chunk, minDepositBaseUnits)) {
+      return chunk;
+    }
+  }
+  return null;
+}
 
 export class WatchRegistry extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -163,76 +195,137 @@ export class PendingDeposits extends DurableObject<Env> {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS pending_transfers (
+        CREATE TABLE IF NOT EXISTS deposits (
           tx_hash TEXT PRIMARY KEY,
           amount_base_units TEXT,
           observed_at_ms INTEGER NOT NULL,
-          status TEXT NOT NULL,
-          batch_id TEXT
+          status TEXT NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS runner (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          chain TEXT NOT NULL,
+          principal TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          active_workflow_id TEXT
         )
       `);
     });
   }
 
-  private takeReadyBatchesSync(
-    chain: ChainName,
-    principal: string,
-    minDepositBaseUnits: bigint,
-  ): ReadyClaimBatch[] {
-    const pendingRows = this.ctx.storage.sql
-      .exec<PendingRow>(
-        "SELECT tx_hash, amount_base_units, observed_at_ms, status, batch_id FROM pending_transfers WHERE status = 'pending' ORDER BY observed_at_ms ASC, tx_hash ASC",
+  private getPendingRowsSync(): DepositRow[] {
+    return this.ctx.storage.sql
+      .exec<DepositRow>(
+        "SELECT tx_hash, amount_base_units, observed_at_ms, status FROM deposits WHERE status = 'pending' ORDER BY observed_at_ms ASC, tx_hash ASC",
       )
       .toArray();
-
-    const batches: ReadyClaimBatch[] = [];
-    for (let offset = 0; offset < pendingRows.length; offset += MAX_CLAIM_TRANSACTIONS) {
-      const chunk = pendingRows.slice(offset, offset + MAX_CLAIM_TRANSACTIONS);
-      let knownTotal = 0n;
-      let hasUnknown = false;
-      for (const row of chunk) {
-        if (row.amount_base_units === null) {
-          hasUnknown = true;
-        } else {
-          knownTotal += BigInt(row.amount_base_units);
-        }
-      }
-      if (minDepositBaseUnits > 0n && !hasUnknown && knownTotal < minDepositBaseUnits) {
-        continue;
-      }
-
-      const entries: PendingTransferEntry[] = chunk.map((row) => ({
-        txHash: row.tx_hash,
-        amountBaseUnits: row.amount_base_units,
-      }));
-      const batchId = computeWorkflowInstanceId(
-        chain,
-        entries.map((entry) => entry.txHash),
-        principal,
-      );
-      for (const entry of entries) {
-        this.ctx.storage.sql.exec(
-          "UPDATE pending_transfers SET status = 'in_flight', batch_id = ? WHERE tx_hash = ?",
-          batchId,
-          entry.txHash,
-        );
-      }
-      batches.push({ batchId, entries });
-    }
-    return batches;
   }
 
-  async enqueueAndTakeBatches(
+  private getRunnerSync(): RunnerRow | null {
+    const rows = this.ctx.storage.sql
+      .exec<RunnerRow>("SELECT chain, principal, generation, active_workflow_id FROM runner WHERE id = 1")
+      .toArray();
+    return rows[0] ?? null;
+  }
+
+  private parseMinDepositBaseUnits(): bigint {
+    const raw = this.env.MIN_DEPOSIT_BASE_UNITS?.trim();
+    if (!raw || !/^\d+$/.test(raw)) {
+      return 10_000_000n;
+    }
+    return BigInt(raw);
+  }
+
+  private allocateRunnerSync(chain: ChainName, principal: string): { workflowId: string; isNew: boolean } {
+    const existing = this.getRunnerSync();
+    if (existing?.active_workflow_id) {
+      return { workflowId: existing.active_workflow_id, isNew: false };
+    }
+    const nextGen = (existing?.generation ?? 0) + 1;
+    const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, ?, ?)",
+      chain,
+      principal,
+      nextGen,
+      workflowId,
+    );
+    return { workflowId, isNew: true };
+  }
+
+  private async ensureWorkflowStarted(
+    chain: ChainName,
+    principal: string,
+    workflowId: string,
+  ): Promise<boolean> {
+    try {
+      await this.env.DEPOSIT_CLAIM_WORKFLOW.create({
+        id: workflowId,
+        params: {
+          chain,
+          principal,
+          workflowId,
+        },
+      });
+      return true;
+    } catch (error) {
+      if (!isDuplicateWorkflowError(error)) {
+        throw error;
+      }
+      try {
+        const existing = await this.env.DEPOSIT_CLAIM_WORKFLOW.get(workflowId);
+        const state = await existing.status();
+        if (
+          state.status === "complete" ||
+          state.status === "errored" ||
+          state.status === "terminated"
+        ) {
+          const nextWorkflowId = this.ctx.storage.transactionSync(() => {
+            const runner = this.getRunnerSync();
+            if (!runner || runner.active_workflow_id !== workflowId) {
+              return null;
+            }
+            const nextGen = runner.generation + 1;
+            const id = computeRunnerWorkflowId(chain, principal, nextGen);
+            this.ctx.storage.sql.exec(
+              "UPDATE runner SET generation = ?, active_workflow_id = ? WHERE id = 1",
+              nextGen,
+              id,
+            );
+            return id;
+          });
+          if (nextWorkflowId) {
+            await this.env.DEPOSIT_CLAIM_WORKFLOW.create({
+              id: nextWorkflowId,
+              params: {
+                chain,
+                principal,
+                workflowId: nextWorkflowId,
+              },
+            });
+            return true;
+          }
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+  }
+
+  async recordDeposits(
     chain: ChainName,
     principal: string,
     incoming: readonly PendingTransferEntry[],
     minDepositBaseUnitsRaw: string,
-  ): Promise<EnqueueResult> {
+  ): Promise<RecordDepositsResult> {
     const minDepositBaseUnits = BigInt(minDepositBaseUnitsRaw);
     const nowMs = Date.now();
-    return this.ctx.storage.transactionSync(() => {
-      let duplicateCount = 0;
+
+    const plan = this.ctx.storage.transactionSync(() => {
       let insertedAny = false;
+      let duplicateCount = 0;
 
       for (const entry of incoming) {
         const txHash = entry.txHash.trim().toLowerCase();
@@ -245,8 +338,8 @@ export class PendingDeposits extends DurableObject<Env> {
             : null;
 
         const existingRows = this.ctx.storage.sql
-          .exec<PendingRow>(
-            "SELECT tx_hash, amount_base_units, observed_at_ms, status, batch_id FROM pending_transfers WHERE tx_hash = ?",
+          .exec<DepositRow>(
+            "SELECT tx_hash, amount_base_units, observed_at_ms, status FROM deposits WHERE tx_hash = ?",
             txHash,
           )
           .toArray();
@@ -254,7 +347,7 @@ export class PendingDeposits extends DurableObject<Env> {
 
         if (!existing) {
           this.ctx.storage.sql.exec(
-            "INSERT INTO pending_transfers (tx_hash, amount_base_units, observed_at_ms, status, batch_id) VALUES (?, ?, ?, 'pending', NULL)",
+            "INSERT INTO deposits (tx_hash, amount_base_units, observed_at_ms, status) VALUES (?, ?, ?, 'pending')",
             txHash,
             amountBaseUnits,
             nowMs,
@@ -263,41 +356,122 @@ export class PendingDeposits extends DurableObject<Env> {
           continue;
         }
 
-        if (existing.status === "credited" || existing.status === "in_flight") {
+        if (existing.status === "credited") {
           duplicateCount += 1;
           continue;
         }
 
         if (existing.amount_base_units === null && amountBaseUnits !== null) {
           this.ctx.storage.sql.exec(
-            "UPDATE pending_transfers SET amount_base_units = ? WHERE tx_hash = ?",
+            "UPDATE deposits SET amount_base_units = ? WHERE tx_hash = ?",
             amountBaseUnits,
             txHash,
           );
+        } else {
+          duplicateCount += 1;
         }
       }
 
-      const batches = this.takeReadyBatchesSync(chain, principal, minDepositBaseUnits);
-      const remainingPendingRows = this.ctx.storage.sql
-        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM pending_transfers WHERE status = 'pending'")
-        .toArray();
-      const remainingPending = Number(remainingPendingRows[0]?.count ?? 0);
-      const queuedCount = batches.length === 0 && insertedAny && remainingPending > 0 ? 1 : 0;
-
-      return { batches, queuedCount, duplicateCount };
-    });
-  }
-
-  async releaseBatch(batchId: string): Promise<void> {
-    this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        "UPDATE pending_transfers SET status = 'pending', batch_id = NULL WHERE batch_id = ? AND status = 'in_flight'",
-        batchId,
+        "INSERT OR IGNORE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, 0, NULL)",
+        chain,
+        principal,
       );
+
+      const pendingRows = this.getPendingRowsSync();
+      const claimable = findFirstClaimableChunk(pendingRows, minDepositBaseUnits) !== null;
+      if (!claimable) {
+        return {
+          needsRunner: false as const,
+          queued: insertedAny && pendingRows.length > 0 ? 1 : 0,
+          deduplicated: duplicateCount,
+        };
+      }
+
+      const runner = this.allocateRunnerSync(chain, principal);
+      return {
+        needsRunner: true as const,
+        workflowId: runner.workflowId,
+        isNewRunner: runner.isNew,
+        insertedAny,
+        deduplicated: duplicateCount,
+      };
     });
+
+    if (!plan.needsRunner) {
+      return { scheduled: 0, queued: plan.queued, deduplicated: plan.deduplicated };
+    }
+
+    await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
+    const created = await this.ensureWorkflowStarted(chain, principal, plan.workflowId);
+    if (created) {
+      return { scheduled: 1, queued: 0, deduplicated: plan.deduplicated };
+    }
+    return {
+      scheduled: 0,
+      queued: plan.insertedAny ? 1 : 0,
+      deduplicated: plan.insertedAny ? plan.deduplicated : Math.max(1, plan.deduplicated),
+    };
   }
 
-  async completeBatchCredited(txHashes: readonly string[]): Promise<void> {
+  async nextBatch(
+    workflowId: string,
+    finalityDelaySeconds: number,
+    minDepositBaseUnitsRaw: string,
+  ): Promise<NextBatchDecision> {
+    const minDepositBaseUnits = BigInt(minDepositBaseUnitsRaw);
+    const finalityDelayMs = Math.max(0, finalityDelaySeconds) * 1000;
+    const nowMs = Date.now();
+
+    const decision = this.ctx.storage.transactionSync((): NextBatchDecision => {
+      const pendingRows = this.getPendingRowsSync();
+      const matureRows = pendingRows.filter((row) => row.observed_at_ms + finalityDelayMs <= nowMs);
+      const matureChunk = findFirstClaimableChunk(matureRows, minDepositBaseUnits);
+      if (matureChunk) {
+        return {
+          action: "claim",
+          entries: matureChunk.map((row) => ({
+            txHash: row.tx_hash,
+            amountBaseUnits: row.amount_base_units,
+            observedAtMs: row.observed_at_ms,
+          })),
+        };
+      }
+
+      const futureChunk = findFirstClaimableChunk(pendingRows, minDepositBaseUnits);
+      if (futureChunk) {
+        const latestObserved = Math.max(...futureChunk.map((row) => row.observed_at_ms));
+        const remainingMs = latestObserved + finalityDelayMs - nowMs;
+        if (remainingMs <= 0) {
+          return {
+            action: "claim",
+            entries: futureChunk.map((row) => ({
+              txHash: row.tx_hash,
+              amountBaseUnits: row.amount_base_units,
+              observedAtMs: row.observed_at_ms,
+            })),
+          };
+        }
+        return {
+          action: "sleep",
+          sleepSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+        };
+      }
+
+      const runner = this.getRunnerSync();
+      if (runner && runner.active_workflow_id === workflowId) {
+        this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
+      }
+      return { action: "done" };
+    });
+
+    if (decision.action === "done") {
+      await this.ctx.storage.deleteAlarm();
+    }
+    return decision;
+  }
+
+  async markCredited(txHashes: readonly string[]): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       for (const raw of txHashes) {
         const txHash = raw.trim().toLowerCase();
@@ -305,79 +479,138 @@ export class PendingDeposits extends DurableObject<Env> {
           continue;
         }
         this.ctx.storage.sql.exec(
-          "UPDATE pending_transfers SET status = 'credited', batch_id = NULL WHERE tx_hash = ?",
+          "UPDATE deposits SET status = 'credited' WHERE tx_hash = ?",
           txHash,
         );
       }
     });
   }
 
-  async requeueBatchBelowMinimum(
-    chain: ChainName,
-    principal: string,
-    txHashes: readonly string[],
-    remainingBaseUnits: string | null,
-    minDepositBaseUnitsRaw: string,
-  ): Promise<ReadyClaimBatch[]> {
-    const minDepositBaseUnits = BigInt(minDepositBaseUnitsRaw);
-    const nowMs = Date.now();
-    return this.ctx.storage.transactionSync(() => {
-      const normalized = normalizeClaimTxHashes(txHashes);
-      let groupObservedMs = nowMs;
-      for (const txHash of normalized) {
-        const existingRows = this.ctx.storage.sql
-          .exec<PendingRow>(
-            "SELECT tx_hash, amount_base_units, observed_at_ms, status, batch_id FROM pending_transfers WHERE tx_hash = ?",
-            txHash,
-          )
-          .toArray();
-        const existingObserved = existingRows[0]?.observed_at_ms;
-        if (existingObserved !== undefined && existingObserved < groupObservedMs) {
-          groupObservedMs = existingObserved;
+  async updatePendingAmounts(updates: readonly PendingTransferEntry[]): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      for (const entry of updates) {
+        const txHash = entry.txHash.trim().toLowerCase();
+        if (!TX_HASH_PATTERN.test(txHash)) {
+          continue;
         }
+        const amountBaseUnits =
+          entry.amountBaseUnits !== null && /^\d+$/.test(entry.amountBaseUnits)
+            ? entry.amountBaseUnits
+            : null;
+        this.ctx.storage.sql.exec(
+          "UPDATE deposits SET amount_base_units = ? WHERE tx_hash = ? AND status = 'pending'",
+          amountBaseUnits,
+          txHash,
+        );
       }
-      for (let i = 0; i < normalized.length; i += 1) {
-        const txHash = normalized[i]!;
-        const assignedAmount =
-          remainingBaseUnits === null ? null : i === 0 ? remainingBaseUnits : "0";
-        const existingRows = this.ctx.storage.sql
-          .exec<PendingRow>(
-            "SELECT tx_hash, amount_base_units, observed_at_ms, status, batch_id FROM pending_transfers WHERE tx_hash = ?",
-            txHash,
-          )
-          .toArray();
-        if (existingRows.length === 0) {
-          this.ctx.storage.sql.exec(
-            "INSERT INTO pending_transfers (tx_hash, amount_base_units, observed_at_ms, status, batch_id) VALUES (?, ?, ?, 'pending', NULL)",
-            txHash,
-            assignedAmount,
-            groupObservedMs,
-          );
-        } else {
-          this.ctx.storage.sql.exec(
-            "UPDATE pending_transfers SET status = 'pending', batch_id = NULL, amount_base_units = ?, observed_at_ms = ? WHERE tx_hash = ? AND status != 'credited'",
-            assignedAmount,
-            groupObservedMs,
-            txHash,
-          );
-        }
-      }
-      if (minDepositBaseUnits === 0n) {
-        return [];
-      }
-      return this.takeReadyBatchesSync(chain, principal, minDepositBaseUnits);
     });
   }
 
+  async handoffContinuation(
+    currentWorkflowId: string,
+    chain: ChainName,
+    principal: string,
+    minDepositBaseUnitsRaw: string,
+  ): Promise<string | null> {
+    const minDepositBaseUnits = BigInt(minDepositBaseUnitsRaw);
+    const nextWorkflowId = this.ctx.storage.transactionSync(() => {
+      const pendingRows = this.getPendingRowsSync();
+      const claimable = findFirstClaimableChunk(pendingRows, minDepositBaseUnits) !== null;
+      const runner = this.getRunnerSync();
+      if (!claimable) {
+        if (runner && runner.active_workflow_id === currentWorkflowId) {
+          this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
+        }
+        return null;
+      }
+      const nextGen = (runner?.generation ?? 0) + 1;
+      const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO runner (id, chain, principal, generation, active_workflow_id) VALUES (1, ?, ?, ?, ?)",
+        chain,
+        principal,
+        nextGen,
+        workflowId,
+      );
+      return workflowId;
+    });
+
+    if (!nextWorkflowId) {
+      await this.ctx.storage.deleteAlarm();
+      return null;
+    }
+
+    await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
+    await this.ensureWorkflowStarted(chain, principal, nextWorkflowId);
+    return nextWorkflowId;
+  }
+
+  async alarm(): Promise<void> {
+    const runner = this.getRunnerSync();
+    if (!runner) {
+      return;
+    }
+    const chain = runner.chain as ChainName;
+    const principal = runner.principal;
+    const minDepositBaseUnits = this.parseMinDepositBaseUnits();
+    const pendingRows = this.getPendingRowsSync();
+    const claimable = findFirstClaimableChunk(pendingRows, minDepositBaseUnits) !== null;
+
+    if (!claimable) {
+      this.ctx.storage.sql.exec("UPDATE runner SET active_workflow_id = NULL WHERE id = 1");
+      return;
+    }
+
+    if (runner.active_workflow_id) {
+      let needsCreate = false;
+      let needsNewGeneration = false;
+      try {
+        const instance = await this.env.DEPOSIT_CLAIM_WORKFLOW.get(runner.active_workflow_id);
+        const state = await instance.status();
+        if (
+          state.status === "complete" ||
+          state.status === "errored" ||
+          state.status === "terminated"
+        ) {
+          needsNewGeneration = true;
+        } else {
+          await this.ctx.storage.setAlarm(Date.now() + 5 * 60_000);
+          return;
+        }
+      } catch {
+        needsCreate = true;
+      }
+
+      if (needsCreate) {
+        await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
+        await this.ensureWorkflowStarted(chain, principal, runner.active_workflow_id);
+        return;
+      }
+
+      if (needsNewGeneration) {
+        const nextGen = runner.generation + 1;
+        const workflowId = computeRunnerWorkflowId(chain, principal, nextGen);
+        this.ctx.storage.sql.exec(
+          "UPDATE runner SET generation = ?, active_workflow_id = ? WHERE id = 1",
+          nextGen,
+          workflowId,
+        );
+        await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
+        await this.ensureWorkflowStarted(chain, principal, workflowId);
+        return;
+      }
+    }
+
+    const allocated = this.allocateRunnerSync(chain, principal);
+    await this.ctx.storage.setAlarm(Date.now() + WATCHDOG_ALARM_MS);
+    await this.ensureWorkflowStarted(chain, principal, allocated.workflowId);
+  }
+
   async listPending(): Promise<PendingTransferEntry[]> {
-    return this.ctx.storage.sql
-      .exec<PendingRow>(
-        "SELECT tx_hash, amount_base_units, observed_at_ms, status, batch_id FROM pending_transfers WHERE status = 'pending' ORDER BY observed_at_ms ASC, tx_hash ASC",
-      )
-      .toArray()
-      .map((row) => ({
-        txHash: row.tx_hash,
-        amountBaseUnits: row.amount_base_units,
-      }));
+    return this.getPendingRowsSync().map((row) => ({
+      txHash: row.tx_hash,
+      amountBaseUnits: row.amount_base_units,
+      observedAtMs: row.observed_at_ms,
+    }));
   }
 }

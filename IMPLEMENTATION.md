@@ -372,14 +372,16 @@ The Cloudflare Worker and Workflow live in `workers/deposit-watcher/`:
   per-webhook registration progress in `WatchRegistry` (with a write-once `addr:<address>` KV mirror
   and Durable Object fallback on `/webhook`), and registers missing addresses on the configured
   Alchemy Address Activity webhooks via `PATCH /api/update-webhook-addresses`.
-- Incoming webhooks (`/webhook/ethereum`, `/webhook/base`, `/webhook`) verify the
-  `X-Alchemy-Signature` HMAC-SHA256 in constant time over the raw request bytes before parsing
-  JSON, filter non-removed accepted stablecoin transfers to watched addresses (dropping tiny dust
-  below `MIN_PENDING_TRANSFER_BASE_UNITS`, default 500,000 = $0.50), atomically enqueue transfers
-  in a per-`(chain, principal)` SQLite-backed `PendingDeposits` Durable Object, split pending
-  transfers into batches of at most 20 once they reach `MIN_DEPOSIT_BASE_UNITS` (default
-  10,000,000 = $10) without dropping extra deposits, and schedule idempotent `DepositClaimWorkflow`
-  instances that retry and retain unfinished hashes on partial finality.
+- Incoming webhooks (`/webhook/ethereum`, `/webhook/base`, `/webhook`) stream and cap request
+  bodies before verifying `X-Alchemy-Signature` HMAC-SHA256 in constant time over the raw bytes,
+  filter non-removed accepted stablecoin transfers to watched addresses (dropping tiny dust below
+  `MIN_PENDING_TRANSFER_BASE_UNITS`, default 500,000 = $0.50), record transfers atomically in a
+  per-`(chain, principal)` SQLite-backed `PendingDeposits` Durable Object, and ensure a single
+  generation-keyed `DepositClaimWorkflow` runner (backed by a Durable Object `alarm()` watchdog)
+  drains ready batches of at most 20 once they reach `MIN_DEPOSIT_BASE_UNITS` (default 10,000,000 =
+  $10). On partial credit, the workflow probes each hash individually so already-credited hashes
+  (zero-outcall via `MemoryId(11)`) are marked credited immediately and only genuinely uncredited
+  below-minimum hashes remain pending.
 - `DepositClaimWorkflow` sleeps until finality (`step.sleep`, 15 minutes default for Ethereum and
   Base, plus one optional 5-minute late-finality retry if the first claim returns `NothingToClaim`,
   and durable multi-hour exponential backoff on delegated-claim rate-limit rejections), then calls

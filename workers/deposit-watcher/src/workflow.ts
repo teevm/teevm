@@ -5,14 +5,11 @@ import type { ChainName } from "./alchemy";
 import { parseWatchPrincipal } from "./derivation";
 import { claimDepositsForOn, type DelegatedClaimOutcome } from "./ledger";
 import {
-  computeWorkflowInstanceId,
-  MAX_CLAIM_TRANSACTIONS,
-  normalizeClaimTxHashes,
+  computeRunnerWorkflowId,
+  type NextBatchDecision,
   type PendingTransferEntry,
-  type ReadyClaimBatch,
 } from "./state";
 
-const TX_HASH_PATTERN = /^0x[0-9a-f]{64}$/;
 const MICROCENTS_PER_BASE_UNIT = 100n;
 const DEFAULT_FINALITY_DELAY_SECONDS = 900;
 const DEFAULT_LATE_FINALITY_RETRY_SECONDS = 300;
@@ -20,11 +17,12 @@ const DEFAULT_RATE_LIMIT_RETRY_DELAY_SECONDS = 60;
 const DEFAULT_RATE_LIMIT_MAX_RETRIES = 28;
 const MAX_RATE_LIMIT_BACKOFF_SECONDS = 3600;
 const DEFAULT_MIN_DEPOSIT_BASE_UNITS = 10_000_000n;
+const MAX_BATCHES_PER_WORKFLOW = 25;
 
 export interface DepositClaimParams {
   chain: ChainName;
   principal: string;
-  entries: PendingTransferEntry[];
+  workflowId: string;
 }
 
 export type DepositClaimWorkflowResult =
@@ -36,12 +34,12 @@ type ClaimStepResult =
   | DepositClaimWorkflowResult
   | { status: "rate_limited"; message: string };
 
-export function workflowInstanceId(
+export function workflowRunnerId(
   chain: ChainName,
-  txHashes: readonly string[],
   principal: string,
+  generation = 1,
 ): string {
-  return computeWorkflowInstanceId(chain, txHashes, principal);
+  return computeRunnerWorkflowId(chain, principal, generation);
 }
 
 export function pendingDepositsStub(
@@ -50,18 +48,6 @@ export function pendingDepositsStub(
   principal: string,
 ) {
   return env.PENDING_DEPOSITS.get(env.PENDING_DEPOSITS.idFromName(`${chain}:${principal}`));
-}
-
-export function isDuplicateWorkflowError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-  const message = error.message.toLowerCase();
-  return (
-    message.includes("already_exists") ||
-    message.includes("already exists") ||
-    message.includes("duplicate")
-  );
 }
 
 function parseNonNegativeSeconds(raw: string | undefined, fallback: number): number {
@@ -88,8 +74,7 @@ function parseNonNegativeBigInt(raw: string | undefined, fallback: bigint): bigi
 function assertValidParams(params: DepositClaimParams): {
   chain: ChainName;
   principal: string;
-  entries: PendingTransferEntry[];
-  txHashes: string[];
+  workflowId: string;
 } {
   if (params.chain !== "Ethereum" && params.chain !== "Base") {
     throw new NonRetryableError("invalid chain");
@@ -100,40 +85,13 @@ function assertValidParams(params: DepositClaimParams): {
   } catch (error) {
     throw new NonRetryableError(error instanceof Error ? error.message : "invalid principal");
   }
-  if (!Array.isArray(params.entries) || params.entries.length === 0 || params.entries.length > MAX_CLAIM_TRANSACTIONS) {
-    throw new NonRetryableError("invalid transaction entries");
+  if (typeof params.workflowId !== "string" || params.workflowId.trim() === "") {
+    throw new NonRetryableError("invalid workflowId");
   }
-
-  const byHash = new Map<string, PendingTransferEntry>();
-  for (const item of params.entries) {
-    if (typeof item !== "object" || item === null || typeof item.txHash !== "string") {
-      throw new NonRetryableError("invalid transaction entry");
-    }
-    const txHash = item.txHash.trim().toLowerCase();
-    if (!TX_HASH_PATTERN.test(txHash)) {
-      throw new NonRetryableError("invalid transaction hash");
-    }
-    const amountBaseUnits =
-      item.amountBaseUnits !== null && /^\d+$/.test(item.amountBaseUnits)
-        ? item.amountBaseUnits
-        : null;
-    if (!byHash.has(txHash)) {
-      byHash.set(txHash, { txHash, amountBaseUnits });
-    }
-  }
-
-  let txHashes: string[];
-  try {
-    txHashes = normalizeClaimTxHashes([...byHash.keys()]);
-  } catch (error) {
-    throw new NonRetryableError(error instanceof Error ? error.message : "invalid transaction hashes");
-  }
-  const entries = txHashes.map((hash) => byHash.get(hash)!);
   return {
     chain: params.chain,
     principal: parsedPrincipal.canonical,
-    entries,
-    txHashes,
+    workflowId: params.workflowId.trim(),
   };
 }
 
@@ -169,43 +127,6 @@ function handleClaimOutcome(outcome: DelegatedClaimOutcome): ClaimStepResult {
   }
 }
 
-export async function scheduleReadyBatches(
-  env: Pick<Env, "DEPOSIT_CLAIM_WORKFLOW" | "PENDING_DEPOSITS">,
-  chain: ChainName,
-  principal: string,
-  batches: readonly ReadyClaimBatch[],
-): Promise<{ scheduled: number; deduplicated: number }> {
-  let scheduled = 0;
-  let deduplicated = 0;
-  const stub = pendingDepositsStub(env, chain, principal);
-
-  for (let i = 0; i < batches.length; i += 1) {
-    const batch = batches[i]!;
-    try {
-      await env.DEPOSIT_CLAIM_WORKFLOW.create({
-        id: batch.batchId,
-        params: {
-          chain,
-          principal,
-          entries: batch.entries,
-        },
-      });
-      scheduled += 1;
-    } catch (error) {
-      if (isDuplicateWorkflowError(error)) {
-        deduplicated += 1;
-      } else {
-        for (let j = i; j < batches.length; j += 1) {
-          await stub.releaseBatch(batches[j]!.batchId);
-        }
-        throw error;
-      }
-    }
-  }
-
-  return { scheduled, deduplicated };
-}
-
 export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimParams> {
   async run(
     event: WorkflowEvent<DepositClaimParams>,
@@ -218,33 +139,6 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
         : this.env.BASE_FINALITY_DELAY_SECONDS,
       DEFAULT_FINALITY_DELAY_SECONDS,
     );
-
-    if (finalityDelaySeconds > 0) {
-      await step.sleep("wait-for-finality", `${finalityDelaySeconds} seconds`);
-    }
-
-    const executeClaim = async (): Promise<ClaimStepResult> => {
-      const outcome = await claimDepositsForOn({
-        host: this.env.IC_HOST || "https://ic0.app",
-        rootKeyHex: this.env.IC_ROOT_KEY || "",
-        ledgerCanisterId: this.env.LEDGER_CANISTER_ID,
-        claimerPem: this.env.CLAIMER_IDENTITY_PEM,
-        account: params.principal,
-        chain: params.chain,
-        txHashes: params.txHashes,
-      });
-      return handleClaimOutcome(outcome);
-    };
-
-    const stepConfig = {
-      retries: {
-        limit: 6,
-        delay: "60 seconds" as const,
-        backoff: "exponential" as const,
-      },
-      timeout: "2 minutes" as const,
-    };
-
     const lateRetrySeconds = parseNonNegativeSeconds(
       this.env.LATE_FINALITY_RETRY_DELAY_SECONDS,
       DEFAULT_LATE_FINALITY_RETRY_SECONDS,
@@ -262,105 +156,254 @@ export class DepositClaimWorkflow extends WorkflowEntrypoint<Env, DepositClaimPa
       DEFAULT_MIN_DEPOSIT_BASE_UNITS,
     );
 
-    const expectedMicrocents = computeExpectedMicrocents(params.entries);
+    const stepConfig = {
+      retries: {
+        limit: 6,
+        delay: "60 seconds" as const,
+        backoff: "exponential" as const,
+      },
+      timeout: "2 minutes" as const,
+    };
+
     const stub = pendingDepositsStub(this.env, params.chain, params.principal);
 
-    const markComplete = async () => {
-      await step.do("complete-pending-batch", async () => {
-        await stub.completeBatchCredited(params.txHashes);
-      });
-    };
+    const runClaimStep = async (
+      stepPrefix: string,
+      txHashes: string[],
+    ): Promise<DepositClaimWorkflowResult> => {
+      let rateLimitAttempts = 0;
+      for (let attempt = 0; ; attempt += 1) {
+        const name = attempt === 0 ? stepPrefix : `${stepPrefix}-rl-${attempt}`;
+        const result = await step.do(name, stepConfig, async (): Promise<ClaimStepResult> => {
+          const outcome = await claimDepositsForOn({
+            host: this.env.IC_HOST || "https://ic0.app",
+            rootKeyHex: this.env.IC_ROOT_KEY || "",
+            ledgerCanisterId: this.env.LEDGER_CANISTER_ID,
+            claimerPem: this.env.CLAIMER_IDENTITY_PEM,
+            account: params.principal,
+            chain: params.chain,
+            txHashes,
+          });
+          return handleClaimOutcome(outcome);
+        });
 
-    const requeuePending = async (remainingBaseUnits: string | null) => {
-      await step.do("requeue-pending-batch", async () => {
-        const nextBatches = await stub.requeueBatchBelowMinimum(
-          params.chain,
-          params.principal,
-          params.txHashes,
-          remainingBaseUnits,
-          minDepositBaseUnits.toString(),
+        if (result.status !== "rate_limited") {
+          return result;
+        }
+        if (rateLimitAttempts >= maxRateLimitRetries || rateLimitBaseSeconds <= 0) {
+          throw new Error(result.message);
+        }
+        const backoffSeconds = Math.min(
+          MAX_RATE_LIMIT_BACKOFF_SECONDS,
+          rateLimitBaseSeconds * 2 ** Math.min(rateLimitAttempts, 10),
         );
-        if (nextBatches.length > 0) {
-          await scheduleReadyBatches(this.env, params.chain, params.principal, nextBatches);
-        }
-      });
+        rateLimitAttempts += 1;
+        await step.sleep(`${stepPrefix}-rate-limit-${rateLimitAttempts}`, `${backoffSeconds} seconds`);
+      }
     };
 
-    let totalCredited = 0n;
-    let lateFinalityRetried = false;
-    let rateLimitAttempts = 0;
+    let grandTotalCredited = 0n;
+    let lastBelowMinimum: string | null = null;
+    let sleepCount = 0;
+    let batchIndex = 0;
 
-    for (let attempt = 0; ; attempt += 1) {
-      const stepName = attempt === 0 ? "claim-deposits-for-on" : `claim-deposits-for-on-${attempt}`;
-      const result = await step.do(stepName, stepConfig, executeClaim);
+    while (batchIndex < MAX_BATCHES_PER_WORKFLOW) {
+      const decision = await step.do(`next-batch-${batchIndex}-${sleepCount}`, async (): Promise<NextBatchDecision> => {
+        const raw = await stub.nextBatch(params.workflowId, finalityDelaySeconds, minDepositBaseUnits.toString());
+        if (raw.action === "claim") {
+          return {
+            action: "claim",
+            entries: raw.entries.map((entry) => ({
+              txHash: entry.txHash,
+              amountBaseUnits: entry.amountBaseUnits,
+            })),
+          };
+        }
+        if (raw.action === "sleep") {
+          return { action: "sleep", sleepSeconds: raw.sleepSeconds };
+        }
+        return { action: "done" };
+      });
 
-      switch (result.status) {
-        case "credited": {
-          totalCredited += BigInt(result.credited);
-          const fullyCredited =
-            (expectedMicrocents !== null && totalCredited >= expectedMicrocents) ||
-            (expectedMicrocents === null && params.entries.length === 1);
-          if (fullyCredited) {
-            await markComplete();
-            return { status: "credited", credited: totalCredited.toString() };
-          }
-          if (!lateFinalityRetried && lateRetrySeconds > 0) {
-            lateFinalityRetried = true;
-            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
-            break;
-          }
-          if (expectedMicrocents !== null && totalCredited < expectedMicrocents) {
-            const remainingBaseUnits = ((expectedMicrocents - totalCredited) / MICROCENTS_PER_BASE_UNIT).toString();
-            await requeuePending(remainingBaseUnits);
-          } else {
-            await markComplete();
-          }
-          return { status: "credited", credited: totalCredited.toString() };
+      if (decision.action === "done") {
+        if (grandTotalCredited > 0n) {
+          return { status: "credited", credited: grandTotalCredited.toString() };
         }
-        case "below_minimum": {
-          const observedMicrocents = totalCredited + BigInt(result.amount);
-          const possiblyUnfinalized =
-            expectedMicrocents === null || observedMicrocents < expectedMicrocents;
-          if (!lateFinalityRetried && lateRetrySeconds > 0 && possiblyUnfinalized) {
-            lateFinalityRetried = true;
-            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
-            break;
-          }
-          const remainingBaseUnits = (BigInt(result.amount) / MICROCENTS_PER_BASE_UNIT).toString();
-          await requeuePending(remainingBaseUnits);
-          if (totalCredited > 0n) {
-            return { status: "credited", credited: totalCredited.toString() };
-          }
-          return result;
+        if (lastBelowMinimum !== null) {
+          return { status: "below_minimum", amount: lastBelowMinimum };
         }
-        case "nothing_to_claim":
-          if (!lateFinalityRetried && lateRetrySeconds > 0) {
-            lateFinalityRetried = true;
-            await step.sleep("wait-for-late-finality", `${lateRetrySeconds} seconds`);
+        return { status: "nothing_to_claim" };
+      }
+
+      if (decision.action === "sleep") {
+        sleepCount += 1;
+        await step.sleep(`wait-for-finality-${batchIndex}-${sleepCount}`, `${decision.sleepSeconds} seconds`);
+        continue;
+      }
+
+      const entries = decision.entries;
+      const txHashes = entries.map((entry) => entry.txHash);
+      const expectedMicrocents = computeExpectedMicrocents(entries);
+      const baseStepName = batchIndex === 0 ? "claim-deposits-for-on" : `claim-deposits-for-on-batch-${batchIndex}`;
+
+      let batchCredited = 0n;
+      let lateFinalityRetried = false;
+      let batchResolved = false;
+
+      for (let retry = 0; !batchResolved; retry += 1) {
+        const stepName = retry === 0 ? baseStepName : `${baseStepName}-${retry}`;
+        const result = await runClaimStep(stepName, txHashes);
+
+        switch (result.status) {
+          case "credited": {
+            batchCredited += BigInt(result.credited);
+            grandTotalCredited += BigInt(result.credited);
+            const fullyCredited =
+              (expectedMicrocents !== null && batchCredited >= expectedMicrocents) ||
+              (expectedMicrocents === null && entries.length === 1);
+            if (fullyCredited) {
+              await step.do(`mark-credited-${batchIndex}`, async () => {
+                await stub.markCredited(txHashes);
+              });
+              batchResolved = true;
+              break;
+            }
+            if (!lateFinalityRetried && lateRetrySeconds > 0) {
+              lateFinalityRetried = true;
+              await step.sleep(`wait-for-late-finality-${batchIndex}`, `${lateRetrySeconds} seconds`);
+              break;
+            }
+            await this.probeAndReconcile(
+              step,
+              stub,
+              batchIndex,
+              entries,
+              runClaimStep,
+              (credited) => {
+                grandTotalCredited += credited;
+              },
+            );
+            batchResolved = true;
             break;
           }
-          await markComplete();
-          if (totalCredited > 0n) {
-            return { status: "credited", credited: totalCredited.toString() };
+          case "below_minimum": {
+            const observedMicrocents = batchCredited + BigInt(result.amount);
+            const possiblyUnfinalized =
+              expectedMicrocents === null || observedMicrocents < expectedMicrocents;
+            if (!lateFinalityRetried && lateRetrySeconds > 0 && possiblyUnfinalized) {
+              lateFinalityRetried = true;
+              await step.sleep(`wait-for-late-finality-${batchIndex}`, `${lateRetrySeconds} seconds`);
+              break;
+            }
+            lastBelowMinimum = result.amount;
+            if (entries.length === 1) {
+              const singleEntry = entries[0]!;
+              const remainingBaseUnits = (BigInt(result.amount) / MICROCENTS_PER_BASE_UNIT).toString();
+              await step.do(`update-pending-${batchIndex}`, async () => {
+                await stub.updatePendingAmounts([
+                  { txHash: singleEntry.txHash, amountBaseUnits: remainingBaseUnits },
+                ]);
+              });
+            } else {
+              await this.probeAndReconcile(
+                step,
+                stub,
+                batchIndex,
+                entries,
+                runClaimStep,
+                (credited) => {
+                  grandTotalCredited += credited;
+                },
+              );
+            }
+            batchResolved = true;
+            if (minDepositBaseUnits === 0n) {
+              batchIndex = MAX_BATCHES_PER_WORKFLOW;
+            }
+            break;
           }
-          return result;
-        case "rate_limited": {
-          if (rateLimitAttempts >= maxRateLimitRetries || rateLimitBaseSeconds <= 0) {
-            throw new Error(result.message);
+          case "nothing_to_claim": {
+            if (!lateFinalityRetried && lateRetrySeconds > 0) {
+              lateFinalityRetried = true;
+              await step.sleep(`wait-for-late-finality-${batchIndex}`, `${lateRetrySeconds} seconds`);
+              break;
+            }
+            await step.do(`mark-credited-${batchIndex}`, async () => {
+              await stub.markCredited(txHashes);
+            });
+            batchResolved = true;
+            break;
           }
-          const backoffSeconds = Math.min(
-            MAX_RATE_LIMIT_BACKOFF_SECONDS,
-            rateLimitBaseSeconds * 2 ** Math.min(rateLimitAttempts, 10),
-          );
-          rateLimitAttempts += 1;
-          await step.sleep(`wait-for-rate-limit-${rateLimitAttempts}`, `${backoffSeconds} seconds`);
+          default: {
+            const exhaustive: never = result;
+            throw new NonRetryableError(`unexpected claim result: ${JSON.stringify(exhaustive)}`);
+          }
+        }
+      }
+
+      batchIndex += 1;
+    }
+
+    await step.do("handoff-continuation", async () => {
+      await stub.handoffContinuation(
+        params.workflowId,
+        params.chain,
+        params.principal,
+        minDepositBaseUnits.toString(),
+      );
+    });
+
+    if (grandTotalCredited > 0n) {
+      return { status: "credited", credited: grandTotalCredited.toString() };
+    }
+    if (lastBelowMinimum !== null) {
+      return { status: "below_minimum", amount: lastBelowMinimum };
+    }
+    return { status: "nothing_to_claim" };
+  }
+
+  private async probeAndReconcile(
+    step: WorkflowStep,
+    stub: ReturnType<typeof pendingDepositsStub>,
+    batchIndex: number,
+    entries: readonly PendingTransferEntry[],
+    runClaimStep: (stepPrefix: string, txHashes: string[]) => Promise<DepositClaimWorkflowResult>,
+    onCredited: (amount: bigint) => void,
+  ): Promise<void> {
+    const creditedHashes: string[] = [];
+    const remainingUpdates: PendingTransferEntry[] = [];
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      const probe = await runClaimStep(`probe-hash-${batchIndex}-${i}`, [entry.txHash]);
+      switch (probe.status) {
+        case "credited":
+          onCredited(BigInt(probe.credited));
+          creditedHashes.push(entry.txHash);
           break;
-        }
+        case "nothing_to_claim":
+          creditedHashes.push(entry.txHash);
+          break;
+        case "below_minimum":
+          remainingUpdates.push({
+            txHash: entry.txHash,
+            amountBaseUnits: (BigInt(probe.amount) / MICROCENTS_PER_BASE_UNIT).toString(),
+          });
+          break;
         default: {
-          const exhaustive: never = result;
-          throw new NonRetryableError(`unexpected claim step result: ${JSON.stringify(exhaustive)}`);
+          const exhaustive: never = probe;
+          throw new NonRetryableError(`unexpected probe result: ${JSON.stringify(exhaustive)}`);
         }
       }
     }
+
+    await step.do(`reconcile-batch-${batchIndex}`, async () => {
+      if (creditedHashes.length > 0) {
+        await stub.markCredited(creditedHashes);
+      }
+      if (remainingUpdates.length > 0) {
+        await stub.updatePendingAmounts(remainingUpdates);
+      }
+    });
   }
 }

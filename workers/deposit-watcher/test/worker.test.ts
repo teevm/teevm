@@ -1,5 +1,5 @@
 import { env, exports } from "cloudflare:workers";
-import { introspectWorkflow, introspectWorkflowInstance } from "cloudflare:test";
+import { introspectWorkflow, introspectWorkflowInstance, runInDurableObject } from "cloudflare:test";
 import { Principal } from "@icp-sdk/core/principal";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { computeAlchemySignature } from "../src/alchemy";
 import { bytesToHex, deriveDepositAddress } from "../src/derivation";
 import { addressPrincipalKey, watchRegistryStub } from "../src/index";
-import { pendingDepositsStub, workflowInstanceId } from "../src/workflow";
+import { pendingDepositsStub, workflowRunnerId } from "../src/workflow";
 
 const TEST_PRINCIPAL = Principal.fromUint8Array(new Uint8Array(29).fill(0x2a)).toText();
 const ETH_TX_HASH = `0x${"ab".repeat(32)}`;
@@ -49,7 +49,7 @@ describe("deposit-watcher worker", () => {
     vi.restoreAllMocks();
   });
 
-  it("watches a principal idempotently using write-once KV keys and schedules an idempotent workflow", async () => {
+  it("watches a principal idempotently and schedules an idempotent workflow", async () => {
     const alchemyCalls: Array<{ url: string; token: string | null; body: unknown }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -154,7 +154,7 @@ describe("deposit-watcher worker", () => {
     expect(await replayWebhook.json()).toEqual({ ok: true, scheduled: 0, deduplicated: 1, queued: 0 });
   });
 
-  it("persists separate write-once KV keys on partial /watch failure so deposits still match and retries only add missing webhooks", async () => {
+  it("persists registration progress in WatchRegistry on partial /watch failure so deposits still match and retries only add missing webhooks", async () => {
     const partialPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x66)).toText();
     const derivedAddress = deriveDepositAddress(
       env.LEDGER_ROOT_PUBLIC_KEY,
@@ -187,7 +187,7 @@ describe("deposit-watcher worker", () => {
     expect(await registry.getRegisteredWebhooks(derivedLower)).toEqual(["wh_eth_test"]);
 
     const ethTx = `0x${"71".repeat(32)}`;
-    const expectedId = workflowInstanceId("Ethereum", [ethTx], partialPrincipal);
+    const expectedId = workflowRunnerId("Ethereum", partialPrincipal, 1);
     await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
     await instance.modify(async (m) => {
       await m.disableSleeps();
@@ -235,17 +235,18 @@ describe("deposit-watcher worker", () => {
   });
 
   it("atomically merges concurrent $5 webhooks without lost updates and schedules their combined batch", async () => {
+    const concurrentPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x55)).toText();
     const derivedAddress = deriveDepositAddress(
       env.LEDGER_ROOT_PUBLIC_KEY,
       env.LEDGER_ROOT_CHAIN_CODE,
-      Principal.fromText(TEST_PRINCIPAL).toUint8Array(),
+      Principal.fromText(concurrentPrincipal).toUint8Array(),
     );
-    await env.WATCHED_ADDRESSES.put(addressPrincipalKey(derivedAddress.toLowerCase()), TEST_PRINCIPAL);
+    await env.WATCHED_ADDRESSES.put(addressPrincipalKey(derivedAddress.toLowerCase()), concurrentPrincipal);
 
     const txA = `0x${"5a".repeat(32)}`;
     const txB = `0x${"5b".repeat(32)}`;
-    const expectedBatchId = workflowInstanceId("Base", [txA, txB], TEST_PRINCIPAL);
-    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedBatchId);
+    const expectedId = workflowRunnerId("Base", concurrentPrincipal, 1);
+    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
     await instance.modify(async (m) => {
       await m.disableSleeps();
       await m.mockStepResult(
@@ -319,11 +320,11 @@ describe("deposit-watcher worker", () => {
       credited: "1000000000",
     });
 
-    const stub = pendingDepositsStub(env, "Base", TEST_PRINCIPAL);
+    const stub = pendingDepositsStub(env, "Base", concurrentPrincipal);
     expect(await stub.listPending()).toEqual([]);
   });
 
-  it("splits 21 distinct $10 deposits into two batches without dropping any hash", async () => {
+  it("drains 21 distinct $10 deposits across two sequential batches without dropping any hash", async () => {
     const burstPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x77)).toText();
     const derivedAddress = deriveDepositAddress(
       env.LEDGER_ROOT_PUBLIC_KEY,
@@ -337,12 +338,17 @@ describe("deposit-watcher worker", () => {
       return `0x${hex.repeat(32)}`;
     });
 
-    await using workflow = await introspectWorkflow(env.DEPOSIT_CLAIM_WORKFLOW);
-    await workflow.modifyAll(async (m) => {
+    const expectedId = workflowRunnerId("Base", burstPrincipal, 1);
+    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
+    await instance.modify(async (m) => {
       await m.disableSleeps();
       await m.mockStepResult(
         { name: "claim-deposits-for-on" },
         { status: "credited", credited: "20000000000" },
+      );
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on-batch-1" },
+        { status: "credited", credited: "1000000000" },
       );
     });
 
@@ -368,18 +374,18 @@ describe("deposit-watcher worker", () => {
       body: payload,
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, scheduled: 2, deduplicated: 0, queued: 0 });
+    expect(await res.json()).toEqual({ ok: true, scheduled: 1, deduplicated: 0, queued: 0 });
 
-    const instances = await workflow.get();
-    expect(instances).toHaveLength(2);
-    for (const inst of instances) {
-      await inst.waitForStatus("complete");
-    }
+    await instance.waitForStatus("complete");
+    expect(await instance.getOutput()).toEqual({
+      status: "credited",
+      credited: "21000000000",
+    });
     const stub = pendingDepositsStub(env, "Base", burstPrincipal);
     expect(await stub.listPending()).toEqual([]);
   });
 
-  it("retains unfinalized $5 transfer after partial batch credit and sweeps it with a later $5 deposit", async () => {
+  it("evicts finished hashes on partial credit of a 20-hash batch so the lone unfinished $5 combines with a later $5", async () => {
     const partialBatchPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x88)).toText();
     const derivedAddress = deriveDepositAddress(
       env.LEDGER_ROOT_PUBLIC_KEY,
@@ -388,38 +394,48 @@ describe("deposit-watcher worker", () => {
     );
     await env.WATCHED_ADDRESSES.put(addressPrincipalKey(derivedAddress.toLowerCase()), partialBatchPrincipal);
 
-    const txFinalized10 = `0x${"81".repeat(32)}`;
-    const txUnfinalized5 = `0x${"82".repeat(32)}`;
-    const txLater5 = `0x${"83".repeat(32)}`;
+    const finishedHashes = Array.from({ length: 19 }, (_, idx) => {
+      const hex = (0xa0 + idx).toString(16).padStart(2, "0");
+      return `0x${hex.repeat(32)}`;
+    });
+    const txUnfinalized5 = `0x${"f1".repeat(32)}`;
+    const txLater5 = `0x${"f2".repeat(32)}`;
 
-    const firstBatchId = workflowInstanceId("Ethereum", [txFinalized10, txUnfinalized5], partialBatchPrincipal);
-    await using firstInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, firstBatchId);
+    const firstGenId = workflowRunnerId("Ethereum", partialBatchPrincipal, 1);
+    await using firstInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, firstGenId);
     await firstInstance.modify(async (m) => {
       await m.disableSleeps();
       await m.mockStepResult(
         { name: "claim-deposits-for-on" },
-        { status: "credited", credited: "1000000000" },
+        { status: "credited", credited: "19000000000" },
       );
       await m.mockStepResult(
         { name: "claim-deposits-for-on-1" },
+        { status: "below_minimum", amount: "500000000" },
+      );
+      for (let i = 0; i < 19; i += 1) {
+        await m.mockStepResult({ name: `probe-hash-0-${i}` }, { status: "nothing_to_claim" });
+      }
+      await m.mockStepResult(
+        { name: "probe-hash-0-19" },
         { status: "below_minimum", amount: "500000000" },
       );
     });
 
     const firstPayload = JSON.stringify({
       webhookId: "wh_eth_test",
-      id: "whevt_partial_credit_1",
+      id: "whevt_partial_20_1",
       type: "ADDRESS_ACTIVITY",
       event: {
         network: "ETH_MAINNET",
         activity: [
-          {
-            hash: txFinalized10,
+          ...finishedHashes.map((hash) => ({
+            hash,
             toAddress: derivedAddress,
             category: "token",
             rawContract: { address: env.ETH_USDC_CONTRACT, rawValue: "0x989680" },
             log: { removed: false },
-          },
+          })),
           {
             hash: txUnfinalized5,
             toAddress: derivedAddress,
@@ -440,19 +456,17 @@ describe("deposit-watcher worker", () => {
     await firstInstance.waitForStatus("complete");
     expect(await firstInstance.getOutput()).toEqual({
       status: "credited",
-      credited: "1000000000",
+      credited: "19000000000",
     });
 
     const stub = pendingDepositsStub(env, "Ethereum", partialBatchPrincipal);
     const pendingAfterPartial = await stub.listPending();
-    expect(pendingAfterPartial.map((e) => e.txHash).sort()).toEqual([txFinalized10, txUnfinalized5].sort());
+    expect(pendingAfterPartial.map((e) => ({ txHash: e.txHash, amountBaseUnits: e.amountBaseUnits }))).toEqual([
+      { txHash: txUnfinalized5, amountBaseUnits: "5000000" },
+    ]);
 
-    const secondBatchId = workflowInstanceId(
-      "Ethereum",
-      [txFinalized10, txUnfinalized5, txLater5],
-      partialBatchPrincipal,
-    );
-    await using secondInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, secondBatchId);
+    const secondGenId = workflowRunnerId("Ethereum", partialBatchPrincipal, 2);
+    await using secondInstance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, secondGenId);
     await secondInstance.modify(async (m) => {
       await m.disableSleeps();
       await m.mockStepResult(
@@ -463,7 +477,7 @@ describe("deposit-watcher worker", () => {
 
     const secondPayload = JSON.stringify({
       webhookId: "wh_eth_test",
-      id: "whevt_partial_credit_2",
+      id: "whevt_partial_20_2",
       type: "ADDRESS_ACTIVITY",
       event: {
         network: "ETH_MAINNET",
@@ -495,15 +509,94 @@ describe("deposit-watcher worker", () => {
     expect(await stub.listPending()).toEqual([]);
   });
 
+  it("recovers via Durable Object alarm when a pending deposit exists without a started workflow", async () => {
+    const alarmPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x9a)).toText();
+    const alarmTx = `0x${"9a".repeat(32)}`;
+    const expectedId = workflowRunnerId("Ethereum", alarmPrincipal, 1);
+
+    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
+    await instance.modify(async (m) => {
+      await m.disableSleeps();
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on" },
+        { status: "credited", credited: "1000000000" },
+      );
+    });
+
+    const stub = pendingDepositsStub(env, "Ethereum", alarmPrincipal);
+    await stub.recordDeposits(
+      "Ethereum",
+      alarmPrincipal,
+      [{ txHash: alarmTx, amountBaseUnits: "10000000" }],
+      "20000000",
+    );
+    expect(await stub.listPending()).toHaveLength(1);
+
+    await runInDurableObject(stub, async (doInstance) => {
+      await doInstance.alarm();
+    });
+
+    await instance.waitForStatus("complete");
+    expect(await instance.getOutput()).toEqual({
+      status: "credited",
+      credited: "1000000000",
+    });
+    expect(await stub.listPending()).toEqual([]);
+  });
+
+  it("continues claiming inside the same workflow when partial credit still leaves >= $10 remaining", async () => {
+    const multiPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x9b)).toText();
+    const tx1 = `0x${"b1".repeat(32)}`;
+    const tx2 = `0x${"b2".repeat(32)}`;
+    const tx3 = `0x${"b3".repeat(32)}`;
+    const expectedId = workflowRunnerId("Base", multiPrincipal, 1);
+
+    await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
+    await instance.modify(async (m) => {
+      await m.disableSleeps();
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on" },
+        { status: "credited", credited: "1000000000" },
+      );
+      await m.mockStepResult(
+        { name: "claim-deposits-for-on-1" },
+        { status: "credited", credited: "1000000000" },
+      );
+      await m.mockStepResult({ name: "probe-hash-0-0" }, { status: "nothing_to_claim" });
+      await m.mockStepResult({ name: "probe-hash-0-1" }, { status: "nothing_to_claim" });
+      await m.mockStepResult({ name: "probe-hash-0-2" }, { status: "credited", credited: "1000000000" });
+    });
+
+    const stub = pendingDepositsStub(env, "Base", multiPrincipal);
+    await stub.recordDeposits(
+      "Base",
+      multiPrincipal,
+      [
+        { txHash: tx1, amountBaseUnits: "10000000" },
+        { txHash: tx2, amountBaseUnits: "10000000" },
+        { txHash: tx3, amountBaseUnits: "10000000" },
+      ],
+      "10000000",
+    );
+
+    await instance.waitForStatus("complete");
+    expect(await instance.getOutput()).toEqual({
+      status: "credited",
+      credited: "3000000000",
+    });
+    expect(await stub.listPending()).toEqual([]);
+  });
+
   it("handles Base webhook on shared /webhook route and retries late finality once", async () => {
+    const basePrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x44)).toText();
     const derivedAddress = deriveDepositAddress(
       env.LEDGER_ROOT_PUBLIC_KEY,
       env.LEDGER_ROOT_CHAIN_CODE,
-      Principal.fromText(TEST_PRINCIPAL).toUint8Array(),
+      Principal.fromText(basePrincipal).toUint8Array(),
     );
-    await env.WATCHED_ADDRESSES.put(addressPrincipalKey(derivedAddress.toLowerCase()), TEST_PRINCIPAL);
+    await env.WATCHED_ADDRESSES.put(addressPrincipalKey(derivedAddress.toLowerCase()), basePrincipal);
 
-    const expectedId = workflowInstanceId("Base", [BASE_TX_HASH], TEST_PRINCIPAL);
+    const expectedId = workflowRunnerId("Base", basePrincipal, 1);
     await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, expectedId);
     await instance.modify(async (m) => {
       await m.disableSleeps();
@@ -552,8 +645,9 @@ describe("deposit-watcher worker", () => {
   });
 
   it("retries rate-limited claims across multiple sleeps and handles below_minimum / nothing_to_claim", async () => {
+    const rlPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x91)).toText();
     const rateLimitedTx = `0x${"dd".repeat(32)}`;
-    const rateLimitedId = workflowInstanceId("Base", [rateLimitedTx], TEST_PRINCIPAL);
+    const rateLimitedId = workflowRunnerId("Base", rlPrincipal, 1);
     {
       await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, rateLimitedId);
       await instance.modify(async (m) => {
@@ -563,22 +657,21 @@ describe("deposit-watcher worker", () => {
           { status: "rate_limited", message: "too many delegated claims; try again later" },
         );
         await m.mockStepResult(
-          { name: "claim-deposits-for-on-1" },
+          { name: "claim-deposits-for-on-rl-1" },
           { status: "rate_limited", message: "too many delegated claims; try again later" },
         );
         await m.mockStepResult(
-          { name: "claim-deposits-for-on-2" },
+          { name: "claim-deposits-for-on-rl-2" },
           { status: "credited", credited: "1500000000" },
         );
       });
-      await env.DEPOSIT_CLAIM_WORKFLOW.create({
-        id: rateLimitedId,
-        params: {
-          chain: "Base",
-          principal: TEST_PRINCIPAL,
-          entries: [{ txHash: rateLimitedTx, amountBaseUnits: "15000000" }],
-        },
-      });
+      const stub = pendingDepositsStub(env, "Base", rlPrincipal);
+      await stub.recordDeposits(
+        "Base",
+        rlPrincipal,
+        [{ txHash: rateLimitedTx, amountBaseUnits: "15000000" }],
+        "10000000",
+      );
       await instance.waitForStatus("complete");
       expect(await instance.getOutput()).toEqual({
         status: "credited",
@@ -586,8 +679,9 @@ describe("deposit-watcher worker", () => {
       });
     }
 
+    const belowMinPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x92)).toText();
     const belowMinTx = `0x${"ef".repeat(32)}`;
-    const belowMinId = workflowInstanceId("Ethereum", [belowMinTx], TEST_PRINCIPAL);
+    const belowMinId = workflowRunnerId("Ethereum", belowMinPrincipal, 1);
     {
       await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, belowMinId);
       await instance.modify(async (m) => {
@@ -596,26 +690,31 @@ describe("deposit-watcher worker", () => {
           { name: "claim-deposits-for-on" },
           { status: "below_minimum", amount: "500000000" },
         );
+        await m.mockStepResult(
+          { name: "claim-deposits-for-on-1" },
+          { status: "below_minimum", amount: "500000000" },
+        );
       });
-      await env.DEPOSIT_CLAIM_WORKFLOW.create({
-        id: belowMinId,
-        params: {
-          chain: "Ethereum",
-          principal: TEST_PRINCIPAL,
-          entries: [{ txHash: belowMinTx, amountBaseUnits: "5000000" }],
-        },
-      });
+      const stub = pendingDepositsStub(env, "Ethereum", belowMinPrincipal);
+      await stub.recordDeposits(
+        "Ethereum",
+        belowMinPrincipal,
+        [{ txHash: belowMinTx, amountBaseUnits: null }],
+        "10000000",
+      );
       await instance.waitForStatus("complete");
       expect(await instance.getOutput()).toEqual({
         status: "below_minimum",
         amount: "500000000",
       });
-      const stub = pendingDepositsStub(env, "Ethereum", TEST_PRINCIPAL);
-      expect(await stub.listPending()).toEqual([{ txHash: belowMinTx, amountBaseUnits: "5000000" }]);
+      expect(
+        (await stub.listPending()).map((e) => ({ txHash: e.txHash, amountBaseUnits: e.amountBaseUnits })),
+      ).toEqual([{ txHash: belowMinTx, amountBaseUnits: "5000000" }]);
     }
 
+    const emptyPrincipal = Principal.fromUint8Array(new Uint8Array(29).fill(0x93)).toText();
     const emptyTx = `0x${"fe".repeat(32)}`;
-    const emptyId = workflowInstanceId("Base", [emptyTx], TEST_PRINCIPAL);
+    const emptyId = workflowRunnerId("Base", emptyPrincipal, 1);
     {
       await using instance = await introspectWorkflowInstance(env.DEPOSIT_CLAIM_WORKFLOW, emptyId);
       await instance.modify(async (m) => {
@@ -623,14 +722,13 @@ describe("deposit-watcher worker", () => {
         await m.mockStepResult({ name: "claim-deposits-for-on" }, { status: "nothing_to_claim" });
         await m.mockStepResult({ name: "claim-deposits-for-on-1" }, { status: "nothing_to_claim" });
       });
-      await env.DEPOSIT_CLAIM_WORKFLOW.create({
-        id: emptyId,
-        params: {
-          chain: "Base",
-          principal: TEST_PRINCIPAL,
-          entries: [{ txHash: emptyTx, amountBaseUnits: "10000000" }],
-        },
-      });
+      const stub = pendingDepositsStub(env, "Base", emptyPrincipal);
+      await stub.recordDeposits(
+        "Base",
+        emptyPrincipal,
+        [{ txHash: emptyTx, amountBaseUnits: "10000000" }],
+        "10000000",
+      );
       await instance.waitForStatus("complete");
       expect(await instance.getOutput()).toEqual({ status: "nothing_to_claim" });
     }
@@ -675,7 +773,7 @@ describe("deposit-watcher worker", () => {
     expect(cappedWatch.status).toBe(429);
   });
 
-  it("rejects invalid webhook signatures, anonymous principal, and malformed watch requests", async () => {
+  it("rejects invalid webhook signatures, anonymous principal, oversized streams, and malformed watch requests", async () => {
     const anonResponse = await exports.default.fetch("https://watcher.test/watch", {
       method: "POST",
       headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.11" },
