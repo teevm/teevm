@@ -93,10 +93,12 @@ authenticated principal in USD credits held by a companion ledger canister
 (`thdmq-qqaaa-aaaay-aae4a-cai` on mainnet). Any non-anonymous principal can self-serve open and
 fund an account by sending USDC or USDT on Ethereum mainnet ($10 minimum) to its address from
 `deposit_address` (`teevm deposit-address`) and claiming finalized transaction hashes with
-`claim_deposits` (`teevm claim <tx_hash>...`). Ledger controllers can also grant credits directly.
-`deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00` (folded into `run`),
-and `public_keys` and `run` bill for the instructions executed. Call the `prices` query to read the
-current rates.
+`claim_deposits` (`teevm claim <tx_hash>...`); for an existing account, the ledger keeps a `$0.25`
+pointless-claim fee whenever a claim adds no credit (including below-minimum finalized transfers,
+repeated or unfinalized transactions, and failed network reads). Ledger controllers can also grant
+credits directly. `deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00`
+(folded into `run`), and `public_keys` and `run` bill for the instructions executed. Call the
+`prices` query to read the current rates.
 
 ## Mainnet onboarding
 

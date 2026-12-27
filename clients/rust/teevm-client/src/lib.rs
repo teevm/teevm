@@ -195,7 +195,12 @@ impl TeevmClient {
 
     /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
     ///
-    /// Accepts 1 to [`MAX_CLAIM_TRANSACTIONS`] distinct `0x`-prefixed 32-byte transaction hashes.
+    /// Accepts 1 to [`MAX_CLAIM_TRANSACTIONS`] distinct `0x`-prefixed 32-byte transaction hashes
+    /// for an existing ledger account. Uncredited finalized transfers must total at least $10
+    /// (`1_000_000_000` microcents); if a claim adds no credit (including a below-minimum
+    /// finalized transfer, repeated or unfinalized transactions, or a failed network read), the
+    /// ledger keeps a $0.25 (`25_000_000` microcents) pointless-claim fee, so retrying errors can
+    /// spend credits.
     pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, ClientError> {
         self.inner.claim_deposits(tx_hashes).await
     }

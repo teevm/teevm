@@ -151,6 +151,11 @@ impl Session {
     }
 
     /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    ///
+    /// Uncredited finalized transfers must total at least $10 (`1_000_000_000` microcents).
+    /// Whenever a claim adds no credit (including a below-minimum finalized transfer, repeated or
+    /// unfinalized transactions, or a failed network read), the ledger keeps a $0.25
+    /// (`25_000_000` microcents) pointless-claim fee, so retrying errors can spend credits.
     pub async fn claim_deposits<S: AsRef<str>>(&self, tx_hashes: &[S]) -> Result<Purchase, Error> {
         Ok(self.client.claim_deposits(tx_hashes).await?)
     }

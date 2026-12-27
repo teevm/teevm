@@ -159,7 +159,7 @@ teevm --identity alice signer public-key --identifier my-app
 teevm --identity alice signer sign --identifier my-app --digest <64-hex-digest>
 ```
 
-`deposit-address` prints `deposit-address <0x...>` with the caller's EIP-55 checksummed Ethereum deposit address for USDC and USDT credits. `claim <0x-tx-hash>...` validates 1 to 20 distinct `0x`-prefixed 32-byte transaction hashes, claims finalized USDC and USDT transfers sent to that deposit address, and prints `credited <microcents>` and `balance <microcents>`. `prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
+`deposit-address` prints `deposit-address <0x...>` with the caller's EIP-55 checksummed Ethereum deposit address for USDC and USDT credits. `claim <0x-tx-hash>...` validates 1 to 20 distinct `0x`-prefixed 32-byte transaction hashes, claims finalized USDC and USDT transfers sent to that deposit address, and prints `credited <microcents>` and `balance <microcents>`. Uncredited finalized transfers in a claim must total at least $10 (`1000000000` microcents); if a claim adds no credit (including a below-minimum finalized transfer, repeated or unfinalized transactions, or a failed network read), the ledger keeps a $0.25 (`25000000` microcents) pointless-claim fee, so retrying errors can spend credits. `prepare` requires `--nonce` (64 hex characters). `public-key` fetches and verifies scheme keys against the build-time pinned attestation key. `--signing-nonce` defaults to 32 zero bytes and `--scheme` defaults to `falcon`.
 
 ## Remote signer
 

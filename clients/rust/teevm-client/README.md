@@ -18,7 +18,7 @@ Confidentiality of private inputs and signing keys rests on running teeVM on the
 
 ## Identities
 
-Paid calls need a non-anonymous principal with a credit account on the ledger. `ledger_balance` returns that balance in microcents, `deposit_address` returns the caller's Ethereum deposit address, and `claim_deposits` claims finalized USDC and USDT transfers by `0x`-prefixed transaction hash. Load a PKCS#8 PEM, an Ed25519 seed, or a secp256k1 secret. `icp identity new` writes secp256k1 PKCS#8 PEM.
+Paid calls need a non-anonymous principal with a credit account on the ledger. `ledger_balance` returns that balance in microcents, `deposit_address` returns the caller's Ethereum deposit address, and `claim_deposits` claims finalized USDC and USDT transfers by `0x`-prefixed transaction hash ($10 minimum per claim; the ledger keeps a $0.25 fee whenever a claim adds no credit, including below-minimum transfers, repeated or unfinalized transactions, and failed network reads). Load a PKCS#8 PEM, an Ed25519 seed, or a secp256k1 secret. `icp identity new` writes secp256k1 PKCS#8 PEM.
 
 ```rust
 use teevm_client::{TeevmClient, identity_ed25519, identity_from_pem, identity_secp256k1};

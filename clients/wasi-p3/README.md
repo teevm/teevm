@@ -32,7 +32,7 @@ Node 26 or later is required because the bindings use WebAssembly JSPI.
 
 ## Immutable programs
 
-Open a mainnet session with an identity: `{ tag: "anonymous" }`, `{ tag: "ed25519", val }` (32-byte seed), or `{ tag: "secp256k1", val }` (32-byte secret). Paid methods reject the anonymous principal. `ledgerBalance` returns the caller's ledger balance in microcents, `depositAddress` returns the caller's Ethereum deposit address, `claimDeposits` claims finalized USDC and USDT transfers by `0x`-prefixed transaction hash, and `prices` reads the uncertified prices query.
+Open a mainnet session with an identity: `{ tag: "anonymous" }`, `{ tag: "ed25519", val }` (32-byte seed), or `{ tag: "secp256k1", val }` (32-byte secret). Paid methods reject the anonymous principal. `ledgerBalance` returns the caller's ledger balance in microcents, `depositAddress` returns the caller's Ethereum deposit address, `claimDeposits` claims finalized USDC and USDT transfers by `0x`-prefixed transaction hash ($10 minimum per claim; the ledger keeps a $0.25 fee whenever a claim adds no credit, including below-minimum transfers, repeated or unfinalized transactions, and failed network reads), and `prices` reads the uncertified prices query.
 
 `api.deploy(wasm, gzip)` deploys raw, gzipped, or xz-compressed Wasm as an immutable module and returns its 32-byte VK (`BLAKE3` of the uncompressed Wasm). Pass `true` for `gzip` to gzip-compress the wire payload, or use `api.deployXz(wasm)` to xz-compress it.
 

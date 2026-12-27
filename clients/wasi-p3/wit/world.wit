@@ -178,6 +178,9 @@ interface api {
     deposit-address: async func() -> result<string, string>;
 
     /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
+    /// Uncredited finalized transfers must total at least $10 (1_000_000_000 microcents); the ledger
+    /// keeps a $0.25 (25_000_000 microcents) fee whenever a claim adds no credit, including
+    /// below-minimum transfers, repeated or unfinalized transactions, and failed network reads.
     claim-deposits: async func(tx-hashes: list<string>) -> result<purchase, string>;
 
     /// Prepare nonce. Returns the 1665-byte HPKE public key.
