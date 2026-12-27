@@ -73,6 +73,18 @@ describe("claimer identity and ledger result classification", () => {
       kind: "retryable_error",
       message: "rpc timeout",
     });
+    expect(
+      classifyLedgerResult({ Err: { PaymentFailed: "too many delegated claims; try again later" } }),
+    ).toEqual({
+      kind: "rate_limited",
+      message: "too many delegated claims; try again later",
+    });
+    expect(
+      classifyLedgerResult({ Err: { PaymentFailed: "too many delegated claims for account; try again later" } }),
+    ).toEqual({
+      kind: "rate_limited",
+      message: "too many delegated claims for account; try again later",
+    });
     expect(classifyLedgerResult({ Err: { Unauthorized: "not claimer" } })).toEqual({
       kind: "permanent_error",
       message: "unauthorized: not claimer",

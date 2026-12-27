@@ -4,13 +4,14 @@ import { Ed25519KeyIdentity } from "@icp-sdk/core/identity";
 import { Secp256k1KeyIdentity } from "@icp-sdk/core/identity/secp256k1";
 import { Principal } from "@icp-sdk/core/principal";
 
-import type { ChainName } from "./alchemy";
-import { hexToBytes } from "./derivation";
+import type { ChainName } from "./alchemy.ts";
+import { hexToBytes } from "./derivation.ts";
 
 export type DelegatedClaimOutcome =
   | { kind: "credited"; credited: string }
   | { kind: "nothing_to_claim" }
   | { kind: "below_minimum"; amount: string }
+  | { kind: "rate_limited"; message: string }
   | { kind: "retryable_error"; message: string }
   | { kind: "permanent_error"; message: string };
 
@@ -142,6 +143,9 @@ export function classifyLedgerResult(result: CandidDelegatedPurchaseResult): Del
     return { kind: "below_minimum", amount: err.PurchaseTooSmall.toString() };
   }
   if ("PaymentFailed" in err) {
+    if (err.PaymentFailed.toLowerCase().includes("too many delegated claims")) {
+      return { kind: "rate_limited", message: err.PaymentFailed };
+    }
     return { kind: "retryable_error", message: err.PaymentFailed };
   }
   if ("Unauthorized" in err) {

@@ -694,7 +694,7 @@ pub async fn claim_for_on(
     }
     if caller == DelegatedCaller::Claimer {
         let outcalls = 2 + hashes.len() as u64;
-        payments::acquire_delegated_claim_slot(ic_cdk::api::time(), outcalls)?;
+        payments::acquire_delegated_claim_slot(account, ic_cdk::api::time(), outcalls)?;
     }
     match verify_and_credit_deposits(
         account,

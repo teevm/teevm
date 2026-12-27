@@ -33,6 +33,14 @@
       "name": "WATCH_RATE_LIMITER",
       "namespace_id": "1001",
       "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "WATCH_GLOBAL_RATE_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
         "limit": 30,
         "period": 60
       }
@@ -56,6 +64,11 @@
     "ETH_FINALITY_DELAY_SECONDS": "900",
     "BASE_FINALITY_DELAY_SECONDS": "900",
     "LATE_FINALITY_RETRY_DELAY_SECONDS": "300",
+    "RATE_LIMIT_RETRY_DELAY_SECONDS": "60",
+    "RATE_LIMIT_MAX_RETRIES": "28",
+    "MIN_DEPOSIT_BASE_UNITS": "10000000",
+    "MIN_PENDING_TRANSFER_BASE_UNITS": "500000",
+    "MAX_WATCHED_ADDRESSES": "10000",
     "ALCHEMY_API_BASE_URL": "https://dashboard.alchemy.com",
     "LEDGER_ROOT_PUBLIC_KEY": "",
     "LEDGER_ROOT_CHAIN_CODE": "",

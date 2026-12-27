@@ -351,29 +351,37 @@ without putting watching logic or webhook state in the ledger canister, the ledg
 `claim_deposits_for` / `claim_deposits_for_on` (callable only by a controller or the configured
 claimer; charges no `POINTLESS_CLAIM_FEE`, skips self-serve rate limits, and returns only
 `DelegatedPurchase { credited }` so the claimer never learns private account balances). Uncached
-calls from the configured claimer are bounded by a dedicated global GCRA rate limiter stored in
-stable memory (`MemoryId(12)`, 120-outcall burst, 2 s per outcall) to cap canister HTTPS outcall
-cycles; cached replays in `MemoryId(11)` still short-circuit with zero outcalls before touching the
-GCRA, and controller calls are not blocked by a saturated claimer bucket.
+calls from the configured claimer are bounded by a per-account GCRA rate limiter (`MemoryId(13)`,
+24-outcall burst, 10 s per outcall) checked ahead of a global GCRA rate limiter (`MemoryId(12)`,
+120-outcall burst, 2 s per outcall) so one noisy account cannot starve other accounts while total
+canister HTTPS outcall cycles stay capped; cached replays in `MemoryId(11)` still short-circuit
+with zero outcalls before touching either GCRA, and controller calls are not blocked by a saturated
+claimer bucket.
 
 The Cloudflare Worker and Workflow live in `workers/deposit-watcher/`:
 
 - After calling `deposit_address()`, the Rust client, CLI, Rust SDK, and WASI P3 SDK call the
   Worker's `POST /watch {principal}` best-effort against the hardcoded mainnet Worker URL (with a
   build-time `TEEVM_DEPOSIT_WATCHER_URL` override available only under `test-overrides`).
-- `POST /watch` is rate-limited per client IP, validates the non-anonymous principal, derives the
-  deposit address offline from `LEDGER_ROOT_PUBLIC_KEY` and `LEDGER_ROOT_CHAIN_CODE` using IC
+- `POST /watch` is rate-limited per client IP (`WATCH_RATE_LIMITER`) plus globally on new
+  registrations (`WATCH_GLOBAL_RATE_LIMITER`) and bounded by `MAX_WATCHED_ADDRESSES` (default
+  10,000, bypassed for already-watched principals), validates the non-anonymous principal, derives
+  the deposit address offline from `LEDGER_ROOT_PUBLIC_KEY` and `LEDGER_ROOT_CHAIN_CODE` using IC
   extended BIP-32 non-hardened secp256k1 derivation (`["eth-deposit", principal bytes]`), registers
   it on the configured Alchemy Address Activity webhooks via
   `PATCH /api/update-webhook-addresses`, and records `address -> principal` in KV idempotently.
 - Incoming webhooks (`/webhook/ethereum`, `/webhook/base`, `/webhook`) verify the
   `X-Alchemy-Signature` HMAC-SHA256 in constant time over the raw request bytes before parsing
-  JSON, filter non-removed accepted stablecoin transfers to watched addresses, and schedule an
-  idempotent `DepositClaimWorkflow` keyed deterministically by `(chain, txHash, principal)`.
+  JSON, filter non-removed accepted stablecoin transfers to watched addresses (dropping tiny dust
+  below `MIN_PENDING_TRANSFER_BASE_UNITS`, default 500,000 = $0.50), accumulate below-minimum
+  transfers per `(chain, principal)` in KV until they reach `MIN_DEPOSIT_BASE_UNITS` (default
+  10,000,000 = $10), and schedule an idempotent batched `DepositClaimWorkflow` (up to 20 hashes)
+  keyed deterministically by `(chain, sorted txHashes, principal)`.
 - `DepositClaimWorkflow` sleeps until finality (`step.sleep`, 15 minutes default for Ethereum and
-  Base, plus one optional 5-minute late-finality retry if the first claim returns
-  `NothingToClaim`), then calls `claim_deposits_for_on` as the claimer identity loaded from Worker
-  secrets (`ALCHEMY_NOTIFY_TOKEN`, `ALCHEMY_ETH_SIGNING_KEY`, `ALCHEMY_BASE_SIGNING_KEY`, and
+  Base, plus one optional 5-minute late-finality retry if the first claim returns `NothingToClaim`,
+  and durable multi-hour exponential backoff on delegated-claim rate-limit rejections), then calls
+  `claim_deposits_for_on` as the claimer identity loaded from Worker secrets
+  (`ALCHEMY_NOTIFY_TOKEN`, `ALCHEMY_ETH_SIGNING_KEY`, `ALCHEMY_BASE_SIGNING_KEY`, and
   `CLAIMER_IDENTITY_PEM`).
 - **Trust assumption:** the Worker only affects liveness. The ledger canister independently
   re-verifies every finalized stablecoin transfer on-chain before crediting, and users can always

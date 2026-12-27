@@ -3677,12 +3677,17 @@ for (const [principalText, expected] of pairs) {
 fn delegated_claim_rate_limit_caps_claimer_outcalls_and_persists_across_upgrade() {
     let (anvil, ledger) = ledger_on_devnet();
     let alice = principal(1);
+    let bob = principal(2);
+    let carol = principal(3);
     let watcher = principal(0x55);
     assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
 
     let alice_addr = ledger.deposit_address(alice);
+    let bob_addr = ledger.deposit_address(bob);
+    let carol_addr = ledger.deposit_address(carol);
     let cached_tx = anvil.send_tokens(USDC, &alice_addr, 10_000_000);
-    let later_tx = anvil.send_tokens(USDC, &alice_addr, 11_000_000);
+    let bob_tx = anvil.send_tokens(USDC, &bob_addr, 10_000_000);
+    let carol_tx = anvil.send_tokens(USDC, &carol_addr, 11_000_000);
     let controller_tx = anvil.send_tokens(USDC, &alice_addr, 12_000_000);
     anvil.finalize();
 
@@ -3691,21 +3696,41 @@ fn delegated_claim_rate_limit_caps_claimer_outcalls_and_persists_across_upgrade(
         delegated_purchase(10 * DOLLAR)
     );
 
-    for batch in 0u8..5 {
+    for i in 0u8..7 {
+        let bogus = format!("0x01{:02x}{}", i, "00".repeat(30));
+        assert_eq!(ledger.claim_for(watcher, alice, &[&bogus]), Err(Error::NothingToClaim));
+    }
+
+    let alice_limited = ledger.claim_for_seeing_no_outcall(watcher, alice, &[&format!("0x01ff{}", "00".repeat(30))]);
+    assert!(
+        matches!(alice_limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims for account")),
+        "expected per-account delegated rate limit rejection with zero outcalls, got {alice_limited:?}"
+    );
+
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&bob_tx]),
+        delegated_purchase(10 * DOLLAR)
+    );
+
+    for batch in 0u8..4 {
+        let filler = principal(20 + batch);
         let hashes: Vec<String> = (0u8..20)
-            .map(|i| format!("0x{:02x}{:02x}{}", batch + 1, i, "00".repeat(30)))
+            .map(|i| format!("0x{:02x}{:02x}{}", batch + 2, i, "00".repeat(30)))
             .collect();
         let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
-        assert_eq!(ledger.claim_for(watcher, alice, &refs), Err(Error::NothingToClaim));
+        assert_eq!(ledger.claim_for(watcher, filler, &refs), Err(Error::NothingToClaim));
     }
-    let tail_hashes: Vec<String> = (0u8..5).map(|i| format!("0x09{:02x}{}", i, "00".repeat(30))).collect();
+    let tail_hashes: Vec<String> = (0u8..3).map(|i| format!("0x09{:02x}{}", i, "00".repeat(30))).collect();
     let tail_refs: Vec<&str> = tail_hashes.iter().map(String::as_str).collect();
-    assert_eq!(ledger.claim_for(watcher, alice, &tail_refs), Err(Error::NothingToClaim));
+    assert_eq!(
+        ledger.claim_for(watcher, principal(24), &tail_refs),
+        Err(Error::NothingToClaim)
+    );
 
-    let limited = ledger.claim_for_seeing_no_outcall(watcher, alice, &[&later_tx]);
+    let global_limited = ledger.claim_for_seeing_no_outcall(watcher, carol, &[&carol_tx]);
     assert!(
-        matches!(limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims")),
-        "expected delegated rate limit rejection with zero outcalls, got {limited:?}"
+        matches!(global_limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims")),
+        "expected global delegated rate limit rejection with zero outcalls, got {global_limited:?}"
     );
 
     assert_eq!(
@@ -3727,18 +3752,26 @@ fn delegated_claim_rate_limit_caps_claimer_outcalls_and_persists_across_upgrade(
             Some(ledger.controller),
         )
         .unwrap();
-    let still_limited = ledger.claim_for_seeing_no_outcall(watcher, alice, &[&later_tx]);
+    let still_limited = ledger.claim_for_seeing_no_outcall(watcher, carol, &[&carol_tx]);
     assert!(
         matches!(still_limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims")),
-        "rate limit must persist across upgrade, got {still_limited:?}"
+        "global rate limit must persist across upgrade, got {still_limited:?}"
+    );
+    let alice_still_limited =
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&format!("0x01fe{}", "00".repeat(30))]);
+    assert!(
+        matches!(alice_still_limited, Err(Error::PaymentFailed(ref message)) if message.contains("too many delegated claims for account")),
+        "per-account rate limit must persist across upgrade, got {alice_still_limited:?}"
     );
 
     ledger.pic.advance_time(Duration::from_secs(6));
     assert_eq!(
-        ledger.claim_for(watcher, alice, &[&later_tx]),
+        ledger.claim_for(watcher, carol, &[&carol_tx]),
         delegated_purchase(11 * DOLLAR)
     );
-    assert_eq!(ledger.credits(alice), Some(Int::from(33 * DOLLAR as i64)));
+    assert_eq!(ledger.credits(alice), Some(Int::from(22 * DOLLAR as i64)));
+    assert_eq!(ledger.credits(bob), Some(Int::from(10 * DOLLAR as i64)));
+    assert_eq!(ledger.credits(carol), Some(Int::from(11 * DOLLAR as i64)));
 }
 
 #[test]
@@ -3805,4 +3838,150 @@ fn upgrade_from_6352d58_preserves_state_and_enables_delegated_rate_limit() {
         delegated_purchase(15 * DOLLAR)
     );
     assert_eq!(ledger.credits(alice), Some(Int::from(37 * DOLLAR as i64)));
+}
+
+#[test]
+fn worker_claim_deposits_for_on_credits_balance_in_pocket_ic() {
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workers/deposit-watcher");
+    assert!(
+        worker_dir.join("node_modules").is_dir(),
+        "workers/deposit-watcher/node_modules must be installed to run Worker integration tests"
+    );
+
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_nns_subnet()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let mut ledger = Ledger::install(pic);
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+
+    let claimer_pem = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MC4CAQAwBQYDK2VwBCIEIFFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFR\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+    let claimer = Principal::from_text("mxtls-ru2fx-mxjwy-lq5hj-tgp7t-oq3sf-esoif-erzx5-6pmqy-fuygh-hae").unwrap();
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(claimer)), Ok(()));
+
+    let alice = principal(1);
+    let alice_addr = ledger.deposit_address(alice);
+    let eth_tx_1 = eth_anvil.send_tokens(USDC, &alice_addr, 5_000_000);
+    let eth_tx_2 = eth_anvil.send_tokens(USDC, &alice_addr, 5_000_000);
+    eth_anvil.finalize();
+    let base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 12_000_000);
+    base_anvil.finalize();
+
+    let root_key_hex = hex::encode(ledger.pic.root_key().expect("nns root key"));
+    let gateway_url = ledger.pic.make_live(None).to_string();
+
+    let script = r#"
+import { claimDepositsForOn } from "./src/ledger.ts";
+const host = process.env.IC_HOST;
+const rootKeyHex = process.env.IC_ROOT_KEY;
+const ledgerCanisterId = process.env.LEDGER_CANISTER_ID;
+const claimerPem = process.env.CLAIMER_PEM;
+const account = process.env.ACCOUNT;
+const ethTxs = JSON.parse(process.env.ETH_TXS);
+const baseTx = process.env.BASE_TX;
+
+const ethFirst = await claimDepositsForOn({
+  host,
+  rootKeyHex,
+  ledgerCanisterId,
+  claimerPem,
+  account,
+  chain: "Ethereum",
+  txHashes: ethTxs,
+});
+if (ethFirst.kind !== "credited" || ethFirst.credited !== "1000000000") {
+  console.error("unexpected ethFirst outcome:", ethFirst);
+  process.exit(1);
+}
+
+const ethReplay = await claimDepositsForOn({
+  host,
+  rootKeyHex,
+  ledgerCanisterId,
+  claimerPem,
+  account,
+  chain: "Ethereum",
+  txHashes: ethTxs,
+});
+if (ethReplay.kind !== "nothing_to_claim") {
+  console.error("unexpected ethReplay outcome:", ethReplay);
+  process.exit(1);
+}
+
+const baseFirst = await claimDepositsForOn({
+  host,
+  rootKeyHex,
+  ledgerCanisterId,
+  claimerPem,
+  account,
+  chain: "Base",
+  txHashes: [baseTx],
+});
+if (baseFirst.kind !== "credited" || baseFirst.credited !== "1200000000") {
+  console.error("unexpected baseFirst outcome:", baseFirst);
+  process.exit(1);
+}
+"#;
+
+    let mut child = Command::new("node")
+        .current_dir(&worker_dir)
+        .args(["--input-type=module", "-e", script])
+        .env("IC_HOST", &gateway_url)
+        .env("IC_ROOT_KEY", &root_key_hex)
+        .env("LEDGER_CANISTER_ID", ledger.id.to_text())
+        .env("CLAIMER_PEM", claimer_pem)
+        .env("ACCOUNT", alice.to_text())
+        .env("ETH_TXS", serde_json::to_string(&[&eth_tx_1, &eth_tx_2]).unwrap())
+        .env("BASE_TX", &base_tx)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node to run Worker claimDepositsForOn");
+
+    let client = reqwest::blocking::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        for request in ledger.pic.get_canister_http() {
+            let response = client
+                .post(&request.url)
+                .header("Content-Type", "application/json")
+                .body(request.body.clone())
+                .send()
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = response.bytes().unwrap().to_vec();
+            ledger.pic.mock_canister_http_response(MockCanisterHttpResponse {
+                subnet_id: request.subnet_id,
+                request_id: request.request_id,
+                response: CanisterHttpResponse::CanisterHttpReply(CanisterHttpReply {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                }),
+                additional_responses: Vec::new(),
+            });
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Worker claimDepositsForOn timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let output = child.wait_with_output().unwrap();
+    ledger.pic.stop_live();
+    assert!(
+        output.status.success(),
+        "Worker claimDepositsForOn failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(ledger.credits(alice), Some(Int::from(22 * DOLLAR as i64)));
 }

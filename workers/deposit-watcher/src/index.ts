@@ -6,12 +6,24 @@ import {
   type ChainName,
 } from "./alchemy";
 import { deriveDepositAddress, parseWatchPrincipal } from "./derivation";
-import { DepositClaimWorkflow, workflowInstanceId } from "./workflow";
+import {
+  DepositClaimWorkflow,
+  loadPendingTransfers,
+  mergePendingTransfers,
+  savePendingTransfers,
+  workflowInstanceId,
+  type PendingTransferEntry,
+} from "./workflow";
 
 export { DepositClaimWorkflow };
 
 const MAX_WATCH_BODY_BYTES = 4 * 1024;
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const DEFAULT_MAX_WATCHED_ADDRESSES = 10_000;
+const DEFAULT_MIN_DEPOSIT_BASE_UNITS = 10_000_000n;
+const DEFAULT_MIN_PENDING_TRANSFER_BASE_UNITS = 500_000n;
+const WATCHED_COUNT_KEY = "__meta:watched_count";
+const GLOBAL_WATCH_RATE_LIMIT_KEY = "global:new-watch";
 
 const WATCH_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -133,6 +145,37 @@ function configuredWebhookIds(env: Env): string[] {
   return ids;
 }
 
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (!raw || raw.trim().length === 0) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseNonNegativeBigInt(raw: string | undefined, fallback: bigint): bigint {
+  if (!raw || raw.trim().length === 0) {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return fallback;
+  }
+  return BigInt(trimmed);
+}
+
+async function readWatchedCount(kv: KVNamespace): Promise<number> {
+  const raw = await kv.get(WATCHED_COUNT_KEY);
+  if (!raw) {
+    return 0;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
 function isDuplicateWorkflowError(error: unknown): boolean {
   if (!(error instanceof Error)) {
     return false;
@@ -217,6 +260,30 @@ async function handleWatch(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  const globalRateLimit = await env.WATCH_GLOBAL_RATE_LIMITER.limit({ key: GLOBAL_WATCH_RATE_LIMIT_KEY });
+  if (!globalRateLimit.success) {
+    return jsonResponse({ error: "global registration rate limit exceeded" }, 429, WATCH_CORS_HEADERS);
+  }
+
+  const maxWatchedAddresses = parseNonNegativeInt(env.MAX_WATCHED_ADDRESSES, DEFAULT_MAX_WATCHED_ADDRESSES);
+  const currentWatchedCount = existing ? 0 : await readWatchedCount(env.WATCHED_ADDRESSES);
+  if (!existing && maxWatchedAddresses > 0 && currentWatchedCount >= maxWatchedAddresses) {
+    return jsonResponse({ error: "watched address limit reached" }, 429, WATCH_CORS_HEADERS);
+  }
+
+  const persistRecord = async (): Promise<void> => {
+    const record: WatchedAddressRecord = {
+      principal: principal.canonical,
+      webhooks: [...registered],
+    };
+    await env.WATCHED_ADDRESSES.put(addressKey, JSON.stringify(record));
+  };
+
+  if (!existing) {
+    await persistRecord();
+    await env.WATCHED_ADDRESSES.put(WATCHED_COUNT_KEY, String(currentWatchedCount + 1));
+  }
+
   const apiBaseUrl = (env.ALCHEMY_API_BASE_URL || "https://dashboard.alchemy.com").trim();
   try {
     for (const webhookId of missingWebhooks) {
@@ -227,16 +294,11 @@ async function handleWatch(request: Request, env: Env): Promise<Response> {
         address: addressKey,
       });
       registered.add(webhookId);
+      await persistRecord();
     }
   } catch {
     return jsonResponse({ error: "failed to register address with webhook provider" }, 502, WATCH_CORS_HEADERS);
   }
-
-  const updatedRecord: WatchedAddressRecord = {
-    principal: principal.canonical,
-    webhooks: [...registered],
-  };
-  await env.WATCHED_ADDRESSES.put(addressKey, JSON.stringify(updatedRecord));
 
   return jsonResponse(
     { address, principal: principal.canonical, watched: true },
@@ -310,12 +372,19 @@ async function handleWebhook(request: Request, env: Env, explicitChain: ChainNam
     return jsonResponse({ error: "invalid JSON body" }, 400);
   }
 
+  const minDepositBaseUnits = parseNonNegativeBigInt(env.MIN_DEPOSIT_BASE_UNITS, DEFAULT_MIN_DEPOSIT_BASE_UNITS);
+  const minPendingTransferBaseUnits = parseNonNegativeBigInt(
+    env.MIN_PENDING_TRANSFER_BASE_UNITS,
+    DEFAULT_MIN_PENDING_TRANSFER_BASE_UNITS,
+  );
+
   let transfers;
   try {
     transfers = extractAcceptedTransfers(payload, {
       expectedNetwork: chainConfig.network,
       expectedWebhookId: chainConfig.webhookId,
       acceptedContracts: chainConfig.acceptedContracts,
+      minTransferBaseUnits: minPendingTransferBaseUnits,
     });
   } catch (error) {
     return jsonResponse(
@@ -324,34 +393,56 @@ async function handleWebhook(request: Request, env: Env, explicitChain: ChainNam
     );
   }
 
-  const uniqueClaims = new Map<string, { id: string; principal: string; txHash: string }>();
+  const incomingByPrincipal = new Map<string, PendingTransferEntry[]>();
   for (const transfer of transfers) {
     const watched = await env.WATCHED_ADDRESSES.get<WatchedAddressRecord>(transfer.toAddress, "json");
     if (!watched || !watched.principal) {
       continue;
     }
-    const id = await workflowInstanceId(chainConfig.chain, transfer.hash, watched.principal);
-    if (!uniqueClaims.has(id)) {
-      uniqueClaims.set(id, {
-        id,
-        principal: watched.principal,
-        txHash: transfer.hash,
-      });
-    }
+    const entries = incomingByPrincipal.get(watched.principal) ?? [];
+    entries.push({
+      txHash: transfer.hash,
+      amountBaseUnits: transfer.amountBaseUnits === null ? null : transfer.amountBaseUnits.toString(),
+    });
+    incomingByPrincipal.set(watched.principal, entries);
   }
 
   let scheduled = 0;
   let deduplicated = 0;
-  for (const claim of uniqueClaims.values()) {
+  let queued = 0;
+
+  for (const [principal, incoming] of incomingByPrincipal.entries()) {
+    const existingPending = await loadPendingTransfers(env.WATCHED_ADDRESSES, chainConfig.chain, principal);
+    const merged = mergePendingTransfers(existingPending, incoming);
+
+    let knownTotal = 0n;
+    let hasUnknown = false;
+    for (const entry of merged) {
+      if (entry.amountBaseUnits === null) {
+        hasUnknown = true;
+      } else {
+        knownTotal += BigInt(entry.amountBaseUnits);
+      }
+    }
+
+    if (minDepositBaseUnits > 0n && !hasUnknown && knownTotal < minDepositBaseUnits) {
+      await savePendingTransfers(env.WATCHED_ADDRESSES, chainConfig.chain, principal, merged);
+      queued += 1;
+      continue;
+    }
+
+    const txHashes = merged.map((entry) => entry.txHash);
+    const id = await workflowInstanceId(chainConfig.chain, txHashes, principal);
     try {
       await env.DEPOSIT_CLAIM_WORKFLOW.create({
-        id: claim.id,
+        id,
         params: {
           chain: chainConfig.chain,
-          principal: claim.principal,
-          txHash: claim.txHash,
+          principal,
+          txHashes,
         },
       });
+      await savePendingTransfers(env.WATCHED_ADDRESSES, chainConfig.chain, principal, merged);
       scheduled += 1;
     } catch (error) {
       if (isDuplicateWorkflowError(error)) {
@@ -362,7 +453,7 @@ async function handleWebhook(request: Request, env: Env, explicitChain: ChainNam
     }
   }
 
-  return jsonResponse({ ok: true, scheduled, deduplicated }, 200);
+  return jsonResponse({ ok: true, scheduled, deduplicated, queued }, 200);
 }
 
 export default {

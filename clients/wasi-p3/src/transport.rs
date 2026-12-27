@@ -1,8 +1,11 @@
 use candid::Principal;
 use teevm_core::{Transport, TransportError};
 
-use crate::http::post_json;
+use crate::http::post_json_status_with_timeout;
 use crate::ic::IcHttp;
+
+const WATCH_CONNECT_TIMEOUT_MS: u64 = 3_000;
+const WATCH_TOTAL_TIMEOUT_MS: u64 = 5_000;
 
 /// [`Transport`] over IC HTTP v2 and v3.
 pub(crate) struct WasiTransport {
@@ -42,14 +45,11 @@ impl Transport for WasiTransport {
         };
         let endpoint = teevm_core::watch_endpoint(base_url);
         let body = teevm_core::watch_request_body(principal).into_bytes();
-        let response = post_json(&endpoint, body)
+        let status = post_json_status_with_timeout(&endpoint, body, WATCH_CONNECT_TIMEOUT_MS, WATCH_TOTAL_TIMEOUT_MS)
             .await
             .map_err(|error| TransportError::new(error.to_string()))?;
-        if !(200..300).contains(&response.status) {
-            return Err(TransportError::new(format!(
-                "deposit watcher returned HTTP {}",
-                response.status
-            )));
+        if !(200..300).contains(&status) {
+            return Err(TransportError::new(format!("deposit watcher returned HTTP {status}")));
         }
         Ok(())
     }

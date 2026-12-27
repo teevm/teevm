@@ -8,6 +8,7 @@ export type AlchemyNetwork = "ETH_MAINNET" | "BASE_MAINNET";
 export interface AcceptedTransfer {
   hash: string;
   toAddress: string;
+  amountBaseUnits: bigint | null;
 }
 
 const TX_HASH_PATTERN = /^0x[0-9a-fA-F]{64}$/;
@@ -71,8 +72,11 @@ interface RawActivityEntry {
   hash?: unknown;
   toAddress?: unknown;
   category?: unknown;
+  value?: unknown;
   rawContract?: {
     address?: unknown;
+    rawValue?: unknown;
+    decimal?: unknown;
   };
   log?: {
     address?: unknown;
@@ -89,12 +93,50 @@ interface RawWebhookPayload {
   };
 }
 
+const HEX_QUANTITY_PATTERN = /^0x[0-9a-fA-F]+$/;
+const DEFAULT_STABLECOIN_DECIMALS = 6;
+
+function parseDecimals(raw: unknown): number {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 18) {
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    const parsed = HEX_QUANTITY_PATTERN.test(trimmed)
+      ? Number.parseInt(trimmed.slice(2), 16)
+      : Number.parseInt(trimmed, 10);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 18) {
+      return parsed;
+    }
+  }
+  return DEFAULT_STABLECOIN_DECIMALS;
+}
+
+function parseTransferBaseUnits(entry: RawActivityEntry): bigint | null {
+  if (typeof entry.rawContract?.rawValue === "string") {
+    const rawValue = entry.rawContract.rawValue.trim();
+    if (HEX_QUANTITY_PATTERN.test(rawValue)) {
+      return BigInt(rawValue);
+    }
+  }
+  if (typeof entry.value === "number" && Number.isFinite(entry.value) && entry.value >= 0) {
+    const decimals = parseDecimals(entry.rawContract?.decimal);
+    const scale = 10 ** decimals;
+    const scaled = Math.round(entry.value * scale);
+    if (Number.isSafeInteger(scaled) && scaled >= 0) {
+      return BigInt(scaled);
+    }
+  }
+  return null;
+}
+
 export function extractAcceptedTransfers(
   payload: unknown,
   options: {
     expectedNetwork: AlchemyNetwork;
     expectedWebhookId: string;
     acceptedContracts: ReadonlySet<string>;
+    minTransferBaseUnits?: bigint;
   },
 ): AcceptedTransfer[] {
   if (typeof payload !== "object" || payload === null) {
@@ -117,7 +159,12 @@ export function extractAcceptedTransfers(
     throw new Error("missing webhook activity array");
   }
 
-  const transfers: AcceptedTransfer[] = [];
+  const minTransferBaseUnits = options.minTransferBaseUnits ?? 0n;
+  const grouped = new Map<
+    string,
+    { hash: string; toAddress: string; knownTotal: bigint; hasUnknownAmount: boolean }
+  >();
+
   for (const item of body.event.activity) {
     if (typeof item !== "object" || item === null) {
       continue;
@@ -147,9 +194,36 @@ export function extractAcceptedTransfers(
     if (typeof entry.toAddress !== "string" || !EVM_ADDRESS_PATTERN.test(entry.toAddress)) {
       continue;
     }
+    const hash = entry.hash.toLowerCase();
+    const toAddress = entry.toAddress.toLowerCase();
+    const key = `${hash}:${toAddress}`;
+    const amount = parseTransferBaseUnits(entry);
+    const existing = grouped.get(key);
+    if (existing) {
+      if (amount === null) {
+        existing.hasUnknownAmount = true;
+      } else {
+        existing.knownTotal += amount;
+      }
+    } else {
+      grouped.set(key, {
+        hash,
+        toAddress,
+        knownTotal: amount ?? 0n,
+        hasUnknownAmount: amount === null,
+      });
+    }
+  }
+
+  const transfers: AcceptedTransfer[] = [];
+  for (const group of grouped.values()) {
+    if (minTransferBaseUnits > 0n && !group.hasUnknownAmount && group.knownTotal < minTransferBaseUnits) {
+      continue;
+    }
     transfers.push({
-      hash: entry.hash.toLowerCase(),
-      toAddress: entry.toAddress.toLowerCase(),
+      hash: group.hash,
+      toAddress: group.toAddress,
+      amountBaseUnits: group.hasUnknownAmount ? null : group.knownTotal,
     });
   }
   return transfers;
