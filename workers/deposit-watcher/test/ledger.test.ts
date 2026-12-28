@@ -10,6 +10,17 @@ const TEST_ED25519_PEM = [
   "-----END PRIVATE KEY-----",
 ].join("\n");
 
+const TEST_ICP_EXPORT_SECP256K1_PEM = [
+  "-----BEGIN PRIVATE KEY-----",
+  "MIGEAgEAMBAGByqGSM49AgEGBSuBBAAKBG0wawIBAQQgQF10uYy/0e6lyqFOcOB1",
+  "0u4IcWmhdTT7dIJ5Bs96VFGhRANCAAQY83FL9FcJhNqUWavvwwf0PSgndUoFypQ5",
+  "rUJymdzA9D7IUNeWZaXtc2c1+9ok/VF3v2zaC67k2jNS/ZnWILJH",
+  "-----END PRIVATE KEY-----",
+].join("\n");
+
+const TEST_ICP_EXPORT_SECP256K1_PRINCIPAL =
+  "hwv67-vpnng-m5rsk-h52h2-j5sld-xhk24-2cmbz-qcbyk-aijmo-7mubr-yqe";
+
 const TEST_SECP256K1_SECRET = new Uint8Array(32).fill(0x11);
 const SECP256K1_OID = new Uint8Array([0x2b, 0x81, 0x04, 0x00, 0x0a]);
 const P256_OID = new Uint8Array([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
@@ -99,6 +110,11 @@ describe("claimer identity and ledger result classification", () => {
     const identity = parseClaimerIdentity(pem);
     const expected = Secp256k1KeyIdentity.fromSecretKey(TEST_SECP256K1_SECRET);
     expect(identity.getPrincipal().toText()).toBe(expected.getPrincipal().toText());
+  });
+
+  it("loads fixed icp identity export secp256k1 PKCS#8 PEM matching its known principal", () => {
+    const identity = parseClaimerIdentity(TEST_ICP_EXPORT_SECP256K1_PEM);
+    expect(identity.getPrincipal().toText()).toBe(TEST_ICP_EXPORT_SECP256K1_PRINCIPAL);
   });
 
   it("loads secp256k1 PKCS#8 PEM matching raw 32-byte secret key", () => {
