@@ -1203,23 +1203,116 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?;
     let path = parts.next()?;
-    let content_length = lines
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while buf.len() < header_end + content_length {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked") {
+            is_chunked = true;
         }
-        buf.extend_from_slice(&chunk[..n]);
     }
-    let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_length)]).to_string();
+    let body_bytes = if is_chunked {
+        read_chunked_body(stream, &mut buf, header_end)?
+    } else {
+        let expected = content_length.unwrap_or(0);
+        while buf.len() < header_end + expected {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf[header_end..buf.len().min(header_end + expected)].to_vec()
+    };
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
     Some((format!("{method} {path}"), body))
+}
+
+fn read_chunked_body(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>, mut cursor: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let line_end = loop {
+            if let Some(rel) = buf[cursor..].windows(2).position(|window| window == b"\r\n") {
+                break cursor + rel;
+            }
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return Some(out);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = std::str::from_utf8(&buf[cursor..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        cursor = line_end + 2;
+        if size == 0 {
+            loop {
+                if let Some(rel) = buf[cursor..].windows(2).position(|window| window == b"\r\n") {
+                    if rel == 0 {
+                        return Some(out);
+                    }
+                    cursor += rel + 2;
+                    continue;
+                }
+                let n = stream.read(&mut tmp).ok()?;
+                if n == 0 {
+                    return Some(out);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        while buf.len() < cursor + size + 2 {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let end = buf.len().min(cursor + size);
+        out.extend_from_slice(&buf[cursor..end]);
+        cursor = buf.len().min(cursor + size + 2);
+    }
+}
+
+#[test]
+fn mock_watcher_decodes_chunked_and_content_length_requests() {
+    let server = MockWatcherServer::start();
+    let addr = server.url.strip_prefix("http://").unwrap();
+
+    let mut s1 = std::net::TcpStream::connect(addr).unwrap();
+    s1.write_all(b"POST /watch HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    s1.write_all(b"d\r\n{\"principal\":\r\n8\r\n\"aaaaa\"}\r\n0\r\n\r\n")
+        .unwrap();
+    let mut resp1 = String::new();
+    let _ = s1.read_to_string(&mut resp1);
+    assert!(resp1.starts_with("HTTP/1.1 200 OK"));
+
+    let mut s2 = std::net::TcpStream::connect(addr).unwrap();
+    let body = r#"{"principal":"bbbbb"}"#;
+    write!(
+        s2,
+        "POST /watch HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let mut resp2 = String::new();
+    let _ = s2.read_to_string(&mut resp2);
+    assert!(resp2.starts_with("HTTP/1.1 500 Internal Server Error"));
+
+    assert_eq!(
+        server.stop(),
+        vec![
+            ("POST /watch".to_string(), r#"{"principal":"aaaaa"}"#.to_string()),
+            ("POST /watch".to_string(), r#"{"principal":"bbbbb"}"#.to_string()),
+        ]
+    );
 }
 
 fn artifact_path(env: &str, relative: &str) -> PathBuf {
