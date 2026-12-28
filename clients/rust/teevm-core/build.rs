@@ -6,7 +6,7 @@ use std::path::PathBuf;
 const ATTESTATION_KEY_LEN: usize = 1793;
 const MAINNET_KEY_FILE: &str = "src/mainnet_attestation_key.hex";
 const OVERRIDE_ENV: &str = "TEEVM_ATTESTATION_KEY";
-const MAINNET_WATCHER_URL: &str = "https://teevm-deposit-watcher.teevm.workers.dev";
+const MAINNET_WATCHER_URL: &str = "https://watcher.teevm.run";
 const WATCHER_OVERRIDE_ENV: &str = "TEEVM_DEPOSIT_WATCHER_URL";
 
 fn main() {

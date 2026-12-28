@@ -4,6 +4,13 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-27",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "watcher.teevm.run",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "logs": {
@@ -18,7 +25,7 @@
   "kv_namespaces": [
     {
       "binding": "WATCHED_ADDRESSES",
-      "id": "00000000000000000000000000000000"
+      "id": "009acf7a0897431ea42a13a57dfb79a7"
     }
   ],
   "workflows": [
@@ -92,9 +99,9 @@
     "MIN_PENDING_TRANSFER_BASE_UNITS": "500000",
     "MAX_WATCHED_ADDRESSES": "10000",
     "ALCHEMY_API_BASE_URL": "https://dashboard.alchemy.com",
-    "LEDGER_ROOT_PUBLIC_KEY": "",
-    "LEDGER_ROOT_CHAIN_CODE": "",
-    "ALCHEMY_ETH_WEBHOOK_ID": "",
-    "ALCHEMY_BASE_WEBHOOK_ID": ""
+    "LEDGER_ROOT_PUBLIC_KEY": "02a94b812afe1e1f9796cd13257eac5528138d2048b239983ec5fff812f1ed993c",
+    "LEDGER_ROOT_CHAIN_CODE": "03c6141139ca74a9a5d6b25396d4a3dac64ed78a7e2b421db2187b91ea0cb738",
+    "ALCHEMY_ETH_WEBHOOK_ID": "wh_ctc95iu7p9vo3rtc",
+    "ALCHEMY_BASE_WEBHOOK_ID": "wh_5ojkttu2ghxrhscq"
   }
 }
