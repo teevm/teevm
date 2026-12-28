@@ -38,12 +38,12 @@ check_scripts() {
             echo "error: justfile recipe ${recipe} was not found by release hygiene check" >&2
             exit 1
         fi
-        if printf '%s\n' "$body" | grep -Eq 'test-overrides|TEEVM_ATTESTATION_KEY'; then
-            echo "error: justfile ${recipe} recipe references test-overrides or TEEVM_ATTESTATION_KEY" >&2
+        if printf '%s\n' "$body" | grep -Eq 'test-overrides|TEEVM_ATTESTATION_KEY|TEEVM_DEPOSIT_WATCHER_URL'; then
+            echo "error: justfile ${recipe} recipe references test-overrides, TEEVM_ATTESTATION_KEY, or TEEVM_DEPOSIT_WATCHER_URL" >&2
             exit 1
         fi
     done
-    echo "ok: production build recipes omit test-overrides and TEEVM_ATTESTATION_KEY"
+    echo "ok: production build recipes omit test-overrides, TEEVM_ATTESTATION_KEY, and TEEVM_DEPOSIT_WATCHER_URL"
 }
 
 target="${1:-all}"

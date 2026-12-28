@@ -138,6 +138,23 @@ jobs:
           TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-wasi-p3 --no-default-features --features test-overrides
           TEEVM_ATTESTATION_KEY="$vector_key" cargo test --locked -p teevm-wasi-p3 --features test-overrides
 
+  deposit-watcher:
+    name: Deposit watcher Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: workers/deposit-watcher/package-lock.json
+      - name: Install, typecheck, and test Worker
+        working-directory: workers/deposit-watcher
+        run: |
+          npm ci --no-fund --no-audit
+          npm run typecheck
+          npm test
+
   pocket-ic:
     name: Full test suite (PocketIC)
     runs-on: ubuntu-latest

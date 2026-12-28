@@ -1,7 +1,14 @@
 #![cfg(feature = "test-overrides")]
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use candid::{CandidType, Nat, Principal, encode_args, encode_one};
@@ -149,8 +156,8 @@ fn pocketic_deploys_runs_and_verifies_offline() {
     let root = RootKey::from_der(pic.root_key().expect("nns root key")).unwrap();
     let verified_key = wait_and_verify_attestation(&pic, teevm, user, &root);
 
-    // Pre-compile the PocketIC test client with the verified attestation key baked in
-    // BEFORE calling make_live so PocketIC's HTTP gateway never sits idle during compilation.
+    let mock_watcher = MockWatcherServer::start();
+
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let verified_key_hex = hex(&verified_key);
     let build_status = Command::new("cargo")
@@ -167,13 +174,13 @@ fn pocketic_deploys_runs_and_verifies_offline() {
             "pocket_live",
         ])
         .env("TEEVM_ATTESTATION_KEY", &verified_key_hex)
+        .env("TEEVM_DEPOSIT_WATCHER_URL", &mock_watcher.url)
         .status()
         .expect("compile pocket_live");
     assert!(build_status.success(), "pocket_live compile failed with {build_status}");
 
     let url = pic.make_live(None);
 
-    // 1. A client built with MAINNET_ATTESTATION_KEY rejects PocketIC's attestation.
     assert_eq!(PINNED_ATTESTATION_KEY, MAINNET_ATTESTATION_KEY);
     let mainnet_pinned_client = TeevmClient::custom(url.as_str(), teevm, ledger, root.clone(), identity).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -186,7 +193,6 @@ fn pocketic_deploys_runs_and_verifies_offline() {
         .unwrap_err();
     assert_eq!(err, ClientError::Verification(VerificationFailure::Attestation));
 
-    // 2. Run the already-compiled PocketIC test client with the verified key baked in.
     let status = Command::new("cargo")
         .current_dir(&repo_root)
         .args([
@@ -203,6 +209,7 @@ fn pocketic_deploys_runs_and_verifies_offline() {
             "--nocapture",
         ])
         .env("TEEVM_ATTESTATION_KEY", &verified_key_hex)
+        .env("TEEVM_DEPOSIT_WATCHER_URL", &mock_watcher.url)
         .env("TEEVM_URL", url.as_str())
         .env("TEEVM_CANISTER", teevm.to_text())
         .env("TEEVM_LEDGER", ledger.to_text())
@@ -211,6 +218,120 @@ fn pocketic_deploys_runs_and_verifies_offline() {
         .status()
         .expect("spawn pocket_live");
     assert!(status.success(), "pocket_live failed with {status}");
+
+    let watched_requests = mock_watcher.stop();
+    let expected_body = format!(r#"{{"principal":"{}"}}"#, user.to_text());
+    assert_eq!(
+        watched_requests,
+        vec![
+            ("POST /watch".to_string(), expected_body.clone()),
+            ("POST /watch".to_string(), expected_body),
+        ],
+        "deposit_address must POST /watch best-effort even when the second response returns 500"
+    );
+}
+
+struct MockWatcherServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockWatcherServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock watcher");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop_thread = Arc::clone(&stop);
+        let requests_thread = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            let mut seen = 0usize;
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let status = match read_http_request(&mut stream) {
+                            Some((request_line, _)) if request_line == "HEAD /" => "200 OK",
+                            Some((request_line, body)) => {
+                                requests_thread.lock().unwrap().push((request_line, body));
+                                seen += 1;
+                                if seen == 2 {
+                                    "500 Internal Server Error"
+                                } else {
+                                    "200 OK"
+                                }
+                            }
+                            None => continue,
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            stop,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(mut self) -> Vec<(String, String)> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = headers.lines();
+    let first_line = lines.next()?.trim();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let content_length = lines
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_length)]).to_string();
+    Some((format!("{method} {path}"), body))
 }
 
 fn set_env(pic: &PocketIc, controller: Principal, canister: Principal, name: &str, value: Principal) {

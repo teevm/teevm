@@ -18,6 +18,8 @@ const CHAIN_CREDITED_DEPOSITS_MEMORY: MemoryId = MemoryId::new(8);
 const ETHEREUM_CLAIMED_CHAINS_MEMORY: MemoryId = MemoryId::new(9);
 const CLAIMER_MEMORY: MemoryId = MemoryId::new(10);
 const CREDITED_TX_ACCOUNTS_MEMORY: MemoryId = MemoryId::new(11);
+const DELEGATED_CLAIM_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(12);
+const DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS_MEMORY: MemoryId = MemoryId::new(13);
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -28,7 +30,24 @@ const NEW_ACCOUNT_BURST_WINDOW_NS: u64 = NEW_ACCOUNT_OUTCALL_BURST * NEW_ACCOUNT
 pub const NEW_ACCOUNT_PRINCIPAL_COOLDOWN_NS: u64 = 60_000_000_000;
 const MAX_TRACKED_NEW_PRINCIPALS: usize = 128;
 
+/// Global GCRA spacing per HTTPS outcall for delegated claimer calls.
+pub const DELEGATED_CLAIM_OUTCALL_INTERVAL_NS: u64 = 2_000_000_000;
+/// Global burst capacity in HTTPS outcalls for delegated claimer calls.
+pub const DELEGATED_CLAIM_OUTCALL_BURST: u64 = 120;
+const DELEGATED_CLAIM_BURST_WINDOW_NS: u64 = DELEGATED_CLAIM_OUTCALL_BURST * DELEGATED_CLAIM_OUTCALL_INTERVAL_NS;
+
+/// Per-account GCRA spacing per HTTPS outcall for delegated claimer calls so one noisy account
+/// cannot starve the global delegated-claim bucket.
+pub const DELEGATED_CLAIM_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 10_000_000_000;
+/// Per-account burst capacity in HTTPS outcalls for delegated claimer calls.
+pub const DELEGATED_CLAIM_ACCOUNT_OUTCALL_BURST: u64 = 24;
+const DELEGATED_CLAIM_ACCOUNT_BURST_WINDOW_NS: u64 =
+    DELEGATED_CLAIM_ACCOUNT_OUTCALL_BURST * DELEGATED_CLAIM_ACCOUNT_OUTCALL_INTERVAL_NS;
+
 const _: () = assert!(NEW_ACCOUNT_OUTCALL_BURST >= 2 + crate::ethereum::MAX_CLAIM_TRANSACTIONS as u64);
+const _: () = assert!(DELEGATED_CLAIM_OUTCALL_BURST >= 2 + crate::ethereum::MAX_CLAIM_TRANSACTIONS as u64);
+const _: () = assert!(DELEGATED_CLAIM_ACCOUNT_OUTCALL_BURST >= 2 + crate::ethereum::MAX_CLAIM_TRANSACTIONS as u64);
+const _: () = assert!(DELEGATED_CLAIM_ACCOUNT_OUTCALL_BURST < DELEGATED_CLAIM_OUTCALL_BURST);
 
 #[derive(Default)]
 struct NewAccountPrincipalCooldowns {
@@ -65,11 +84,11 @@ impl NewAccountPrincipalCooldowns {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct NewAccountRateLimit {
+struct GcraRateLimit {
     tat_ns: u64,
 }
 
-impl Storable for NewAccountRateLimit {
+impl Storable for GcraRateLimit {
     fn to_bytes(&self) -> Cow<'_, [u8]> {
         Cow::Owned(self.tat_ns.to_be_bytes().to_vec())
     }
@@ -79,13 +98,8 @@ impl Storable for NewAccountRateLimit {
     }
 
     fn from_bytes(bytes: Cow<[u8]>) -> Self {
-        NewAccountRateLimit {
-            tat_ns: u64::from_be_bytes(
-                bytes
-                    .as_ref()
-                    .try_into()
-                    .expect("a stored new-account rate limit is 8 bytes"),
-            ),
+        GcraRateLimit {
+            tat_ns: u64::from_be_bytes(bytes.as_ref().try_into().expect("a stored GCRA rate limit is 8 bytes")),
         }
     }
 
@@ -95,16 +109,21 @@ impl Storable for NewAccountRateLimit {
     };
 }
 
-impl NewAccountRateLimit {
-    fn try_acquire(&mut self, now_ns: u64, outcalls: u64) -> Result<u64, Error> {
-        let increment_ns = outcalls.saturating_mul(NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
+impl GcraRateLimit {
+    fn try_acquire(
+        &mut self,
+        now_ns: u64,
+        outcalls: u64,
+        interval_ns: u64,
+        burst_window_ns: u64,
+        rejected_message: &str,
+    ) -> Result<u64, Error> {
+        let increment_ns = outcalls.saturating_mul(interval_ns);
         let base = self.tat_ns.max(now_ns);
         let next_tat = u128::from(base) + u128::from(increment_ns);
-        let limit = u128::from(now_ns) + u128::from(NEW_ACCOUNT_BURST_WINDOW_NS);
+        let limit = u128::from(now_ns) + u128::from(burst_window_ns);
         if next_tat > limit {
-            return Err(Error::PaymentFailed(
-                "too many unpaid claims; try again later".to_string(),
-            ));
+            return Err(Error::PaymentFailed(rejected_message.to_string()));
         }
         self.tat_ns = u64::try_from(next_tat).unwrap_or(u64::MAX);
         Ok(increment_ns)
@@ -310,8 +329,8 @@ thread_local! {
         RefCell::new(StableBTreeMap::init(memory(CREDITED_DEPOSITS_MEMORY)));
 
     /// Global rate limiter for claims from principals without an existing account.
-    static NEW_ACCOUNT_RATE_LIMIT: RefCell<Cell<NewAccountRateLimit, Memory>> =
-        RefCell::new(Cell::init(memory(NEW_ACCOUNT_RATE_LIMIT_MEMORY), NewAccountRateLimit::default()));
+    static NEW_ACCOUNT_RATE_LIMIT: RefCell<Cell<GcraRateLimit, Memory>> =
+        RefCell::new(Cell::init(memory(NEW_ACCOUNT_RATE_LIMIT_MEMORY), GcraRateLimit::default()));
 
     /// Bounded per-principal cooldown cache for principals without an existing account.
     static NEW_ACCOUNT_PRINCIPAL_COOLDOWNS: RefCell<NewAccountPrincipalCooldowns> =
@@ -334,6 +353,14 @@ thread_local! {
     /// HTTPS outcalls.
     static CREDITED_TX_ACCOUNTS: RefCell<StableBTreeMap<CreditedTxAccountKey, (), Memory>> =
         RefCell::new(StableBTreeMap::init(memory(CREDITED_TX_ACCOUNTS_MEMORY)));
+
+    /// Global rate limiter capping HTTPS outcall cycles burned by delegated claimer calls.
+    static DELEGATED_CLAIM_RATE_LIMIT: RefCell<Cell<GcraRateLimit, Memory>> =
+        RefCell::new(Cell::init(memory(DELEGATED_CLAIM_RATE_LIMIT_MEMORY), GcraRateLimit::default()));
+
+    /// Per-account rate limiters isolating delegated claimer bursts so one account cannot starve others.
+    static DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS: RefCell<StableBTreeMap<Principal, GcraRateLimit, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS_MEMORY)));
 }
 
 pub fn config() -> PaymentConfig {
@@ -539,7 +566,13 @@ pub fn acquire_new_account_claim_slot(account: Principal, now_ns: u64, outcalls:
     NEW_ACCOUNT_PRINCIPAL_COOLDOWNS.with_borrow(|cooldowns| cooldowns.check(account, now_ns))?;
     let reserved = NEW_ACCOUNT_RATE_LIMIT.with_borrow_mut(|stored| {
         let mut state = *stored.get();
-        let reserved = state.try_acquire(now_ns, outcalls)?;
+        let reserved = state.try_acquire(
+            now_ns,
+            outcalls,
+            NEW_ACCOUNT_OUTCALL_INTERVAL_NS,
+            NEW_ACCOUNT_BURST_WINDOW_NS,
+            "too many unpaid claims; try again later",
+        )?;
         stored.set(state);
         Ok(reserved)
     })?;
@@ -554,6 +587,32 @@ pub fn refund_new_account_claim_slot(account: Principal, reserved_ns: u64) {
         state.refund(reserved_ns);
         stored.set(state);
     });
+}
+
+pub fn acquire_delegated_claim_slot(account: Principal, now_ns: u64, outcalls: u64) -> Result<(), Error> {
+    let mut next_account = DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS
+        .with_borrow(|limits| limits.get(&account))
+        .unwrap_or_default();
+    next_account.try_acquire(
+        now_ns,
+        outcalls,
+        DELEGATED_CLAIM_ACCOUNT_OUTCALL_INTERVAL_NS,
+        DELEGATED_CLAIM_ACCOUNT_BURST_WINDOW_NS,
+        "too many delegated claims for account; try again later",
+    )?;
+    let mut next_global = DELEGATED_CLAIM_RATE_LIMIT.with_borrow(|stored| *stored.get());
+    next_global.try_acquire(
+        now_ns,
+        outcalls,
+        DELEGATED_CLAIM_OUTCALL_INTERVAL_NS,
+        DELEGATED_CLAIM_BURST_WINDOW_NS,
+        "too many delegated claims; try again later",
+    )?;
+    DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS.with_borrow_mut(|limits| {
+        limits.insert(account, next_account);
+    });
+    DELEGATED_CLAIM_RATE_LIMIT.with_borrow_mut(|stored| stored.set(next_global));
+    Ok(())
 }
 
 /// Credits `account` for `deposits`, which together buy `credited` microcents, optionally refunds
@@ -625,6 +684,20 @@ fn deposit_key_id(key_name: &str) -> EcdsaKeyId {
 
 fn deposit_derivation_path(tag: &[u8], account: Principal) -> Vec<Vec<u8>> {
     vec![tag.to_vec(), account.as_slice().to_vec()]
+}
+
+/// The ledger's root SEC1-compressed secp256k1 public key and 32-byte chain code for the
+/// configured threshold ECDSA key (`derivation_path = []`).
+pub async fn deposit_root_public_key(key_name: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let args = EcdsaPublicKeyArgs {
+        canister_id: None,
+        derivation_path: vec![],
+        key_id: deposit_key_id(key_name),
+    };
+    let response = ecdsa_public_key(&args)
+        .await
+        .map_err(|error| Error::PaymentFailed(format!("deriving the deposit root key failed: {error}")))?;
+    Ok((response.public_key, response.chain_code))
 }
 
 /// The SEC1-compressed public key of `account`'s deposit address. The ledger canister holds the
@@ -1190,44 +1263,107 @@ mod tests {
     #[test]
     fn new_account_rate_limit_roundtrips_and_enforces_burst_refill_and_refund() {
         for value in [0, 1, 1_700_000_000_000_000_000, u64::MAX] {
-            let state = NewAccountRateLimit { tat_ns: value };
+            let state = GcraRateLimit { tat_ns: value };
             let bytes = state.to_bytes().into_owned();
             assert_eq!(bytes, value.to_be_bytes());
-            assert_eq!(NewAccountRateLimit::from_bytes(Cow::Owned(bytes)), state);
+            assert_eq!(GcraRateLimit::from_bytes(Cow::Owned(bytes)), state);
         }
 
-        let mut limiter = NewAccountRateLimit::default();
+        let acquire = |limiter: &mut GcraRateLimit, now_ns: u64, outcalls: u64| {
+            limiter.try_acquire(
+                now_ns,
+                outcalls,
+                NEW_ACCOUNT_OUTCALL_INTERVAL_NS,
+                NEW_ACCOUNT_BURST_WINDOW_NS,
+                "too many unpaid claims; try again later",
+            )
+        };
+
+        let mut limiter = GcraRateLimit::default();
         let t0 = 1_000_000_000_000u64;
         for _ in 0..10 {
-            let reserved = limiter.try_acquire(t0, 3).unwrap();
+            let reserved = acquire(&mut limiter, t0, 3).unwrap();
             assert_eq!(reserved, 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS);
         }
-        assert!(matches!(limiter.try_acquire(t0, 3), Err(Error::PaymentFailed(_))));
+        assert!(matches!(acquire(&mut limiter, t0, 3), Err(Error::PaymentFailed(_))));
 
         let almost_ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS - 1;
         assert!(matches!(
-            limiter.try_acquire(almost_ready, 3),
+            acquire(&mut limiter, almost_ready, 3),
             Err(Error::PaymentFailed(_))
         ));
 
         let ready = t0 + 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS;
-        let reserved = limiter.try_acquire(ready, 3).unwrap();
-        assert!(matches!(limiter.try_acquire(ready, 3), Err(Error::PaymentFailed(_))));
+        let reserved = acquire(&mut limiter, ready, 3).unwrap();
+        assert!(matches!(acquire(&mut limiter, ready, 3), Err(Error::PaymentFailed(_))));
 
         limiter.refund(reserved);
-        limiter.try_acquire(ready, 3).unwrap();
+        acquire(&mut limiter, ready, 3).unwrap();
 
         let later = ready + NEW_ACCOUNT_BURST_WINDOW_NS * 2;
-        limiter.try_acquire(later, 22).unwrap();
-        assert!(matches!(limiter.try_acquire(later, 9), Err(Error::PaymentFailed(_))));
-        limiter.try_acquire(later, 8).unwrap();
+        acquire(&mut limiter, later, 22).unwrap();
+        assert!(matches!(acquire(&mut limiter, later, 9), Err(Error::PaymentFailed(_))));
+        acquire(&mut limiter, later, 8).unwrap();
 
-        let mut near_max = NewAccountRateLimit { tat_ns: u64::MAX - 1 };
+        let mut near_max = GcraRateLimit { tat_ns: u64::MAX - 1 };
         assert!(matches!(
-            near_max.try_acquire(u64::MAX - 1, 3),
+            acquire(&mut near_max, u64::MAX - 1, 3),
             Ok(reserved) if reserved == 3 * NEW_ACCOUNT_OUTCALL_INTERVAL_NS
         ));
         assert_eq!(near_max.tat_ns, u64::MAX);
+    }
+
+    #[test]
+    fn delegated_claim_rate_limit_enforces_per_account_fairness_and_global_burst() {
+        DELEGATED_CLAIM_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+        DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS.with_borrow_mut(|limits| limits.clear_new());
+        let t0 = 2_000_000_000_000u64;
+        let noisy = Principal::self_authenticating([1]);
+        let other = Principal::self_authenticating([2]);
+
+        for _ in 0..8 {
+            acquire_delegated_claim_slot(noisy, t0, 3).unwrap();
+        }
+        assert!(matches!(
+            acquire_delegated_claim_slot(noisy, t0, 3),
+            Err(Error::PaymentFailed(ref msg)) if msg.contains("too many delegated claims for account")
+        ));
+
+        acquire_delegated_claim_slot(other, t0, 3).unwrap();
+
+        let almost_account_ready = t0 + 3 * DELEGATED_CLAIM_ACCOUNT_OUTCALL_INTERVAL_NS - 1;
+        assert!(matches!(
+            acquire_delegated_claim_slot(noisy, almost_account_ready, 3),
+            Err(Error::PaymentFailed(_))
+        ));
+        let account_ready = t0 + 3 * DELEGATED_CLAIM_ACCOUNT_OUTCALL_INTERVAL_NS;
+        acquire_delegated_claim_slot(noisy, account_ready, 3).unwrap();
+
+        DELEGATED_CLAIM_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+        DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS.with_borrow_mut(|limits| limits.clear_new());
+        for i in 0u8..5 {
+            let account = Principal::self_authenticating([10 + i]);
+            acquire_delegated_claim_slot(account, t0, 22).unwrap();
+        }
+        let tail = Principal::self_authenticating([20]);
+        acquire_delegated_claim_slot(tail, t0, 10).unwrap();
+        let fresh = Principal::self_authenticating([21]);
+        assert!(matches!(
+            acquire_delegated_claim_slot(fresh, t0, 1),
+            Err(Error::PaymentFailed(ref msg)) if msg.contains("too many delegated claims")
+        ));
+
+        let almost_global_ready = t0 + 3 * DELEGATED_CLAIM_OUTCALL_INTERVAL_NS - 1;
+        assert!(matches!(
+            acquire_delegated_claim_slot(fresh, almost_global_ready, 3),
+            Err(Error::PaymentFailed(_))
+        ));
+        let global_ready = t0 + 3 * DELEGATED_CLAIM_OUTCALL_INTERVAL_NS;
+        acquire_delegated_claim_slot(fresh, global_ready, 3).unwrap();
+        assert!(matches!(
+            acquire_delegated_claim_slot(fresh, global_ready, 1),
+            Err(Error::PaymentFailed(_))
+        ));
     }
 
     #[test]

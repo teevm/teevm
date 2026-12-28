@@ -174,6 +174,8 @@ pub struct DelegatedPurchase {
 
 pub type DelegatedPurchaseResult = Result<DelegatedPurchase, Error>;
 
+pub type CreditedDepositsResult = Result<Vec<String>, Error>;
+
 #[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stablecoin {
     Usdc,
@@ -231,5 +233,17 @@ pub struct Withdrawal {
     /// the transfer succeeded.
     pub tx_hash: String,
 }
+
+/// The ledger's root threshold ECDSA public key and chain code for offline deposit-address
+/// derivation (path `["eth-deposit", principal bytes]`).
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositRootKey {
+    /// 33-byte SEC1-compressed secp256k1 public key.
+    pub public_key: Vec<u8>,
+    /// 32-byte BIP-32 chain code.
+    pub chain_code: Vec<u8>,
+}
+
+pub type DepositRootKeyResult = Result<DepositRootKey, Error>;
 
 pub type WithdrawResult = Result<Withdrawal, Error>;

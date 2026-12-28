@@ -120,14 +120,17 @@ where
 
     /// The caller's Ethereum deposit address for USDC and USDT credits.
     ///
-    /// The caller must not be anonymous.
+    /// The caller must not be anonymous. Registers the caller principal with
+    /// the deposit watcher best-effort after retrieving the address.
     pub async fn deposit_address(&self) -> Result<String, ClientError> {
         self.paid()?;
         let bytes = self
             .update_canister(self.ledger, "deposit_address", &empty_args()?)
             .await?;
         let result: DepositAddressResult = decode(&bytes)?;
-        result.map_err(ClientError::Ledger)
+        let address = result.map_err(ClientError::Ledger)?;
+        let _ = self.transport.watch_deposit_address(self.caller()).await;
+        Ok(address)
     }
 
     /// Claims finalized USDC and USDT transfers sent to the caller's deposit address.
@@ -480,4 +483,71 @@ pub fn validate_tx_hashes<S: AsRef<str>>(tx_hashes: &[S]) -> Result<Vec<String>,
         });
     }
     Ok(distinct)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    struct WatchRecordingTransport {
+        caller: Principal,
+        watched: Mutex<Vec<Principal>>,
+        fail_watch: bool,
+    }
+
+    impl Transport for WatchRecordingTransport {
+        fn caller(&self) -> Principal {
+            self.caller
+        }
+
+        async fn query(&self, _canister: Principal, _method: &str, _args: &[u8]) -> Result<Vec<u8>, TransportError> {
+            Err(TransportError::new("unexpected query"))
+        }
+
+        async fn update(&self, _canister: Principal, method: &str, _args: &[u8]) -> Result<Vec<u8>, TransportError> {
+            assert_eq!(method, "deposit_address");
+            let reply: DepositAddressResult = Ok("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf".to_string());
+            Ok(candid::encode_one(reply).unwrap())
+        }
+
+        async fn watch_deposit_address(&self, principal: Principal) -> Result<(), TransportError> {
+            self.watched.lock().unwrap().push(principal);
+            if self.fail_watch {
+                Err(TransportError::new("watcher unreachable"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("future unexpectedly pending"),
+        }
+    }
+
+    #[test]
+    fn deposit_address_triggers_best_effort_watch_even_when_watcher_fails() {
+        let caller = Principal::self_authenticating([0x42; 32]);
+        let teevm = crate::mainnet_teevm();
+        let ledger = Principal::from_text("thdmq-qqaaa-aaaay-aae4a-cai").unwrap();
+
+        for fail_watch in [false, true] {
+            let transport = WatchRecordingTransport {
+                caller,
+                watched: Mutex::new(Vec::new()),
+                fail_watch,
+            };
+            let client = Client::new(transport, teevm, ledger);
+            let address = poll_ready(client.deposit_address()).unwrap();
+            assert_eq!(address, "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf");
+            assert_eq!(*client.transport.watched.lock().unwrap(), vec![caller]);
+        }
+    }
 }

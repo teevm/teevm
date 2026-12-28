@@ -75,6 +75,7 @@ impl Session {
             MAINNET_LEDGER,
             identity,
             RootKey::mainnet(),
+            non_empty_watcher_url(teevm_core::PINNED_DEPOSIT_WATCHER_URL),
         )
     }
 
@@ -92,6 +93,7 @@ impl Session {
             &config.ledger_id,
             config.identity,
             root_key,
+            teevm_core::CUSTOM_DEPOSIT_WATCHER_URL.map(str::to_string),
         )
     }
 
@@ -101,11 +103,12 @@ impl Session {
         ledger_id: &str,
         identity: Identity,
         root_key: RootKey,
+        watcher_url: Option<String>,
     ) -> Result<Self, Error> {
         let canister = Principal::from_text(canister_id).map_err(|error| Error::new(error.to_string()))?;
         let ledger = Principal::from_text(ledger_id).map_err(|error| Error::new(error.to_string()))?;
         let http = IcHttp::new(url, identity, root_key);
-        let client = teevm_core::Client::new(WasiTransport::new(http), canister, ledger);
+        let client = teevm_core::Client::new(WasiTransport::new(http, watcher_url), canister, ledger);
         Ok(Self { client })
     }
 
@@ -206,6 +209,15 @@ impl Session {
     }
 }
 
+fn non_empty_watcher_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn is_compressed_wasm(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b]) || bytes.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
 }
@@ -252,7 +264,7 @@ impl SignerSession {
     fn connect(url: String, signer_id: &str, identity: Identity, root_key: RootKey) -> Result<Self, Error> {
         let signer = Principal::from_text(signer_id).map_err(|error| Error::new(error.to_string()))?;
         let http = IcHttp::new(url, identity, root_key);
-        let client = teevm_core::SignerClient::new(WasiTransport::new(http), signer);
+        let client = teevm_core::SignerClient::new(WasiTransport::new(http, None), signer);
         Ok(Self { client })
     }
 

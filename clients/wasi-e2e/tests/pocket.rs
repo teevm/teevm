@@ -1,6 +1,13 @@
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::RwLock;
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::Duration;
 
 use candid::{CandidType, Nat, Principal, decode_one, encode_args, encode_one};
 use pocket_ic::{CanisterSettings, EnvironmentVariable, PocketIc, PocketIcBuilder, query_candid_as, update_candid_as};
@@ -157,12 +164,13 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
         eprintln!("skipping WASI e2e; set TEEVM_WASI_E2E=1");
         return;
     }
-    let (mut pic, teevm, ledger, unconfigured_ledger, _user, root, attestation_key) = setup_pocket_ic();
+    let (mut pic, teevm, ledger, unconfigured_ledger, user, root, attestation_key) = setup_pocket_ic();
     let attestation_key_hex = hex(&attestation_key);
+    let mock_watcher = MockWatcherServer::start();
 
     {
         let _guard = WASI_ARTIFACT_LOCK.write().unwrap_or_else(|e| e.into_inner());
-        build_wasi_test_components(&attestation_key_hex);
+        build_wasi_test_components(&attestation_key_hex, &mock_watcher.url);
     }
 
     let url = pic.make_live(None);
@@ -179,6 +187,18 @@ fn wasi_clients_deploy_run_and_verify_against_pocketic() {
     let _guard = WASI_ARTIFACT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     run_node(&fixture);
     run_cli(&fixture);
+
+    let watched_requests = mock_watcher.stop();
+    let expected_body = format!(r#"{{"principal":"{}"}}"#, user.to_text());
+    assert_eq!(
+        watched_requests,
+        vec![
+            ("POST /watch".to_string(), expected_body.clone()),
+            ("POST /watch".to_string(), expected_body.clone()),
+            ("POST /watch".to_string(), expected_body),
+        ],
+        "Node WASI SDK (2 calls, second hitting HTTP 500) and WASI CLI (1 call) must POST /watch best-effort"
+    );
 }
 
 #[test]
@@ -203,7 +223,7 @@ fn wasi_cli_remote_signer_against_pocketic() {
     run_cli_remote_signer_against_pocketic();
 }
 
-fn build_wasi_test_components(attestation_key_hex: &str) {
+fn build_wasi_test_components(attestation_key_hex: &str, deposit_watcher_url: &str) {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target_dir = repo_root.join("target/wasi-test");
     for package in ["teevm-wasi-p3", "teevm-cli"] {
@@ -223,6 +243,7 @@ fn build_wasi_test_components(attestation_key_hex: &str) {
             ])
             .arg(&target_dir)
             .env("TEEVM_ATTESTATION_KEY", attestation_key_hex)
+            .env("TEEVM_DEPOSIT_WATCHER_URL", deposit_watcher_url)
             .status()
             .unwrap_or_else(|error| panic!("build {package}: {error}"));
         assert!(status.success(), "build {package} with PocketIC pin failed");
@@ -1096,6 +1117,202 @@ fn sha2_hex(bytes: &[u8]) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+struct MockWatcherServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockWatcherServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock watcher");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop_thread = Arc::clone(&stop);
+        let requests_thread = Arc::clone(&requests);
+        let handle = thread::spawn(move || {
+            let mut seen = 0usize;
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let status = match read_http_request(&mut stream) {
+                            Some((request_line, _)) if request_line == "HEAD /" => "200 OK",
+                            Some((request_line, body)) => {
+                                requests_thread.lock().unwrap().push((request_line, body));
+                                seen += 1;
+                                if seen == 2 {
+                                    "500 Internal Server Error"
+                                } else {
+                                    "200 OK"
+                                }
+                            }
+                            None => continue,
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            stop,
+            requests,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(mut self) -> Vec<(String, String)> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = headers.lines();
+    let first_line = lines.next()?.trim();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked") {
+            is_chunked = true;
+        }
+    }
+    let body_bytes = if is_chunked {
+        read_chunked_body(stream, &mut buf, header_end)?
+    } else {
+        let expected = content_length.unwrap_or(0);
+        while buf.len() < header_end + expected {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf[header_end..buf.len().min(header_end + expected)].to_vec()
+    };
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+    Some((format!("{method} {path}"), body))
+}
+
+fn read_chunked_body(stream: &mut std::net::TcpStream, buf: &mut Vec<u8>, mut cursor: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let line_end = loop {
+            if let Some(rel) = buf[cursor..].windows(2).position(|window| window == b"\r\n") {
+                break cursor + rel;
+            }
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return Some(out);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let size_line = std::str::from_utf8(&buf[cursor..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        cursor = line_end + 2;
+        if size == 0 {
+            loop {
+                if let Some(rel) = buf[cursor..].windows(2).position(|window| window == b"\r\n") {
+                    if rel == 0 {
+                        return Some(out);
+                    }
+                    cursor += rel + 2;
+                    continue;
+                }
+                let n = stream.read(&mut tmp).ok()?;
+                if n == 0 {
+                    return Some(out);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        while buf.len() < cursor + size + 2 {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let end = buf.len().min(cursor + size);
+        out.extend_from_slice(&buf[cursor..end]);
+        cursor = buf.len().min(cursor + size + 2);
+    }
+}
+
+#[test]
+fn mock_watcher_decodes_chunked_and_content_length_requests() {
+    let server = MockWatcherServer::start();
+    let addr = server.url.strip_prefix("http://").unwrap();
+
+    let mut s1 = std::net::TcpStream::connect(addr).unwrap();
+    s1.write_all(b"POST /watch HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    s1.write_all(b"d\r\n{\"principal\":\r\n8\r\n\"aaaaa\"}\r\n0\r\n\r\n")
+        .unwrap();
+    let mut resp1 = String::new();
+    let _ = s1.read_to_string(&mut resp1);
+    assert!(resp1.starts_with("HTTP/1.1 200 OK"));
+
+    let mut s2 = std::net::TcpStream::connect(addr).unwrap();
+    let body = r#"{"principal":"bbbbb"}"#;
+    write!(
+        s2,
+        "POST /watch HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let mut resp2 = String::new();
+    let _ = s2.read_to_string(&mut resp2);
+    assert!(resp2.starts_with("HTTP/1.1 500 Internal Server Error"));
+
+    assert_eq!(
+        server.stop(),
+        vec![
+            ("POST /watch".to_string(), r#"{"principal":"aaaaa"}"#.to_string()),
+            ("POST /watch".to_string(), r#"{"principal":"bbbbb"}"#.to_string()),
+        ]
+    );
 }
 
 fn artifact_path(env: &str, relative: &str) -> PathBuf {

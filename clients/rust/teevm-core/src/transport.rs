@@ -33,6 +33,16 @@ pub trait Transport: Send + Sync {
         method: &'a str,
         args: &'a [u8],
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a;
+
+    /// Registers `principal` with the deposit watcher after [`crate::Client::deposit_address`].
+    ///
+    /// Best-effort: [`crate::Client::deposit_address`] ignores errors returned here.
+    fn watch_deposit_address<'a>(
+        &'a self,
+        _principal: Principal,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send + 'a {
+        async { Ok(()) }
+    }
 }
 
 /// Transport failure. [`crate::ClientError::Transport`] stores [`Self::message`].

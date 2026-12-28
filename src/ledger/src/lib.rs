@@ -20,9 +20,9 @@ use ic_stable_structures::{
 };
 use teevm_ledger_api::{
     BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
-    DelegatedPurchaseResult, DepositAddressResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain,
-    PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest,
-    TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    CreditedDepositsResult, DelegatedPurchaseResult, DepositAddressResult, DepositRootKeyResult, Error, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult,
+    SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -162,10 +162,12 @@ fn require_controller(action: &str) -> Result<(), Error> {
     }
 }
 
-fn require_controller_or_claimer(action: &str) -> Result<(), Error> {
+fn require_controller_or_claimer(action: &str) -> Result<ethereum::DelegatedCaller, Error> {
     let caller = ic_cdk::api::msg_caller();
-    if ic_cdk::api::is_controller(&caller) || payments::claimer() == Some(caller) {
-        Ok(())
+    if ic_cdk::api::is_controller(&caller) {
+        Ok(ethereum::DelegatedCaller::Controller)
+    } else if payments::claimer() == Some(caller) {
+        Ok(ethereum::DelegatedCaller::Claimer)
     } else {
         Err(Error::Unauthorized(format!(
             "only a controller or the configured claimer can {action}"
@@ -294,6 +296,14 @@ async fn deposit_address() -> DepositAddressResult {
     ethereum::caller_deposit_address().await
 }
 
+/// Returns the ledger's root threshold ECDSA public key and chain code (`derivation_path = []`)
+/// for offline deposit-address derivation. Only a controller may.
+#[update]
+async fn deposit_root_key() -> DepositRootKeyResult {
+    require_controller("read the deposit root key")?;
+    ethereum::deposit_root_key().await
+}
+
 /// Credits the USDC and USDT the Ethereum transactions `tx_hashes` sent to the caller's deposit
 /// address, once their blocks are finalized, if together they reach the minimum purchase. Each
 /// transfer is credited once. Anonymous callers are refused with `Unauthorized`, unconfigured
@@ -325,8 +335,8 @@ async fn claim_deposits_on(request: ClaimDepositsRequest) -> PurchaseResult {
 /// controller or the configured claimer may call this.
 #[update]
 async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> DelegatedPurchaseResult {
-    require_controller_or_claimer("claim deposits for an account")?;
-    ethereum::claim_for_on(account, PaymentChain::Ethereum, tx_hashes).await
+    let caller = require_controller_or_claimer("claim deposits for an account")?;
+    ethereum::claim_for_on(caller, account, PaymentChain::Ethereum, tx_hashes).await
 }
 
 /// Delegated multi-chain claim for `request.account`: credits finalized stablecoin transfers on
@@ -336,8 +346,16 @@ async fn claim_deposits_for(account: Principal, tx_hashes: Vec<String>) -> Deleg
 /// configured claimer may call this.
 #[update]
 async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> DelegatedPurchaseResult {
-    require_controller_or_claimer("claim deposits for an account")?;
-    ethereum::claim_for_on(request.account, request.chain, request.tx_hashes).await
+    let caller = require_controller_or_claimer("claim deposits for an account")?;
+    ethereum::claim_for_on(caller, request.account, request.chain, request.tx_hashes).await
+}
+
+/// Returns the subset of `request.tx_hashes` already recorded as credited to `request.account` on
+/// `request.chain`. Only a controller or the configured claimer may call this.
+#[query]
+fn credited_deposits_for(request: ClaimDepositsForRequest) -> CreditedDepositsResult {
+    require_controller_or_claimer("query credited deposits for an account")?;
+    ethereum::credited_for_on(request.account, request.chain, request.tx_hashes)
 }
 
 /// Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain

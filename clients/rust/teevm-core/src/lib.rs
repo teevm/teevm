@@ -116,9 +116,12 @@ pub use guest::internal as guest_internal;
 pub use guest::{GuestCheckError, GuestInfo, check_guest};
 pub use ic_principal::Principal;
 pub use ids::{IdBytes, Nonce, SigningNonce, Vk};
+#[cfg(feature = "test-overrides")]
+pub use pinned::CUSTOM_DEPOSIT_WATCHER_URL;
 pub use pinned::{
-    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, MAINNET_SIGNER, MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM,
-    MAINNET_TEEVM_PRINCIPAL, PINNED_ATTESTATION_KEY, mainnet_signer, mainnet_teevm,
+    ATTESTATION_KEY_LEN, MAINNET_ATTESTATION_KEY, MAINNET_DEPOSIT_WATCHER_URL, MAINNET_SIGNER,
+    MAINNET_SIGNER_PRINCIPAL, MAINNET_TEEVM, MAINNET_TEEVM_PRINCIPAL, PINNED_ATTESTATION_KEY,
+    PINNED_DEPOSIT_WATCHER_URL, mainnet_signer, mainnet_teevm, watch_endpoint, watch_request_body,
 };
 pub use proof::{PinnedRun, verify_pinned_proof};
 #[cfg(feature = "prove")]
