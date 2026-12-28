@@ -121,6 +121,7 @@ mod tests {
 
     #[test]
     fn deposit_watcher_url_and_helpers_match_build_mode() {
+        assert_eq!(MAINNET_DEPOSIT_WATCHER_URL, "https://watcher.teevm.run");
         assert!(MAINNET_DEPOSIT_WATCHER_URL.starts_with("https://"));
         assert!(!MAINNET_DEPOSIT_WATCHER_URL.ends_with('/'));
         assert_eq!(
