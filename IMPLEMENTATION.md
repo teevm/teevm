@@ -344,8 +344,11 @@ gas cost, and signs and broadcasts a 21,000-gas EIP-1559 transfer with empty cal
 `transform_send`. Retrying an uncertain broadcast for either method with the same nonce cannot
 double-send.
 
-**Delegated claims and deposit watcher (Cloudflare Worker).** `deposit_address` is a pure
-derivation with no index write, rate limiter, or outcall. To support automatic deposit crediting
+**Delegated claims and deposit watcher (Cloudflare Worker).** `deposit_address` derives an
+account's threshold-ECDSA deposit address with no rate limiter or outcall, and records `(address,
+issued_at)` once per principal in the append-only deposit-address registry (`MemoryId(16)` /
+`MemoryId(17)`); claim paths also record an account's address on first derivation if it was not
+already registered. To support automatic deposit crediting
 without putting watching logic or webhook state in the ledger canister, the ledger exposes
 `set_claimer` / `claimer` / `deposit_root_key` (controller-only) and delegated
 `claim_deposits_for` / `claim_deposits_for_on` (callable only by a controller or the configured
@@ -357,6 +360,27 @@ calls from the configured claimer are bounded by a per-account GCRA rate limiter
 canister HTTPS outcall cycles stay capped; cached replays in `MemoryId(11)` still short-circuit
 with zero outcalls before touching either GCRA, and controller calls are not blocked by a saturated
 claimer bucket.
+
+**Controller-only history and account queries.** For operational visibility without exposing
+`payment_config` (`rpc_url` or keys), controllers can query three read-only paged endpoints (default
+and max `limit` of `100`, rejecting `0` with `InvalidArgument`; non-controllers receive
+`Unauthorized`):
+
+- `deposits(DepositsRequest)`: returns credited transfers recorded in the append-only deposit log
+  (`MemoryId(14)`, indexed per account in `MemoryId(15)`) newest first with optional `start` cursor,
+  `limit`, and `account` filter, plus `next` and `total`. Each entry records `id`, `account`,
+  `chain`, `asset` (`Usdc` or `Usdt`), `token_amount` (base units), `credited` (microcents),
+  `tx_hash`, `log_index`, `credited_at` (IC time in ns), and `status` (`Credited`). Every entry is
+  written in the same non-awaiting step as the balance credit across `claim_deposits`,
+  `claim_deposits_on`, `claim_deposits_for`, and `claim_deposits_for_on`. Pending deposits live in
+  the off-chain watcher, not the ledger, and history starts at the upgrade with no backfill of
+  earlier deposits.
+- `deposit_addresses(DepositAddressesRequest)`: returns principals whose deposit address was derived
+  via `deposit_address` or a claim path since the upgrade, newest first (`account`, checksummed
+  `address`, and first-issued `issued_at`), paged with `start`, `limit`, `next`, and `total`.
+- `accounts(AccountsRequest)`: pages directly over `BALANCES` (`MemoryId(0)`) in ascending
+  `Principal` order (`account` and `balance`, with `start : opt principal`, `limit`, `next`, and
+  `total`), covering all accounts including those created before the upgrade.
 
 The Cloudflare Worker and Workflow live in `workers/deposit-watcher/`:
 
@@ -478,12 +502,17 @@ limiter, Memory 8 chain-scoped non-Ethereum credited deposit keys
 recorded in Memory 2 so `set_payment_config` rejects moving a network with claim history between
 `ethereum` and `base`, changing `ethereum.chain_id` after Memory 2 claims exist, or changing
 `base.chain_id` after Memory 8 claims exist, Memory 10 stores the optional delegated claimer
-principal (`CLAIMER`), and Memory 11 (`CREDITED_TX_ACCOUNTS`, keyed by
+principal (`CLAIMER`), Memory 11 (`CREDITED_TX_ACCOUNTS`, keyed by
 `config_fingerprint || tx_hash || account`, where `config_fingerprint` is a Keccak-256 digest of
 `chain_id`, `ecdsa_key_name`, and configured stablecoin contract addresses) records
 already-credited transactions per account and payment configuration so repeat self-serve or
 delegated claims waive fees with zero HTTPS outcalls without hiding uncredited transfers after a
-contract or key change. If a pre-upgrade ledger
+contract or key change, Memory 12 (`DELEGATED_CLAIM_RATE_LIMIT`) and Memory 13
+(`DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS`) hold the global and per-account GCRA rate limiters for
+delegated claims, Memory 14 (`DEPOSIT_LOG`) and Memory 15 (`DEPOSIT_LOG_BY_ACCOUNT`) store the
+append-only credited deposit log and its per-account index (history starts at the upgrade; no
+backfill), and Memory 16 (`DEPOSIT_ADDRESSES`) and Memory 17 (`DEPOSIT_ADDRESS_ORDER`) store the
+append-only principal-to-deposit-address registry and its newest-first sequence index. If a pre-upgrade ledger
 had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
 chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 

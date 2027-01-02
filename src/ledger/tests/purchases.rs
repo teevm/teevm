@@ -17,8 +17,8 @@ use std::{
 
 use candid::{CandidType, Deserialize, Int, Nat, Principal, decode_one, encode_args, utils::ArgumentEncoder};
 use common::{
-    ledger_6352d58_wasm, ledger_base_wasm, ledger_c15fc01_wasm, ledger_f6c57a6_wasm, ledger_main_wasm, ledger_wasm,
-    principal,
+    ledger_6352d58_wasm, ledger_7398de5_wasm, ledger_base_wasm, ledger_c15fc01_wasm, ledger_f6c57a6_wasm,
+    ledger_main_wasm, ledger_wasm, principal,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use k256::{
@@ -34,10 +34,11 @@ use serde_json::{Value, json};
 use sha2::Sha512;
 use sha3::{Digest, Keccak256};
 use teevm_ledger_api::{
-    BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
-    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchase, DelegatedPurchaseResult,
-    DepositAddressResult, DepositRootKeyResult, Error, EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE,
-    PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult,
+    AccountEntry, AccountsRequest, AccountsResult, BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments,
+    ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR,
+    DelegatedPurchase, DelegatedPurchaseResult, DepositAddressResult, DepositAddressesRequest, DepositAddressesResult,
+    DepositRootKeyResult, DepositStatus, DepositsRequest, DepositsResult, Error, EthereumPayments, GrantRequest,
+    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, Purchase, PurchaseResult, SetClaimerResult,
     SetPaymentConfigResult, SettleRequest, Stablecoin, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest,
     WithdrawResult,
 };
@@ -262,6 +263,24 @@ impl Ledger {
 
     fn claimer_as(&self, sender: Principal) -> ClaimerResult {
         query_candid_as::<_, (ClaimerResult,)>(&self.pic, self.id, sender, "claimer", ())
+            .unwrap()
+            .0
+    }
+
+    fn deposits_as(&self, sender: Principal, request: DepositsRequest) -> DepositsResult {
+        query_candid_as::<_, (DepositsResult,)>(&self.pic, self.id, sender, "deposits", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn deposit_addresses_as(&self, sender: Principal, request: DepositAddressesRequest) -> DepositAddressesResult {
+        query_candid_as::<_, (DepositAddressesResult,)>(&self.pic, self.id, sender, "deposit_addresses", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn accounts_as(&self, sender: Principal, request: AccountsRequest) -> AccountsResult {
+        query_candid_as::<_, (AccountsResult,)>(&self.pic, self.id, sender, "accounts", (request,))
             .unwrap()
             .0
     }
@@ -4001,4 +4020,591 @@ if (baseFirst.kind !== "credited" || baseFirst.credited !== "1200000000") {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(ledger.credits(alice), Some(Int::from(22 * DOLLAR as i64)));
+}
+
+#[test]
+fn deposits_history_records_eth_and_base_claims_pages_filters_and_deduplicates() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    let alice = principal(1);
+    let bob = principal(2);
+    let carol = principal(3);
+
+    let alice_addr = ledger.deposit_address(alice);
+    let bob_addr = ledger.deposit_address(bob);
+
+    let eth_usdc_tx = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&eth_usdc_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(10));
+    let base_usdc_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_on(alice, PaymentChain::Base, &[&base_usdc_tx]),
+        purchase(12 * DOLLAR, 22 * DOLLAR as i64)
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(10));
+    let bob_usdt_tx = eth_anvil.send_tokens(USDT, &bob_addr, 15_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, bob, &[&bob_usdt_tx]),
+        delegated_purchase(15 * DOLLAR)
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(10));
+    let twice_tx = eth_anvil.send_tokens(TWICE_TO_USDC, &alice_addr, 5_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Ethereum, &[&twice_tx]),
+        delegated_purchase(10 * DOLLAR)
+    );
+
+    for caller in [alice, bob, ledger.teevm, watcher, Principal::anonymous()] {
+        assert!(matches!(
+            ledger.deposits_as(caller, DepositsRequest::default()),
+            Err(Error::Unauthorized(_))
+        ));
+        assert!(matches!(
+            ledger.deposits_as(
+                caller,
+                DepositsRequest {
+                    start: None,
+                    limit: Some(10),
+                    account: Some(alice),
+                }
+            ),
+            Err(Error::Unauthorized(_))
+        ));
+    }
+
+    assert!(matches!(
+        ledger.deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(0),
+                account: None,
+            }
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let all = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(500),
+                account: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(all.total, 5);
+    assert_eq!(all.next, None);
+    assert_eq!(all.entries.len(), 5);
+    for window in all.entries.windows(2) {
+        assert!(window[0].id > window[1].id, "entries must be newest first");
+        assert!(
+            window[0].credited_at >= window[1].credited_at,
+            "timestamps must be nondecreasing in credit order"
+        );
+    }
+
+    assert_eq!(all.entries[0].account, alice);
+    assert_eq!(all.entries[0].chain, PaymentChain::Ethereum);
+    assert_eq!(all.entries[0].asset, Stablecoin::Usdc);
+    assert_eq!(all.entries[0].token_amount, Nat::from(5_000_000u64));
+    assert_eq!(all.entries[0].credited, Nat::from(5 * DOLLAR));
+    assert_eq!(all.entries[0].tx_hash, twice_tx.to_ascii_lowercase());
+    assert_eq!(all.entries[0].status, DepositStatus::Credited);
+
+    assert_eq!(all.entries[1].account, alice);
+    assert_eq!(all.entries[1].tx_hash, twice_tx.to_ascii_lowercase());
+    assert_ne!(
+        all.entries[0].log_index, all.entries[1].log_index,
+        "multi-transfer tx must log distinct log_index values"
+    );
+
+    assert_eq!(all.entries[2].account, bob);
+    assert_eq!(all.entries[2].chain, PaymentChain::Ethereum);
+    assert_eq!(all.entries[2].asset, Stablecoin::Usdt);
+    assert_eq!(all.entries[2].token_amount, Nat::from(15_000_000u64));
+    assert_eq!(all.entries[2].credited, Nat::from(15 * DOLLAR));
+    assert_eq!(all.entries[2].tx_hash, bob_usdt_tx.to_ascii_lowercase());
+    assert_eq!(all.entries[2].status, DepositStatus::Credited);
+
+    assert_eq!(all.entries[3].account, alice);
+    assert_eq!(all.entries[3].chain, PaymentChain::Base);
+    assert_eq!(all.entries[3].asset, Stablecoin::Usdc);
+    assert_eq!(all.entries[3].token_amount, Nat::from(12_000_000u64));
+    assert_eq!(all.entries[3].credited, Nat::from(12 * DOLLAR));
+    assert_eq!(all.entries[3].tx_hash, base_usdc_tx.to_ascii_lowercase());
+    assert_eq!(all.entries[3].status, DepositStatus::Credited);
+
+    assert_eq!(all.entries[4].account, alice);
+    assert_eq!(all.entries[4].chain, PaymentChain::Ethereum);
+    assert_eq!(all.entries[4].asset, Stablecoin::Usdc);
+    assert_eq!(all.entries[4].token_amount, Nat::from(10_000_000u64));
+    assert_eq!(all.entries[4].credited, Nat::from(10 * DOLLAR));
+    assert_eq!(all.entries[4].tx_hash, eth_usdc_tx.to_ascii_lowercase());
+    assert_eq!(all.entries[4].status, DepositStatus::Credited);
+
+    let p1 = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(2),
+                account: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p1.total, 5);
+    assert_eq!(p1.entries, all.entries[0..2]);
+    assert_eq!(p1.next, Some(all.entries[2].id));
+
+    let p2 = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: p1.next,
+                limit: Some(2),
+                account: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p2.total, 5);
+    assert_eq!(p2.entries, all.entries[2..4]);
+    assert_eq!(p2.next, Some(all.entries[4].id));
+
+    let p3 = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: p2.next,
+                limit: Some(2),
+                account: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(p3.total, 5);
+    assert_eq!(p3.entries, all.entries[4..5]);
+    assert_eq!(p3.next, None);
+
+    let alice_p1 = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(2),
+                account: Some(alice),
+            },
+        )
+        .unwrap();
+    assert_eq!(alice_p1.total, 4);
+    assert_eq!(alice_p1.entries, all.entries[0..2]);
+    assert_eq!(alice_p1.next, Some(all.entries[3].id));
+
+    let alice_p2 = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: alice_p1.next,
+                limit: Some(2),
+                account: Some(alice),
+            },
+        )
+        .unwrap();
+    assert_eq!(alice_p2.total, 4);
+    assert_eq!(alice_p2.entries, all.entries[3..5]);
+    assert_eq!(alice_p2.next, None);
+
+    let bob_only = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(10),
+                account: Some(bob),
+            },
+        )
+        .unwrap();
+    assert_eq!(bob_only.total, 1);
+    assert_eq!(bob_only.entries, all.entries[2..3]);
+    assert_eq!(bob_only.next, None);
+
+    let carol_only = ledger
+        .deposits_as(
+            ledger.controller,
+            DepositsRequest {
+                start: None,
+                limit: Some(10),
+                account: Some(carol),
+            },
+        )
+        .unwrap();
+    assert_eq!(carol_only.total, 0);
+    assert!(carol_only.entries.is_empty());
+    assert_eq!(carol_only.next, None);
+
+    assert_eq!(
+        ledger.claim_seeing_no_outcall(alice, &[&eth_usdc_tx]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger.claim_for_on_seeing_no_outcall(watcher, alice, PaymentChain::Base, &[&base_usdc_tx]),
+        Err(Error::NothingToClaim)
+    );
+    let too_small_tx = eth_anvil.send_tokens(USDC, &alice_addr, 5_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&too_small_tx]),
+        Err(Error::PurchaseTooSmall(Nat::from(5 * DOLLAR)))
+    );
+    assert_eq!(
+        ledger
+            .deposits_as(ledger.controller, DepositsRequest::default())
+            .unwrap()
+            .total,
+        5
+    );
+
+    let race_tx = eth_anvil.send_tokens(USDC, &alice_addr, 11_000_000);
+    eth_anvil.finalize();
+    let (manual_res, delegated_res) = ledger.claim_concurrent_manual_and_delegated(alice, watcher, &[&race_tx]);
+    assert!(
+        (manual_res.is_ok() && delegated_res == Err(Error::NothingToClaim))
+            || (delegated_res.is_ok() && manual_res == Err(Error::NothingToClaim)),
+        "exactly one concurrent caller credits and the other takes the already-credited fee-waiver path: manual={manual_res:?}, delegated={delegated_res:?}"
+    );
+    let after_race = ledger
+        .deposits_as(ledger.controller, DepositsRequest::default())
+        .unwrap();
+    assert_eq!(after_race.total, 6);
+    assert_eq!(after_race.entries[0].tx_hash, race_tx.to_ascii_lowercase());
+    assert_eq!(after_race.entries[0].credited, Nat::from(11 * DOLLAR));
+}
+
+#[test]
+fn deposit_addresses_registry_records_once_per_principal_on_issue_and_claim_and_pages() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install(pic);
+    ledger.configure(dual_chain_payments(&eth_anvil.url, &base_anvil.url));
+
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    let root = update_candid_as::<_, (DepositRootKeyResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "deposit_root_key",
+        (),
+    )
+    .unwrap()
+    .0
+    .unwrap();
+
+    let alice = principal(1);
+    let bob = principal(2);
+    let carol = principal(3);
+
+    let alice_addr = ledger.deposit_address(alice);
+    let after_alice = ledger
+        .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+        .unwrap();
+    assert_eq!(after_alice.total, 1);
+    assert_eq!(after_alice.entries.len(), 1);
+    assert_eq!(after_alice.entries[0].account, alice);
+    assert_eq!(after_alice.entries[0].address, alice_addr);
+    let alice_issued_at = after_alice.entries[0].issued_at;
+
+    ledger.pic.advance_time(Duration::from_secs(30));
+    assert_eq!(ledger.deposit_address(alice), alice_addr);
+    let after_alice_repeat = ledger
+        .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+        .unwrap();
+    assert_eq!(after_alice_repeat, after_alice);
+
+    ledger.pic.advance_time(Duration::from_secs(30));
+    let alice_eth_tx = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim(alice, &[&alice_eth_tx]),
+        purchase(10 * DOLLAR, 10 * DOLLAR as i64)
+    );
+    assert_eq!(
+        ledger
+            .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+            .unwrap(),
+        after_alice
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(30));
+    let bob_offline_addr = derive_deposit_address_offline(&root.public_key, &root.chain_code, bob);
+    let bob_base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_offline_addr, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&bob_base_tx]),
+        delegated_purchase(12 * DOLLAR)
+    );
+
+    let after_bob = ledger
+        .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+        .unwrap();
+    assert_eq!(after_bob.total, 2);
+    assert_eq!(after_bob.entries[0].account, bob);
+    assert_eq!(after_bob.entries[0].address, bob_offline_addr);
+    assert!(after_bob.entries[0].issued_at >= alice_issued_at);
+    assert_eq!(after_bob.entries[1].account, alice);
+    assert_eq!(after_bob.entries[1].issued_at, alice_issued_at);
+    let bob_issued_at = after_bob.entries[0].issued_at;
+
+    ledger.pic.advance_time(Duration::from_secs(30));
+    assert_eq!(ledger.deposit_address(bob), bob_offline_addr);
+    assert_eq!(
+        ledger
+            .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+            .unwrap(),
+        after_bob
+    );
+
+    ledger.pic.advance_time(Duration::from_secs(30));
+    let carol_addr = ledger.deposit_address(carol);
+
+    for caller in [alice, bob, ledger.teevm, watcher, Principal::anonymous()] {
+        assert!(matches!(
+            ledger.deposit_addresses_as(caller, DepositAddressesRequest::default()),
+            Err(Error::Unauthorized(_))
+        ));
+    }
+    assert!(matches!(
+        ledger.deposit_addresses_as(
+            ledger.controller,
+            DepositAddressesRequest {
+                start: None,
+                limit: Some(0),
+            }
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let page1 = ledger
+        .deposit_addresses_as(
+            ledger.controller,
+            DepositAddressesRequest {
+                start: None,
+                limit: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.next, Some(0));
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].account, carol);
+    assert_eq!(page1.entries[0].address, carol_addr);
+    assert!(page1.entries[0].issued_at >= bob_issued_at);
+    assert_eq!(page1.entries[1].account, bob);
+    assert_eq!(page1.entries[1].issued_at, bob_issued_at);
+
+    let page2 = ledger
+        .deposit_addresses_as(
+            ledger.controller,
+            DepositAddressesRequest {
+                start: page1.next,
+                limit: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.next, None);
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].account, alice);
+    assert_eq!(page2.entries[0].address, alice_addr);
+    assert_eq!(page2.entries[0].issued_at, alice_issued_at);
+}
+
+#[test]
+fn upgrade_from_7398de5_preserves_state_and_upgrade_keeps_deposits_registry_and_accounts() {
+    let eth_anvil = Anvil::start();
+    let base_anvil = Anvil::start_on_chain(BASE_CHAIN_ID, &[BASE_USDC_CONTRACT]);
+    let pic = PocketIcBuilder::new()
+        .with_test_threshold_keys_subnet()
+        .with_application_subnet()
+        .build();
+    let ledger = Ledger::install_wasm(pic, ledger_7398de5_wasm());
+    let dual = dual_chain_payments(&eth_anvil.url, &base_anvil.url);
+    ledger.configure(dual.clone());
+
+    let alice = principal(1);
+    let bob = principal(2);
+    let watcher = principal(0x55);
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    let granted: BalanceResult = ledger.call(
+        ledger.controller,
+        "grant",
+        (GrantRequest {
+            account: bob,
+            amount: Nat::from(5 * DOLLAR),
+        },),
+    );
+    assert_eq!(granted, Ok(Int::from(5 * DOLLAR as i64)));
+
+    let alice_addr = ledger.deposit_address(alice);
+    let eth_pre = eth_anvil.send_tokens(USDC, &alice_addr, 10_000_000);
+    eth_anvil.finalize();
+    let base_pre = base_anvil.send_tokens(BASE_USDC_CONTRACT, &alice_addr, 12_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_pre]),
+        delegated_purchase(10 * DOLLAR)
+    );
+    assert_eq!(
+        ledger.claim_for_on(watcher, alice, PaymentChain::Base, &[&base_pre]),
+        delegated_purchase(12 * DOLLAR)
+    );
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(ledger.credits(alice), Some(Int::from(22 * DOLLAR as i64)));
+    assert_eq!(ledger.credits(bob), Some(Int::from(5 * DOLLAR as i64)));
+    assert_eq!(ledger.claimer_as(ledger.controller), Ok(Some(watcher)));
+    let stored =
+        query_candid_as::<_, (PaymentConfigResult,)>(&ledger.pic, ledger.id, ledger.controller, "payment_config", ())
+            .unwrap()
+            .0;
+    assert_eq!(stored, Ok(dual));
+
+    let pre_accounts = ledger
+        .accounts_as(ledger.controller, AccountsRequest::default())
+        .unwrap();
+    assert_eq!(pre_accounts.total, 2);
+    assert_eq!(pre_accounts.next, None);
+    let mut expected_accounts = vec![
+        AccountEntry {
+            account: alice,
+            balance: Int::from(22 * DOLLAR as i64),
+        },
+        AccountEntry {
+            account: bob,
+            balance: Int::from(5 * DOLLAR as i64),
+        },
+    ];
+    expected_accounts.sort_by_key(|entry| entry.account);
+    assert_eq!(pre_accounts.entries, expected_accounts);
+
+    assert_eq!(
+        ledger
+            .deposits_as(ledger.controller, DepositsRequest::default())
+            .unwrap()
+            .total,
+        0
+    );
+    assert_eq!(
+        ledger
+            .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+            .unwrap()
+            .total,
+        0
+    );
+
+    assert_eq!(
+        ledger.claim_for_seeing_no_outcall(watcher, alice, &[&eth_pre]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger.claim_for_on_seeing_no_outcall(watcher, alice, PaymentChain::Base, &[&base_pre]),
+        Err(Error::NothingToClaim)
+    );
+    assert_eq!(
+        ledger
+            .deposits_as(ledger.controller, DepositsRequest::default())
+            .unwrap()
+            .total,
+        0
+    );
+
+    let bob_addr = ledger.deposit_address(bob);
+    ledger.pic.advance_time(Duration::from_secs(10));
+    let eth_post = eth_anvil.send_tokens(USDC, &alice_addr, 15_000_000);
+    eth_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for(watcher, alice, &[&eth_post]),
+        delegated_purchase(15 * DOLLAR)
+    );
+    ledger.pic.advance_time(Duration::from_secs(10));
+    let base_post = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_addr, 11_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_on(bob, PaymentChain::Base, &[&base_post]),
+        purchase(11 * DOLLAR, 16 * DOLLAR as i64)
+    );
+
+    let deposits_before = ledger
+        .deposits_as(ledger.controller, DepositsRequest::default())
+        .unwrap();
+    assert_eq!(deposits_before.total, 2);
+    let addresses_before = ledger
+        .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+        .unwrap();
+    assert_eq!(addresses_before.total, 2);
+    let accounts_before = ledger
+        .accounts_as(ledger.controller, AccountsRequest::default())
+        .unwrap();
+    assert_eq!(accounts_before.total, 2);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    assert_eq!(
+        ledger
+            .deposits_as(ledger.controller, DepositsRequest::default())
+            .unwrap(),
+        deposits_before
+    );
+    assert_eq!(
+        ledger
+            .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+            .unwrap(),
+        addresses_before
+    );
+    assert_eq!(
+        ledger
+            .accounts_as(ledger.controller, AccountsRequest::default())
+            .unwrap(),
+        accounts_before
+    );
 }

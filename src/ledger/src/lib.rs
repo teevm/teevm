@@ -5,7 +5,7 @@ mod ethereum;
 mod payments;
 mod transaction;
 
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
 
 #[cfg(target_family = "wasm")]
 use ic_dummy_getrandom_for_wasm as _;
@@ -19,10 +19,12 @@ use ic_stable_structures::{
     storable::Bound,
 };
 use teevm_ledger_api::{
-    BalanceResult, ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult,
-    CreditedDepositsResult, DelegatedPurchaseResult, DepositAddressResult, DepositRootKeyResult, Error, GrantRequest,
-    POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult, PurchaseResult, SetClaimerResult,
-    SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest, WithdrawRequest, WithdrawResult,
+    AccountEntry, AccountsPage, AccountsRequest, AccountsResult, BalanceResult, ChargeRequest, ChargerSetResult,
+    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, CreditedDepositsResult, DelegatedPurchaseResult,
+    DepositAddressResult, DepositAddressesRequest, DepositAddressesResult, DepositRootKeyResult, DepositsRequest,
+    DepositsResult, Error, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult,
+    PurchaseResult, SetClaimerResult, SetPaymentConfigResult, SettleRequest, TEEVM_ID_VAR, WithdrawEthRequest,
+    WithdrawRequest, WithdrawResult,
 };
 
 type Memory = VirtualMemory<DefaultMemoryImpl>;
@@ -356,6 +358,59 @@ async fn claim_deposits_for_on(request: ClaimDepositsForRequest) -> DelegatedPur
 fn credited_deposits_for(request: ClaimDepositsForRequest) -> CreditedDepositsResult {
     require_controller_or_claimer("query credited deposits for an account")?;
     ethereum::credited_for_on(request.account, request.chain, request.tx_hashes)
+}
+
+/// Returns credited deposit history recorded since upgrade, newest first. Only a controller may.
+#[query]
+fn deposits(request: DepositsRequest) -> DepositsResult {
+    require_controller("read deposit history")?;
+    payments::list_deposits(request)
+}
+
+/// Returns deposit addresses recorded since upgrade, newest first. Only a controller may.
+#[query]
+fn deposit_addresses(request: DepositAddressesRequest) -> DepositAddressesResult {
+    require_controller("read deposit addresses")?;
+    payments::list_deposit_addresses(request)
+}
+
+/// Returns stored accounts and their balances in ascending principal order. Only a controller may.
+#[query]
+fn accounts(request: AccountsRequest) -> AccountsResult {
+    require_controller("list accounts")?;
+    list_accounts(request)
+}
+
+fn list_accounts(request: AccountsRequest) -> AccountsResult {
+    let limit = payments::page_limit(request.limit)?;
+    let total = BALANCES.with_borrow(|balances| balances.len());
+    if total == 0 {
+        return Ok(AccountsPage {
+            entries: Vec::new(),
+            next: None,
+            total: 0,
+        });
+    }
+    let start_bound = match request.start {
+        Some(principal) => RangeBound::Included(principal),
+        None => RangeBound::Unbounded,
+    };
+    let mut entries: Vec<AccountEntry> = BALANCES.with_borrow(|balances| {
+        balances
+            .range((start_bound, RangeBound::Unbounded))
+            .take(limit + 1)
+            .map(|entry| AccountEntry {
+                account: *entry.key(),
+                balance: Int::from(entry.value().0),
+            })
+            .collect()
+    });
+    let next = if entries.len() > limit {
+        entries.pop().map(|entry| entry.account)
+    } else {
+        None
+    };
+    Ok(AccountsPage { entries, next, total })
 }
 
 /// Sends an accepted stablecoin from a deposit address to any EVM address on the requested chain
@@ -776,6 +831,179 @@ service : {
         let mut gamma = Gamma::default();
         subtype_with_config(OptReport::Error, &mut gamma, &new_env, &new_actor, &c15_actor)
             .expect("new ledger.did must remain a Candid subtype of c15fc01's ledger.did");
+
+        let v0_5_0_did = r#"
+type GrantRequest = record { account : principal; amount : nat };
+type ChargeRequest = record { account : principal; amount : nat };
+type SettleRequest = record { account : principal; reserved : nat; used : nat };
+type Error = variant {
+  Unauthorized : text;
+  InvalidArgument : text;
+  NoAccount;
+  NotAccepted : text;
+  PaymentFailed : text;
+  NothingToClaim;
+  PurchaseTooSmall : nat;
+};
+type BalanceResult = variant { Ok : int; Err : Error };
+type PaymentChain = variant { Ethereum; Base };
+type PaymentConfig = record {
+  ethereum : opt EthereumPayments;
+  base : opt BasePayments;
+};
+type EthereumPayments = record {
+  rpc_url : text;
+  chain_id : nat64;
+  ecdsa_key_name : text;
+  usdc_contract : text;
+  usdt_contract : text;
+};
+type BasePayments = record {
+  rpc_url : text;
+  chain_id : nat64;
+  ecdsa_key_name : text;
+  usdc_contract : text;
+};
+type ClaimDepositsRequest = record {
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
+type ClaimDepositsForRequest = record {
+  account : principal;
+  chain : PaymentChain;
+  tx_hashes : vec text;
+};
+type SetClaimerResult = variant { Ok; Err : Error };
+type ClaimerResult = variant { Ok : opt principal; Err : Error };
+type SetPaymentConfigResult = variant { Ok; Err : Error };
+type ChargerSetResult = variant { Ok; Err : Error };
+type PaymentConfigResult = variant { Ok : PaymentConfig; Err : Error };
+type DepositAddressResult = variant { Ok : text; Err : Error };
+type DepositRootKey = record {
+  public_key : blob;
+  chain_code : blob;
+};
+type DepositRootKeyResult = variant { Ok : DepositRootKey; Err : Error };
+type Purchase = record { credited : nat; balance : int };
+type PurchaseResult = variant { Ok : Purchase; Err : Error };
+type DelegatedPurchase = record { credited : nat };
+type DelegatedPurchaseResult = variant { Ok : DelegatedPurchase; Err : Error };
+type CreditedDepositsResult = variant { Ok : vec text; Err : Error };
+type Stablecoin = variant { Usdc; Usdt };
+type WithdrawRequest = record {
+  account : principal;
+  token : Stablecoin;
+  amount : nat;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+  chain : opt PaymentChain;
+};
+type WithdrawEthRequest = record {
+  account : principal;
+  to : text;
+  max_fee_per_gas : nat;
+  max_priority_fee_per_gas : nat;
+  nonce : nat64;
+};
+type Withdrawal = record { from : text; tx_hash : text };
+type WithdrawResult = variant { Ok : Withdrawal; Err : Error };
+service : {
+  balance_of : (principal) -> (BalanceResult) query;
+  charge : (ChargeRequest) -> (BalanceResult);
+  settle : (SettleRequest) -> (BalanceResult);
+  authorize_charger : (principal) -> (ChargerSetResult);
+  revoke_charger : (principal) -> (ChargerSetResult);
+  claim_deposits : (vec text) -> (PurchaseResult);
+  claim_deposits_on : (ClaimDepositsRequest) -> (PurchaseResult);
+  claim_deposits_for : (principal, vec text) -> (DelegatedPurchaseResult);
+  claim_deposits_for_on : (ClaimDepositsForRequest) -> (DelegatedPurchaseResult);
+  credited_deposits_for : (ClaimDepositsForRequest) -> (CreditedDepositsResult) query;
+  claimer : () -> (ClaimerResult) query;
+  deposit_address : () -> (DepositAddressResult);
+  deposit_root_key : () -> (DepositRootKeyResult);
+  grant : (GrantRequest) -> (BalanceResult);
+  payment_config : () -> (PaymentConfigResult) query;
+  set_claimer : (opt principal) -> (SetClaimerResult);
+  set_legacy_ethereum_chain : (nat64) -> (SetPaymentConfigResult);
+  set_payment_config : (PaymentConfig) -> (SetPaymentConfigResult);
+  withdraw : (WithdrawRequest) -> (WithdrawResult);
+  withdraw_eth : (WithdrawEthRequest) -> (WithdrawResult);
+}
+"#;
+        let (mut new_env, new_actor) = CandidSource::Text(include_str!("../ledger.did")).load().unwrap();
+        let (v050_env, v050_actor) = CandidSource::Text(v0_5_0_did).load().unwrap();
+        let new_actor = new_actor.expect("new ledger.did defines a service");
+        let v050_actor = v050_actor.expect("v0.5.0 ledger.did defines a service");
+        let v050_actor = new_env.merge_type(v050_env, v050_actor);
+        let mut gamma = Gamma::default();
+        subtype_with_config(OptReport::Error, &mut gamma, &new_env, &new_actor, &v050_actor)
+            .expect("new ledger.did must remain a Candid subtype of v0.5.0's ledger.did");
+    }
+
+    #[test]
+    fn accounts_lists_balances_and_pages_by_principal() {
+        BALANCES.with_borrow_mut(|balances| balances.clear_new());
+
+        assert_eq!(
+            list_accounts(AccountsRequest::default()),
+            Ok(AccountsPage {
+                entries: Vec::new(),
+                next: None,
+                total: 0,
+            })
+        );
+        assert!(matches!(
+            list_accounts(AccountsRequest {
+                start: None,
+                limit: Some(0),
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let mut principals = [account(0x31), account(0x32), account(0x33)];
+        principals.sort();
+        credit(principals[0], 100).unwrap();
+        credit(principals[1], 200).unwrap();
+        credit(principals[2], 300).unwrap();
+        BALANCES.with_borrow_mut(|balances| balances.insert(principals[1], Balance(-50)));
+
+        let page1 = list_accounts(AccountsRequest {
+            start: None,
+            limit: Some(2),
+        })
+        .unwrap();
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.next, Some(principals[2]));
+        assert_eq!(
+            page1.entries,
+            vec![
+                AccountEntry {
+                    account: principals[0],
+                    balance: int(100),
+                },
+                AccountEntry {
+                    account: principals[1],
+                    balance: int(-50),
+                },
+            ]
+        );
+
+        let page2 = list_accounts(AccountsRequest {
+            start: page1.next,
+            limit: Some(2),
+        })
+        .unwrap();
+        assert_eq!(page2.total, 3);
+        assert_eq!(page2.next, None);
+        assert_eq!(
+            page2.entries,
+            vec![AccountEntry {
+                account: principals[2],
+                balance: int(300),
+            }]
+        );
     }
 
     #[test]

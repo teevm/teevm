@@ -19,7 +19,7 @@ use teevm_ledger_api::{
 };
 
 use crate::{
-    payments::{self, ClaimedDeposit},
+    payments::{self, ClaimedDeposit, ClaimedTransfer},
     transaction::{Eip1559Transaction, erc20_transfer, keccak256},
 };
 
@@ -215,7 +215,9 @@ fn address_topic(address: &[u8; 20]) -> String {
 
 async fn deposit_address(ecdsa_key_name: &str, account: Principal) -> Result<[u8; 20], Error> {
     let public_key = payments::deposit_public_key(ecdsa_key_name, DERIVATION_TAG, account).await?;
-    address_from_public_key(&public_key)
+    let address = address_from_public_key(&public_key)?;
+    payments::record_deposit_address(account, address, ic_cdk::api::time());
+    Ok(address)
 }
 
 pub async fn caller_deposit_address() -> Result<String, Error> {
@@ -475,22 +477,22 @@ fn parse_claim_tx_hashes(tx_hashes: &[String]) -> Result<Vec<[u8; 32]>, Error> {
     Ok(hashes)
 }
 
-fn stablecoin_contracts(config: &ChainConfig) -> Result<Vec<[u8; 20]>, Error> {
-    let mut stablecoins = vec![parse_address(&config.usdc_contract)?];
+fn stablecoin_contracts(config: &ChainConfig) -> Result<Vec<(Stablecoin, [u8; 20])>, Error> {
+    let mut stablecoins = vec![(Stablecoin::Usdc, parse_address(&config.usdc_contract)?)];
     if let Some(usdt_contract) = &config.usdt_contract {
-        stablecoins.push(parse_address(usdt_contract)?);
+        stablecoins.push((Stablecoin::Usdt, parse_address(usdt_contract)?));
     }
     Ok(stablecoins)
 }
 
-fn claim_config_fingerprint(config: &ChainConfig, stablecoins: &[[u8; 20]]) -> [u8; 32] {
+fn claim_config_fingerprint(config: &ChainConfig, stablecoins: &[(Stablecoin, [u8; 20])]) -> [u8; 32] {
     let mut hasher = Keccak256::new();
     hasher.update(b"teevm-credited-tx-v1");
     hasher.update(config.chain_id.to_be_bytes());
     hasher.update((config.ecdsa_key_name.len() as u64).to_be_bytes());
     hasher.update(config.ecdsa_key_name.as_bytes());
     hasher.update((stablecoins.len() as u64).to_be_bytes());
-    for contract in stablecoins {
+    for (_, contract) in stablecoins {
         hasher.update(contract);
     }
     hasher.finalize().into()
@@ -505,7 +507,7 @@ async fn verify_and_credit_deposits(
     account: Principal,
     chain: PaymentChain,
     config: &ChainConfig,
-    stablecoins: &[[u8; 20]],
+    stablecoins: &[(Stablecoin, [u8; 20])],
     config_fingerprint: [u8; 32],
     hashes: &[[u8; 32]],
     refund_claim_fee: bool,
@@ -530,7 +532,7 @@ async fn verify_and_credit_deposits(
             "the payment config changed during the claim".to_string(),
         ));
     }
-    let mut deposits = Vec::new();
+    let mut deposits: Vec<ClaimedTransfer> = Vec::new();
     let mut credited: u128 = 0;
     let mut already_credited_hashes = Vec::new();
     for (hash, receipt) in &receipts {
@@ -544,10 +546,16 @@ async fn verify_and_credit_deposits(
                 || log.topics.len() != 3
                 || !log.topics[0].eq_ignore_ascii_case(TRANSFER_TOPIC)
                 || !log.topics[2].eq_ignore_ascii_case(&address_topic(&address))
-                || !stablecoins.iter().any(|contract| same_address(&log.address, contract))
             {
                 continue;
             }
+            let Some((asset, _)) = stablecoins
+                .iter()
+                .find(|(_, contract)| same_address(&log.address, contract))
+                .copied()
+            else {
+                continue;
+            };
             matched_logs += 1;
             let index = u32::try_from(parse_quantity(&log.log_index)?)
                 .map_err(|_| Error::PaymentFailed(format!("log index {} is out of range", log.log_index)))?;
@@ -556,13 +564,22 @@ async fn verify_and_credit_deposits(
                 tx_already_credited_logs += 1;
                 continue;
             }
-            if deposits.contains(&key) {
+            if deposits.iter().any(|entry| entry.deposit == key) {
                 continue;
             }
-            credited = payments::stablecoin_value(parse_quantity(&log.data)?)?
+            let token_amount = parse_quantity(&log.data)?;
+            let transfer_credited = payments::stablecoin_value(token_amount)?;
+            credited = transfer_credited
                 .checked_add(credited)
                 .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
-            deposits.push(key);
+            deposits.push(ClaimedTransfer {
+                deposit: key,
+                chain: config.chain,
+                asset,
+                token_amount,
+                credited: transfer_credited,
+                log_index: index,
+            });
         }
         if matched_logs > 0 && tx_already_credited_logs == matched_logs {
             already_credited_hashes.push(**hash);
@@ -577,7 +594,7 @@ async fn verify_and_credit_deposits(
         }
         return Ok(ClaimOutcome::AlreadyCredited);
     }
-    let purchase = payments::credit_claimed_deposits(account, &deposits, credited, refund_claim_fee)?;
+    let purchase = payments::credit_claimed_deposits(account, &deposits, ic_cdk::api::time(), refund_claim_fee)?;
     for deposit in &deposits {
         payments::record_credited_tx_account(config_fingerprint, deposit.tx_hash(), account);
     }

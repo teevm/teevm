@@ -122,6 +122,28 @@ if [[ ! -f "$ledger_6352d58_wasm" || "$(cat "$ledger_6352d58_stamp" 2>/dev/null 
 fi
 export TEEVM_LEDGER_6352D58_WASM="$PWD/$ledger_6352d58_wasm"
 
+# The ledger at 7398de5 (v0.5.0 on main, prior to deposit history, deposit address registry, and
+# accounts listing), so upgrade tests can verify a clean upgrade from main.
+ledger_7398de5_rev=7398de51a39dbda3437311fad72779416eae4576
+ledger_7398de5_wasm="target/wasm32-unknown-unknown/release/teevm_ledger_7398de5.wasm"
+ledger_7398de5_stamp="target/teevm-ledger-7398de5.rev"
+if [[ ! -f "$ledger_7398de5_wasm" || "$(cat "$ledger_7398de5_stamp" 2>/dev/null || true)" != "$ledger_7398de5_rev" ]]; then
+    ledger_7398de5_root=$(mktemp -d "${TMPDIR:-/tmp}/teevm-ledger-7398de5.XXXXXX")
+    cleanup_ledger_7398de5() {
+        git worktree remove --force "$ledger_7398de5_root/src" 2>/dev/null || true
+        rm -rf "$ledger_7398de5_root"
+    }
+    trap cleanup_ledger_7398de5 EXIT
+    git worktree add --detach "$ledger_7398de5_root/src" "$ledger_7398de5_rev"
+    cargo build --release --locked --manifest-path "$ledger_7398de5_root/src/Cargo.toml" -p teevm-ledger --target wasm32-unknown-unknown --target-dir "$ledger_7398de5_root/target"
+    mkdir -p "$(dirname "$ledger_7398de5_wasm")"
+    cp "$ledger_7398de5_root/target/wasm32-unknown-unknown/release/teevm_ledger.wasm" "$ledger_7398de5_wasm"
+    printf '%s\n' "$ledger_7398de5_rev" > "$ledger_7398de5_stamp"
+    cleanup_ledger_7398de5
+    trap - EXIT
+fi
+export TEEVM_LEDGER_7398DE5_WASM="$PWD/$ledger_7398de5_wasm"
+
 # teeVM at c320f92, so an upgrade test can install that build.
 prior_rev=c320f923582aad5d2c74b808114de1e267aa80ec
 prior_wasm="target/wasm32-unknown-unknown/release/teevm_c320f92.wasm"
