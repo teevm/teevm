@@ -247,3 +247,123 @@ pub struct DepositRootKey {
 pub type DepositRootKeyResult = Result<DepositRootKey, Error>;
 
 pub type WithdrawResult = Result<Withdrawal, Error>;
+
+/// Default and maximum page size for controller-only history and listing queries.
+pub const MAX_PAGE_LIMIT: u32 = 100;
+
+/// Status of an entry in the ledger's append-only deposit log.
+/// Only credited deposits are stored; pending deposits live in the off-chain watcher.
+#[derive(CandidType, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DepositStatus {
+    Credited,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DepositsRequest {
+    /// Inclusive upper-bound deposit id cursor (newest first). Absent starts from the newest entry.
+    #[serde(default)]
+    pub start: Option<u64>,
+    /// Maximum entries to return (default and cap: [`MAX_PAGE_LIMIT`]). Must be positive when set.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Optional filter returning only deposits credited to this principal.
+    #[serde(default)]
+    pub account: Option<Principal>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositRecord {
+    /// Monotonic 0-based sequence id in the append-only deposit log.
+    pub id: u64,
+    /// Account principal that received the credit.
+    pub account: Principal,
+    /// EVM chain where the transfer occurred.
+    pub chain: PaymentChain,
+    /// Accepted stablecoin asset (`Usdc` or `Usdt`).
+    pub asset: Stablecoin,
+    /// Transfer amount in token base units.
+    pub token_amount: Nat,
+    /// Credit added to `account`'s balance in microcents ($10⁻⁸).
+    pub credited: Nat,
+    /// Lowercase 0x-prefixed transaction hash.
+    pub tx_hash: String,
+    /// ERC-20 `Transfer` log index within the transaction receipt.
+    pub log_index: u32,
+    /// IC timestamp in nanoseconds when the deposit was credited.
+    pub credited_at: u64,
+    /// Always `Credited`; pending deposits live in the off-chain watcher.
+    pub status: DepositStatus,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositsPage {
+    /// Credited deposit entries, newest first.
+    pub entries: Vec<DepositRecord>,
+    /// Cursor (`start`) for the next older page, or absent when no older entries remain.
+    pub next: Option<u64>,
+    /// Total credited deposits recorded since upgrade (or for the filtered `account`).
+    pub total: u64,
+}
+
+pub type DepositsResult = Result<DepositsPage, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DepositAddressesRequest {
+    /// Inclusive upper-bound sequence cursor (newest first). Absent starts from the newest entry.
+    #[serde(default)]
+    pub start: Option<u64>,
+    /// Maximum entries to return (default and cap: [`MAX_PAGE_LIMIT`]). Must be positive when set.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositAddressEntry {
+    /// Account principal owning the deposit address.
+    pub account: Principal,
+    /// EIP-55 checksummed EVM deposit address (shared across Ethereum and Base).
+    pub address: String,
+    /// IC timestamp in nanoseconds when the address was first recorded.
+    pub issued_at: u64,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DepositAddressesPage {
+    /// Issued deposit address entries, newest first.
+    pub entries: Vec<DepositAddressEntry>,
+    /// Cursor (`start`) for the next older page, or absent when no older entries remain.
+    pub next: Option<u64>,
+    /// Total deposit addresses recorded since upgrade.
+    pub total: u64,
+}
+
+pub type DepositAddressesResult = Result<DepositAddressesPage, Error>;
+
+#[derive(CandidType, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountsRequest {
+    /// Inclusive lower-bound principal cursor (ascending principal order). Absent starts from the first account.
+    #[serde(default)]
+    pub start: Option<Principal>,
+    /// Maximum entries to return (default and cap: [`MAX_PAGE_LIMIT`]). Must be positive when set.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AccountEntry {
+    pub account: Principal,
+    /// Balance in microcents ($10⁻⁸). May be negative after unpaid pointless-claim fees.
+    pub balance: Int,
+}
+
+#[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AccountsPage {
+    /// Account balances in ascending principal order.
+    pub entries: Vec<AccountEntry>,
+    /// Cursor (`start`) for the next page, or absent when no more accounts remain.
+    pub next: Option<Principal>,
+    /// Total accounts stored in the ledger.
+    pub total: u64,
+}
+
+pub type AccountsResult = Result<AccountsPage, Error>;

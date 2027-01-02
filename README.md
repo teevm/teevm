@@ -99,7 +99,10 @@ or Base) remain available on the canister and client SDKs as manual fallbacks (f
 account, the ledger keeps a `$0.25` pointless-claim fee whenever a manual claim adds no credit,
 except when every submitted transaction is valid, finalized, and all matching transfers to the
 caller's deposit address were already credited to the caller). Ledger controllers can also grant
-credits directly. `deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00`
+credits directly and inspect credited deposit history (`deposits`), issued deposit addresses
+(`deposit_addresses`), and stored account balances (`accounts`) via controller-only paged queries
+(deposit history and the address registry start at upgrade with no backfill; `accounts` includes all
+stored balances). `deploy` charges a fixed base plus per-byte fee, `prepare` defaults to `$0.00`
 (folded into `run`), and `public_keys` and `run` bill for the instructions executed. Call the
 `prices` query to read the current rates.
 

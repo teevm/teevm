@@ -1,13 +1,17 @@
 //! Where payments arrive, what a stablecoin deposit is worth, and which deposits were credited.
 
-use std::{borrow::Cow, cell::RefCell, ops::Bound as RangeBound};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, ops::Bound as RangeBound};
 
-use candid::{CandidType, Deserialize, Principal};
+use candid::{CandidType, Deserialize, Nat, Principal};
 use ic_cdk_management_canister::{
     EcdsaCurve, EcdsaKeyId, EcdsaPublicKeyArgs, SignWithEcdsaArgs, ecdsa_public_key, sign_with_ecdsa,
 };
 use ic_stable_structures::{Cell, StableBTreeMap, Storable, memory_manager::MemoryId, storable::Bound};
-use teevm_ledger_api::{Error, MICRODOLLAR, MINIMUM_PURCHASE, PaymentConfig, Purchase, PurchaseResult};
+use teevm_ledger_api::{
+    DepositAddressEntry, DepositAddressesPage, DepositAddressesRequest, DepositAddressesResult, DepositRecord,
+    DepositStatus, DepositsPage, DepositsRequest, DepositsResult, Error, MAX_PAGE_LIMIT, MICRODOLLAR, MINIMUM_PURCHASE,
+    PaymentChain, PaymentConfig, Purchase, PurchaseResult, Stablecoin,
+};
 
 use crate::{Memory, memory};
 
@@ -20,6 +24,20 @@ const CLAIMER_MEMORY: MemoryId = MemoryId::new(10);
 const CREDITED_TX_ACCOUNTS_MEMORY: MemoryId = MemoryId::new(11);
 const DELEGATED_CLAIM_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(12);
 const DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS_MEMORY: MemoryId = MemoryId::new(13);
+const DEPOSIT_LOG_MEMORY: MemoryId = MemoryId::new(14);
+const DEPOSIT_LOG_BY_ACCOUNT_MEMORY: MemoryId = MemoryId::new(15);
+const DEPOSIT_ADDRESSES_MEMORY: MemoryId = MemoryId::new(16);
+const DEPOSIT_ADDRESS_ORDER_MEMORY: MemoryId = MemoryId::new(17);
+const DEPOSIT_ADDRESS_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(18);
+
+/// Maximum number of deposit addresses recorded from unfunded `deposit_address` calls.
+/// Funded accounts and credited claims bypass this cap so real depositors are always recorded.
+pub const MAX_UNFUNDED_DEPOSIT_ADDRESSES: u64 = 10_000;
+/// Global GCRA spacing per new unfunded principal recorded by `deposit_address`.
+pub const DEPOSIT_ADDRESS_REG_INTERVAL_NS: u64 = 10_000_000_000;
+/// Global burst capacity for new unfunded principals recorded by `deposit_address`.
+pub const DEPOSIT_ADDRESS_REG_BURST: u64 = 60;
+const DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS: u64 = DEPOSIT_ADDRESS_REG_BURST * DEPOSIT_ADDRESS_REG_INTERVAL_NS;
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -226,6 +244,23 @@ impl ClaimedDeposit {
     }
 }
 
+/// A verified transfer ready to be credited and appended to the deposit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimedTransfer {
+    pub deposit: ClaimedDeposit,
+    pub chain: PaymentChain,
+    pub asset: Stablecoin,
+    pub token_amount: u128,
+    pub credited: u128,
+    pub log_index: u32,
+}
+
+impl ClaimedTransfer {
+    pub fn tx_hash(&self) -> [u8; 32] {
+        self.deposit.tx_hash()
+    }
+}
+
 pub fn deposit_key(transaction: &[u8; 32], log_index: u32) -> DepositKey {
     let mut key = [0; 36];
     key[..32].copy_from_slice(transaction);
@@ -320,6 +355,249 @@ impl Storable for StoredClaimer {
     };
 }
 
+const STORED_DEPOSIT_VERSION_V1: u8 = 1;
+const STORED_DEPOSIT_FIXED_BYTES: usize = 1 + 1 + 1 + 1 + 16 + 16 + 32 + 4 + 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredDepositRecord {
+    account: Principal,
+    chain: PaymentChain,
+    asset: Stablecoin,
+    token_amount: u128,
+    credited: u128,
+    tx_hash: [u8; 32],
+    log_index: u32,
+    credited_at: u64,
+}
+
+impl StoredDepositRecord {
+    fn into_record(self, id: u64) -> DepositRecord {
+        DepositRecord {
+            id,
+            account: self.account,
+            chain: self.chain,
+            asset: self.asset,
+            token_amount: Nat::from(self.token_amount),
+            credited: Nat::from(self.credited),
+            tx_hash: format!("0x{}", hex::encode(self.tx_hash)),
+            log_index: self.log_index,
+            credited_at: self.credited_at,
+            status: DepositStatus::Credited,
+        }
+    }
+}
+
+impl Storable for StoredDepositRecord {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        let account = self.account.as_slice();
+        let mut bytes = Vec::with_capacity(STORED_DEPOSIT_FIXED_BYTES + account.len());
+        bytes.push(STORED_DEPOSIT_VERSION_V1);
+        bytes.push(u8::try_from(account.len()).expect("a principal length fits in one byte"));
+        bytes.extend_from_slice(account);
+        bytes.push(match self.chain {
+            PaymentChain::Ethereum => 0,
+            PaymentChain::Base => 1,
+        });
+        bytes.push(match self.asset {
+            Stablecoin::Usdc => 0,
+            Stablecoin::Usdt => 1,
+        });
+        bytes.extend_from_slice(&self.token_amount.to_be_bytes());
+        bytes.extend_from_slice(&self.credited.to_be_bytes());
+        bytes.extend_from_slice(&self.tx_hash);
+        bytes.extend_from_slice(&self.log_index.to_be_bytes());
+        bytes.extend_from_slice(&self.credited_at.to_be_bytes());
+        Cow::Owned(bytes)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let slice = bytes.as_ref();
+        assert!(
+            slice.len() >= STORED_DEPOSIT_FIXED_BYTES,
+            "a stored deposit record is too short ({} bytes)",
+            slice.len()
+        );
+        assert_eq!(
+            slice[0], STORED_DEPOSIT_VERSION_V1,
+            "unsupported stored deposit record version {}",
+            slice[0]
+        );
+        let account_len = usize::from(slice[1]);
+        assert!(
+            account_len <= Principal::MAX_LENGTH_IN_BYTES,
+            "stored deposit record principal length {account_len} exceeds limit"
+        );
+        let expected_len = STORED_DEPOSIT_FIXED_BYTES + account_len;
+        assert_eq!(
+            slice.len(),
+            expected_len,
+            "stored deposit record length {} does not match expected {expected_len}",
+            slice.len()
+        );
+        let account = Principal::from_slice(&slice[2..2 + account_len]);
+        let rest = &slice[2 + account_len..];
+        let chain = match rest[0] {
+            0 => PaymentChain::Ethereum,
+            1 => PaymentChain::Base,
+            tag => panic!("unknown stored deposit chain tag {tag}"),
+        };
+        let asset = match rest[1] {
+            0 => Stablecoin::Usdc,
+            1 => Stablecoin::Usdt,
+            tag => panic!("unknown stored deposit asset tag {tag}"),
+        };
+        let token_amount = u128::from_be_bytes(rest[2..18].try_into().expect("16-byte token_amount"));
+        let credited = u128::from_be_bytes(rest[18..34].try_into().expect("16-byte credited"));
+        let tx_hash: [u8; 32] = rest[34..66].try_into().expect("32-byte tx_hash");
+        let log_index = u32::from_be_bytes(rest[66..70].try_into().expect("4-byte log_index"));
+        let credited_at = u64::from_be_bytes(rest[70..78].try_into().expect("8-byte credited_at"));
+        Self {
+            account,
+            chain,
+            asset,
+            token_amount,
+            credited,
+            tx_hash,
+            log_index,
+            credited_at,
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: (STORED_DEPOSIT_FIXED_BYTES + Principal::MAX_LENGTH_IN_BYTES) as u32,
+        is_fixed_size: false,
+    };
+}
+
+const ACCOUNT_DEPOSIT_KEY_SIZE: usize = 1 + Principal::MAX_LENGTH_IN_BYTES + 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountDepositKey {
+    account: Principal,
+    deposit_id: u64,
+}
+
+impl AccountDepositKey {
+    fn to_fixed_bytes(self) -> [u8; ACCOUNT_DEPOSIT_KEY_SIZE] {
+        let slice = self.account.as_slice();
+        let mut bytes = [0u8; ACCOUNT_DEPOSIT_KEY_SIZE];
+        bytes[0] = u8::try_from(slice.len()).expect("a principal length fits in one byte");
+        bytes[1..1 + slice.len()].copy_from_slice(slice);
+        bytes[1 + Principal::MAX_LENGTH_IN_BYTES..].copy_from_slice(&self.deposit_id.to_be_bytes());
+        bytes
+    }
+}
+
+impl Ord for AccountDepositKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.to_fixed_bytes().cmp(&other.to_fixed_bytes())
+    }
+}
+
+impl PartialOrd for AccountDepositKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Storable for AccountDepositKey {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.to_fixed_bytes().to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_fixed_bytes().to_vec()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let slice = bytes.as_ref();
+        assert_eq!(
+            slice.len(),
+            ACCOUNT_DEPOSIT_KEY_SIZE,
+            "a stored account deposit key must be {ACCOUNT_DEPOSIT_KEY_SIZE} bytes"
+        );
+        let account_len = usize::from(slice[0]);
+        assert!(
+            account_len <= Principal::MAX_LENGTH_IN_BYTES,
+            "stored account deposit key principal length {account_len} exceeds limit"
+        );
+        assert!(
+            slice[1 + account_len..1 + Principal::MAX_LENGTH_IN_BYTES]
+                .iter()
+                .all(|&byte| byte == 0),
+            "stored account deposit key has non-zero padding"
+        );
+        let account = Principal::from_slice(&slice[1..1 + account_len]);
+        let deposit_id = u64::from_be_bytes(
+            slice[1 + Principal::MAX_LENGTH_IN_BYTES..]
+                .try_into()
+                .expect("8-byte deposit_id"),
+        );
+        Self { account, deposit_id }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: ACCOUNT_DEPOSIT_KEY_SIZE as u32,
+        is_fixed_size: true,
+    };
+}
+
+const STORED_DEPOSIT_ADDRESS_VERSION_V1: u8 = 1;
+const STORED_DEPOSIT_ADDRESS_SIZE: usize = 1 + 20 + 8 + 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredDepositAddress {
+    address: [u8; 20],
+    issued_at: u64,
+    seq: u64,
+}
+
+impl Storable for StoredDepositAddress {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        let mut bytes = [0u8; STORED_DEPOSIT_ADDRESS_SIZE];
+        bytes[0] = STORED_DEPOSIT_ADDRESS_VERSION_V1;
+        bytes[1..21].copy_from_slice(&self.address);
+        bytes[21..29].copy_from_slice(&self.issued_at.to_be_bytes());
+        bytes[29..37].copy_from_slice(&self.seq.to_be_bytes());
+        Cow::Owned(bytes.to_vec())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.to_bytes().into_owned()
+    }
+
+    fn from_bytes(bytes: Cow<[u8]>) -> Self {
+        let slice = bytes.as_ref();
+        assert_eq!(
+            slice.len(),
+            STORED_DEPOSIT_ADDRESS_SIZE,
+            "a stored deposit address must be {STORED_DEPOSIT_ADDRESS_SIZE} bytes"
+        );
+        assert_eq!(
+            slice[0], STORED_DEPOSIT_ADDRESS_VERSION_V1,
+            "unsupported stored deposit address version {}",
+            slice[0]
+        );
+        let address: [u8; 20] = slice[1..21].try_into().expect("20-byte EVM address");
+        let issued_at = u64::from_be_bytes(slice[21..29].try_into().expect("8-byte issued_at"));
+        let seq = u64::from_be_bytes(slice[29..37].try_into().expect("8-byte seq"));
+        Self {
+            address,
+            issued_at,
+            seq,
+        }
+    }
+
+    const BOUND: Bound = Bound::Bounded {
+        max_size: STORED_DEPOSIT_ADDRESS_SIZE as u32,
+        is_fixed_size: true,
+    };
+}
+
 thread_local! {
     static CONFIG: RefCell<Cell<StoredConfig, Memory>> =
         RefCell::new(Cell::init(memory(CONFIG_MEMORY), StoredConfig::default()));
@@ -361,6 +639,27 @@ thread_local! {
     /// Per-account rate limiters isolating delegated claimer bursts so one account cannot starve others.
     static DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS: RefCell<StableBTreeMap<Principal, GcraRateLimit, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS_MEMORY)));
+
+    /// Append-only log of credited transfers recorded at credit time, keyed by monotonic id.
+    static DEPOSIT_LOG: RefCell<StableBTreeMap<u64, StoredDepositRecord, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_LOG_MEMORY)));
+
+    /// Per-account append-only index over `DEPOSIT_LOG`, mapping `(account, deposit_id)` to a
+    /// 0-based per-account sequence counter for O(log N) filtered paging and totals.
+    static DEPOSIT_LOG_BY_ACCOUNT: RefCell<StableBTreeMap<AccountDepositKey, u64, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_LOG_BY_ACCOUNT_MEMORY)));
+
+    /// Append-only registry of deposit addresses derived per principal (first-issued timestamp).
+    static DEPOSIT_ADDRESSES: RefCell<StableBTreeMap<Principal, StoredDepositAddress, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_ADDRESSES_MEMORY)));
+
+    /// Append-only sequence index over `DEPOSIT_ADDRESSES` for O(log N) newest-first paging.
+    static DEPOSIT_ADDRESS_ORDER: RefCell<StableBTreeMap<u64, Principal, Memory>> =
+        RefCell::new(StableBTreeMap::init(memory(DEPOSIT_ADDRESS_ORDER_MEMORY)));
+
+    /// Global GCRA rate limiter bounding first-time registry writes from unfunded `deposit_address` calls.
+    static DEPOSIT_ADDRESS_RATE_LIMIT: RefCell<Cell<GcraRateLimit, Memory>> =
+        RefCell::new(Cell::init(memory(DEPOSIT_ADDRESS_RATE_LIMIT_MEMORY), GcraRateLimit::default()));
 }
 
 pub fn config() -> PaymentConfig {
@@ -615,16 +914,69 @@ pub fn acquire_delegated_claim_slot(account: Principal, now_ns: u64, outcalls: u
     Ok(())
 }
 
-/// Credits `account` for `deposits`, which together buy `credited` microcents, optionally refunds
-/// the pointless-claim fee for an existing account, and records each deposit so it is never
-/// credited again. Records nothing and opens no account if the credit fails or is below the
-/// minimum.
+pub fn page_limit(limit: Option<u32>) -> Result<usize, Error> {
+    match limit {
+        Some(0) => Err(Error::InvalidArgument("limit must be positive".to_string())),
+        Some(limit) => Ok(limit.min(MAX_PAGE_LIMIT) as usize),
+        None => Ok(MAX_PAGE_LIMIT as usize),
+    }
+}
+
+fn append_deposit_log(account: Principal, transfer: &ClaimedTransfer, credited_at: u64) {
+    let id = DEPOSIT_LOG.with_borrow_mut(|log| {
+        let id = log.len();
+        log.insert(
+            id,
+            StoredDepositRecord {
+                account,
+                chain: transfer.chain,
+                asset: transfer.asset,
+                token_amount: transfer.token_amount,
+                credited: transfer.credited,
+                tx_hash: transfer.tx_hash(),
+                log_index: transfer.log_index,
+                credited_at,
+            },
+        );
+        id
+    });
+    let min_key = AccountDepositKey { account, deposit_id: 0 };
+    let max_key = AccountDepositKey {
+        account,
+        deposit_id: u64::MAX,
+    };
+    DEPOSIT_LOG_BY_ACCOUNT.with_borrow_mut(|index| {
+        let seq = index
+            .range(min_key..=max_key)
+            .next_back()
+            .map_or(0, |entry| entry.value() + 1);
+        index.insert(
+            AccountDepositKey {
+                account,
+                deposit_id: id,
+            },
+            seq,
+        );
+    });
+}
+
+/// Credits `account` for `transfers`, optionally refunds the pointless-claim fee for an existing
+/// account, records each deposit so it is never credited again, and appends each non-zero credited
+/// transfer to the deposit log in the same non-awaiting step. Records nothing and opens no account
+/// if the credit fails or is below the minimum.
 pub fn credit_claimed_deposits(
     account: Principal,
-    deposits: &[ClaimedDeposit],
-    credited: u128,
+    deposit_address: [u8; 20],
+    transfers: &[ClaimedTransfer],
+    credited_at: u64,
     refund_claim_fee: bool,
 ) -> PurchaseResult {
+    let mut credited: u128 = 0;
+    for transfer in transfers {
+        credited = credited
+            .checked_add(transfer.credited)
+            .ok_or_else(|| Error::InvalidArgument("the deposits are worth too much to credit".to_string()))?;
+    }
     if credited == 0 {
         return Err(Error::NothingToClaim);
     }
@@ -641,27 +993,230 @@ pub fn credit_claimed_deposits(
     } else {
         crate::credit(account, amount)?
     };
-    for deposit in deposits {
-        match deposit {
+    record_deposit_address_on_claim(account, deposit_address, credited_at);
+    for transfer in transfers {
+        match transfer.deposit {
             ClaimedDeposit::Ethereum { chain_id, key } => {
                 CREDITED_DEPOSITS.with_borrow_mut(|stored| {
-                    stored.insert(*key, ());
+                    stored.insert(key, ());
                 });
                 ETHEREUM_CLAIMED_CHAINS.with_borrow_mut(|chains| {
-                    chains.insert(*chain_id, ());
+                    chains.insert(chain_id, ());
                 });
             }
             ClaimedDeposit::Chain(key) => {
                 CHAIN_CREDITED_DEPOSITS.with_borrow_mut(|stored| {
-                    stored.insert(*key, ());
+                    stored.insert(key, ());
                 });
             }
+        }
+        if transfer.credited > 0 {
+            append_deposit_log(account, transfer, credited_at);
         }
     }
     Ok(Purchase {
         credited: credited.into(),
         balance,
     })
+}
+
+pub fn list_deposits(request: DepositsRequest) -> DepositsResult {
+    let limit = page_limit(request.limit)?;
+    if let Some(account) = request.account {
+        let min_key = AccountDepositKey { account, deposit_id: 0 };
+        let max_all = AccountDepositKey {
+            account,
+            deposit_id: u64::MAX,
+        };
+        let total = DEPOSIT_LOG_BY_ACCOUNT.with_borrow(|index| {
+            index
+                .range(min_key..=max_all)
+                .next_back()
+                .map_or(0, |entry| entry.value() + 1)
+        });
+        if total == 0 {
+            return Ok(DepositsPage {
+                entries: Vec::new(),
+                next: None,
+                total: 0,
+            });
+        }
+        let max_cursor = AccountDepositKey {
+            account,
+            deposit_id: request.start.unwrap_or(u64::MAX),
+        };
+        let mut ids: Vec<u64> = DEPOSIT_LOG_BY_ACCOUNT.with_borrow(|index| {
+            index
+                .range(min_key..=max_cursor)
+                .rev()
+                .take(limit + 1)
+                .map(|entry| entry.key().deposit_id)
+                .collect()
+        });
+        let next = if ids.len() > limit { ids.pop() } else { None };
+        let entries = DEPOSIT_LOG.with_borrow(|log| {
+            ids.into_iter()
+                .map(|id| {
+                    log.get(&id)
+                        .expect("deposit log index entry points to a stored deposit")
+                        .into_record(id)
+                })
+                .collect()
+        });
+        return Ok(DepositsPage { entries, next, total });
+    }
+
+    let total = DEPOSIT_LOG.with_borrow(|log| log.len());
+    if total == 0 {
+        return Ok(DepositsPage {
+            entries: Vec::new(),
+            next: None,
+            total: 0,
+        });
+    }
+    let end = request.start.unwrap_or(u64::MAX);
+    let mut pairs: Vec<(u64, StoredDepositRecord)> = DEPOSIT_LOG.with_borrow(|log| {
+        log.range(..=end)
+            .rev()
+            .take(limit + 1)
+            .map(|entry| (*entry.key(), entry.value()))
+            .collect()
+    });
+    let next = if pairs.len() > limit {
+        pairs.pop().map(|(id, _)| id)
+    } else {
+        None
+    };
+    let entries = pairs.into_iter().map(|(id, record)| record.into_record(id)).collect();
+    Ok(DepositsPage { entries, next, total })
+}
+
+fn upsert_deposit_address(account: Principal, address: [u8; 20], issued_at: u64, unfunded_cap: Option<u64>) -> bool {
+    if account == Principal::anonymous() {
+        return false;
+    }
+    DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| {
+        if let Some(existing) = addresses.get(&account) {
+            if existing.address == address {
+                return false;
+            }
+            let seq = DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| {
+                let seq = order.last_key_value().map_or(0, |(last, _)| last + 1);
+                order.remove(&existing.seq);
+                order.insert(seq, account);
+                seq
+            });
+            addresses.insert(
+                account,
+                StoredDepositAddress {
+                    address,
+                    issued_at,
+                    seq,
+                },
+            );
+            return true;
+        }
+        if let Some(cap) = unfunded_cap {
+            if addresses.len() >= cap {
+                return false;
+            }
+            let acquired = DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| {
+                let mut state = *stored.get();
+                if state
+                    .try_acquire(
+                        issued_at,
+                        1,
+                        DEPOSIT_ADDRESS_REG_INTERVAL_NS,
+                        DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS,
+                        "too many unfunded deposit address registrations",
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                stored.set(state);
+                true
+            });
+            if !acquired {
+                return false;
+            }
+        }
+        let seq = DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| {
+            let seq = order.last_key_value().map_or(0, |(last, _)| last + 1);
+            order.insert(seq, account);
+            seq
+        });
+        addresses.insert(
+            account,
+            StoredDepositAddress {
+                address,
+                issued_at,
+                seq,
+            },
+        );
+        true
+    })
+}
+
+/// Records `account`'s derived deposit `address` on a `deposit_address` call. Repeated calls with
+/// the same address are idempotent; key rotation updates the stored address in place. First-time
+/// registrations for unfunded principals (absent from `BALANCES`) are bounded by
+/// `MAX_UNFUNDED_DEPOSIT_ADDRESSES` and `DEPOSIT_ADDRESS_RATE_LIMIT`, while funded accounts bypass
+/// those unfunded limits.
+pub fn record_deposit_address_on_issue(account: Principal, address: [u8; 20], issued_at: u64) {
+    let unfunded_cap = crate::balance_i64(account)
+        .is_none()
+        .then_some(MAX_UNFUNDED_DEPOSIT_ADDRESSES);
+    upsert_deposit_address(account, address, issued_at, unfunded_cap);
+}
+
+/// Records `account`'s deposit `address` when a deposit is credited (`>= MINIMUM_PURCHASE`).
+/// Always records regardless of the unfunded cap or rate limiter, and updates in place on key
+/// rotation.
+pub fn record_deposit_address_on_claim(account: Principal, address: [u8; 20], issued_at: u64) {
+    upsert_deposit_address(account, address, issued_at, None);
+}
+
+pub fn list_deposit_addresses(request: DepositAddressesRequest) -> DepositAddressesResult {
+    let limit = page_limit(request.limit)?;
+    let total = DEPOSIT_ADDRESS_ORDER.with_borrow(|order| order.len());
+    if total == 0 {
+        return Ok(DepositAddressesPage {
+            entries: Vec::new(),
+            next: None,
+            total: 0,
+        });
+    }
+    let end = request.start.unwrap_or(u64::MAX);
+    let mut pairs: Vec<(u64, Principal)> = DEPOSIT_ADDRESS_ORDER.with_borrow(|order| {
+        order
+            .range(..=end)
+            .rev()
+            .take(limit + 1)
+            .map(|entry| (*entry.key(), entry.value()))
+            .collect()
+    });
+    let next = if pairs.len() > limit {
+        pairs.pop().map(|(seq, _)| seq)
+    } else {
+        None
+    };
+    let entries = DEPOSIT_ADDRESSES.with_borrow(|addresses| {
+        pairs
+            .into_iter()
+            .map(|(_, account)| {
+                let stored = addresses
+                    .get(&account)
+                    .expect("deposit address order entry points to a stored address");
+                DepositAddressEntry {
+                    account,
+                    address: crate::ethereum::checksummed(&stored.address),
+                    issued_at: stored.issued_at,
+                }
+            })
+            .collect()
+    });
+    Ok(DepositAddressesPage { entries, next, total })
 }
 
 /// The anonymous principal is shared by everyone, so nothing can be credited to it.
@@ -752,6 +1307,40 @@ mod tests {
         ClaimedDeposit::Chain(chain_deposit_key(chain_id, transaction, log_index))
     }
 
+    fn credit_keys(
+        account: Principal,
+        keys: &[ClaimedDeposit],
+        credited: u128,
+        refund_claim_fee: bool,
+    ) -> PurchaseResult {
+        let transfers: Vec<ClaimedTransfer> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, &deposit)| {
+                let share = if index == 0 { credited } else { 0 };
+                let (chain, log_index) = match deposit {
+                    ClaimedDeposit::Ethereum { key, .. } => (
+                        PaymentChain::Ethereum,
+                        u32::from_be_bytes(key[32..36].try_into().unwrap()),
+                    ),
+                    ClaimedDeposit::Chain(key) => (
+                        PaymentChain::Base,
+                        u32::from_be_bytes(key.0[40..44].try_into().unwrap()),
+                    ),
+                };
+                ClaimedTransfer {
+                    deposit,
+                    chain,
+                    asset: Stablecoin::Usdc,
+                    token_amount: share / u128::from(MICRODOLLAR),
+                    credited: share,
+                    log_index,
+                }
+            })
+            .collect();
+        credit_claimed_deposits(account, [0xAA; 20], &transfers, 1_000_000_000, refund_claim_fee)
+    }
+
     #[test]
     fn a_stablecoin_base_unit_buys_a_microdollar() {
         assert_eq!(MICRODOLLAR, 100);
@@ -772,7 +1361,7 @@ mod tests {
         let minimum = u128::from(MINIMUM_PURCHASE);
         crate::credit(alice, fee).unwrap();
         crate::charge_pointless_claim(alice).unwrap();
-        credit_claimed_deposits(alice, &keys[..2], minimum, true).unwrap();
+        credit_keys(alice, &keys[..2], minimum, true).unwrap();
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]) && !is_credited(&keys[2]));
     }
 
@@ -789,13 +1378,13 @@ mod tests {
         crate::credit(alice, fee).unwrap();
         crate::charge_pointless_claim(alice).unwrap();
 
-        credit_claimed_deposits(alice, &[eth], minimum, true).unwrap();
+        credit_keys(alice, &[eth], minimum, true).unwrap();
         assert!(is_credited(&eth));
         assert!(!is_credited(&base));
         assert!(!is_credited(&other_chain));
 
         crate::charge_pointless_claim(alice).unwrap();
-        credit_claimed_deposits(alice, &[base], minimum, true).unwrap();
+        credit_keys(alice, &[base], minimum, true).unwrap();
         assert!(is_credited(&eth));
         assert!(is_credited(&base));
         assert!(!is_credited(&other_chain));
@@ -815,17 +1404,14 @@ mod tests {
         crate::charge_pointless_claim(carol).unwrap();
 
         assert_eq!(
-            credit_claimed_deposits(carol, &keys, minimum - 1, true),
+            credit_keys(carol, &keys, minimum - 1, true),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&keys[0]), "a refused claim records nothing");
-        assert_eq!(
-            credit_claimed_deposits(carol, &keys[..0], 0, true),
-            Err(Error::NothingToClaim)
-        );
+        assert_eq!(credit_keys(carol, &keys[..0], 0, true), Err(Error::NothingToClaim));
         assert_eq!(crate::stored_balance(carol), Some(Int::from(0)));
 
-        let purchase = credit_claimed_deposits(carol, &keys, minimum, true).unwrap();
+        let purchase = credit_keys(carol, &keys, minimum, true).unwrap();
         assert_eq!(purchase.credited, minimum);
         assert!(is_credited(&keys[0]) && is_credited(&keys[1]));
     }
@@ -1020,7 +1606,7 @@ mod tests {
         })
         .unwrap();
         crate::charge_pointless_claim(alice).unwrap();
-        credit_claimed_deposits(
+        credit_keys(
             alice,
             &[ClaimedDeposit::Ethereum {
                 chain_id: BASE_CHAIN_ID,
@@ -1062,7 +1648,7 @@ mod tests {
         );
 
         crate::charge_pointless_claim(alice).unwrap();
-        credit_claimed_deposits(alice, &[chain_key(10, &[0x66; 32], 0)], minimum, true).unwrap();
+        credit_keys(alice, &[chain_key(10, &[0x66; 32], 0)], minimum, true).unwrap();
         assert!(has_chain_claims(10));
         assert!(!has_chain_claims(9));
         assert!(!has_chain_claims(11));
@@ -1171,15 +1757,15 @@ mod tests {
         crate::charge_pointless_claim(bob).unwrap();
 
         assert!(matches!(
-            credit_claimed_deposits(bob, &[key], i64::MAX as u128 + 1, true),
+            credit_keys(bob, &[key], i64::MAX as u128 + 1, true),
             Err(Error::InvalidArgument(_))
         ));
         assert!(!is_credited(&key), "a refused credit records no deposit");
 
-        credit_claimed_deposits(bob, &[eth_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), true).unwrap();
+        credit_keys(bob, &[eth_key(&[8; 32], 1)], u128::from(MINIMUM_PURCHASE), true).unwrap();
         assert!(
             matches!(
-                credit_claimed_deposits(bob, &[key], i64::MAX as u128, true),
+                credit_keys(bob, &[key], i64::MAX as u128, true),
                 Err(Error::InvalidArgument(_))
             ),
             "the balance after the credit must fit too"
@@ -1198,22 +1784,19 @@ mod tests {
         crate::charge_pointless_claim(account).unwrap();
 
         assert_eq!(
-            credit_claimed_deposits(account, &[key], minimum - 1, true),
+            credit_keys(account, &[key], minimum - 1, true),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert!(!is_credited(&key));
         assert_eq!(crate::stored_balance(account), Some(Int::from(-fee)));
-        assert_eq!(
-            credit_claimed_deposits(account, &[key], 0, true),
-            Err(Error::NothingToClaim)
-        );
+        assert_eq!(credit_keys(account, &[key], 0, true), Err(Error::NothingToClaim));
 
-        let purchase = credit_claimed_deposits(account, &[key], minimum, true).unwrap();
+        let purchase = credit_keys(account, &[key], minimum, true).unwrap();
         assert_eq!(purchase.credited, Nat::from(MINIMUM_PURCHASE));
         assert_eq!(purchase.balance, Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()));
         assert!(is_credited(&key));
         assert_eq!(
-            credit_claimed_deposits(
+            credit_keys(
                 Principal::self_authenticating([13]),
                 &[eth_key(&[3; 32], 0)],
                 minimum,
@@ -1231,18 +1814,15 @@ mod tests {
         let minimum = u128::from(MINIMUM_PURCHASE);
 
         assert_eq!(crate::stored_balance(newcomer), None);
+        assert_eq!(credit_keys(newcomer, &[key], 0, false), Err(Error::NothingToClaim));
         assert_eq!(
-            credit_claimed_deposits(newcomer, &[key], 0, false),
-            Err(Error::NothingToClaim)
-        );
-        assert_eq!(
-            credit_claimed_deposits(newcomer, &[key], minimum - 1, false),
+            credit_keys(newcomer, &[key], minimum - 1, false),
             Err(Error::PurchaseTooSmall((minimum - 1).into()))
         );
         assert_eq!(crate::stored_balance(newcomer), None);
         assert!(!is_credited(&key));
 
-        let purchase = credit_claimed_deposits(newcomer, &[key], minimum, false).unwrap();
+        let purchase = credit_keys(newcomer, &[key], minimum, false).unwrap();
         assert_eq!(purchase.credited, Nat::from(MINIMUM_PURCHASE));
         assert_eq!(purchase.balance, Int::from(i64::try_from(MINIMUM_PURCHASE).unwrap()));
         assert_eq!(
@@ -1251,7 +1831,7 @@ mod tests {
         );
         assert!(is_credited(&key));
 
-        let concurrent = credit_claimed_deposits(newcomer, &[key_second], minimum, false).unwrap();
+        let concurrent = credit_keys(newcomer, &[key_second], minimum, false).unwrap();
         assert_eq!(concurrent.credited, Nat::from(MINIMUM_PURCHASE));
         assert_eq!(
             concurrent.balance,
@@ -1465,5 +2045,332 @@ mod tests {
         assert_eq!(eth_deposit.tx_hash(), tx);
         let base_deposit = ClaimedDeposit::Chain(chain_deposit_key(8453, &tx, 1));
         assert_eq!(base_deposit.tx_hash(), tx);
+    }
+
+    #[test]
+    fn stored_deposit_record_and_keys_roundtrip() {
+        let mut max_principal = [0xABu8; 29];
+        max_principal[28] = 0x02;
+        for (account, chain, asset) in [
+            (
+                Principal::management_canister(),
+                PaymentChain::Ethereum,
+                Stablecoin::Usdc,
+            ),
+            (
+                Principal::self_authenticating([0x12]),
+                PaymentChain::Ethereum,
+                Stablecoin::Usdt,
+            ),
+            (
+                Principal::from_slice(&max_principal),
+                PaymentChain::Base,
+                Stablecoin::Usdc,
+            ),
+        ] {
+            let record = StoredDepositRecord {
+                account,
+                chain,
+                asset,
+                token_amount: 12_345_678,
+                credited: 1_234_567_800,
+                tx_hash: [0x99; 32],
+                log_index: 7,
+                credited_at: 1_700_000_000_000_000_000,
+            };
+            let encoded = record.to_bytes().into_owned();
+            assert_eq!(StoredDepositRecord::from_bytes(Cow::Owned(encoded)), record);
+
+            let key = AccountDepositKey {
+                account,
+                deposit_id: 42,
+            };
+            let key_bytes = key.to_bytes().into_owned();
+            assert_eq!(key_bytes.len(), ACCOUNT_DEPOSIT_KEY_SIZE);
+            assert_eq!(AccountDepositKey::from_bytes(Cow::Owned(key_bytes)), key);
+        }
+
+        let stored_addr = StoredDepositAddress {
+            address: [0x5Au8; 20],
+            issued_at: 1_700_000_000_123_456_789,
+            seq: 9,
+        };
+        let encoded_addr = stored_addr.to_bytes().into_owned();
+        assert_eq!(encoded_addr.len(), STORED_DEPOSIT_ADDRESS_SIZE);
+        assert_eq!(StoredDepositAddress::from_bytes(Cow::Owned(encoded_addr)), stored_addr);
+    }
+
+    #[test]
+    fn deposit_log_records_transfers_pages_newest_first_and_filters_by_account() {
+        DEPOSIT_LOG.with_borrow_mut(|log| log.clear_new());
+        DEPOSIT_LOG_BY_ACCOUNT.with_borrow_mut(|index| index.clear_new());
+
+        let alice = Principal::self_authenticating([0xC1]);
+        let bob = Principal::self_authenticating([0xC2]);
+        let carol = Principal::self_authenticating([0xC3]);
+
+        assert_eq!(
+            list_deposits(DepositsRequest::default()),
+            Ok(DepositsPage {
+                entries: Vec::new(),
+                next: None,
+                total: 0,
+            })
+        );
+        assert!(matches!(
+            list_deposits(DepositsRequest {
+                start: None,
+                limit: Some(0),
+                account: None,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let tx0 = [0x10; 32];
+        let tx1 = [0x20; 32];
+        let tx2 = [0x30; 32];
+        credit_claimed_deposits(
+            alice,
+            [0xA1; 20],
+            &[ClaimedTransfer {
+                deposit: eth_key(&tx0, 2),
+                chain: PaymentChain::Ethereum,
+                asset: Stablecoin::Usdc,
+                token_amount: 10_000_000,
+                credited: 1_000_000_000,
+                log_index: 2,
+            }],
+            100,
+            false,
+        )
+        .unwrap();
+        credit_claimed_deposits(
+            bob,
+            [0xB2; 20],
+            &[ClaimedTransfer {
+                deposit: chain_key(BASE_CHAIN_ID, &tx1, 0),
+                chain: PaymentChain::Base,
+                asset: Stablecoin::Usdc,
+                token_amount: 12_000_000,
+                credited: 1_200_000_000,
+                log_index: 0,
+            }],
+            200,
+            false,
+        )
+        .unwrap();
+        credit_claimed_deposits(
+            alice,
+            [0xA1; 20],
+            &[ClaimedTransfer {
+                deposit: eth_key(&tx2, 5),
+                chain: PaymentChain::Ethereum,
+                asset: Stablecoin::Usdt,
+                token_amount: 15_000_000,
+                credited: 1_500_000_000,
+                log_index: 5,
+            }],
+            300,
+            false,
+        )
+        .unwrap();
+
+        let page1 = list_deposits(DepositsRequest {
+            start: None,
+            limit: Some(2),
+            account: None,
+        })
+        .unwrap();
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.next, Some(0));
+        assert_eq!(page1.entries.len(), 2);
+        assert_eq!(page1.entries[0].id, 2);
+        assert_eq!(page1.entries[0].account, alice);
+        assert_eq!(page1.entries[0].asset, Stablecoin::Usdt);
+        assert_eq!(page1.entries[0].status, DepositStatus::Credited);
+        assert_eq!(page1.entries[1].id, 1);
+        assert_eq!(page1.entries[1].account, bob);
+        assert_eq!(page1.entries[1].chain, PaymentChain::Base);
+
+        let page2 = list_deposits(DepositsRequest {
+            start: page1.next,
+            limit: Some(2),
+            account: None,
+        })
+        .unwrap();
+        assert_eq!(page2.total, 3);
+        assert_eq!(page2.next, None);
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].id, 0);
+        assert_eq!(page2.entries[0].account, alice);
+        assert_eq!(page2.entries[0].log_index, 2);
+
+        let alice_page1 = list_deposits(DepositsRequest {
+            start: None,
+            limit: Some(1),
+            account: Some(alice),
+        })
+        .unwrap();
+        assert_eq!(alice_page1.total, 2);
+        assert_eq!(alice_page1.entries.len(), 1);
+        assert_eq!(alice_page1.entries[0].id, 2);
+        assert_eq!(alice_page1.next, Some(0));
+
+        let alice_page2 = list_deposits(DepositsRequest {
+            start: alice_page1.next,
+            limit: Some(1),
+            account: Some(alice),
+        })
+        .unwrap();
+        assert_eq!(alice_page2.total, 2);
+        assert_eq!(alice_page2.entries.len(), 1);
+        assert_eq!(alice_page2.entries[0].id, 0);
+        assert_eq!(alice_page2.next, None);
+
+        let carol_page = list_deposits(DepositsRequest {
+            start: None,
+            limit: Some(10),
+            account: Some(carol),
+        })
+        .unwrap();
+        assert_eq!(carol_page.total, 0);
+        assert!(carol_page.entries.is_empty());
+        assert_eq!(carol_page.next, None);
+    }
+
+    #[test]
+    fn deposit_address_registry_records_once_and_pages_newest_first() {
+        DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
+        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+
+        let alice = Principal::self_authenticating([0xD1]);
+        let bob = Principal::self_authenticating([0xD2]);
+        let carol = Principal::self_authenticating([0xD3]);
+
+        record_deposit_address_on_issue(Principal::anonymous(), [0x01; 20], 50);
+        assert_eq!(
+            list_deposit_addresses(DepositAddressesRequest::default())
+                .unwrap()
+                .total,
+            0
+        );
+
+        record_deposit_address_on_issue(alice, [0x11; 20], 100);
+        record_deposit_address_on_issue(alice, [0x11; 20], 999);
+        record_deposit_address_on_issue(bob, [0x33; 20], 200);
+        record_deposit_address_on_issue(carol, [0x44; 20], 300);
+
+        let page1 = list_deposit_addresses(DepositAddressesRequest {
+            start: None,
+            limit: Some(2),
+        })
+        .unwrap();
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.next, Some(0));
+        assert_eq!(page1.entries.len(), 2);
+        assert_eq!(page1.entries[0].account, carol);
+        assert_eq!(page1.entries[0].issued_at, 300);
+        assert_eq!(page1.entries[1].account, bob);
+        assert_eq!(page1.entries[1].issued_at, 200);
+
+        let page2 = list_deposit_addresses(DepositAddressesRequest {
+            start: page1.next,
+            limit: Some(2),
+        })
+        .unwrap();
+        assert_eq!(page2.total, 3);
+        assert_eq!(page2.next, None);
+        assert_eq!(page2.entries.len(), 1);
+        assert_eq!(page2.entries[0].account, alice);
+        assert_eq!(page2.entries[0].address, crate::ethereum::checksummed(&[0x11; 20]));
+        assert_eq!(page2.entries[0].issued_at, 100);
+
+        assert_eq!(page_limit(None), Ok(MAX_PAGE_LIMIT as usize));
+        assert_eq!(page_limit(Some(MAX_PAGE_LIMIT + 50)), Ok(MAX_PAGE_LIMIT as usize));
+        assert!(matches!(page_limit(Some(0)), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn deposit_address_registry_bounds_unfunded_writes_and_bypasses_for_funded_and_claims() {
+        DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
+        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+
+        let t0 = 5_000_000_000_000u64;
+        for i in 0..DEPOSIT_ADDRESS_REG_BURST {
+            let p = Principal::self_authenticating((0x1000u32 + i as u32).to_be_bytes());
+            assert!(upsert_deposit_address(
+                p,
+                [i as u8; 20],
+                t0,
+                Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+            ));
+        }
+        let throttled = Principal::self_authenticating(0x2000u32.to_be_bytes());
+        assert!(!upsert_deposit_address(
+            throttled,
+            [0xEE; 20],
+            t0,
+            Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+        ));
+        assert_eq!(
+            list_deposit_addresses(DepositAddressesRequest::default())
+                .unwrap()
+                .total,
+            DEPOSIT_ADDRESS_REG_BURST
+        );
+
+        assert!(upsert_deposit_address(
+            throttled,
+            [0xEE; 20],
+            t0 + DEPOSIT_ADDRESS_REG_INTERVAL_NS,
+            Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+        ));
+
+        let capped = Principal::self_authenticating(0x2001u32.to_be_bytes());
+        assert!(!upsert_deposit_address(
+            capped,
+            [0xEF; 20],
+            t0 + DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS,
+            Some(DEPOSIT_ADDRESS_REG_BURST + 1)
+        ));
+
+        crate::credit(capped, 100).unwrap();
+        record_deposit_address_on_issue(capped, [0xEF; 20], t0);
+        let after_funded = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(after_funded.total, DEPOSIT_ADDRESS_REG_BURST + 2);
+        assert_eq!(after_funded.entries[0].account, capped);
+
+        let claimant = Principal::self_authenticating(0x2002u32.to_be_bytes());
+        record_deposit_address_on_claim(claimant, [0xFA; 20], t0);
+        let after_claim = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(after_claim.total, DEPOSIT_ADDRESS_REG_BURST + 3);
+        assert_eq!(after_claim.entries[0].account, claimant);
+    }
+
+    #[test]
+    fn deposit_address_registry_updates_on_key_rotation() {
+        DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
+        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+
+        let alice = Principal::self_authenticating([0xE1]);
+        let bob = Principal::self_authenticating([0xE2]);
+        let t0 = 1_000_000_000u64;
+
+        record_deposit_address_on_issue(alice, [0x11; 20], t0);
+        record_deposit_address_on_issue(bob, [0x22; 20], t0 + 10);
+        record_deposit_address_on_claim(alice, [0x99; 20], t0 + 20);
+
+        let page = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].account, alice);
+        assert_eq!(page.entries[0].address, crate::ethereum::checksummed(&[0x99; 20]));
+        assert_eq!(page.entries[0].issued_at, t0 + 20);
+        assert_eq!(page.entries[1].account, bob);
+        assert_eq!(page.entries[1].address, crate::ethereum::checksummed(&[0x22; 20]));
+        assert_eq!(page.entries[1].issued_at, t0 + 10);
     }
 }

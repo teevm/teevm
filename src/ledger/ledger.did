@@ -106,6 +106,68 @@ type DelegatedPurchase = record {
 };
 type DelegatedPurchaseResult = variant { Ok : DelegatedPurchase; Err : Error };
 type CreditedDepositsResult = variant { Ok : vec text; Err : Error };
+// Status of a recorded deposit. The ledger records only credited deposits; pending deposits live
+// in the off-chain watcher.
+type DepositStatus = variant { Credited };
+type DepositsRequest = record {
+  // Inclusive upper-bound deposit id cursor (newest first). Absent starts from the newest entry.
+  start : opt nat64;
+  // Maximum entries to return (default and cap: 100). Must be positive when set.
+  limit : opt nat32;
+  // Optional filter returning only deposits credited to this principal.
+  account : opt principal;
+};
+type DepositRecord = record {
+  id : nat64;
+  account : principal;
+  chain : PaymentChain;
+  asset : Stablecoin;
+  token_amount : nat;
+  credited : nat;
+  tx_hash : text;
+  log_index : nat32;
+  credited_at : nat64;
+  status : DepositStatus;
+};
+type DepositsPage = record {
+  entries : vec DepositRecord;
+  next : opt nat64;
+  total : nat64;
+};
+type DepositsResult = variant { Ok : DepositsPage; Err : Error };
+type DepositAddressesRequest = record {
+  // Inclusive upper-bound sequence cursor (newest first). Absent starts from the newest entry.
+  start : opt nat64;
+  // Maximum entries to return (default and cap: 100). Must be positive when set.
+  limit : opt nat32;
+};
+type DepositAddressEntry = record {
+  account : principal;
+  address : text;
+  issued_at : nat64;
+};
+type DepositAddressesPage = record {
+  entries : vec DepositAddressEntry;
+  next : opt nat64;
+  total : nat64;
+};
+type DepositAddressesResult = variant { Ok : DepositAddressesPage; Err : Error };
+type AccountsRequest = record {
+  // Inclusive lower-bound principal cursor (ascending principal order). Absent starts from the first account.
+  start : opt principal;
+  // Maximum entries to return (default and cap: 100). Must be positive when set.
+  limit : opt nat32;
+};
+type AccountEntry = record {
+  account : principal;
+  balance : int;
+};
+type AccountsPage = record {
+  entries : vec AccountEntry;
+  next : opt principal;
+  total : nat64;
+};
+type AccountsResult = variant { Ok : AccountsPage; Err : Error };
 type Stablecoin = variant { Usdc; Usdt };
 // Moves tokens out of a deposit address. The address pays the gas in ETH, so it must first hold at
 // least the gas limit times `max_fee_per_gas`.
@@ -208,6 +270,12 @@ service : {
   // Returns the subset of request.tx_hashes already recorded as credited to request.account on
   // request.chain. Only a controller or the configured claimer may call this.
   credited_deposits_for : (ClaimDepositsForRequest) -> (CreditedDepositsResult) query;
+  // Returns credited deposit history recorded since upgrade, newest first. Only a controller may.
+  deposits : (DepositsRequest) -> (DepositsResult) query;
+  // Returns deposit addresses recorded since upgrade, newest first. Only a controller may.
+  deposit_addresses : (DepositAddressesRequest) -> (DepositAddressesResult) query;
+  // Returns stored accounts and balances in ascending principal order. Only a controller may.
+  accounts : (AccountsRequest) -> (AccountsResult) query;
   // Returns the configured delegated claimer principal. Only a controller may.
   claimer : () -> (ClaimerResult) query;
   deposit_address : () -> (DepositAddressResult);

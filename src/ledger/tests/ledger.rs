@@ -22,8 +22,9 @@ use pocket_ic::{
     CanisterSettings, EnvironmentVariable, PocketIc, common::rest::BlobCompression, query_candid_as, update_candid_as,
 };
 use teevm_ledger_api::{
-    BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments, ChargeRequest, ChargerSetResult,
-    ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR, DelegatedPurchaseResult, Error,
+    AccountEntry, AccountsRequest, AccountsResult, BASE_CHAIN_ID, BASE_USDC_CONTRACT, BalanceResult, BasePayments,
+    ChargeRequest, ChargerSetResult, ClaimDepositsForRequest, ClaimDepositsRequest, ClaimerResult, DOLLAR,
+    DelegatedPurchaseResult, DepositAddressesRequest, DepositAddressesResult, DepositsRequest, DepositsResult, Error,
     EthereumPayments, GrantRequest, POINTLESS_CLAIM_FEE, PaymentChain, PaymentConfig, PaymentConfigResult,
     PurchaseResult, SetClaimerResult, SetPaymentConfigResult, TEEVM_ID_VAR,
 };
@@ -159,6 +160,24 @@ impl Ledger {
 
     fn claimer_as(&self, sender: Principal) -> ClaimerResult {
         query_candid_as::<_, (ClaimerResult,)>(&self.pic, self.id, sender, "claimer", ())
+            .unwrap()
+            .0
+    }
+
+    fn deposits_as(&self, sender: Principal, request: DepositsRequest) -> DepositsResult {
+        query_candid_as::<_, (DepositsResult,)>(&self.pic, self.id, sender, "deposits", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn deposit_addresses_as(&self, sender: Principal, request: DepositAddressesRequest) -> DepositAddressesResult {
+        query_candid_as::<_, (DepositAddressesResult,)>(&self.pic, self.id, sender, "deposit_addresses", (request,))
+            .unwrap()
+            .0
+    }
+
+    fn accounts_as(&self, sender: Principal, request: AccountsRequest) -> AccountsResult {
+        query_candid_as::<_, (AccountsResult,)>(&self.pic, self.id, sender, "accounts", (request,))
             .unwrap()
             .0
     }
@@ -981,6 +1000,132 @@ fn an_upgrade_from_c15fc01_preserves_dual_chain_config_and_balances() {
     assert_eq!(ledger.balance(alice), Some(Int::from(DOLLAR)));
     assert_eq!(ledger.config(), dual);
     assert_eq!(ledger.claimer_as(ledger.controller), Ok(None));
+}
+
+#[test]
+fn accounts_lists_granted_accounts_pages_and_enforces_controller_auth() {
+    let teevm = principal(0x7E);
+    let watcher = principal(0x55);
+    let stranger = principal(0x44);
+    let mut users = [principal(0x11), principal(0x12), principal(0x13)];
+    users.sort();
+    let ledger = Ledger::install(Some(teevm));
+
+    assert_eq!(ledger.set_claimer(ledger.controller, Some(watcher)), Ok(()));
+    let configured: SetPaymentConfigResult = update_candid_as::<_, (SetPaymentConfigResult,)>(
+        &ledger.pic,
+        ledger.id,
+        ledger.controller,
+        "set_payment_config",
+        (ethereum_config(),),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(configured, Ok(()));
+
+    assert_eq!(ledger.grant(ledger.controller, users[0], DOLLAR), Ok(Int::from(DOLLAR)));
+    assert_eq!(ledger.grant(ledger.controller, users[1], 1), Ok(Int::from(1)));
+    assert_eq!(
+        ledger.grant(ledger.controller, users[2], 3 * DOLLAR),
+        Ok(Int::from(3 * DOLLAR))
+    );
+    let hash = format!("0x{}", "ab".repeat(32));
+    assert!(matches!(
+        ledger.claim(users[1], vec![hash]),
+        Err(Error::PaymentFailed(_))
+    ));
+    let debt = Int::from(1 - fee());
+
+    for caller in [users[0], stranger, teevm, watcher, Principal::anonymous()] {
+        assert!(unauthorized(ledger.accounts_as(caller, AccountsRequest::default())));
+        assert!(unauthorized(ledger.deposits_as(caller, DepositsRequest::default())));
+        assert!(unauthorized(
+            ledger.deposit_addresses_as(caller, DepositAddressesRequest::default())
+        ));
+    }
+
+    assert!(matches!(
+        ledger.accounts_as(
+            ledger.controller,
+            AccountsRequest {
+                start: None,
+                limit: Some(0),
+            }
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let page1 = ledger
+        .accounts_as(
+            ledger.controller,
+            AccountsRequest {
+                start: None,
+                limit: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.next, Some(users[2]));
+    assert_eq!(
+        page1.entries,
+        vec![
+            AccountEntry {
+                account: users[0],
+                balance: Int::from(DOLLAR),
+            },
+            AccountEntry {
+                account: users[1],
+                balance: debt.clone(),
+            },
+        ]
+    );
+
+    let page2 = ledger
+        .accounts_as(
+            ledger.controller,
+            AccountsRequest {
+                start: page1.next,
+                limit: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.next, None);
+    assert_eq!(
+        page2.entries,
+        vec![AccountEntry {
+            account: users[2],
+            balance: Int::from(3 * DOLLAR),
+        }]
+    );
+
+    let all = ledger
+        .accounts_as(
+            ledger.controller,
+            AccountsRequest {
+                start: None,
+                limit: Some(500),
+            },
+        )
+        .unwrap();
+    assert_eq!(all.total, 3);
+    assert_eq!(all.next, None);
+    assert_eq!(all.entries.len(), 3);
+
+    ledger
+        .pic
+        .upgrade_canister(
+            ledger.id,
+            ledger_wasm(),
+            encode_args(()).unwrap(),
+            Some(ledger.controller),
+        )
+        .unwrap();
+
+    let after_upgrade = ledger
+        .accounts_as(ledger.controller, AccountsRequest::default())
+        .unwrap();
+    assert_eq!(after_upgrade, all);
 }
 
 #[derive(Clone, Copy)]

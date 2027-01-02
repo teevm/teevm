@@ -106,3 +106,21 @@ pub fn ledger_6352d58_wasm() -> Vec<u8> {
         )
     })
 }
+
+/// The ledger wasm at 7398de5 (v0.5.0 on main, prior to deposit history, deposit address registry,
+/// and accounts listing). `scripts/test.sh` builds it and sets `TEEVM_LEDGER_7398DE5_WASM`.
+#[allow(dead_code)]
+pub fn ledger_7398de5_wasm() -> Vec<u8> {
+    let path = std::env::var_os("TEEVM_LEDGER_7398DE5_WASM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/wasm32-unknown-unknown/release/teevm_ledger_7398de5.wasm")
+        });
+    std::fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "cannot read {}: {error}; run scripts/test.sh or set TEEVM_LEDGER_7398DE5_WASM",
+            path.display()
+        )
+    })
+}
