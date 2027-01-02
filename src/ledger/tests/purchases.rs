@@ -4360,6 +4360,20 @@ fn deposit_addresses_registry_records_once_per_principal_on_issue_and_claim_and_
 
     ledger.pic.advance_time(Duration::from_secs(30));
     let bob_offline_addr = derive_deposit_address_offline(&root.public_key, &root.chain_code, bob);
+    let bob_small_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_offline_addr, 5_000_000);
+    base_anvil.finalize();
+    assert_eq!(
+        ledger.claim_for_on(watcher, bob, PaymentChain::Base, &[&bob_small_tx]),
+        Err(Error::PurchaseTooSmall(Nat::from(5 * DOLLAR)))
+    );
+    assert_eq!(
+        ledger
+            .deposit_addresses_as(ledger.controller, DepositAddressesRequest::default())
+            .unwrap(),
+        after_alice,
+        "a below-minimum claim must not record an unfunded principal in deposit_addresses"
+    );
+
     let bob_base_tx = base_anvil.send_tokens(BASE_USDC_CONTRACT, &bob_offline_addr, 12_000_000);
     base_anvil.finalize();
     assert_eq!(

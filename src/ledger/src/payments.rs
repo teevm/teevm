@@ -28,6 +28,16 @@ const DEPOSIT_LOG_MEMORY: MemoryId = MemoryId::new(14);
 const DEPOSIT_LOG_BY_ACCOUNT_MEMORY: MemoryId = MemoryId::new(15);
 const DEPOSIT_ADDRESSES_MEMORY: MemoryId = MemoryId::new(16);
 const DEPOSIT_ADDRESS_ORDER_MEMORY: MemoryId = MemoryId::new(17);
+const DEPOSIT_ADDRESS_RATE_LIMIT_MEMORY: MemoryId = MemoryId::new(18);
+
+/// Maximum number of deposit addresses recorded from unfunded `deposit_address` calls.
+/// Funded accounts and credited claims bypass this cap so real depositors are always recorded.
+pub const MAX_UNFUNDED_DEPOSIT_ADDRESSES: u64 = 10_000;
+/// Global GCRA spacing per new unfunded principal recorded by `deposit_address`.
+pub const DEPOSIT_ADDRESS_REG_INTERVAL_NS: u64 = 10_000_000_000;
+/// Global burst capacity for new unfunded principals recorded by `deposit_address`.
+pub const DEPOSIT_ADDRESS_REG_BURST: u64 = 60;
+const DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS: u64 = DEPOSIT_ADDRESS_REG_BURST * DEPOSIT_ADDRESS_REG_INTERVAL_NS;
 
 /// Global GCRA spacing per HTTPS outcall for claims that cannot prepay `POINTLESS_CLAIM_FEE`.
 pub const NEW_ACCOUNT_OUTCALL_INTERVAL_NS: u64 = 20_000_000_000;
@@ -537,12 +547,13 @@ impl Storable for AccountDepositKey {
 }
 
 const STORED_DEPOSIT_ADDRESS_VERSION_V1: u8 = 1;
-const STORED_DEPOSIT_ADDRESS_SIZE: usize = 1 + 20 + 8;
+const STORED_DEPOSIT_ADDRESS_SIZE: usize = 1 + 20 + 8 + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StoredDepositAddress {
     address: [u8; 20],
     issued_at: u64,
+    seq: u64,
 }
 
 impl Storable for StoredDepositAddress {
@@ -551,6 +562,7 @@ impl Storable for StoredDepositAddress {
         bytes[0] = STORED_DEPOSIT_ADDRESS_VERSION_V1;
         bytes[1..21].copy_from_slice(&self.address);
         bytes[21..29].copy_from_slice(&self.issued_at.to_be_bytes());
+        bytes[29..37].copy_from_slice(&self.seq.to_be_bytes());
         Cow::Owned(bytes.to_vec())
     }
 
@@ -572,7 +584,12 @@ impl Storable for StoredDepositAddress {
         );
         let address: [u8; 20] = slice[1..21].try_into().expect("20-byte EVM address");
         let issued_at = u64::from_be_bytes(slice[21..29].try_into().expect("8-byte issued_at"));
-        Self { address, issued_at }
+        let seq = u64::from_be_bytes(slice[29..37].try_into().expect("8-byte seq"));
+        Self {
+            address,
+            issued_at,
+            seq,
+        }
     }
 
     const BOUND: Bound = Bound::Bounded {
@@ -639,6 +656,10 @@ thread_local! {
     /// Append-only sequence index over `DEPOSIT_ADDRESSES` for O(log N) newest-first paging.
     static DEPOSIT_ADDRESS_ORDER: RefCell<StableBTreeMap<u64, Principal, Memory>> =
         RefCell::new(StableBTreeMap::init(memory(DEPOSIT_ADDRESS_ORDER_MEMORY)));
+
+    /// Global GCRA rate limiter bounding first-time registry writes from unfunded `deposit_address` calls.
+    static DEPOSIT_ADDRESS_RATE_LIMIT: RefCell<Cell<GcraRateLimit, Memory>> =
+        RefCell::new(Cell::init(memory(DEPOSIT_ADDRESS_RATE_LIMIT_MEMORY), GcraRateLimit::default()));
 }
 
 pub fn config() -> PaymentConfig {
@@ -945,6 +966,7 @@ fn append_deposit_log(account: Principal, transfer: &ClaimedTransfer, credited_a
 /// if the credit fails or is below the minimum.
 pub fn credit_claimed_deposits(
     account: Principal,
+    deposit_address: [u8; 20],
     transfers: &[ClaimedTransfer],
     credited_at: u64,
     refund_claim_fee: bool,
@@ -971,6 +993,7 @@ pub fn credit_claimed_deposits(
     } else {
         crate::credit(account, amount)?
     };
+    record_deposit_address_on_claim(account, deposit_address, credited_at);
     for transfer in transfers {
         match transfer.deposit {
             ClaimedDeposit::Ethereum { chain_id, key } => {
@@ -1068,21 +1091,90 @@ pub fn list_deposits(request: DepositsRequest) -> DepositsResult {
     Ok(DepositsPage { entries, next, total })
 }
 
-/// Records `account`'s derived deposit `address` and first-issued timestamp once per principal.
-pub fn record_deposit_address(account: Principal, address: [u8; 20], issued_at: u64) {
+fn upsert_deposit_address(account: Principal, address: [u8; 20], issued_at: u64, unfunded_cap: Option<u64>) -> bool {
     if account == Principal::anonymous() {
-        return;
+        return false;
     }
     DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| {
-        if addresses.contains_key(&account) {
-            return;
+        if let Some(existing) = addresses.get(&account) {
+            if existing.address == address {
+                return false;
+            }
+            let seq = DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| {
+                let seq = order.last_key_value().map_or(0, |(last, _)| last + 1);
+                order.remove(&existing.seq);
+                order.insert(seq, account);
+                seq
+            });
+            addresses.insert(
+                account,
+                StoredDepositAddress {
+                    address,
+                    issued_at,
+                    seq,
+                },
+            );
+            return true;
         }
-        addresses.insert(account, StoredDepositAddress { address, issued_at });
-        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| {
-            let seq = order.len();
+        if let Some(cap) = unfunded_cap {
+            if addresses.len() >= cap {
+                return false;
+            }
+            let acquired = DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| {
+                let mut state = *stored.get();
+                if state
+                    .try_acquire(
+                        issued_at,
+                        1,
+                        DEPOSIT_ADDRESS_REG_INTERVAL_NS,
+                        DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS,
+                        "too many unfunded deposit address registrations",
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+                stored.set(state);
+                true
+            });
+            if !acquired {
+                return false;
+            }
+        }
+        let seq = DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| {
+            let seq = order.last_key_value().map_or(0, |(last, _)| last + 1);
             order.insert(seq, account);
+            seq
         });
-    });
+        addresses.insert(
+            account,
+            StoredDepositAddress {
+                address,
+                issued_at,
+                seq,
+            },
+        );
+        true
+    })
+}
+
+/// Records `account`'s derived deposit `address` on a `deposit_address` call. Repeated calls with
+/// the same address are idempotent; key rotation updates the stored address in place. First-time
+/// registrations for unfunded principals (absent from `BALANCES`) are bounded by
+/// `MAX_UNFUNDED_DEPOSIT_ADDRESSES` and `DEPOSIT_ADDRESS_RATE_LIMIT`, while funded accounts bypass
+/// those unfunded limits.
+pub fn record_deposit_address_on_issue(account: Principal, address: [u8; 20], issued_at: u64) {
+    let unfunded_cap = crate::balance_i64(account)
+        .is_none()
+        .then_some(MAX_UNFUNDED_DEPOSIT_ADDRESSES);
+    upsert_deposit_address(account, address, issued_at, unfunded_cap);
+}
+
+/// Records `account`'s deposit `address` when a deposit is credited (`>= MINIMUM_PURCHASE`).
+/// Always records regardless of the unfunded cap or rate limiter, and updates in place on key
+/// rotation.
+pub fn record_deposit_address_on_claim(account: Principal, address: [u8; 20], issued_at: u64) {
+    upsert_deposit_address(account, address, issued_at, None);
 }
 
 pub fn list_deposit_addresses(request: DepositAddressesRequest) -> DepositAddressesResult {
@@ -1246,7 +1338,7 @@ mod tests {
                 }
             })
             .collect();
-        credit_claimed_deposits(account, &transfers, 1_000_000_000, refund_claim_fee)
+        credit_claimed_deposits(account, [0xAA; 20], &transfers, 1_000_000_000, refund_claim_fee)
     }
 
     #[test]
@@ -2001,6 +2093,7 @@ mod tests {
         let stored_addr = StoredDepositAddress {
             address: [0x5Au8; 20],
             issued_at: 1_700_000_000_123_456_789,
+            seq: 9,
         };
         let encoded_addr = stored_addr.to_bytes().into_owned();
         assert_eq!(encoded_addr.len(), STORED_DEPOSIT_ADDRESS_SIZE);
@@ -2038,6 +2131,7 @@ mod tests {
         let tx2 = [0x30; 32];
         credit_claimed_deposits(
             alice,
+            [0xA1; 20],
             &[ClaimedTransfer {
                 deposit: eth_key(&tx0, 2),
                 chain: PaymentChain::Ethereum,
@@ -2052,6 +2146,7 @@ mod tests {
         .unwrap();
         credit_claimed_deposits(
             bob,
+            [0xB2; 20],
             &[ClaimedTransfer {
                 deposit: chain_key(BASE_CHAIN_ID, &tx1, 0),
                 chain: PaymentChain::Base,
@@ -2066,6 +2161,7 @@ mod tests {
         .unwrap();
         credit_claimed_deposits(
             alice,
+            [0xA1; 20],
             &[ClaimedTransfer {
                 deposit: eth_key(&tx2, 5),
                 chain: PaymentChain::Ethereum,
@@ -2146,12 +2242,13 @@ mod tests {
     fn deposit_address_registry_records_once_and_pages_newest_first() {
         DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
         DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
 
         let alice = Principal::self_authenticating([0xD1]);
         let bob = Principal::self_authenticating([0xD2]);
         let carol = Principal::self_authenticating([0xD3]);
 
-        record_deposit_address(Principal::anonymous(), [0x01; 20], 50);
+        record_deposit_address_on_issue(Principal::anonymous(), [0x01; 20], 50);
         assert_eq!(
             list_deposit_addresses(DepositAddressesRequest::default())
                 .unwrap()
@@ -2159,10 +2256,10 @@ mod tests {
             0
         );
 
-        record_deposit_address(alice, [0x11; 20], 100);
-        record_deposit_address(alice, [0x22; 20], 999);
-        record_deposit_address(bob, [0x33; 20], 200);
-        record_deposit_address(carol, [0x44; 20], 300);
+        record_deposit_address_on_issue(alice, [0x11; 20], 100);
+        record_deposit_address_on_issue(alice, [0x11; 20], 999);
+        record_deposit_address_on_issue(bob, [0x33; 20], 200);
+        record_deposit_address_on_issue(carol, [0x44; 20], 300);
 
         let page1 = list_deposit_addresses(DepositAddressesRequest {
             start: None,
@@ -2192,5 +2289,88 @@ mod tests {
         assert_eq!(page_limit(None), Ok(MAX_PAGE_LIMIT as usize));
         assert_eq!(page_limit(Some(MAX_PAGE_LIMIT + 50)), Ok(MAX_PAGE_LIMIT as usize));
         assert!(matches!(page_limit(Some(0)), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn deposit_address_registry_bounds_unfunded_writes_and_bypasses_for_funded_and_claims() {
+        DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
+        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+
+        let t0 = 5_000_000_000_000u64;
+        for i in 0..DEPOSIT_ADDRESS_REG_BURST {
+            let p = Principal::self_authenticating((0x1000u32 + i as u32).to_be_bytes());
+            assert!(upsert_deposit_address(
+                p,
+                [i as u8; 20],
+                t0,
+                Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+            ));
+        }
+        let throttled = Principal::self_authenticating(0x2000u32.to_be_bytes());
+        assert!(!upsert_deposit_address(
+            throttled,
+            [0xEE; 20],
+            t0,
+            Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+        ));
+        assert_eq!(
+            list_deposit_addresses(DepositAddressesRequest::default())
+                .unwrap()
+                .total,
+            DEPOSIT_ADDRESS_REG_BURST
+        );
+
+        assert!(upsert_deposit_address(
+            throttled,
+            [0xEE; 20],
+            t0 + DEPOSIT_ADDRESS_REG_INTERVAL_NS,
+            Some(MAX_UNFUNDED_DEPOSIT_ADDRESSES)
+        ));
+
+        let capped = Principal::self_authenticating(0x2001u32.to_be_bytes());
+        assert!(!upsert_deposit_address(
+            capped,
+            [0xEF; 20],
+            t0 + DEPOSIT_ADDRESS_REG_BURST_WINDOW_NS,
+            Some(DEPOSIT_ADDRESS_REG_BURST + 1)
+        ));
+
+        crate::credit(capped, 100).unwrap();
+        record_deposit_address_on_issue(capped, [0xEF; 20], t0);
+        let after_funded = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(after_funded.total, DEPOSIT_ADDRESS_REG_BURST + 2);
+        assert_eq!(after_funded.entries[0].account, capped);
+
+        let claimant = Principal::self_authenticating(0x2002u32.to_be_bytes());
+        record_deposit_address_on_claim(claimant, [0xFA; 20], t0);
+        let after_claim = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(after_claim.total, DEPOSIT_ADDRESS_REG_BURST + 3);
+        assert_eq!(after_claim.entries[0].account, claimant);
+    }
+
+    #[test]
+    fn deposit_address_registry_updates_on_key_rotation() {
+        DEPOSIT_ADDRESSES.with_borrow_mut(|addresses| addresses.clear_new());
+        DEPOSIT_ADDRESS_ORDER.with_borrow_mut(|order| order.clear_new());
+        DEPOSIT_ADDRESS_RATE_LIMIT.with_borrow_mut(|stored| stored.set(GcraRateLimit::default()));
+
+        let alice = Principal::self_authenticating([0xE1]);
+        let bob = Principal::self_authenticating([0xE2]);
+        let t0 = 1_000_000_000u64;
+
+        record_deposit_address_on_issue(alice, [0x11; 20], t0);
+        record_deposit_address_on_issue(bob, [0x22; 20], t0 + 10);
+        record_deposit_address_on_claim(alice, [0x99; 20], t0 + 20);
+
+        let page = list_deposit_addresses(DepositAddressesRequest::default()).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].account, alice);
+        assert_eq!(page.entries[0].address, crate::ethereum::checksummed(&[0x99; 20]));
+        assert_eq!(page.entries[0].issued_at, t0 + 20);
+        assert_eq!(page.entries[1].account, bob);
+        assert_eq!(page.entries[1].address, crate::ethereum::checksummed(&[0x22; 20]));
+        assert_eq!(page.entries[1].issued_at, t0 + 10);
     }
 }

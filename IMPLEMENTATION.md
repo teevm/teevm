@@ -345,10 +345,14 @@ gas cost, and signs and broadcasts a 21,000-gas EIP-1559 transfer with empty cal
 double-send.
 
 **Delegated claims and deposit watcher (Cloudflare Worker).** `deposit_address` derives an
-account's threshold-ECDSA deposit address with no rate limiter or outcall, and records `(address,
-issued_at)` once per principal in the append-only deposit-address registry (`MemoryId(16)` /
-`MemoryId(17)`); claim paths also record an account's address on first derivation if it was not
-already registered. To support automatic deposit crediting
+account's threshold-ECDSA deposit address with no outcall, and records `(address, issued_at)` once
+per principal in the deposit-address registry (`MemoryId(16)` / `MemoryId(17)`, updating in place if
+`ecdsa_key_name` rotates). First-time writes from unfunded `deposit_address` calls (principals
+absent from `BALANCES`) are bounded by `MAX_UNFUNDED_DEPOSIT_ADDRESSES` (`10,000`) and a global GCRA
+rate limiter (`MemoryId(18)`, 60-entry burst, 10 s per entry) so unfunded callers cannot grow stable
+storage without bound while `deposit_address` still returns the derived address. Funded accounts and
+credited claims (`credit_claimed_deposits`) bypass those unfunded limits so every depositing account
+is always recorded; failed or below-minimum claims write nothing. To support automatic deposit crediting
 without putting watching logic or webhook state in the ledger canister, the ledger exposes
 `set_claimer` / `claimer` / `deposit_root_key` (controller-only) and delegated
 `claim_deposits_for` / `claim_deposits_for_on` (callable only by a controller or the configured
@@ -511,8 +515,10 @@ contract or key change, Memory 12 (`DELEGATED_CLAIM_RATE_LIMIT`) and Memory 13
 (`DELEGATED_CLAIM_ACCOUNT_RATE_LIMITS`) hold the global and per-account GCRA rate limiters for
 delegated claims, Memory 14 (`DEPOSIT_LOG`) and Memory 15 (`DEPOSIT_LOG_BY_ACCOUNT`) store the
 append-only credited deposit log and its per-account index (history starts at the upgrade; no
-backfill), and Memory 16 (`DEPOSIT_ADDRESSES`) and Memory 17 (`DEPOSIT_ADDRESS_ORDER`) store the
-append-only principal-to-deposit-address registry and its newest-first sequence index. If a pre-upgrade ledger
+backfill), and Memory 16 (`DEPOSIT_ADDRESSES`) and Memory 17 (`DEPOSIT_ADDRESS_ORDER`) store the principal-to-deposit-address
+registry and its newest-first sequence index, and Memory 18 (`DEPOSIT_ADDRESS_RATE_LIMIT`) holds the
+8-byte big-endian GCRA arrival time bounding first-time registry writes from unfunded
+`deposit_address` calls. If a pre-upgrade ledger
 had Memory 2 claims and disabled `ethereum` before upgrading, a controller attributes the missing
 chain ID once via `set_legacy_ethereum_chain` before re-enabling payments.
 

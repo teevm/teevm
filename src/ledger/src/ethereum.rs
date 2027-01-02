@@ -215,15 +215,17 @@ fn address_topic(address: &[u8; 20]) -> String {
 
 async fn deposit_address(ecdsa_key_name: &str, account: Principal) -> Result<[u8; 20], Error> {
     let public_key = payments::deposit_public_key(ecdsa_key_name, DERIVATION_TAG, account).await?;
-    let address = address_from_public_key(&public_key)?;
-    payments::record_deposit_address(account, address, ic_cdk::api::time());
-    Ok(address)
+    address_from_public_key(&public_key)
 }
 
 pub async fn caller_deposit_address() -> Result<String, Error> {
     let buyer = payments::buyer()?;
     let key_name = deposit_key_name()?;
-    Ok(checksummed(&deposit_address(&key_name, buyer).await?))
+    let address = deposit_address(&key_name, buyer).await?;
+    if deposit_key_name().ok().as_deref() == Some(key_name.as_str()) {
+        payments::record_deposit_address_on_issue(buyer, address, ic_cdk::api::time());
+    }
+    Ok(checksummed(&address))
 }
 
 pub async fn deposit_root_key() -> DepositRootKeyResult {
@@ -594,7 +596,8 @@ async fn verify_and_credit_deposits(
         }
         return Ok(ClaimOutcome::AlreadyCredited);
     }
-    let purchase = payments::credit_claimed_deposits(account, &deposits, ic_cdk::api::time(), refund_claim_fee)?;
+    let purchase =
+        payments::credit_claimed_deposits(account, address, &deposits, ic_cdk::api::time(), refund_claim_fee)?;
     for deposit in &deposits {
         payments::record_credited_tx_account(config_fingerprint, deposit.tx_hash(), account);
     }
